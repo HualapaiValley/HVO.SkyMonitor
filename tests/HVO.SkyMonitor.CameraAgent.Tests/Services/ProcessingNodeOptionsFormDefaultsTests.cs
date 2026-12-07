@@ -15,12 +15,12 @@ public sealed class ProcessingNodeOptionsFormDefaultsTests
         var source = JsonDocument.Parse(
             """{ "constellationLineRed": 255, "constellationLineGreen": 0, "constellationLineBlue": 0, "constellationLineThickness": 6, "future": [1e+02] }""")
             .RootElement.Clone();
-        var form = new ProcessingNodeOptionsForm(ProcessingNodeOptionsDescriptors.ScenePresentationLayer, source);
+        var form = new ProcessingNodeOptionsForm(SceneStylePresentation.Descriptor, source);
 
         Assert.AreEqual("#60a0ff", form.DefaultDisplay("constellationLineColor"));
         Assert.AreEqual("2 px", form.DefaultDisplay("constellationLineThickness"));
         Assert.AreEqual("On", form.DefaultDisplay("drawConstellationLines"));
-        Assert.AreEqual("Default palette", form.DefaultDisplay("markerValue"));
+        Assert.AreEqual("#909090", form.DefaultDisplay("markerColor"));
         Assert.AreEqual("#ff0000", form.ColorPickerValue("constellationLineColor"));
         Assert.IsFalse(form.IsAtDefault("constellationLineColor"));
         Assert.IsFalse(form.IsAtDefault("constellationLineThickness"));
@@ -286,7 +286,7 @@ public sealed class ProcessingNodeOptionsFormDefaultsTests
         Assert.AreEqual("[1e+02]", manifestRepaired.Value.GetProperty("future").GetRawText());
 
         // Legacy deepSkyFont ("PlexRegular") displays as default ("MonoRegular"); _invalidSourceKeys keeps Reset enabled and notice visible.
-        foreach (var descriptor in new[] { ProcessingNodeOptionsDescriptors.ScenePresentationLayer, SceneStylePresentation.Descriptor })
+        foreach (var descriptor in new[] { SceneStylePresentation.Descriptor })
         {
             var legacySource = JsonDocument.Parse(
                 """{ "includeDeepSkyLayer": false, "deepSkyFont": "PlexRegular", "future": [1e+02] }""").RootElement.Clone();

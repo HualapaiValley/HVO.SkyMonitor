@@ -48,11 +48,13 @@ internal sealed partial class CameraAgentLifecycleManager
             throw InstallerException.Refused("Archive activation requires the independently authenticated archive receipt.");
         var newReplicaKey = request.ReplacementReplicationCredentialFile is { } replicaFile
             ? SiloArchiveProbe.ReadCredential(replicaFile).AccessKey : null;
-        var daemon = await RequireTargetAsync().ConfigureAwait(false);
         var retainedManifest = await ArchivedRecordAsync(captured, InstanceManifestEntry,
             DeploymentJsonContext.Default.InstanceManifest, cancellationToken).ConfigureAwait(false);
-        var retainedResult = await ArchivedRecordAsync(captured, InstallationResultEntry,
-            DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false);
+        var retainedResult = NormalizeSiloOwnerBootstrapState(await ArchivedRecordAsync(captured, InstallationResultEntry,
+            DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false));
+        if (retainedResult.OwnerBootstrapState != InstallTimeOwnerBootstrapState)
+            throw new InvalidOperationException("The retained installation result has an unsupported owner bootstrap state.");
+        var daemon = await RequireTargetAsync().ConfigureAwait(false);
         ValidateCanonicalManifest(retainedManifest, allowSiloLayout: true);
         if (retainedManifest.Silo is not { } retainedSilo || old is not null && retainedManifest.DockerDaemon.Id != old.SourceDaemonId ||
             primaryLoss && retainedManifest.DockerDaemon.Id == daemon.Id ||
@@ -322,7 +324,7 @@ internal sealed partial class CameraAgentLifecycleManager
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
                 ["up", "--detach", "--no-deps", "cameraagent"], cancellationToken).ConfigureAwait(false);
         var owner = ownerClientFactory?.Invoke(result.Url) ?? new OwnerBootstrapClient(result.Url);
-        var ownerState = await VerifyCandidateAsync(owner, docker, compose, paths, manifest, result,
+        await VerifyCandidateAsync(owner, docker, compose, paths, manifest, result,
             manifest.Image, verificationToken, receipt.RuntimeUid, receipt.RuntimeGid, cancellationToken).ConfigureAwait(false);
         var pauseClient = pauseClientFactory?.Invoke(result.Url) ?? new SiloFirstBootClient(result.Url);
         var status = await pauseClient.ReadAsync(lifecycleToken, cancellationToken).ConfigureAwait(false);
@@ -338,7 +340,7 @@ internal sealed partial class CameraAgentLifecycleManager
         await SafeFileSystem.WriteJsonAtomicAsync(paths.ManifestPath,
             manifest with { LastLifecycleOperationId = receipt.OperationId, UpdatedUtc = completed },
             DeploymentJsonContext.Default.InstanceManifest, cancellationToken).ConfigureAwait(false);
-        await SafeFileSystem.WriteJsonAtomicAsync(paths.ResultPath, result with { OwnerBootstrapState = ownerState, CompletedUtc = completed },
+        await SafeFileSystem.WriteJsonAtomicAsync(paths.ResultPath, result with { CompletedUtc = completed },
             DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false);
         await InstallRecordStore.SettleInstanceAsync(InstallRecordLocation.For(paths.ProductRoot, request.ProductionProductRoot),
             paths, manifest, InstallRecordEvent.Install, cancellationToken).ConfigureAwait(false);

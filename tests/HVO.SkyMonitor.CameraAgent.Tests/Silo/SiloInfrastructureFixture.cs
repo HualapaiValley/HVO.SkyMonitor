@@ -103,7 +103,8 @@ internal static class SiloInfrastructureFixture
             var clock = provider.GetRequiredService<TimeProvider>();
             var storage = new SiloInstalledStorage(installed, options, clock, provider.GetService<ISiloFaults>(),
                 provider.GetService<Func<ISiloObjectStore, ISiloObjectStore>>(),
-                new SiloInstalledStore(installed, bucket.Store, _ => ValueTask.FromResult(true)), payloadSpool: null,
+                new SiloInstalledStore(installed, bucket.Store, _ => ValueTask.FromResult(true)),
+                payloadSpool: provider.GetService<ISiloPayloadSpool>(),
                 capacity: ResolveInMemoryCapacity(provider));
             try
             {

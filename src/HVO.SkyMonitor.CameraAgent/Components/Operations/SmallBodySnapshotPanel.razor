@@ -1,0 +1,93 @@
+@using HVO.SkyMonitor.Astronomy.SmallBodies
+@using HVO.SkyMonitor.CameraAgent.Authorization
+
+<section class="ops-panel ops-grid" aria-labelledby="small-body-snapshot-heading">
+    <header class="ops-panel-heading">
+        <div><h2 id="small-body-snapshot-heading">Comet and asteroid ephemerides</h2><p><a href="https://ssd-api.jpl.nasa.gov/doc/">JPL SSD source and usage terms</a></p></div>
+        @if (_status is { } headerStatus) { <span class="state-chip">@StatusLabel(headerStatus)</span> }
+    </header>
+    @if (_status is null)
+    {
+        <p role="status">@(_loading ? "Reading the small-body catalog…" : "Small-body catalog status is unavailable.")</p>
+    }
+    else
+    {
+        var status = _status;
+        <p>@SmallBodyManifest.JplAttribution</p>
+        @if (!status.Enabled)
+        {
+            <p>Enable the optional catalog with <code>CameraAgent:SmallBodies:Enabled</code>. To allow acquisition, also set <code>CameraAgent:SmallBodies:NetworkEnabled</code>.</p>
+        }
+        else
+        {
+            <dl class="ops-facts">
+                <div><dt>Watchlist</dt><dd>@status.WatchlistCount of 32 targets</dd></div>
+                <div><dt>Acquisition</dt><dd>@(status.NetworkEnabled ? "Network enabled" : "Offline · retained snapshots only")</dd></div>
+                <div><dt>Schedule</dt><dd>@(status.ScheduleEnabled ? $"Every {status.ScheduleIntervalSeconds:N0} seconds" : "Inactive")</dd></div>
+                <div><dt>Next scheduled attempt</dt><dd>@Utc(status.NextDueUtc)</dd></div>
+                <div><dt>Last attempt</dt><dd>@Utc(status.LastAttemptUtc)</dd></div>
+                <div><dt>Next permitted attempt</dt><dd>@Utc(status.NextPermittedAttemptUtc)</dd></div>
+                @if (status.ActiveSnapshot is { } snapshot)
+                {
+                    <div><dt>Site binding</dt><dd>@(status.ObserverBindingMatchesCurrentSite ? "Matches active site" : "Different site · predictions withheld")</dd></div>
+                    <div><dt>Activated</dt><dd>@Utc(status.LastActivationUtc)</dd></div>
+                    <div><dt>Retrieved</dt><dd>@Utc(snapshot.RetrievedUtc)</dd></div>
+                    <div><dt>Snapshot coverage</dt><dd>@Utc(snapshot.ValidFromUtc) – @Utc(snapshot.ValidUntilUtc)</dd></div>
+                    <div class="full"><dt>Source versions</dt><dd>Horizons @snapshot.HorizonsApiVersion · SBDB @snapshot.SbdbApiVersion · Lookup @snapshot.LookupApiVersion</dd></div>
+                    <div class="full"><dt>Manifest SHA-256</dt><dd><code>@status.CurrentManifestSha256</code></dd></div>
+                    <div class="full"><dt>Payload SHA-256</dt><dd><code>@status.CurrentPayloadSha256</code></dd></div>
+                }
+            </dl>
+            @if (status.ActiveSnapshot is null)
+            {
+                <p role="status">@SnapshotMessage(status.SnapshotUnavailableReason)</p>
+            }
+            @if (status.ProviderHalt is { } halt)
+            {
+                <p role="status">Provider refresh halted since @Utc(halt.SinceUtc) (@halt.Reason). @status.RecoveryAction</p>
+            }
+            @if (status.CandidateQuarantine is { } quarantine)
+            {
+                <p role="status">Candidate quarantined at @Utc(quarantine.ObservedUtc) (@quarantine.Reason). SHA-256 <code>@quarantine.RawSha256</code></p>
+            }
+            <a href="/operations/automations?setup=small-bodies">Manage the small-body refresh schedule</a>
+            <AuthorizeView Policy="@CameraAgentAuthorizationPolicyNames.OperationsMutateV1">
+                <Authorized>
+                    <div class="small-body-controls">
+                        <button type="button" class="button secondary small" disabled="@(_busy || !CanRefresh)" @onclick="RefreshAsync">Refresh now</button>
+                        @if (status.ProviderHalt is not null)
+                        {
+                            <button type="button" class="button secondary small" disabled="@(_busy || !status.NetworkEnabled)" @onclick="ResumeAsync">Resume provider refresh</button>
+                        }
+                        <button type="button" class="button secondary small" disabled="@_busy" @onclick="ReadAsync">Reload status</button>
+                    </div>
+                    <details>
+                        <summary>Edit watchlist</summary>
+                        <p id="small-body-watchlist-help">Enter one JPL SPK ID per line, with an optional lookup designation after a space. Use up to 32 distinct IDs.</p>
+                        <label for="small-body-watchlist">Watchlist targets</label>
+                        <textarea id="small-body-watchlist" rows="5" maxlength="4608" aria-describedby="small-body-watchlist-help"
+                                  disabled="@_busy" @bind="_targets"></textarea>
+                        <button type="button" class="button secondary small" disabled="@_busy" @onclick="SaveAsync">Save watchlist</button>
+                    </details>
+                </Authorized>
+            </AuthorizeView>
+            @if (_message is not null)
+            {
+                <p role="status">@_message</p>
+            }
+            @if (!status.PerObjectSummary.IsEmpty)
+            {
+                <ul class="small-body-watchlist">
+                    @foreach (var body in status.PerObjectSummary)
+                    {
+                        <li @key="body.SpkId"><strong>@(body.DisplayName ?? body.SpkId)</strong> · @(body.Freshness?.ToString() ?? "No retained series")
+                            @if (body.CarriedForward) { <span> · Carried forward</span> }
+                            @if (body.ValidUntilUtc is not null) { <span> · Valid through @Utc(body.ValidUntilUtc)</span> }
+                            @if (body.LastErrorReason is { } failure) { <span> · @failure</span> }
+                        </li>
+                    }
+                </ul>
+            }
+        }
+    }
+</section>

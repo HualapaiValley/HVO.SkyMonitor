@@ -375,6 +375,19 @@ $V_\infty$ into $V_g$).
    - **Disabled / Absent:** When disabled or no snapshot is installed, Observatory
      omits or marks the card `Unavailable` with zero impact on satellites,
      space-weather notices, or capture.
+   To import, set `CameraAgent:MeteorShowers:SnapshotPath` to an absolute local
+   file path and `CameraAgent:MeteorShowers:SnapshotSha256` to the SHA-256 of
+   that exact file, then restart CameraAgent. The file must be a regular file
+   with a single hard link under a real directory, on the same mount as that
+   directory. Set `CameraAgent:MeteorShowers:Enabled` to `true`
+   for the Observatory card, and optionally set `IncludeWorking` to `true`
+   to include working showers. Both display settings default to off. Disabling
+   the card leaves the verified snapshot available in Software & Catalog.
+   CameraAgent keeps a durable copy under the raw ingress root, so removing
+   the original import settings after activation retains the verified copy.
+   A rejected replacement appears in Software & Catalog with the last-known-good
+   snapshot when one can still be verified.
+
 2. **Freshness, Occurrence-Window Binding, Overlapping Editions, and Exclusive Expiry:**
    - **Identity freshness:** Static IAU MDC identity/radiant records remain
      usable offline with their recorded `mdcExportDate`.

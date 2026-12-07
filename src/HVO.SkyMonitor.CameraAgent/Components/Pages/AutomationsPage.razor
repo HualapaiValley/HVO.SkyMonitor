@@ -151,7 +151,7 @@ else
                                     <i aria-hidden="true">+</i>
                                     @if (trigger == LocalAutomationTriggerKind.Periodic)
                                     {
-                                        <span><strong>Periodic.</strong> A fixed wall-clock interval of @minimum to @maximum seconds, counted from the definition's epoch.</span>
+                                        <span><strong>Periodic.</strong> A fixed wall-clock interval counted from the definition's epoch. Allowed intervals depend on the task.</span>
                                     }
                                     else if (trigger == LocalAutomationTriggerKind.SourceWindowClosed)
                                     {
@@ -387,6 +387,10 @@ else
                                 else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.OrbitalElementsRefresh)
                                 {
                                     <a href="/operations/software">Run refresh from Software &amp; Catalog</a>
+                                }
+                                else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.SmallBodyEphemerisRefresh)
+                                {
+                                    <a class="button secondary small" href="/operations/software#small-body-snapshot-heading">Small-body refresh controls</a>
                                 }
                                 else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.SpaceWeatherRefresh)
                                 {

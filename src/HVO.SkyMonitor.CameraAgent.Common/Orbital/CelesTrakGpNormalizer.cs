@@ -55,8 +55,41 @@ public static class CelesTrakGpNormalizer
     private static readonly OrbitalPopulationCoverage Coverage = new(CelesTrakGpSource.RequestedPopulation,
         OrbitalPopulationCompleteness.CompleteForRequestedPopulation, KnownExclusions);
 
+    private static readonly OrbitalSoftwareIdentity SpaceTrackParser = new("hvo-space-track-gp-csv-parser", SoftwareVersion,
+        Sha256Hex(CelesTrakGpParser.RuleDescriptor +
+            "space-track-extension=64-columns;ascii-upper-header-with-digits-underscore-max-48;unique;" +
+            "object-type,ops-status,decay-date=optional-text;gp-id=optional-unsigned;extra=bounded-text\n"));
+
+    private static readonly OrbitalSoftwareIdentity SpaceTrackNormalizer = new("hvo-space-track-gp-csv-normalizer", SoftwareVersion,
+        Sha256Hex(RuleDescriptor + "space-track-extension=" + OrbitalContract.SpaceTrackGpCsvProfile +
+            ";dataset=" + SpaceTrackGpSource.DatasetKey + ";provider=" + SpaceTrackGpSource.ProviderKey +
+            ";lineage=" + SpaceTrackGpSource.UnderlyingLineage + ";uri=" + SpaceTrackGpSource.RequestUri.OriginalString +
+            ";terms=" + SpaceTrackGpSource.TermsUri.OriginalString + ";terms-reference=" + SpaceTrackGpSource.TermsReference +
+            ";coverage=partial:on-orbit-epoch-newer-than-10-days;excluded=analyst-80000-89999,restricted,missing,supplemental;" +
+            "type=PAYLOAD,ROCKET BODY,DEBRIS;payload-status=active(+PBSX),inactive(-),otherwise-null;" +
+            "source-record-id=GP_ID;validators=omitted\n"));
+
+    private static readonly OrbitalElementModel SpaceTrackModel = Model with
+    {
+        ProfileVersion = OrbitalContract.SpaceTrackGpCsvProfile,
+        Parser = SpaceTrackParser,
+        Normalizer = SpaceTrackNormalizer
+    };
+
+    private static readonly OrbitalPopulationCoverage SpaceTrackCoverage = new(SpaceTrackGpSource.RequestedPopulation,
+        OrbitalPopulationCompleteness.Partial,
+        Array.AsReadOnly(new[] { "analyst-objects", "decayed-objects", "elements-older-than-ten-days",
+            "missing-records", "restricted-objects", "supplemental-gp", "unpublicized-objects" }));
+
+    private static readonly TimeSpan SpaceTrackMaximumPastEpoch = TimeSpan.FromDays(10);
+
     /// <summary>Requires <see cref="OrbitalFetchDisposition.Retrieved"/>. Never throws for bad provider content.</summary>
-    public static OrbitalCandidateResult CreateCandidate(OrbitalFetchResult retrieved)
+    public static OrbitalCandidateResult CreateCandidate(OrbitalFetchResult retrieved) => CreateCandidate(retrieved, spaceTrack: false);
+
+    internal static OrbitalCandidateResult CreateSpaceTrackCandidate(OrbitalFetchResult retrieved) =>
+        CreateCandidate(retrieved, spaceTrack: true);
+
+    private static OrbitalCandidateResult CreateCandidate(OrbitalFetchResult retrieved, bool spaceTrack)
     {
         ArgumentNullException.ThrowIfNull(retrieved);
         if (retrieved.Disposition != OrbitalFetchDisposition.Retrieved || retrieved.RawBytes is null)
@@ -77,21 +110,31 @@ public static class CelesTrakGpNormalizer
         }
 
         var retrievedUtc = retrieved.CompletedUtc.ToUniversalTime();
-        var parsed = CelesTrakGpParser.Parse(raw, retrievedUtc);
+        var parsed = CelesTrakGpParser.Parse(raw, retrievedUtc, spaceTrack);
         if (parsed.ReasonCode is not null)
         {
             return Reject(parsed.ReasonCode, parsed.Detail);
         }
 
         var sets = parsed.ElementSets!;
-        var records = new OrbitalRecordV1[sets.Count];
+        var records = new List<OrbitalRecordV1>(sets.Count);
         var firstIndexByHash = new Dictionary<string, int>(sets.Count, StringComparer.Ordinal);
+        var oldestSpaceTrackEpoch = retrievedUtc > DateTimeOffset.MinValue + SpaceTrackMaximumPastEpoch
+            ? retrievedUtc - SpaceTrackMaximumPastEpoch : DateTimeOffset.MinValue;
         for (var i = 0; i < sets.Count; i++)
         {
+            var set = sets[i];
+            // These numbers can be reassigned. Do not expose them under stable NORAD identity.
+            if (spaceTrack && (set.CatalogNumber is ['8', _, _, _, _] ||
+                set.EpochUtc <= oldestSpaceTrackEpoch ||
+                (set.DecayDate is not null && !string.Equals(set.DecayDate, "null", StringComparison.OrdinalIgnoreCase))))
+            {
+                continue;
+            }
             OrbitalRecordV1 record;
             try
             {
-                record = OrbitalContract.CreateRecord(Map(sets[i]));
+                record = OrbitalContract.CreateRecord(Map(set, spaceTrack));
             }
             catch (ArgumentException exception)
             {
@@ -103,10 +146,19 @@ public static class CelesTrakGpNormalizer
                 return Reject("orbital.duplicate-record",
                     FormattableString.Invariant($"record={i} duplicate-of={firstIndexByHash[record.RecordSha256]}"));
             }
-            records[i] = record;
+            records.Add(record);
+        }
+        if (records.Count == 0)
+        {
+            return Reject("orbital.empty-payload", "eligible-records=0");
         }
 
-        var source = new OrbitalSnapshotSource(CelesTrakGpSource.DatasetKey, CelesTrakGpSource.ProviderKey,
+        var source = spaceTrack
+            ? new OrbitalSnapshotSource(SpaceTrackGpSource.DatasetKey, SpaceTrackGpSource.ProviderKey,
+                SpaceTrackGpSource.UnderlyingLineage, SpaceTrackGpSource.RequestUri, retrievedUtc, ProviderGeneratedUtc: null,
+                EntityTag: null, LastModified: null, rawSha256, raw.Length, SpaceTrackParser, SpaceTrackNormalizer,
+                SpaceTrackGpSource.TermsUri, SpaceTrackGpSource.TermsReference)
+            : new OrbitalSnapshotSource(CelesTrakGpSource.DatasetKey, CelesTrakGpSource.ProviderKey,
             CelesTrakGpSource.UnderlyingLineage, CelesTrakGpSource.RequestUri, retrievedUtc, ProviderGeneratedUtc: null,
             CelesTrakGpSource.SanitizeValidator(retrieved.EntityTag, CelesTrakGpSource.MaximumEntityTagLength),
             CelesTrakGpSource.SanitizeValidator(retrieved.LastModified, CelesTrakGpSource.MaximumLastModifiedLength),
@@ -114,7 +166,8 @@ public static class CelesTrakGpNormalizer
         OrbitalSnapshot snapshot;
         try
         {
-            snapshot = OrbitalSnapshot.Create(records, [source], Coverage, OrbitalContract.CelesTrakGpCsvProfile);
+            snapshot = OrbitalSnapshot.Create(records, [source], spaceTrack ? SpaceTrackCoverage : Coverage,
+                spaceTrack ? OrbitalContract.SpaceTrackGpCsvProfile : OrbitalContract.CelesTrakGpCsvProfile);
         }
         catch (ArgumentException exception)
         {
@@ -125,13 +178,29 @@ public static class CelesTrakGpNormalizer
             $"records={snapshot.Manifest.RecordCount} objects={snapshot.Manifest.ObjectCount}"));
     }
 
-    private static OrbitalRecordV1 Map(CelesTrakGpElementSet set) => new(string.Empty,
-        new OrbitalObjectIdentity(NoradAuthority, set.CatalogNumber), CelesTrakGpSource.DatasetKey, SourceRecordId: null,
-        set.ObjectName, set.ObjectId, SourceAssertedType: null, SourceAssertedStatus: null, set.EpochUtc,
-        ValidFromUtc: null, ValidToUtc: null, Model,
-        new OrbitalMeanElements(set.MeanMotion, set.Eccentricity, set.Inclination, set.AscendingNode,
-            set.ArgumentOfPericenter, set.MeanAnomaly, set.BStar, set.MeanMotionDot, set.MeanMotionDdot,
-            set.EphemerisType, set.Classification, set.ElementSetNumber, set.RevolutionNumber));
+    private static OrbitalRecordV1 Map(CelesTrakGpElementSet set, bool spaceTrack)
+    {
+        var objectType = spaceTrack ? set.ObjectType switch
+        {
+            "PAYLOAD" => "payload",
+            "ROCKET BODY" => "rocket-body",
+            "DEBRIS" => "debris",
+            _ => null
+        } : null;
+        var status = objectType == "payload" ? set.OperationalStatusCode switch
+        {
+            "+" or "P" or "B" or "S" or "X" => "active",
+            "-" => "inactive",
+            _ => null
+        } : null;
+        return new OrbitalRecordV1(string.Empty, new OrbitalObjectIdentity(NoradAuthority, set.CatalogNumber),
+            spaceTrack ? SpaceTrackGpSource.DatasetKey : CelesTrakGpSource.DatasetKey,
+            set.GpId?.ToString(CultureInfo.InvariantCulture), set.ObjectName, set.ObjectId, objectType, status, set.EpochUtc,
+            ValidFromUtc: null, ValidToUtc: null, spaceTrack ? SpaceTrackModel : Model,
+            new OrbitalMeanElements(set.MeanMotion, set.Eccentricity, set.Inclination, set.AscendingNode,
+                set.ArgumentOfPericenter, set.MeanAnomaly, set.BStar, set.MeanMotionDot, set.MeanMotionDdot,
+                set.EphemerisType, set.Classification, set.ElementSetNumber, set.RevolutionNumber));
+    }
 
     /// <summary>The contract's reasons are short kebab codes; anything else is reported as <c>unrecognized</c>.</summary>
     internal static string SanitizeContractReason(string? reason) =>

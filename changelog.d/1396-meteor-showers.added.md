@@ -1,0 +1,1 @@
+- Import an offline meteor-shower snapshot to enable the opt-in Observatory context card and verify the snapshot in Software & Catalog. (#1396)

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
@@ -252,7 +253,9 @@ public sealed partial class SqliteCalibrationLibraryStore
             {
                 await ValidateEvidenceCachedAsync(bundle, cancellationToken, forceValidation).ConfigureAwait(false);
             }
-            catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+            catch (Exception exception) when (
+                exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+                exception is InvalidDataException or IOException or UnauthorizedAccessException)
             {
                 return CalibrationFamilyReasonCodes.MasterCorrupt;
             }
@@ -357,7 +360,9 @@ public sealed partial class SqliteCalibrationLibraryStore
         {
             return CalibrationFamilyReasonCodes.MasterCorrupt;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+            exception is IOException or UnauthorizedAccessException)
         {
             return CalibrationFamilyReasonCodes.MasterUnreadable;
         }
@@ -375,7 +380,9 @@ public sealed partial class SqliteCalibrationLibraryStore
         }
         catch (FileNotFoundException) { return CalibrationFamilyReasonCodes.MasterMissing; }
         catch (InvalidDataException) { return CalibrationFamilyReasonCodes.MasterCorrupt; }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+            exception is IOException or UnauthorizedAccessException)
         {
             return CalibrationFamilyReasonCodes.MasterUnreadable;
         }

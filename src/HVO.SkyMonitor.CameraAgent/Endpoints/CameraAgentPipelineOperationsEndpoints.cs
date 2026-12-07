@@ -76,9 +76,14 @@ internal static class CameraAgentPipelineOperationsEndpoints
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(request.Profile, basis.Profile);
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
             var plan = CameraAgentPipelineOperatorProjection.Preview(
-                profile, current.Configuration, pipelineFactory, graphs);
+                profile, basis.Profile, current.Configuration, pipelineFactory, graphs);
             outcome = "valid";
             return Results.Ok(plan);
+        }
+        catch (CaptureProcessingDisabledDependencyException exception)
+        {
+            outcome = "invalid";
+            return DisabledDependencyProblem(exception);
         }
         catch (InvalidOperationException exception)
         {
@@ -123,6 +128,17 @@ internal static class CameraAgentPipelineOperationsEndpoints
 
     private static IResult Invalid(string title)
         => Results.Problem(statusCode: StatusCodes.Status422UnprocessableEntity, title: title);
+
+    internal static IResult DisabledDependencyProblem(CaptureProcessingDisabledDependencyException exception)
+        => Results.Problem(
+            statusCode: StatusCodes.Status422UnprocessableEntity,
+            title: "Enabled processing nodes require disabled inputs.",
+            extensions: new Dictionary<string, object?>
+            {
+                ["code"] = "processing-graph.disabled-required-dependency",
+                ["dependencyPolicy"] = exception.DependencyPolicy,
+                ["conflicts"] = exception.Conflicts
+            });
 
     private sealed record PipelinePreviewRequest(
         LocalCaptureProfileDefinition Profile,

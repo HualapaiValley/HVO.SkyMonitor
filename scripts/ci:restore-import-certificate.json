@@ -190,9 +190,19 @@
       "payloadSha256": "5cedb2d1748e6d93c9f0aacda8a3396d121de74f448dfa8456218b6af727465f",
       "source": "https://api.nuget.org/v3/index.json"
     },
+    "microsoft.aspnetcore.app.runtime.linux-arm64/10.0.15": {
+      "archiveSha256": "a108f67e4399fe992da7899cd9e5d7d1b4858675eb4063aa68d8ec89d3c05987",
+      "payloadSha256": "5b472f566c9af454eb47363b8d4a1e7ac85cd993b5af1524b9155299c3238a05",
+      "source": "https://api.nuget.org/v3/index.json"
+    },
     "microsoft.aspnetcore.app.runtime.linux-x64/10.0.13": {
       "archiveSha256": "d5d2125765a33e05881780c302edc2a1a30fe205a2aaf17f9500bbf59f157704",
       "payloadSha256": "09c42410555cf03c44d8ccbecbd3553df5543b75bd9fa3ced41390e2e8be74d4",
+      "source": "https://api.nuget.org/v3/index.json"
+    },
+    "microsoft.aspnetcore.app.runtime.linux-x64/10.0.15": {
+      "archiveSha256": "68e9d3852c95670d001e05b0bee66bd5887efa25c63d12009f07863f97b97929",
+      "payloadSha256": "c3b42bc54ecb50f3e9ce5d89b7c1425879a7adc0c09d39999cdd887fdb9e7a3d",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.aspnetcore.authorization/10.0.10": {
@@ -620,14 +630,34 @@
       "payloadSha256": "9b171361636fe9b9b60c2c7b84a5907f1472e7fc715e208bc309fee8edbf2810",
       "source": "https://api.nuget.org/v3/index.json"
     },
+    "microsoft.netcore.app.host.linux-arm64/10.0.15": {
+      "archiveSha256": "b4078e25eb2913c3c01e53ba4cfa3515e245906f8eced7136dc11aece034628d",
+      "payloadSha256": "5e47e9b64152f7f6bec74fea454ed6eec394b755600beeb4e0b6641cb2f37e7f",
+      "source": "https://api.nuget.org/v3/index.json"
+    },
+    "microsoft.netcore.app.host.linux-x64/10.0.15": {
+      "archiveSha256": "251e96d072db6ce0ba6ed5cbe2e9b64afdbd80740e12cc0a954cc3b43472b8f8",
+      "payloadSha256": "66243a6b78c230fe7cfcc7c86fcfb31ba551797c10cbe095f8753e91d76ef99e",
+      "source": "https://api.nuget.org/v3/index.json"
+    },
     "microsoft.netcore.app.runtime.linux-arm64/10.0.13": {
       "archiveSha256": "7edf8c541cc01ab2a131aac82d18f0abd6aec785a17f1a7b735bf2e3c1665c1e",
       "payloadSha256": "5debc5b3f19c3d729776f212932fac62df4204172298791a3e1d164fa6dd113e",
       "source": "https://api.nuget.org/v3/index.json"
     },
+    "microsoft.netcore.app.runtime.linux-arm64/10.0.15": {
+      "archiveSha256": "d961065436d72ae4af7101d2b740e2c394102e8978d11731733ffd84377bd2a6",
+      "payloadSha256": "888fa163279228b146dcf792733ff1e77bc1e7f1c09cfc3902caa9057959251b",
+      "source": "https://api.nuget.org/v3/index.json"
+    },
     "microsoft.netcore.app.runtime.linux-x64/10.0.13": {
       "archiveSha256": "28c62a37549d17009f457ac53cd4acdd60f1598ba3f00e22587bbac318c679c6",
       "payloadSha256": "a2a35402b43e4b616bc9e60cbcc8b51fed2ba35fa9cc88db70922bdcc698d6a8",
+      "source": "https://api.nuget.org/v3/index.json"
+    },
+    "microsoft.netcore.app.runtime.linux-x64/10.0.15": {
+      "archiveSha256": "4f48051ab89575999f426340665f1fa0f7545829b331902a9d993d513fe4a338",
+      "payloadSha256": "99f9440e16425b2ace53d5cd2186c3833aadb3efbc06113b97b2ac0edc887bf6",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.openapi/2.13.0": {
@@ -1045,7 +1075,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Cli/HVO.SkyMonitor.CameraAgent.Cli.csproj": {
-      "graphSha256": "3b284d0e202968cffc085c98ae03c04ddbc740a0a78640ab9a08d9e89b8ea0e5",
+      "graphSha256": "383810bf5a37156753d03efa438a966824e6b10c48ac6edf33d011650d0ee399",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"
@@ -1188,7 +1218,7 @@
       }
     },
     "src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj": {
-      "graphSha256": "14284feac0612a36c54797a792967216f3e167b9f5295016e6b243f6b145d5a5",
+      "graphSha256": "50d8d226b27119ec689cf27b8802d49e545aa79b74962f047f78ebc56266c544",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"
@@ -1906,6 +1936,6 @@
     "sha256": "4ef9f528ca027157ca455a5b7bd54deddaae38be12827581255c8204d23dd72f",
     "version": "10.0.402"
   },
-  "sourceSha256": "7fccad1f3acad38c65f467e9afa7c541607d6017b5c5724ae010c527e1d5ad09",
+  "sourceSha256": "5bea02210477f93bf694ad29102c1b6b363c54a7f2dea9f321c0eba119868f94",
   "version": 1
 }

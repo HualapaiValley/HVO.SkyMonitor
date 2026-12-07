@@ -276,7 +276,7 @@ public sealed class CaptureProfileFormModelTests
         return baseline with
         {
             SchemaVersion = LocalCaptureProfileDefinition.CurrentSchemaVersion,
-            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledDependent,
+            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
             Module = new CameraModuleDescriptor("test", JsonSerializer.SerializeToElement(new { secret = "module-secret" })),
             ProcessingSteps =
             [

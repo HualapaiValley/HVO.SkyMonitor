@@ -134,6 +134,19 @@ installer's arguments, which start at the first argument that is not one of them
 | `--from DIR` | Take everything from `DIR`, a folder holding the release's files, instead of GitHub and ghcr.io: the installer, `SHA256SUMS`, the catalog and the offline image archive. ghcr.io is never contacted. `DIR`, and every folder above it, must be one that only you and root can change; `DIR` itself must be writable by no one but its owner, even when it is sticky; and the release's files in it must be yours or root's, writable by no one else and not links: the installer reads `release.json`, `SHA256SUMS` and the archive there after `install.sh` has checked them. `DIR` is resolved to its physical path once, when the command line is read, and everything uses that path |
 | `-h`, `--help` | Its usage. `--help` after the installer's arguments is the installer's |
 
+A fresh offline install also needs the pinned Silo image for the target Docker daemon. While the target is
+connected, pre-pull the image by digest. For an ARM64 daemon, run the command below. For an amd64 daemon, use
+`--platform linux/amd64`.
+
+```bash
+docker pull --platform linux/arm64 docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329
+```
+
+For a disconnected target, save the pinned platform image on a connected machine with Docker's containerd image
+store, transfer the tar file, and pass `--silo-image-archive /path/to/silo.tar` to `cameraagent install`. The installer
+verifies the archive before loading it. Docker Hub supplies the Silo image under the upstream distribution contract.
+See [staging the Silo image](cameraagent-silo-runtime.md#install) for the save command and archive requirements.
+
 **What the installer is given.** `install.sh` adds to the installer's arguments only what the installer is not
 already given:
 
@@ -147,10 +160,12 @@ already given:
 - Online, the private folder holds the release's `release.json` and `SHA256SUMS`. Docker pulls CameraAgent's image by
   the digest `release.json` names, after the installer's [pre-import checks](#release-install); the offline image
   archive is never downloaded. While the `skymonitor-cameraagent` package is private, sign in to `ghcr.io` first.
-- The catalog is the release's `<catalog version>.bundle.tar.gz`, from `DIR` or downloaded, checked, and unpacked in
-  `${XDG_CACHE_HOME:-~/.cache}/hvo-sky/catalogs/<catalog version>.bundle`. It is unpacked there afresh each time, not
-  in the temporary folder, because the installer binds an install to the catalog folder it is given: a second run, or a
-  `--resume`, must name the same folder. The archive must hold only files in that one folder.
+- The bootstrap verifies the release's `<catalog version>.bundle.tar.gz` and unpacks it under
+  `hvo-sky/catalogs` in an absolute `XDG_CACHE_HOME`, or in `$HOME/.cache` by default. If that cache is unwritable,
+  it prints one warning to stderr and uses the private `$HOME/.local/state/hvo-sky/catalog-cache/catalogs` directory
+  (mode `0700`). The installer binds an install to the catalog bundle's path, so keep the cache settings and access
+  the same across retries or pass the original path with `--catalog-bundle`. The archive must hold only files in
+  its one bundle folder. `--check` evaluates cache access and space without creating directories.
 - With no installer arguments, `install.sh` runs `cameraagent install`, as the install contract has it, with an
   install's checks, downloads and hand-over; the installer asks on the terminal for what it needs. `--check` alone
   still stops after the checks.
@@ -951,6 +966,11 @@ upgrades it from the release and checks that the upgrade showed the release's no
 it checks that a second upgrade to the same release is refused, and removes everything it added. The pre-release
 workflow runs it on the arm64 runner; [prereleases.md](prereleases.md#building-a-release-locally) shows how to build a
 release folder to run it against.
+
+The test creates its private root on writable, executable local ext4. Set `HVO_RELEASE_INSTALL_TMPDIR` to a
+short parent directory on that filesystem. Without the override, the test probes `$TMPDIR` (default `/tmp`),
+`/var/tmp`, then `/tmp`, skipping duplicates. The physical parent must leave room for the instance's
+`owner.sock` within Linux's 107-byte pathname limit. If no parent qualifies, the test stops before using Docker.
 
 The generated CameraAgent rig and pipeline are immutable instance configuration.
 The installer-virtualsky-v3 profile changes only the generated **new-install**

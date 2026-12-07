@@ -1,0 +1,30 @@
+@using HVO.SkyMonitor.Astronomy.MeteorShowers
+
+<section class="ops-panel ops-grid" aria-labelledby="meteor-shower-snapshot-heading">
+    <header class="ops-panel-heading">
+        <div><h2 id="meteor-shower-snapshot-heading">Meteor-shower snapshot</h2><p>Verified local operator imports are activated at CameraAgent startup.</p></div>
+        <span class="state-chip">@StatusLabel</span>
+    </header>
+    @if (_status.ImportFailure is { } failure)
+    {
+        <p role="status">Configured snapshot import rejected (@failure).</p>
+    }
+    @if (_status.Active.UnavailableReason is not (MeteorShowerSnapshotUnavailableReason.None or MeteorShowerSnapshotUnavailableReason.Absent))
+    {
+        <p role="status">Retained snapshot could not be verified (@_status.Active.UnavailableReason).</p>
+    }
+    @if (_status.Active.Snapshot is { } snapshot)
+    {
+        <dl class="ops-facts">
+            <div><dt>Schema</dt><dd>@snapshot.SchemaVersion</dd></div>
+            <div><dt>Generated</dt><dd>@MeteorShowerSources.Utc(snapshot.GeneratedUtc)</dd></div>
+            <div class="full"><dt>File SHA-256</dt><dd><code>@_status.Active.RawSha256</code></dd></div>
+            <div class="full"><dt>Canonical SHA-256</dt><dd><code>@snapshot.SnapshotSha256</code></dd></div>
+        </dl>
+        <MeteorShowerSources Snapshot="snapshot" AtUtc="_atUtc" />
+    }
+    else
+    {
+        <p>No verified local snapshot is available. Set <code>CameraAgent:MeteorShowers:SnapshotPath</code> and <code>SnapshotSha256</code> and restart CameraAgent to import it.</p>
+    }
+</section>

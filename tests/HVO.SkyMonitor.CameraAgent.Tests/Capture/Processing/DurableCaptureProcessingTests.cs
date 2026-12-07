@@ -1687,7 +1687,7 @@ public sealed partial class DurableCaptureProcessingTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Changed", Enabled: false)],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var item = fixture.Item with { Config = fallbackConfig };
             var step = new CountingStep();
@@ -2706,6 +2706,54 @@ public sealed partial class DurableCaptureProcessingTests
         ]), cloudPresentation, manifest, materializer);
     }
 
+    [TestMethod]
+    [TestCategory("Unit")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SiloWriterConflictFailsCaptureOnlyForRequiredStep(bool required)
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-processing-silo-conflict");
+        try
+        {
+            var fixture = await CreateFixtureAsync(root).ConfigureAwait(false);
+            using var telemetry = new CaptureProcessingTelemetry();
+            using var store = new SqliteCaptureProcessingStore(fixture.Options);
+            var persistence = CreatePersistence(fixture.Options, store, telemetry);
+            var step = new SiloWriterConflictStep();
+            var graph = new CaptureProcessingGraph([new CaptureProcessingGraphNode(
+                step.Name, step, [], required, null, null, null, new string('1', 64))]);
+
+            var result = await FrameProcessingWorker.ProcessGraphItemAsync(
+                fixture.Item, graph, persistence, telemetry, 1, NullLogger.Instance, CancellationToken.None,
+                maximumAttempts: 1).ConfigureAwait(false);
+
+            Assert.AreEqual(required
+                ? CaptureLaneHandlerResult.Terminal(SiloWriterConflictStep.Reason)
+                : CaptureLaneHandlerResult.Success, result);
+            if (!required)
+            {
+                var node = await store.ReadNodeAsync(fixture.Manifest.Descriptor.Capture.CaptureId, step.Name,
+                    CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(DurableProcessingNodeStatus.TerminalFailure, node?.Status);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class SiloWriterConflictStep : ICaptureProcessingStep
+    {
+        internal const string Reason = "silo.writer-generation-mismatch";
+
+        public string Name => "writer-conflict";
+        public int Order => 0;
+
+        public ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
+            => throw new SiloConflictException(Reason, "The writer fence changed.");
+    }
+
     private static CaptureProcessingGraph CreateW6OptionalCloudGraph(
         ICaptureProcessingStep cloud,
         ICaptureProcessingStep manifest,
@@ -2938,9 +2986,9 @@ public sealed partial class DurableCaptureProcessingTests
         var preview = new FixedArtifactProducingStep(CreatePackedProduct(
             fixture.Item, FrameArtifactRole.Preview, "combined-preview", "combined-preview", [0, 64, 128, 255],
             [CaptureProcessingContext.CreateArtifactId(rollingProduct.OutputIdentitySha256)]));
-        var sceneLayer = new ScenePresentationLayerCaptureProcessingStep(
-            new CaptureProcessingStepMetadata("scene-presentation", "ScenePresentationLayer", 70),
-            new ScenePresentationLayerProcessingStepOptions
+        var sceneLayer = new SceneStylePresentationCaptureProcessingStep(
+            new CaptureProcessingStepMetadata("scene-presentation", "SceneStylePresentationLayerV1", 70),
+            new SceneStylePresentationStepOptions
             {
                 AnnotationOutputVariant = "scene-layer",
                 CardinalOutputVariant = "cardinal-layer",
@@ -2961,9 +3009,9 @@ public sealed partial class DurableCaptureProcessingTests
         var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root });
         var associationService = new EnvironmentalAssociationService(
             environmentStore, environmentStore, hostOptions, TimeProvider.System);
-        var environment = new EnvironmentPresentationLayerCaptureProcessingStep(
-            new CaptureProcessingStepMetadata("environment-presentation", "EnvironmentPresentationLayer", 72),
-            new EnvironmentPresentationLayerProcessingStepOptions
+        var environment = new FrameFactsPresentationCaptureProcessingStep(
+            new CaptureProcessingStepMetadata("environment-presentation", "FrameFactsPresentationLayerV1", 72),
+            new FrameFactsPresentationProcessingStepOptions
             {
                 FactsOutputVariant = "environment-facts",
                 OutputVariant = "environment-layer",

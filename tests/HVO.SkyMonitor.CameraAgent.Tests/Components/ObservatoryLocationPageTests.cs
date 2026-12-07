@@ -1289,6 +1289,8 @@ public sealed class ObservatoryLocationPageTests
     private static BunitContext CreateContext(OperatorUiResultKind? rigFailure = null)
     {
         var context = new BunitContext();
+        context.ComponentFactories.AddStub<MeteorShowerCard>();
+        context.ComponentFactories.AddStub<SmallBodyCard>();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var rig = new Mock<ICameraAgentNamedRigUiService>();
         var profile = SchedulePageTests.Profile();

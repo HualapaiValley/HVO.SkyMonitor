@@ -17,19 +17,28 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 public sealed class PresentationOverlayDefaultOptionsTests
 {
     [TestMethod]
+    public void OverlayManifestValidatesOverridesForAllElevenLayerKinds()
+    {
+        var layers = PresentationLayerKindSelection.Supported.Select(PresentationLayerKindSelection.Canonicalize)
+            .Distinct(StringComparer.Ordinal).Select(static kind => new PresentationLayerSelectionOptions { Kind = kind }).ToArray();
+        Assert.HasCount(11, layers);
+        var options = new OverlayManifestProcessingStepOptions { Layers = layers };
+        Assert.IsTrue(Validator.TryValidateObject(options, new ValidationContext(options), [], validateAllProperties: true));
+
+        options = new OverlayManifestProcessingStepOptions { Layers = [.. layers, layers[0]] };
+        var results = new List<ValidationResult>();
+        Assert.IsFalse(Validator.TryValidateObject(options, new ValidationContext(options), results, validateAllProperties: true));
+        Assert.AreEqual(nameof(options.Layers), results.Single().MemberNames.Single());
+    }
+
+    [TestMethod]
     public async Task LayerStepsRestoreOverlayDefaultsAndExpectedStarNames()
     {
-        var scene = new ScenePresentationLayerProcessingStepOptions();
+        var scene = new SceneStylePresentationStepOptions();
         Assert.AreEqual((byte)96, scene.ConstellationLineRed);
         Assert.AreEqual((byte)160, scene.ConstellationLineGreen);
         Assert.AreEqual((byte)255, scene.ConstellationLineBlue);
         Assert.AreEqual(2, scene.ConstellationLineThickness);
-        // Unset grey values leave the shared producer's restored colours in place.
-        Assert.IsNull(scene.MarkerValue);
-        Assert.IsNull(scene.LabelValue);
-        Assert.IsNull(scene.ImageCircleValue);
-        Assert.IsNull(scene.CardinalValue);
-        Assert.IsNull(new EnvironmentPresentationLayerProcessingStepOptions().Value);
         Assert.AreEqual(800_000, new OverlayManifestProcessingStepOptions().ConstellationOpacityMillionths);
         var utc = new DateTimeOffset(2026, 8, 25, 0, 0, 0, TimeSpan.Zero);
         var position = EquatorialPrecession.PrecessToJ2000(
@@ -51,14 +60,13 @@ public sealed class PresentationOverlayDefaultOptionsTests
             expectedPositionDiagnostics: scene.ExpectedPositionDiagnostics).StarAnnotations;
         Assert.HasCount(1, expected.Markers);
         Assert.AreEqual("Vega (expected)", expected.TextBlocks.Single().Lines.Single());
-        var explicitOff = JsonSerializer.Deserialize<ScenePresentationLayerProcessingStepOptions>(
+        var explicitOff = JsonSerializer.Deserialize<SceneStylePresentationStepOptions>(
             """{"expectedPositionDiagnostics":false}""", JsonSerializerOptions.Web)!;
         Assert.IsEmpty(PresentationLayerProducers.FromProjectedSceneGroupsV2(projected, style,
             includeConstellations: false, includeImageCircle: false, includeCardinalDirections: false,
             expectedPositionDiagnostics: explicitOff.ExpectedPositionDiagnostics).StarAnnotations.TextBlocks);
         Assert.IsEmpty(PresentationLayerProducers.FromProjectedSceneGroupsV2(projected, style).StarAnnotations.TextBlocks,
             "The shared measured-source producer remains strict unless its caller explicitly requests expected labels.");
-        Assert.IsFalse(new AnnotationProcessingStepOptions().ExpectedPositionDiagnostics);
     }
 
     [TestMethod]
@@ -71,7 +79,6 @@ public sealed class PresentationOverlayDefaultOptionsTests
         var rich = registrations.Single(item => item.Alias == FrameFactsPresentation.StepAlias);
         Assert.IsFalse(rich.AutoInclude);
         Assert.AreEqual(typeof(FrameFactsPresentationCaptureProcessingStep), rich.ImplementationType);
-        Assert.IsTrue(registrations.Any(item => item.Alias == "EnvironmentPresentationLayer"));
         var invalid = new FrameFactsPresentationProcessingStepOptions
         {
             WidthPixels = 1936,
@@ -82,7 +89,6 @@ public sealed class PresentationOverlayDefaultOptionsTests
         var results = new List<ValidationResult>();
         Assert.IsFalse(Validator.TryValidateObject(invalid, new ValidationContext(invalid), results, validateAllProperties: true));
         Assert.IsNotEmpty(results);
-        Assert.AreEqual("environment-layer-v1", new EnvironmentPresentationLayerProcessingStepOptions().OutputVariant);
         Assert.AreEqual("environment-layer-v1", new OverlayManifestProcessingStepOptions().EnvironmentVariant);
         Assert.AreEqual("presentation-metadata-facts-v2", new OverlayManifestProcessingStepOptions().EnvironmentFactsVariant);
         var legacyOptions = new OverlayManifestProcessingStepOptions();

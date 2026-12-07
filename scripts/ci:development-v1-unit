@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
 CAMERA_AGENT = "HVO.SkyMonitor.CameraAgent.Tests"
+DISTRIBUTION = "HVO.SkyMonitor.Deployment.Distribution.Tests"
 SHARD_MAP = "scripts/ci/cameraagent-unit-shards.json"
 SHARD_PREFIX = "cameraagent-shard-"
 AREA = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*")
@@ -41,8 +42,9 @@ def unique_keys(pairs):
 
 
 def shard_areas(manifest):
-    if (not isinstance(manifest, dict) or not {"areaGroups"} <= manifest.keys() <= {"areaGroups", "methodGroup"}
-            or ("methodGroup" in manifest and not isinstance(manifest["methodGroup"], dict))):
+    if (not isinstance(manifest, dict) or "areaGroups" not in manifest
+            or manifest.keys() - {"areaGroups", "methodGroup", "classGroup"}
+            or any(key in manifest and not isinstance(manifest[key], dict) for key in ("methodGroup", "classGroup"))):
         raise ValueError("invalid CameraAgent shard map")
     area_groups = manifest["areaGroups"]
     if not isinstance(area_groups, list) or len(area_groups) < 2:
@@ -61,46 +63,39 @@ def shard_areas(manifest):
     return shards
 
 
+def group_methods(group, class_name, area_cases, whole_class):
+    if whole_class:
+        # Resolve the exact qualified methods from discovery. A substring
+        # filter can also select similarly named or nested test classes.
+        discovered_methods = set()
+        for name in area_cases.values():
+            owner, _, method = name.rpartition(".")
+            if owner.casefold() == class_name.casefold():
+                discovered_methods.add(method)
+        methods = sorted(discovered_methods)
+        if not methods:
+            raise ValueError(f"CameraAgent class group contains no discovered Unit cases for {class_name}")
+    else:
+        methods = group["methods"]
+        if not isinstance(methods, list) or not methods:
+            raise ValueError("invalid CameraAgent method group")
+    if any(not isinstance(method, str) or not re.fullmatch(IDENTIFIER, method) for method in methods):
+        raise ValueError("invalid CameraAgent test method in shard group")
+    names = {f"{class_name}.{method}".casefold(): f"{class_name}.{method}" for method in methods}
+    if not whole_class and len(names) != len(methods):
+        raise ValueError("repeated CameraAgent method in method group")
+    return names
+
+
 def partition(manifest, discovered, unit_filter=UNIT_FILTER):
     shards = shard_areas(manifest)
     owners = {area: shard for shard, areas in shards.items() for area in areas}
     predicates = {shard: {area: f"Area={area}" for area in areas} for shard, areas in shards.items()}
-    method_group = manifest.get("methodGroup")
-    moved_area = None
-    target = None
-    moved_methods = {}
-    if method_group is not None:
-        if method_group.keys() != {"area", "shard", "class", "methods"}:
-            raise ValueError("invalid CameraAgent method group")
-        moved_area = method_group["area"]
-        target = method_group["shard"]
-        class_name = method_group["class"]
-        methods = method_group["methods"]
-        if (not isinstance(moved_area, str) or moved_area not in owners
-                or not isinstance(target, str) or target not in shards or target == owners[moved_area]
-                or not isinstance(class_name, str) or not QUALIFIED_TYPE.fullmatch(class_name)
-                or not isinstance(methods, list) or not methods):
-            raise ValueError("invalid CameraAgent method group")
-        for method in methods:
-            if not isinstance(method, str) or not re.fullmatch(IDENTIFIER, method):
-                raise ValueError(f"invalid CameraAgent test method {method!r}")
-            full_name = f"{class_name}.{method}"
-            moved_methods[full_name.casefold()] = full_name
-        if len(moved_methods) != len(methods):
-            raise ValueError("repeated CameraAgent method in method group")
 
-        # VSTest compares full names case-insensitively. Pair the inclusion with
-        # its complement so all data rows and future methods have one owner.
-        include = "|".join(f"FullyQualifiedName={name}" for name in moved_methods.values())
-        exclude = "&".join(f"FullyQualifiedName!={name}" for name in moved_methods.values())
-        predicates[target][moved_area] = f"(Area={moved_area}&({include}))"
-        predicates[owners[moved_area]][moved_area] = f"(Area={moved_area}&{exclude})"
-
-    planned = {shard: {} for shard in shards}
+    area_cases = {area: {} for area in owners}
     excluded = {category.casefold() for category in re.findall(r"TestCategory!=([A-Za-z]+)", unit_filter)}
     seen_cases = set()
     seen_areas = set()
-    seen_methods = set()
     for test in discovered:
         identifier = case_id(test["Id"])
         name = test["Name"]
@@ -114,16 +109,43 @@ def partition(manifest, discovered, unit_filter=UNIT_FILTER):
         seen_areas.add(area)
         categories = {category.casefold() for category in test["Categories"]}
         if "unit" in categories and not categories & excluded:
-            shard = owners[area]
-            if area == moved_area and name.casefold() in moved_methods:
-                shard = target
-                seen_methods.add(name.casefold())
-            planned[shard][identifier] = name
+            area_cases[area][identifier] = name
 
     if set(owners) != seen_areas:
         raise ValueError(f"CameraAgent shard map contains unused Areas {sorted(set(owners) - seen_areas)}")
-    if missing := moved_methods.keys() - seen_methods:
-        raise ValueError(f"CameraAgent method group contains undiscovered Unit methods {sorted(moved_methods[key] for key in missing)}")
+    planned = {shard: {} for shard in shards}
+    for area, cases in area_cases.items():
+        planned[owners[area]].update(cases)
+
+    moved_areas = set()
+    for key, label in (("methodGroup", "method group"), ("classGroup", "class group")):
+        if key not in manifest:
+            continue
+        group = manifest[key]
+        whole_class = key == "classGroup"
+        required = {"area", "shard", "class"} if whole_class else {"area", "shard", "class", "methods"}
+        if group.keys() != required:
+            raise ValueError(f"invalid CameraAgent {label}")
+        area, target, class_name = group["area"], group["shard"], group["class"]
+        if (not isinstance(area, str) or area not in owners or area in moved_areas
+                or not isinstance(target, str) or target not in shards or target == owners[area]
+                or not isinstance(class_name, str) or not QUALIFIED_TYPE.fullmatch(class_name)):
+            raise ValueError(f"invalid CameraAgent {label}")
+
+        methods = group_methods(group, class_name, area_cases[area], whole_class)
+        moved = {identifier: name for identifier, name in area_cases[area].items() if name.casefold() in methods}
+        if missing := methods.keys() - {name.casefold() for name in moved.values()}:
+            raise ValueError(f"CameraAgent {label} contains undiscovered Unit methods {sorted(methods[key] for key in missing)}")
+        for identifier in moved:
+            del planned[owners[area]][identifier]
+        planned[target].update(moved)
+        moved_areas.add(area)
+
+        # Complementary VSTest predicates keep every data row with its method.
+        include = "|".join(f"FullyQualifiedName={name}" for name in methods.values())
+        exclude = "&".join(f"FullyQualifiedName!={name}" for name in methods.values())
+        predicates[target][area] = f"(Area={area}&({include}))"
+        predicates[owners[area]][area] = f"(Area={area}&{exclude})"
     if not all(planned.values()):
         raise ValueError("each CameraAgent shard must select Unit cases")
     filters = {shard: f"{unit_filter}&({'|'.join(criteria.values())})" for shard, criteria in predicates.items()}
@@ -272,18 +294,45 @@ def run(evidence, skip_deployment_cli=False):
                 process.wait()
 
 
+def run_distribution(evidence):
+    if os.environ.get("DOCKER_HOST") != DOCKER_DISABLED:
+        raise ValueError(f"Development v1 Unit requires DOCKER_HOST={DOCKER_DISABLED}")
+    results = evidence / "unit"
+    results.mkdir(exist_ok=True)
+    if any(results.iterdir()):
+        raise ValueError(f"Unit results directory must be fresh: {results}")
+    project = ROOT / "tests" / DISTRIBUTION / f"{DISTRIBUTION}.csproj"
+    subprocess.run(
+        ["dotnet", "test", str(project), "--no-build", "--configuration", "Release",
+         "--filter", UNIT_FILTER, "--settings", str(ROOT / "tests/coverage.runsettings"),
+         "--collect:XPlat Code Coverage", "--results-directory", str(results),
+         "--logger", "trx;LogFileName=distribution-unit.trx"],
+        cwd=ROOT, check=True,
+    )
+    counters = ET.parse(results / "distribution-unit.trx").find("trx:ResultSummary/trx:Counters", TRX)
+    if counters is None or int(counters.attrib["passed"]) <= 0 or counters.attrib["failed"] != "0":
+        raise ValueError("Distribution Unit must report passing tests and zero failures")
+    # VSTest can also retain a copy inside its TRX attachment staging tree.
+    reports = list(results.glob("*/coverage.cobertura.xml"))
+    if len(reports) != 1 or ET.parse(reports[0]).getroot().tag != "coverage":
+        raise ValueError("Distribution Unit must produce one Cobertura report")
+    print(f"Distribution Unit: {counters.attrib['passed']} passed. Scoped coverage report retained.")
+
+
 def main(arguments):
     if len(arguments) == 1:
         run(Path(arguments[0]).resolve())
     elif len(arguments) == 2 and arguments[0] == "--skip-deployment-cli":
         run(Path(arguments[1]).resolve(), skip_deployment_cli=True)
+    elif len(arguments) == 2 and arguments[0] == "--distribution-only":
+        run_distribution(Path(arguments[1]).resolve())
     elif len(arguments) == 2 and arguments[0] == "--verify":
         evidence = Path(arguments[1]).resolve()
         manifest = json.loads((ROOT / SHARD_MAP).read_text(), object_pairs_hook=unique_keys)
         plan = json.loads((evidence / "cameraagent-shard-plan.json").read_text(), object_pairs_hook=unique_keys)
         verify(evidence, plan, shard_areas(manifest))
     else:
-        raise ValueError("usage: scripts/ci:development-v1-unit [--skip-deployment-cli | --verify] EVIDENCE_ROOT")
+        raise ValueError("usage: scripts/ci:development-v1-unit [--skip-deployment-cli | --distribution-only | --verify] EVIDENCE_ROOT")
 
 
 if __name__ == "__main__":

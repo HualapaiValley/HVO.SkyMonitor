@@ -69,9 +69,7 @@ public sealed partial class CurrentSkyPageTests
         Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay']"));
         Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=deep-sky#deep-sky']"));
         Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=projected-scene#projected-scene']"));
-        Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=legacy-annotation#legacy-annotation']"));
         Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=cloud-layer#cloud-layer']"));
-        Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=environment-layer#environment-layer']"));
         Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=weather-cloud-overlay#weather-cloud-overlay']"));
     }
 

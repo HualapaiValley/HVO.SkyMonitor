@@ -7,7 +7,10 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Orbital;
 /// <c>{RawIngressRoot}/.orbital-elements/</c>, that only one store instance may own at a time.
 /// </summary>
 public sealed record OrbitalElementsStoreSettings(string RootDirectory, TimeSpan MinimumAttemptInterval,
-    int MaximumRetainedSnapshots, TimeSpan MinimumRetention, int MaximumQuarantinedPayloads = 4);
+    int MaximumRetainedSnapshots, TimeSpan MinimumRetention, int MaximumQuarantinedPayloads = 4)
+{
+    internal bool SpaceTrack { get; init; }
+}
 
 public enum OrbitalAttemptTrigger { Scheduled, Manual }
 

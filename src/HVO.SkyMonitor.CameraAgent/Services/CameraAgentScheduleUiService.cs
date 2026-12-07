@@ -180,7 +180,7 @@ internal sealed class CameraAgentScheduleUiService(
         => ExecuteReadAsync(
             profileJson,
             basisRevisionId,
-            profile => runtime.Preview(profile, dayCount),
+            (profile, basis) => runtime.Preview(profile, dayCount, basis),
             cancellationToken);
 
     public ValueTask<OperatorUiResult<CaptureScheduleStoreSnapshot>> StageAsync(
@@ -346,7 +346,7 @@ internal sealed class CameraAgentScheduleUiService(
     private async ValueTask<OperatorUiResult<T>> ExecuteReadAsync<T>(
         string profileJson,
         string basisRevisionId,
-        Func<LocalCaptureProfileDefinition, T> operation,
+        Func<LocalCaptureProfileDefinition, LocalCaptureProfileDefinition, T> operation,
         CancellationToken cancellationToken)
     {
         if (!await IsAuthorizedAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false))
@@ -360,7 +360,12 @@ internal sealed class CameraAgentScheduleUiService(
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(
                 ParseProfile(profileJson),
                 basis.Profile);
-            return OperatorUiResult<T>.Success(operation(profile));
+            return OperatorUiResult<T>.Success(operation(profile, basis.Profile));
+        }
+        catch (CaptureProfileCompatibilityException exception)
+            when (exception.InnerException is CaptureProcessingDisabledDependencyException dependency)
+        {
+            return Invalid<T>(CameraAgentPipelineOperatorProjection.SanitizeValidationFailure(dependency));
         }
         catch (Exception exception) when (exception is JsonException or ArgumentException or InvalidOperationException or
             KeyNotFoundException or CaptureProfileCompatibilityException)
@@ -418,6 +423,12 @@ internal sealed class CameraAgentScheduleUiService(
         catch (ArgumentException)
         {
             return Invalid<CaptureScheduleStoreSnapshot>("The schedule command is invalid.");
+        }
+        catch (CaptureProfileCompatibilityException exception)
+            when (exception.InnerException is CaptureProcessingDisabledDependencyException dependency)
+        {
+            return Invalid<CaptureScheduleStoreSnapshot>(
+                CameraAgentPipelineOperatorProjection.SanitizeValidationFailure(dependency));
         }
         catch (CaptureProfileCompatibilityException)
         {
@@ -489,7 +500,7 @@ internal sealed class CameraAgentScheduleUiService(
             profile = transform(profile);
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
             var plan = CameraAgentPipelineOperatorProjection.Preview(
-                profile, current.Configuration, pipelineFactory, graphs);
+                profile, basis.Profile, current.Configuration, pipelineFactory, graphs);
             return OperatorUiResult<CameraAgentPipelineProfilePreview>.Success(new(
                 basisRevisionId,
                 SerializeProfile(profile),

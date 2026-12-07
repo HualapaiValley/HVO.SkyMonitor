@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -38,6 +39,16 @@ public sealed class CameraAgentTelemetryContractTests
         ["job.id", "artifact.id", "file.path", "object.key", "db.statement", "db.query.text", "timestamp",
          "user.id", "enduser.id", "correlation.id", "trace.id", "url.path", "http.route", "server.address", "variant", "recipe", "step"];
     private static readonly double[] Seconds = [0.001, 0.005, 0.025, 0.1, 0.25, 1, 5, 15, 60, 300, double.PositiveInfinity];
+    private const string SmallBodyAttempts = "hvo.small_bodies.refresh.attempts";
+    private static readonly string[] SmallBodyInstruments = [SmallBodyAttempts, "hvo.small_bodies.refresh.duration"];
+    private const string ArchiveExactVersionMisses = "camera_agent.silo.archive.exact_version.misses";
+    private const string ArchiveReadDuration = "camera_agent.silo.archive.read.duration";
+    private static readonly string[] ArchiveVerificationInstruments =
+    [
+        "camera_agent.silo.archive.prefix.lag", "camera_agent.silo.archive.receipt.oldest_due.age",
+        ArchiveExactVersionMisses, ArchiveReadDuration,
+        "camera_agent.silo.archive.publication_lock.wait.duration"
+    ];
 
     [TestMethod]
     [DataRow("Baseline")]
@@ -77,11 +88,21 @@ public sealed class CameraAgentTelemetryContractTests
             if (instrument.IsObservable || mode == "Baseline" && instrument.Meter.Name == CameraAgentWorkloadTelemetry.MeterName) continue;
             switch (instrument)
             {
-                case Counter<long> counter: counter.Add(1, tags); break;
+                case Counter<long> counter:
+                    counter.Add(1, tags);
+                    if (counter.Name == SmallBodyAttempts)
+                        counter.Add(1, new KeyValuePair<string, object?>("outcome", nameof(SmallBodyRefreshOutcome.Activated)));
+                    if (counter.Name == ArchiveExactVersionMisses)
+                        counter.Add(1, new KeyValuePair<string, object?>("kind", "journal"));
+                    break;
                 case UpDownCounter<long> counter: counter.Add(1, tags); break;
                 case Histogram<int> histogram: histogram.Record(1, tags); break;
                 case Histogram<long> histogram: histogram.Record(1, tags); break;
-                case Histogram<double> histogram: histogram.Record(1, tags); break;
+                case Histogram<double> histogram:
+                    histogram.Record(1, tags);
+                    if (histogram.Name == ArchiveReadDuration)
+                        histogram.Record(1, new KeyValuePair<string, object?>("kind", "profile"));
+                    break;
                 default: Assert.Fail($"Unaudited instrument {instrument.Name}: {instrument.GetType().Name}"); break;
             }
             expected.Add(instrument);
@@ -100,6 +121,10 @@ public sealed class CameraAgentTelemetryContractTests
         var lanes = host.Services.GetRequiredService<CaptureLaneTelemetry>();
         for (var i = 0; i < 160; i++) lanes.RecordWakeup($"configured-{i}", true, true);
         Assert.IsTrue(reader.Collect(3000));
+        Assert.IsTrue(exporter.Points[SmallBodyAttempts].Any(point =>
+            Equals(point.Tags.GetValueOrDefault("outcome"), nameof(SmallBodyRefreshOutcome.Activated))));
+        Assert.Contains(point => Equals(point.Tags.GetValueOrDefault("kind"), "journal"), exporter.Points[ArchiveExactVersionMisses]);
+        Assert.Contains(point => Equals(point.Tags.GetValueOrDefault("kind"), "profile"), exporter.Points[ArchiveReadDuration]);
         Assert.AreEqual(0, exporter.ExemplarsWithTraceId, "Sampled measurements must not export exemplars with trace IDs.");
         foreach (var instrument in expected)
         {
@@ -109,13 +134,17 @@ public sealed class CameraAgentTelemetryContractTests
                 CollectionAssert.AreEqual(Seconds.Select(b => instrument.Unit == "s" ? b : b * 1000).ToArray(),
                     points[0].Bounds, instrument.Name);
         }
-        var census = instruments.Keys.Select(i => (Meter: i.Meter.Name, Instrument: i.Name)).Distinct();
-        Assert.HasCount(168, census.Where(i => i.Instrument != "causal_satellite.journal.degraded"),
+        var census = instruments.Keys.Select(i => (Meter: i.Meter.Name, Instrument: i.Name)).Distinct().ToArray();
+        Assert.HasCount(175, census.Where(i => i.Instrument != "causal_satellite.journal.degraded"),
             "Reconcile every added or removed instrument with the documented census.");
+        CollectionAssert.IsSubsetOf(ArchiveVerificationInstruments,
+            census.Where(i => i.Meter == CaptureProcessingTelemetry.MeterName).Select(static i => i.Instrument).ToArray());
+        CollectionAssert.AreEquivalent(SmallBodyInstruments,
+            census.Where(i => i.Meter == SmallBodyRefreshService.MeterName).Select(static i => i.Instrument).ToArray());
         var meters = expected.Select(i => i.Meter.Name["HVO.SkyMonitor.CameraAgent.".Length..]).Distinct().ToArray();
         string[] always = ["Automation", "Calibration", "Capture", "CaptureControl", "CaptureLanes", "CausalSatellite",
             "DeploymentLocation", "EnvironmentalAcquisition", "Notifications", "Operator", "OrbitalElements", "ProcessingGraph",
-            "RawIngress", "ReplayRunner", "SpaceWeather", "Transients"];
+            "RawIngress", "ReplayRunner", "SmallBodies", "SpaceWeather", "Transients"];
         CollectionAssert.AreEquivalent(mode == "Enabled" ? always.Append("Workload").ToArray() : always, meters);
         var allowed = new HashSet<string>(StringComparer.Ordinal)
         {

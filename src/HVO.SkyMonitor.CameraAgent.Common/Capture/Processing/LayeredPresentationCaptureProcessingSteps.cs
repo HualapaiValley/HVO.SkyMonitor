@@ -1,6 +1,7 @@
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
@@ -77,141 +78,6 @@ internal static class PresentationLayerKinds
     }
 }
 
-internal class ScenePresentationLayerCaptureProcessingStep(
-    CaptureProcessingStepMetadata metadata,
-    ScenePresentationLayerProcessingStepOptions options, IServiceProvider? serviceProvider = null)
-    : ConfigurableCaptureProcessingStep<ScenePresentationLayerProcessingStepOptions>(metadata, options),
-      ICaptureProcessingGraphStep, IMultiOutputCaptureProcessingGraphStep, IRequiredCaptureProcessingDependencies
-{
-    internal const string Recipe = "scene-presentation-layer";
-    protected virtual string ProducerVersion => PresentationLayerProducers.SceneProducerVersion;
-    private ProcessingRecipeDefinition SharedLayerRecipe => new(
-        PresentationProcessingProducts.LayerRecipeName,
-        "1.0.0",
-        ProducerVersion,
-        ProcessingOperationKind.Transform);
-    public bool Enabled => true;
-    public string RecipeName => Recipe;
-    public string? SharedStepVersion => ProducerVersion;
-    public FrameArtifactRole OutputRole => FrameArtifactRole.Metadata;
-    public string OutputVariant => Options.AnnotationOutputVariant;
-    public virtual string? OutputSchemaVersion => PresentationLayerPayloadV1.CurrentSchemaVersion;
-    public string? OutputMediaType => PresentationLayerPayloadJson.MediaType;
-    public IReadOnlyList<CaptureProcessingOutputDescriptor> Outputs =>
-    [
-        new(OutputRole, Options.AnnotationOutputVariant, RecipeName, OutputSchemaVersion, SharedLayerRecipe,
-            MediaType: OutputMediaType),
-        new(OutputRole, Options.CardinalOutputVariant, RecipeName, OutputSchemaVersion, SharedLayerRecipe,
-            MediaType: OutputMediaType),
-        new(OutputRole, Options.ImageCircleOutputVariant, RecipeName, OutputSchemaVersion, SharedLayerRecipe,
-            MediaType: OutputMediaType),
-        new(OutputRole, Options.ConstellationOutputVariant, RecipeName, OutputSchemaVersion, SharedLayerRecipe,
-            MediaType: OutputMediaType),
-        .. (Options.IncludeDeepSkyLayer ? new[] { new CaptureProcessingOutputDescriptor(OutputRole, Options.DeepSkyOutputVariant,
-            RecipeName, PresentationLayerPayloadV1.CurrentSchemaVersion, new ProcessingRecipeDefinition(PresentationProcessingProducts.LayerRecipeName,
-                "1.0.0", PresentationDeepSkyLayerProducer.ProducerVersion, ProcessingOperationKind.Transform), MediaType: OutputMediaType) } : []),
-        .. (Options.IncludeExpectedNotDetectedLayer ? new[] { new CaptureProcessingOutputDescriptor(OutputRole, Options.EffectiveExpectedNotDetectedOutputVariant,
-            RecipeName, PresentationLayerPayloadV1.CurrentSchemaVersion, new ProcessingRecipeDefinition(PresentationProcessingProducts.LayerRecipeName,
-                "1.0.0", MeasuredAssociationPresentation.ExpectedNotDetectedVersion, ProcessingOperationKind.Transform), MediaType: OutputMediaType) } : [])
-    ];
-    public IReadOnlySet<FrameArtifactRole> AcceptedInputRoles { get; } = new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata };
-    public IReadOnlyList<CaptureProcessingDependencyRequirement> DependencyRequirements =>
-    [
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
-            new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.ProjectedScene },
-            new HashSet<string>(ProjectedSceneV1.SupportedSchemaVersions, StringComparer.Ordinal)),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
-            Options.UseExposureAssociations
-                ? new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.MeasuredStellarAssociations, ExposureAssociationProducts.RecipeName }
-                : new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.MeasuredStellarAssociations },
-            new HashSet<string>(MeasuredStellarAssociationsV1.SupportedSchemaVersions, StringComparer.Ordinal),
-            Required: false)
-    ];
-
-    public override ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        var dependencyProducts = context.GetDependencyProducts();
-        var sceneProduct = dependencyProducts.Single(product => ProjectedSceneV1.IsSupportedSchemaVersion(product.SchemaVersion));
-        var scene = ProjectedSceneJson.Parse(sceneProduct.Payload).Scene
-            ?? throw new InvalidDataException("The projected-scene dependency is invalid.");
-        var source = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, sceneProduct);
-        var measuredProduct = dependencyProducts.SingleOrDefault(static product =>
-            MeasuredStellarAssociationsV1.IsSupportedSchemaVersion(product.SchemaVersion));
-        var measured = measuredProduct is null
-            ? null
-            : MeasuredStellarAssociationJson.Parse(measuredProduct.Payload).Associations
-                ?? throw new InvalidDataException("The measured stellar-association dependency is invalid.");
-        var measuredArtifact = measuredProduct is null
-            ? null
-            : CameraAgentRecipeExecutionAdapter.CreateArtifact(context, measuredProduct);
-        var allowCompatibleExposureAssociations = false;
-        if (measured is not null && measuredArtifact is not null &&
-            Options.UseExposureAssociations &&
-            measuredProduct!.Recipe.Descriptor.Name == ExposureAssociationProducts.RecipeName &&
-            !string.Equals(measured.Scene.SceneIdentitySha256, scene.SceneIdentitySha256, StringComparison.OrdinalIgnoreCase))
-        {
-            if (!ExposureAssociationProducts.IsCompatibleWithScene(measuredArtifact, measured, scene))
-                throw new InvalidDataException("The exposure-association dependency does not bind this capture's projected scene.");
-            allowCompatibleExposureAssociations = true;
-        }
-        ProcessingArtifact[] starSources = measuredArtifact is null
-            ? [source]
-            : [source, measuredArtifact];
-        var style = new PresentationAnnotationStyleV1(
-            Options.MarkerRadius, Options.LabelScale, Options.MaximumLabelCharacters, Options.MaximumLabelMagnitude,
-            Options.ConstellationLineThickness, Options.ConstellationIds,
-            Options.MarkerValue is { } marker ? new(marker, marker, marker) : null,
-            Options.LabelValue is { } label ? new(label, label, label) : null,
-            new(Options.ConstellationLineRed, Options.ConstellationLineGreen, Options.ConstellationLineBlue),
-            Options.ImageCircleValue is { } circle ? new(circle, circle, circle) : null,
-            Options.CardinalValue is { } cardinal ? new(cardinal, cardinal, cardinal) : null, Options.CardinalScale);
-        HorizonObstructionSceneEligibility? horizon = null;
-        if (context.Config.Rig.HorizonObstruction is { } profile)
-        {
-            horizon = new(new HorizonObstructionEvaluator(profile, context.Config.Rig,
-                HorizonCaptureObserver.Resolve(context, serviceProvider),
-                context.ReconstructionDescriptor?.Location ?? context.Config.DeploymentLocation?.ToProvenance()), context.Config.Rig, scene);
-            context.RecordCanonicalInput("horizon-scene-eligibility", "1", horizon.IdentitySha256);
-        }
-        var payloads = Produce(
-            scene, style, Options.DrawMarkers, Options.DrawLabels, Options.DrawConstellationLines,
-            Options.DrawImageCircle, Options.DrawCardinalDirections, measured, Options.ExpectedPositionDiagnostics, horizon,
-            allowCompatibleExposureAssociations);
-        var annotation = PresentationProcessingProducts.CreateLayerProduct(
-            payloads.StarAnnotations, Options.AnnotationOutputVariant, starSources, ProducerVersion, horizon?.IdentitySha256);
-        var cardinals = PresentationProcessingProducts.CreateLayerProduct(
-            payloads.CardinalDirections, Options.CardinalOutputVariant, [source], ProducerVersion, horizon?.IdentitySha256);
-        var imageCircle = PresentationProcessingProducts.CreateLayerProduct(
-            payloads.ImageCircle, Options.ImageCircleOutputVariant, [source], ProducerVersion, horizon?.IdentitySha256);
-        var constellations = PresentationProcessingProducts.CreateLayerProduct(
-            payloads.Constellations, Options.ConstellationOutputVariant, [source], ProducerVersion, horizon?.IdentitySha256);
-        LayeredPresentationCaptureProcessing.Add(context, annotation, cardinals, imageCircle, constellations);
-        if (Options.IncludeDeepSkyLayer)
-        {
-            var deepSky = PresentationDeepSkyLayerProducer.Create(scene, Options.ToDeepSkyStyle(), horizon: horizon?.SelectDeepSky(scene));
-            LayeredPresentationCaptureProcessing.Add(context, PresentationProcessingProducts.CreateLayerProduct(
-                deepSky.Payload, Options.DeepSkyOutputVariant, [source], PresentationDeepSkyLayerProducer.ProducerVersion, horizon?.IdentitySha256));
-        }
-        if (Options.IncludeExpectedNotDetectedLayer)
-        {
-            var expectedNotDetected = MeasuredAssociationPresentation.CreateExpectedNotDetectedPayload(
-                scene, measured, style, horizon, allowCompatibleExposureAssociations);
-            LayeredPresentationCaptureProcessing.Add(context, PresentationProcessingProducts.CreateLayerProduct(
-                expectedNotDetected, Options.EffectiveExpectedNotDetectedOutputVariant, starSources,
-                MeasuredAssociationPresentation.ExpectedNotDetectedVersion, horizon?.IdentitySha256));
-        }
-        return ValueTask.CompletedTask;
-    }
-    protected virtual PresentationSceneLayerPayloadsV2 Produce(ProjectedSceneV1 scene, PresentationAnnotationStyleV1 style,
-        bool markers, bool labels, bool constellations, bool circle, bool cardinals,
-        MeasuredStellarAssociationsV1? measured, bool expected, HorizonObstructionSceneEligibility? horizon,
-        bool allowCompatibleExposureAssociations = false) =>
-        PresentationLayerProducers.FromProjectedSceneGroupsV2(scene, style, markers, labels, constellations, circle, cardinals, measured, expected, horizon,
-            includeDeepSky: !Options.IncludeDeepSkyLayer, deepSkyStyle: Options.ApplyInlineDeepSkyStyle ? Options.ToDeepSkyStyle() : null,
-            allowCompatibleExposureAssociations: allowCompatibleExposureAssociations);
-}
-
 internal sealed class CloudPresentationLayerCaptureProcessingStep(
     CaptureProcessingStepMetadata metadata,
     CloudPresentationLayerProcessingStepOptions options)
@@ -269,101 +135,6 @@ internal sealed class CloudPresentationLayerCaptureProcessingStep(
     }
 }
 
-internal sealed class EnvironmentPresentationLayerCaptureProcessingStep(
-    CaptureProcessingStepMetadata metadata,
-    EnvironmentPresentationLayerProcessingStepOptions options,
-    PresentationMetadataFactsBuilder factsBuilder)
-    : ConfigurableCaptureProcessingStep<EnvironmentPresentationLayerProcessingStepOptions>(metadata, options),
-      ICaptureProcessingGraphStep, IMultiOutputCaptureProcessingGraphStep, IRequiredCaptureProcessingDependencies
-{
-    internal const string Recipe = "environment-presentation-layer";
-    private static readonly ProcessingRecipeDefinition SharedFactsRecipe = new(
-        PresentationProcessingProducts.MetadataFactsRecipeName,
-        "1.0.0",
-        PresentationLayerProducers.MetadataProducerVersion,
-        ProcessingOperationKind.Transform);
-    private static readonly ProcessingRecipeDefinition SharedLayerRecipe = new(
-        PresentationProcessingProducts.LayerRecipeName,
-        "1.0.0",
-        PresentationLayerProducers.MetadataProducerVersion,
-        ProcessingOperationKind.Transform);
-    public bool Enabled => true;
-    public string RecipeName => Recipe;
-    public string? SharedStepVersion => PresentationLayerProducers.MetadataProducerVersion;
-    public FrameArtifactRole OutputRole => FrameArtifactRole.Metadata;
-    public string OutputVariant => Options.OutputVariant;
-    public string? OutputSchemaVersion => PresentationLayerPayloadV1.CurrentSchemaVersion;
-    public string? OutputMediaType => PresentationLayerPayloadJson.MediaType;
-    public IReadOnlyList<CaptureProcessingOutputDescriptor> Outputs =>
-    [
-        new(FrameArtifactRole.Metadata, Options.FactsOutputVariant,
-            PresentationProcessingProducts.MetadataFactsRecipeName, PresentationMetadataFactsProductV1.CurrentSchemaVersion,
-            SharedFactsRecipe, MediaType: PresentationMetadataFactsProductV1.MediaType),
-        new(FrameArtifactRole.Metadata, Options.OutputVariant, RecipeName, OutputSchemaVersion, SharedLayerRecipe,
-            MediaType: OutputMediaType)
-    ];
-    public IReadOnlySet<FrameArtifactRole> AcceptedInputRoles { get; } = new HashSet<FrameArtifactRole>
-    {
-        FrameArtifactRole.Metadata,
-        FrameArtifactRole.Preview
-    };
-    public IReadOnlyList<CaptureProcessingDependencyRequirement> DependencyRequirements =>
-    [
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
-            new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.ProjectedScene },
-            new HashSet<string>(ProjectedSceneV1.SupportedSchemaVersions, StringComparer.Ordinal)),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Preview },
-            Variant: Options.StackPreviewVariant)
-    ];
-
-    public override async ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
-    {
-        var descriptor = context.ReconstructionDescriptor
-            ?? throw new InvalidOperationException("Environment presentation requires a reconstruction descriptor.");
-        var dependencyProducts = context.GetDependencyProducts();
-        var sceneProduct = dependencyProducts.Single(product => ProjectedSceneV1.IsSupportedSchemaVersion(product.SchemaVersion));
-        var scene = ProjectedSceneJson.Parse(sceneProduct.Payload).Scene
-            ?? throw new InvalidDataException("The projected-scene dependency is invalid.");
-        var previewProduct = dependencyProducts.Single(product => product.Role == FrameArtifactRole.Preview);
-        var stackProduct = ResolveStackProduct(context, previewProduct) ?? throw new InvalidDataException(
-            "Environment presentation requires combined-preview stack lineage.");
-        var sceneArtifact = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, sceneProduct);
-        var stackArtifact = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, stackProduct);
-        var facts = await factsBuilder.BuildAsync(
-            context, scene, stackProduct, [sceneArtifact.ArtifactId, stackArtifact.ArtifactId],
-            Options.EnvironmentalKinds, cancellationToken).ConfigureAwait(false);
-        if (facts is null)
-        {
-            context.AddProcessingOutcome(ProcessingOutcome.RetryableFailure(ProcessingReasonCodes.EnvironmentAssociationPending));
-            return;
-        }
-        var factsProduct = PresentationProcessingProducts.CreateMetadataFactsProduct(
-            facts, Options.FactsOutputVariant, [sceneArtifact, stackArtifact]);
-        var source = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, factsProduct);
-        var payload = PresentationLayerProducers.FromMetadataFacts(
-            facts.Corners, Options.WidthPixels, Options.HeightPixels,
-            Options.Value is { } value ? new PresentationColor(value, value, value) : null,
-            Options.Scale, Options.Inset, Options.LineSpacing);
-        var product = PresentationProcessingProducts.CreateLayerProduct(
-            payload, Options.OutputVariant, [source], PresentationLayerProducers.MetadataProducerVersion);
-        LayeredPresentationCaptureProcessing.Add(context, factsProduct, product);
-
-        static ProcessingProduct? ResolveStackProduct(CaptureProcessingContext context, ProcessingProduct previewProduct)
-        {
-            var current = previewProduct;
-            for (var depth = 0; depth < 4; depth++)
-            {
-                if (string.Equals(current.Recipe.Descriptor.Name, BuiltInProcessingRecipes.RollingMean, StringComparison.Ordinal))
-                    return current;
-                if (current.SourceArtifactIds.Count != 1 || context.GetProcessingProduct(current.SourceArtifactIds[0]) is not { } source)
-                    return null;
-                current = source;
-            }
-            return null;
-        }
-    }
-}
-
 internal sealed class OverlayManifestCaptureProcessingStep(
     CaptureProcessingStepMetadata metadata,
     OverlayManifestProcessingStepOptions options)
@@ -392,16 +163,16 @@ internal sealed class OverlayManifestCaptureProcessingStep(
     [
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Preview },
             new HashSet<string> { BuiltInProcessingRecipes.EncodedPreview }, Variant: Options.BasePreviewVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneAnnotationVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneCardinalVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneImageCircleVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneConstellationVariant),
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { CloudPresentationLayerCaptureProcessingStep.Recipe }, new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.CloudMaskVariant, Required: false),
@@ -409,17 +180,17 @@ internal sealed class OverlayManifestCaptureProcessingStep(
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { PresentationProcessingProducts.MetadataFactsRecipeName }, Options.UseRichFrameFacts
             ? new HashSet<string> { PresentationMetadataFactsProductV1.CurrentSchemaVersion, PresentationMetadataFactsProductV1.RichTextSchemaVersion }
             : new HashSet<string> { PresentationMetadataFactsProductV1.CurrentSchemaVersion }, Options.EnvironmentFactsVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { EnvironmentPresentationLayerCaptureProcessingStep.Recipe }, Options.UseRichFrameFacts
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { FrameFactsPresentationCaptureProcessingStep.Recipe }, Options.UseRichFrameFacts
             ? new HashSet<string> { PresentationLayerPayloadV1.RichTextSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.EnvironmentVariant),
         .. (Options.EffectiveDeepSkyVariant is null ? Array.Empty<CaptureProcessingDependencyRequirement>() :
         [new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
-            new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe },
+            new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe },
             new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion },
             Options.EffectiveDeepSkyVariant, Required: false)]),
         .. (Options.EffectiveExpectedNotDetectedVariant is null ? Array.Empty<CaptureProcessingDependencyRequirement>() :
         [new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
-            new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe },
+            new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe },
             new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion },
             Options.EffectiveExpectedNotDetectedVariant, Required: false)]),
         .. (Options.SatelliteVariant is null ? Array.Empty<CaptureProcessingDependencyRequirement>() :
@@ -429,7 +200,11 @@ internal sealed class OverlayManifestCaptureProcessingStep(
                 PresentationLayerPayloadV1.RichTextSchemaVersion }, Options.SatelliteVariant, Required: false),
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
             new HashSet<string> { "capture-satellite-status" }, new HashSet<string> { CaptureSatelliteProducts.StatusSchema },
-            Options.SatelliteStatusVariant, Required: false)])
+            Options.SatelliteStatusVariant, Required: false)]),
+        .. (Options.SmallBodyVariant is null ? Array.Empty<CaptureProcessingDependencyRequirement>() :
+        [new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
+            new HashSet<string> { PresentationProcessingProducts.LayerRecipeName },
+            new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion }, Options.SmallBodyVariant, Required: false)])
     ];
 
     public override ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
@@ -478,6 +253,13 @@ internal sealed class OverlayManifestCaptureProcessingStep(
                 PresentationBlendMode.Normal, 1_000_000, selection?.Enabled ?? false,
                 JsonSerializer.SerializeToElement(new { Satellite = statusDocument.RootElement }));
             layerProducts.Add(new(layer, artifact));
+        }
+        if (Options.SmallBodyVariant is not null &&
+            products.SingleOrDefault(product => product.Variant == Options.SmallBodyVariant) is { } smallBodies &&
+            PresentationLayerPayloadJson.Parse(smallBodies.Payload).Payload is { Markers.Count: > 0 })
+        {
+            layerProducts.Add(CreateLayer(smallBodies, PredictedSmallBodyLayer.LayerKind, 46,
+                PresentationBlendMode.Normal, 1_000_000, defaultEnabled: false));
         }
         var manifest = PresentationProcessingProducts.CreateManifestProduct(
             reference, scenePayload.SourceIdentitySha256, layerProducts, Options.OutputVariant, baseArtifact);
@@ -530,16 +312,16 @@ internal sealed class PresentationMaterializerCaptureProcessingStep(
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Preview },
             new HashSet<string> { BuiltInProcessingRecipes.EncodedPreview }, Variant: Options.BasePreviewVariant),
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { PresentationProcessingProducts.ManifestRecipeName }, new HashSet<string> { OverlayManifestV1.CurrentSchemaVersion }),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneAnnotationVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneCardinalVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneImageCircleVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { ScenePresentationLayerCaptureProcessingStep.Recipe }, Options.UseSceneStyle
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { SceneStylePresentationCaptureProcessingStep.Recipe }, Options.UseSceneStyle
             ? new HashSet<string> { PresentationLayerPayloadV1.SceneStyleSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.SceneConstellationVariant),
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { CloudPresentationLayerCaptureProcessingStep.Recipe }, new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.CloudMaskVariant, Required: false),
@@ -547,7 +329,7 @@ internal sealed class PresentationMaterializerCaptureProcessingStep(
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { PresentationProcessingProducts.MetadataFactsRecipeName }, Options.UseRichFrameFacts
             ? new HashSet<string> { PresentationMetadataFactsProductV1.CurrentSchemaVersion, PresentationMetadataFactsProductV1.RichTextSchemaVersion }
             : new HashSet<string> { PresentationMetadataFactsProductV1.CurrentSchemaVersion }, Options.EnvironmentFactsVariant),
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { EnvironmentPresentationLayerCaptureProcessingStep.Recipe }, Options.UseRichFrameFacts
+        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata }, new HashSet<string> { FrameFactsPresentationCaptureProcessingStep.Recipe }, Options.UseRichFrameFacts
             ? new HashSet<string> { PresentationLayerPayloadV1.RichTextSchemaVersion, PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }
             : new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion, PresentationLayerPayloadV1.SemanticSchemaVersion, PresentationLayerPayloadV1.PreviousSchemaVersion }, Options.EnvironmentVariant)
     ];
@@ -588,101 +370,6 @@ internal sealed class PresentationMaterializerCaptureProcessingStep(
     }
 }
 
-internal class ScenePresentationLayerProcessingStepOptions : IValidatableObject
-{
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool IncludeDeepSkyLayer { get; init; }
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool IncludeExpectedNotDetectedLayer { get; init; }
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    [MaxLength(128)] public string? ExpectedNotDetectedOutputVariant { get; init; }
-    internal string EffectiveExpectedNotDetectedOutputVariant => ExpectedNotDetectedOutputVariant ?? "expected-not-detected-layer-v1";
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool UseExposureAssociations { get; init; }
-    /// <summary>Explicit graph opt-in so saved graphs with <see cref="IncludeDeepSkyLayer"/> disabled keep their original inline rendering and plan identity.</summary>
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool ApplyInlineDeepSkyStyle { get; init; }
-    [Required, MaxLength(128)] public string DeepSkyOutputVariant { get; init; } = "scene-deep-sky-v1";
-    public bool DeepSkyLabels { get; init; } = true;
-    [Range(0, 24)] public int DeepSkyMaximumLabels { get; init; } = 24;
-    [Range(0, PresentationLayerPayloadV1.MaximumLineCharacters)] public int DeepSkyMaximumLabelCharacters { get; init; } = 24;
-    public bool DeepSkyLabelCatalogObjects { get; init; } = true;
-    public bool DeepSkyOutlines { get; init; } = true;
-    [Range(1, 8)] public int DeepSkyLabelScale { get; init; } = 1;
-    [Range(1, 8)] public int DeepSkyLineThickness { get; init; } = 2;
-    [Range(2, 32)] public int DeepSkyMinimumGlyphRadius { get; init; } = 7;
-    public byte DeepSkyRed { get; init; } = 255;
-    public byte DeepSkyGreen { get; init; } = 196;
-    public byte DeepSkyBlue { get; init; } = 120;
-    public string DeepSkyFont { get; init; } = "MonoRegular";
-
-    [System.Text.Json.Serialization.JsonIgnore]
-    internal bool AllowRetainedLegacyDeepSkyFont { get; set; }
-
-    internal PresentationDeepSkyStyleV1 ToDeepSkyStyle() => new(
-        MaximumLabels: DeepSkyLabels ? DeepSkyMaximumLabels : 0,
-        MaximumLabelCharacters: DeepSkyMaximumLabelCharacters,
-        LabelScale: DeepSkyLabelScale,
-        LabelCatalogObjects: DeepSkyLabelCatalogObjects,
-        MinimumGlyphRadius: DeepSkyMinimumGlyphRadius,
-        Color: new(DeepSkyRed, DeepSkyGreen, DeepSkyBlue),
-        DrawOutlines: DeepSkyOutlines,
-        LineThickness: DeepSkyLineThickness,
-        LabelFace: DeepSkyFont switch
-        {
-            "MonoBold" => PresentationFontFaceV3.MonoBold,
-            _ => PresentationFontFaceV3.MonoRegular
-        });
-
-    [Required, MaxLength(128)] public string AnnotationOutputVariant { get; init; } = "scene-annotation-layer-v1";
-    [Required, MaxLength(128)] public string CardinalOutputVariant { get; init; } = "scene-cardinal-layer-v1";
-    [Required, MaxLength(128)] public string ImageCircleOutputVariant { get; init; } = "scene-image-circle-layer-v1";
-    [Required, MaxLength(128)] public string ConstellationOutputVariant { get; init; } = "scene-constellation-layer-v1";
-    [Range(0, 32)] public int MarkerRadius { get; init; } = 6;
-    [Range(1, 8)] public int LabelScale { get; init; } = 2;
-    [Range(0, 64)] public int MaximumLabelCharacters { get; init; } = 24;
-    [Range(-30, 30)] public double MaximumLabelMagnitude { get; init; } = 2.5;
-    [Range(1, 8)] public int ConstellationLineThickness { get; init; } = 2;
-    public IReadOnlyList<string> ConstellationIds { get; init; } = [];
-    public bool DrawMarkers { get; init; } = true;
-    public bool DrawLabels { get; init; } = true;
-    public bool DrawConstellationLines { get; init; } = true;
-    public bool DrawImageCircle { get; init; } = true;
-    public bool DrawCardinalDirections { get; init; } = true;
-    [Range(0, 255)] public byte? MarkerValue { get; init; }
-    [Range(0, 255)] public byte? LabelValue { get; init; }
-    [Range(0, 255)] public byte ConstellationLineRed { get; init; } = 96;
-    [Range(0, 255)] public byte ConstellationLineGreen { get; init; } = 160;
-    [Range(0, 255)] public byte ConstellationLineBlue { get; init; } = 255;
-    [Range(0, 255)] public byte? ImageCircleValue { get; init; }
-    [Range(0, 255)] public byte? CardinalValue { get; init; }
-    [Range(1, 8)] public int CardinalScale { get; init; } = 2;
-    /// <summary>
-    /// Sky context labels expected catalog positions by default, suffixed "(expected)". Explicit false keeps only
-    /// qualified measured star labels; the separate measured annotation recipe retains its strict default.
-    /// </summary>
-    public bool ExpectedPositionDiagnostics { get; init; } = true;
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
-    {
-        var deepSkyActive = IncludeDeepSkyLayer || ApplyInlineDeepSkyStyle;
-        if (DeepSkyFont is not ("MonoRegular" or "MonoBold") &&
-            !(DeepSkyFont == "PlexRegular" && (!deepSkyActive || AllowRetainedLegacyDeepSkyFont)))
-            yield return new ValidationResult("Select an available packaged deep-sky label font.", [nameof(DeepSkyFont)]);
-        var variants = new List<string> { AnnotationOutputVariant, CardinalOutputVariant, ImageCircleOutputVariant, ConstellationOutputVariant };
-        if (IncludeDeepSkyLayer) variants.Add(DeepSkyOutputVariant);
-        if (IncludeExpectedNotDetectedLayer)
-        {
-            if (string.IsNullOrWhiteSpace(EffectiveExpectedNotDetectedOutputVariant))
-                yield return new ValidationResult("Expected-not-detected output variant is required.", [nameof(ExpectedNotDetectedOutputVariant)]);
-            variants.Add(EffectiveExpectedNotDetectedOutputVariant);
-        }
-        if ((IncludeDeepSkyLayer || IncludeExpectedNotDetectedLayer) && variants.Distinct(StringComparer.Ordinal).Count() != variants.Count)
-            yield return new ValidationResult("Scene layer variants must be distinct.");
-        if (ConstellationIds.Count > 256 || ConstellationIds.Any(static value => string.IsNullOrWhiteSpace(value) || value.Length > 16))
-            yield return new ValidationResult("Constellation selections exceed their bounds.", [nameof(ConstellationIds)]);
-    }
-}
-
 internal sealed class CloudPresentationLayerProcessingStepOptions
 {
     /// <summary>Explicit profile opt-in; older graphs retain their unavailable-status presentation and identities.</summary>
@@ -697,28 +384,6 @@ internal sealed class CloudPresentationLayerProcessingStepOptions
     public bool DrawLabels { get; init; } = true;
 }
 
-internal sealed class EnvironmentPresentationLayerProcessingStepOptions
-{
-    [Required, MaxLength(128)] public string FactsOutputVariant { get; init; } = "presentation-metadata-facts-v2";
-    [Required, MaxLength(128)] public string OutputVariant { get; init; } = "environment-layer-v1";
-    [Required, MaxLength(128)] public string StackPreviewVariant { get; init; } = "combined-preview";
-    [Range(1, 65536)] public int WidthPixels { get; init; }
-    [Range(1, 65536)] public int HeightPixels { get; init; }
-    [Range(0, 255)] public byte? Value { get; init; }
-    [Range(1, 4)] public int Scale { get; init; } = 1;
-    [Range(0, 64)] public int Inset { get; init; } = 4;
-    [Range(0, 16)] public int LineSpacing { get; init; } = 2;
-    public IReadOnlyList<HVO.SkyMonitor.Processing.EnvironmentalObservationKind> EnvironmentalKinds { get; init; } =
-    [
-        HVO.SkyMonitor.Processing.EnvironmentalObservationKind.AirTemperature,
-        HVO.SkyMonitor.Processing.EnvironmentalObservationKind.RelativeHumidity,
-        HVO.SkyMonitor.Processing.EnvironmentalObservationKind.AtmosphericPressure,
-        HVO.SkyMonitor.Processing.EnvironmentalObservationKind.WindSpeed,
-        HVO.SkyMonitor.Processing.EnvironmentalObservationKind.RainState,
-        HVO.SkyMonitor.Processing.EnvironmentalObservationKind.CloudCover
-    ];
-}
-
 internal sealed class OverlayManifestProcessingStepOptions : IValidatableObject
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -728,6 +393,10 @@ internal sealed class OverlayManifestProcessingStepOptions : IValidatableObject
     public string? SatelliteVariant { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? SatelliteStatusVariant { get; init; }
+
+    [MinLength(1), MaxLength(128)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SmallBodyVariant { get; init; }
     /// <summary>Explicit graph opt-in; omitted false preserves legacy effective options and input-contract identities.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool UseRichFrameFacts { get; init; }
@@ -760,7 +429,8 @@ internal sealed class OverlayManifestProcessingStepOptions : IValidatableObject
         if ((SatelliteVariant is null) != (SatelliteStatusVariant is null) ||
             SatelliteVariant is { Length: < 1 or > 128 } || SatelliteStatusVariant is { Length: < 1 or > 128 })
             yield return new ValidationResult("Satellite layer and status variants must be supplied together.");
-        if (Layers.Count > 10 || Layers.Any(item => item is null || !PresentationLayerKinds.IsSupported(item.Kind)) ||
+        if (Layers.Count > PresentationLayerKindSelection.MaximumSelectionCount ||
+            Layers.Any(item => item is null || !PresentationLayerKinds.IsSupported(item.Kind)) ||
             Layers.Select(static item => PresentationLayerKinds.Canonicalize(item.Kind)).Distinct(StringComparer.Ordinal).Count() != Layers.Count)
             yield return new ValidationResult("Layer overrides must be unique supported layer kinds.", [nameof(Layers)]);
     }
@@ -789,7 +459,8 @@ internal sealed class PresentationMaterializerProcessingStepOptions : IValidatab
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
-        if (EnabledLayerKinds.Count > 10 || EnabledLayerKinds.Any(kind => !PresentationLayerKinds.IsSupported(kind)) ||
+        if (EnabledLayerKinds.Count > PresentationLayerKindSelection.MaximumSelectionCount ||
+            EnabledLayerKinds.Any(kind => !PresentationLayerKinds.IsSupported(kind)) ||
             EnabledLayerKinds.Select(PresentationLayerKinds.Canonicalize).Distinct(StringComparer.Ordinal).Count() != EnabledLayerKinds.Count)
             yield return new ValidationResult("Enabled layers must be unique supported layer kinds.", [nameof(EnabledLayerKinds)]);
     }

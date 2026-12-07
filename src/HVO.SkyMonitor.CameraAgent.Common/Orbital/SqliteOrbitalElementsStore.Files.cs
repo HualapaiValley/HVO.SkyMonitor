@@ -530,7 +530,7 @@ public sealed partial class SqliteOrbitalElementsStore
                 }
             }
             _activeManifestSha256 = await ScalarStringAsync(connection, null,
-                "SELECT active_manifest_sha256 FROM orbital_provider_state WHERE provider = 'celestrak';",
+                "SELECT active_manifest_sha256 FROM orbital_provider_state;",
                 CancellationToken.None).ConfigureAwait(false);
             if (intentPath is not null)
             {

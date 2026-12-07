@@ -148,6 +148,20 @@ public sealed class PipelineSummaryPageTests
                 await cut.Find(".ops-pipeline-node.step[title='linear']").ClickAsync().ConfigureAwait(false);
                 Assert.IsNotNull(cut.Find("#pipeline-step-toggle"));
                 authentication.Setup(service => service.GetAuthenticationStateAsync()).ReturnsAsync(owner);
+                var blocked = admitted with
+                {
+                    Steps = admitted.Steps.Select(step => step.Id == "preview" ? step with { Enabled = false } : step).ToArray()
+                };
+                var graphConflict = await graphUi.CreateRevisionAsync("blocked", "1", blocked, "blocked-create", null,
+                    CancellationToken.None).ConfigureAwait(false);
+                const string dependencyMessage = "Disabled node 'preview' is required by: storage.";
+                Assert.AreEqual(OperatorUiResultKind.Invalid, graphConflict.Kind);
+                Assert.AreEqual(dependencyMessage, graphConflict.Message);
+                var blockedProfile = basis.Profile with { ProcessingSteps = blocked.Steps };
+                var scheduleConflict = await ui.StageAsync(CameraAgentScheduleUiService.SerializeProfile(blockedProfile),
+                    basis.RevisionId, state.StateVersion, "blocked-stage", null, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(OperatorUiResultKind.Invalid, scheduleConflict.Kind);
+                Assert.AreEqual(dependencyMessage, scheduleConflict.Message);
                 var sceneOptions = JsonSerializer.SerializeToElement(new { maximumResults = 1 });
                 var editable = admitted with
                 {
@@ -635,23 +649,27 @@ public sealed class PipelineSummaryPageTests
     }
 
     [TestMethod]
-    public void Validation_ReportsDanglingDependencyAndStepOnAfterAStepOff()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Validation_ReportsDanglingDependencyAndOnlyRequiredDisabledInput(bool optional)
     {
         var preview = Node("Preview", enabled: false, required: true, order: 10, [RawInput]);
         var thumbnail = Node("Thumbnail", enabled: true, required: false, order: 20, ["Preview"]);
         var telemetry = Node("Telemetry", enabled: true, required: false, order: 30, ["Missing"]);
-        var plan = Plan([preview, thumbnail, telemetry], [thumbnail, telemetry]);
+        var effectiveThumbnail = optional ? thumbnail with { Dependencies = [] } : thumbnail;
+        var plan = Plan([preview, thumbnail, telemetry], [effectiveThumbnail, telemetry], optionalPreview: optional);
         using var context = CreateContext(new PipelineScheduleService(CurrentState(), Pipeline(plan)));
 
         var cut = context.Render<PipelineSummaryPage>();
 
         cut.WaitForElement(".ops-pipeline-graph");
         Assert.Contains("Revision 2 has validation problems", cut.Find(".ops-profile-banner").TextContent);
-        Assert.AreEqual("3 / 5 passed", cut.Find(".ops-panel-heading > span").TextContent.Trim());
+        Assert.AreEqual(optional ? "4 / 5 passed" : "3 / 5 passed", cut.Find(".ops-panel-heading > span").TextContent.Trim());
         var failed = cut.FindAll(".ops-validation-item.failed").Select(static item => item.TextContent).ToArray();
-        Assert.HasCount(2, failed);
+        Assert.HasCount(optional ? 1 : 2, failed);
         Assert.Contains("Telemetry depends on Missing, which is not configured.", failed[0]);
-        Assert.Contains("Thumbnail is on but depends on a step that is off.", failed[1]);
+        if (!optional)
+            Assert.Contains("Thumbnail is on but requires a step that is off.", failed[1]);
         Assert.Contains("Failed:", failed[0]);
         Assert.Contains("off", cut.Find("#pipeline-node-0").GetAttribute("class")!);
         Assert.Contains("off", cut.Find("path.pipeline-edge").GetAttribute("class")!);
@@ -789,6 +807,24 @@ public sealed class PipelineSummaryPageTests
 
         AssertToggleBlocked(cut, reason);
         Assert.IsEmpty(service.Toggles);
+    }
+
+    [TestMethod]
+    [DataRow(false, "#pipeline-node-0", "Preview")]
+    [DataRow(true, "#pipeline-node-2", "Thumbnail")]
+    public void Toggle_WithAnOptionalEdgeReachesPreview(bool enable, string nodeSelector, string nodeId)
+    {
+        var nodes = ExplicitPlan().DesiredNodes.Select(node => enable && node.Id is ("Preview" or "Thumbnail")
+            ? node with { Enabled = false }
+            : node).ToArray();
+        var service = ToggleService();
+        service.Pipeline = Pipeline(Plan(nodes, nodes.Where(static node => node.Enabled).ToArray(), optionalPreview: true));
+        using var context = CreateContext(service);
+        var cut = OpenToggle(context, nodeSelector);
+
+        var toggle = Assert.ContainsSingle(service.Toggles);
+        Assert.AreEqual((nodeId, enable, ActiveId), (toggle.NodeId, toggle.Enabled, toggle.Basis));
+        Assert.IsFalse(cut.Find("#pipeline-toggle-apply").HasAttribute("disabled"));
     }
 
     [TestMethod]
@@ -1435,14 +1471,20 @@ public sealed class PipelineSummaryPageTests
     };
 
     private static CaptureProcessingPlanPreview Plan(
-        IReadOnlyList<CaptureProcessingPlanNode> desired, IReadOnlyList<CaptureProcessingPlanNode> effective, bool legacy = false)
+        IReadOnlyList<CaptureProcessingPlanNode> desired, IReadOnlyList<CaptureProcessingPlanNode> effective,
+        bool legacy = false, bool optionalPreview = false)
         => new(
             legacy ? CapturePipelineSchemaVersions.LegacyV1 : CapturePipelineSchemaVersions.ExplicitV2,
-            legacy ? CapturePipelineDependencyPolicy.LegacyInference : CapturePipelineDependencyPolicy.RejectEnabledDependent,
+            legacy ? CapturePipelineDependencyPolicy.LegacyInference : CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
             new string('D', 64),
             new string('E', 64),
             desired,
-            effective);
+            effective)
+        {
+            NodeCatalog = desired.Select(node => new CaptureProcessingCatalogNode(node.Id, node.Alias, node.Enabled,
+                (node.Dependencies ?? []).Select(dependency => new CaptureProcessingCatalogDependency(
+                    dependency, !(optionalPreview && node.Id == "Thumbnail" && dependency == "Preview"))).ToArray())).ToArray()
+        };
 
     private static ProcessingGraphRegistryState BasicRegistry()
         => new(ProcessingGraphRegistryMode.ConfiguredBasic, "basic-1", "basic-1", 1, []);

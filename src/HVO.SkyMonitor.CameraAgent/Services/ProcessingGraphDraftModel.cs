@@ -76,92 +76,10 @@ internal sealed class ProcessingGraphDraftModel
     public bool HasGraphChanges(CapturePipelineConfig pipeline)
         => _initialDefinition is null || _initialDefinition != JsonSerializer.Serialize(pipeline);
 
-    public bool CanConvertAll(Func<string, bool> isLegacy)
-    {
-        var legacy = Nodes.Where(node => isLegacy(node.Type)).ToArray();
-        return legacy.Length > 0 && legacy.All(static node => node.OptionsDescriptor is not null);
-    }
-
-    public CapturePipelineConfig UpgradeSceneStyle(CapturePipelineConfig pipeline)
-    {
-        if (_sourceVersions is null)
-            return SceneStyleDraftUpgrade.Upgrade(pipeline);
-
-        return pipeline with { Steps = pipeline.Steps.Select(UpgradeStep).ToArray() };
-
-        CaptureProcessingStepConfig UpgradeStep(CaptureProcessingStepConfig step)
-        {
-            if (SceneStyleDraftUpgrade.IsLegacy(step.Type))
-            {
-                var stored = _sourceVersions.Find(step);
-                var version = stored is null or ProcessingGraphNodeVersions.Disabled ? PresentationLayerProducers.SceneProducerVersion : stored;
-                if (ProcessingNodeOptionsCatalog.BuiltIn.Resolve(step.Type, version).Upgrade is not SceneStylePresentationUpgrade upgrade)
-                    throw new ArgumentException($"No scene style upgrade is available for producer '{version}'.", nameof(pipeline));
-                return step with { Type = upgrade.ToStepAlias, Options = upgrade.UpgradeOptions(step.Options ?? JsonSerializer.SerializeToElement(new { })) };
-            }
-            return step.Type.Equals("OverlayManifest", StringComparison.OrdinalIgnoreCase) || step.Type.Equals("PresentationMaterializer", StringComparison.OrdinalIgnoreCase)
-                ? step with { Options = SceneStylePresentation.OptInConsumer(step.Options) } : step;
-        }
-    }
-
-    public ProcessingGraphDraftModel WithConvertedPipeline(CapturePipelineConfig pipeline)
-    {
-        var converted = FromPipeline(pipeline, SourceRevisionId, Name, Revision, _sourceVersions);
-        converted._initialDefinition = _initialDefinition;
-        converted._sourceStepTypesById = new Dictionary<string, string>(_sourceStepTypesById, StringComparer.OrdinalIgnoreCase);
-
-        var retainedSourceByCurrentId = new Dictionary<string, (string CurrentType, string SourceId, string SourceType)>(StringComparer.OrdinalIgnoreCase);
-        var ambiguousIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var existing in Nodes)
-        {
-            var currentId = existing.Id.Trim();
-            if (string.IsNullOrWhiteSpace(currentId) || ambiguousIds.Contains(currentId))
-            {
-                continue;
-            }
-            if (retainedSourceByCurrentId.Remove(currentId))
-            {
-                ambiguousIds.Add(currentId);
-                continue;
-            }
-            var currentType = existing.Type.Trim();
-            if (!string.IsNullOrWhiteSpace(currentType) &&
-                !string.IsNullOrWhiteSpace(existing.OriginalSourceNodeId) &&
-                !string.IsNullOrWhiteSpace(existing.OriginalSourceNodeType))
-            {
-                retainedSourceByCurrentId[currentId] = (currentType, existing.OriginalSourceNodeId, existing.OriginalSourceNodeType);
-            }
-            else
-            {
-                ambiguousIds.Add(currentId);
-            }
-        }
-
-        foreach (var row in converted.Nodes)
-        {
-            var currentId = row.Id.Trim();
-            var currentType = row.Type.Trim();
-            if (!string.IsNullOrWhiteSpace(currentId) &&
-                retainedSourceByCurrentId.TryGetValue(currentId, out var original) &&
-                string.Equals(currentType, original.CurrentType, StringComparison.OrdinalIgnoreCase))
-            {
-                row.OriginalSourceNodeId = original.SourceId;
-                row.OriginalSourceNodeType = original.SourceType;
-            }
-            else
-            {
-                row.OriginalSourceNodeId = null;
-                row.OriginalSourceNodeType = null;
-            }
-        }
-
-        return converted;
-    }
-
     /// <summary>Carried from the source revision and shown read-only; a new draft uses the current explicit schema.</summary>
     public string SchemaVersion { get; private set; } = CapturePipelineSchemaVersions.ExplicitV2;
 
-    public CapturePipelineDependencyPolicy DependencyPolicy { get; private set; } = CapturePipelineDependencyPolicy.RejectEnabledDependent;
+    public CapturePipelineDependencyPolicy DependencyPolicy { get; private set; } = CapturePipelineDependencyPolicy.RejectEnabledHardDependent;
 
     public static ProcessingGraphDraftModel Empty() => new();
 
@@ -177,7 +95,7 @@ internal sealed class ProcessingGraphDraftModel
             _sourcePipeline = pipeline,
             _sourceVersions = sourceVersions,
             SchemaVersion = pipeline.SchemaVersion,
-            DependencyPolicy = pipeline.DependencyPolicy
+            DependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(pipeline.DependencyPolicy)
         };
         foreach (var step in pipeline.Steps)
         {

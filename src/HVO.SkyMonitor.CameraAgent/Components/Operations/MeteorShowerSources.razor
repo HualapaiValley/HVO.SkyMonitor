@@ -1,0 +1,22 @@
+@using System.Globalization
+
+<dl class="ops-facts meteor-shower-sources">
+    <div><dt>Snapshot ID</dt><dd>@Snapshot.SnapshotId</dd></div>
+    <div><dt>IAU MDC export date</dt><dd>@Snapshot.IdentitySource.MdcExportDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)</dd></div>
+    <div class="full"><dt>Identity and radiant source</dt><dd>@Snapshot.IdentitySource.CitationText</dd></div>
+    @if (Snapshot.ActivitySources is { } sources)
+    {
+        @foreach (var source in sources)
+        {
+            <div class="full">
+                <dt>Annual calendar @source.EditionYear (@source.EditionId) · @Validity(source)</dt>
+                <dd>Valid from @Utc(source.ValidFromUtc) through @Utc(source.ValidUntilUtc) (exclusive)</dd>
+                <dd>@source.AttributionText</dd>
+            </div>
+        }
+    }
+    else
+    {
+        <div class="full"><dt>Annual calendar editions</dt><dd>None (identity/radiant only)</dd></div>
+    }
+</dl>

@@ -31,7 +31,7 @@ public sealed class InfrastructureCaptureProcessingStepTests
             Pipeline = new CapturePipelineConfig(
                 [
                     new CaptureProcessingStepConfig(
-                        "Annotation",
+                        "Preview",
                         "annotation",
                         DependsOn: ["$raw"],
                         Publication: new CaptureProcessingPublicationPolicy(
@@ -39,7 +39,7 @@ public sealed class InfrastructureCaptureProcessingStepTests
                     new CaptureProcessingStepConfig("Storage", "storage", DependsOn: ["annotation"])
                 ],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         var frame = CreateFrame(0);
         var context = new CaptureProcessingContext(
@@ -111,7 +111,7 @@ public sealed class InfrastructureCaptureProcessingStepTests
             Pipeline = new CapturePipelineConfig(
                 [],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         return new CaptureProcessingContext(
             config,

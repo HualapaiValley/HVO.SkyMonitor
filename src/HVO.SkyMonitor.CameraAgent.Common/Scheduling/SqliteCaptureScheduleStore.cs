@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using Microsoft.Data.Sqlite;
@@ -22,6 +23,13 @@ public sealed record CaptureScheduleRevisionSnapshot(
     DateTimeOffset CreatedUtc)
 {
     public CaptureScheduleDefinition Definition => Profile.Schedule;
+
+    // Retained admissions may name the verified identity from before read-time normalization.
+    internal string PersistedProfileSha256 { get; init; } = ProfileSha256;
+
+    internal bool MatchesProfileSha256(string? sha256) => sha256 is not null &&
+        (string.Equals(ProfileSha256, sha256, StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(PersistedProfileSha256, sha256, StringComparison.OrdinalIgnoreCase));
 }
 
 public sealed record CaptureScheduleStoreSnapshot(
@@ -92,6 +100,9 @@ public sealed class SqliteCaptureScheduleStore(
     {
         Converters = { new JsonStringEnumConverter() }
     };
+
+    internal static LocalCaptureProfileDefinition? DeserializePersistedProfile(ReadOnlySpan<byte> json)
+        => JsonSerializer.Deserialize<LocalCaptureProfileDefinition>(json, SerializerOptions);
 
     private readonly IRawCaptureIngress _rawCaptureIngress = rawCaptureIngress;
     private readonly string _connectionString = new SqliteConnectionStringBuilder
@@ -188,8 +199,10 @@ public sealed class SqliteCaptureScheduleStore(
                 using (var command = connection.CreateCommand())
                 {
                     command.Transaction = transaction;
-                    command.CommandText = "SELECT profile_sha256 FROM capture_schedule_revisions WHERE source IN ('file-bootstrap', 'legacy-bootstrap', 'file-draft') ORDER BY revision_number DESC LIMIT 1;";
-                    lastFileSha256 = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+                    command.CommandText = "SELECT revision_id FROM capture_schedule_revisions WHERE source IN ('file-bootstrap', 'legacy-bootstrap', 'file-draft') ORDER BY revision_number DESC LIMIT 1;";
+                    var lastFileId = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+                    lastFileSha256 = lastFileId is null ? null :
+                        (await ReadRevisionAsync(connection, transaction, lastFileId, cancellationToken).ConfigureAwait(false))?.ProfileSha256;
                 }
                 if (!namedRigPending && !string.Equals(fileSha256, lastFileSha256, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(fileSha256, snapshot.ActiveRevision.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
@@ -308,14 +321,18 @@ public sealed class SqliteCaptureScheduleStore(
                         $"The local capture profile is invalid ({validation.FieldPath}).",
                         nameof(profile));
                 }
+                var basis = snapshot.ActiveRevision;
+                if (basisRevisionId is not null && !string.Equals(basis.RevisionId, basisRevisionId, StringComparison.Ordinal))
+                {
+                    basis = snapshot.PendingRevision is { } pendingBasis &&
+                        string.Equals(pendingBasis.RevisionId, basisRevisionId, StringComparison.Ordinal)
+                        ? pendingBasis
+                        : throw new CaptureScheduleStoreConflictException("The profile basis revision is stale.");
+                }
+                CaptureProcessingPipelineFactory.EnsureRetiredStepsAreCarriedForward(
+                    profile.ProcessingSteps, basis.Profile.ProcessingSteps);
                 validateNewProfile?.Invoke();
                 await VerifyNamedRigAsync(connection, transaction, profile, token).ConfigureAwait(false);
-                if (basisRevisionId is not null &&
-                    !string.Equals(snapshot.ActiveRevision.RevisionId, basisRevisionId, StringComparison.Ordinal) &&
-                    !string.Equals(snapshot.PendingRevision?.RevisionId, basisRevisionId, StringComparison.Ordinal))
-                {
-                    throw new CaptureScheduleStoreConflictException("The profile basis revision is stale.");
-                }
                 var sha256 = LocalCaptureProfileContract.ComputeSha256(profile);
                 var pending = string.Equals(
                         sha256, snapshot.ActiveRevision.ProfileSha256, StringComparison.OrdinalIgnoreCase)
@@ -1561,8 +1578,7 @@ public sealed class SqliteCaptureScheduleStore(
         {
             return null;
         }
-        var persistedProfile = JsonSerializer.Deserialize<LocalCaptureProfileDefinition>(
-            (byte[])reader.GetValue(1), SerializerOptions)
+        var persistedProfile = DeserializePersistedProfile((byte[])reader.GetValue(1))
             ?? throw new InvalidDataException("A durable local capture profile is invalid JSON.");
         var validation = LocalCaptureProfileContract.ValidatePersistedRevision(persistedProfile);
         var persistedProfileSha256 = reader.GetString(2);
@@ -1597,7 +1613,8 @@ public sealed class SqliteCaptureScheduleStore(
             reader.GetString(4),
             reader.GetString(5),
             await reader.IsDBNullAsync(6, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(6),
-            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)));
+            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)))
+        { PersistedProfileSha256 = persistedProfileSha256 };
     }
 
     private static async Task<CaptureScheduleOverride?> ReadOverrideAsync(

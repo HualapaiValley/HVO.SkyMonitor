@@ -1051,7 +1051,7 @@ public sealed class LocalReplayRunnerTests
     }
 
     [TestMethod]
-    public async Task ReplayProjection_ValidatesAllFourBayerPhasesForPreviewAndRawAnnotationAsync()
+    public async Task ReplayProjection_ValidatesAllFourBayerPhasesForPreviewAsync()
     {
         const int width = 32;
         const int height = 24;
@@ -1073,20 +1073,6 @@ public sealed class LocalReplayRunnerTests
 
         var encodedOptions = JsonSerializer.SerializeToElement(new { outputEncoding = "Jpeg", jpegQuality = 90 });
         var fixedOptions = JsonSerializer.SerializeToElement(new FixedDisplayTransferOptions(64, 4095, 2.2));
-        var annotationOptions = JsonSerializer.SerializeToElement(new
-        {
-            drawLabels = false,
-            drawImageCircle = false,
-            drawCardinalDirections = false,
-            jpegQuality = 90
-        });
-        var annotationInput = new ProcessingAnnotationInput(
-            [],
-            [],
-            new PreviewTransform(1, 1),
-            null,
-            new string('C', 64));
-
         (int X, int Y, BayerPattern Pattern)[] phases =
         [
             (0, 0, BayerPattern.Rggb),
@@ -1099,7 +1085,6 @@ public sealed class LocalReplayRunnerTests
         [
             (BuiltInProcessingRecipes.EncodedPreview, encodedOptions, "preview", null),
             (BuiltInProcessingRecipes.FixedPreview, fixedOptions, "fixed-preview", null),
-            (BuiltInProcessingRecipes.Annotation, annotationOptions, "annotated", annotationInput)
         ];
 
         foreach (var (recipeName, recipeOptions, variant, annotation) in recipes)

@@ -98,7 +98,7 @@
     },
     "pipeline": {
         "schemaVersion": "cameraagent-capture-pipeline-v2",
-        "dependencyPolicy": "reject-enabled-dependent-v1",
+        "dependencyPolicy": "reject-enabled-hard-dependent-v1",
         "steps": [{
             "id": "ProjectedScene",
             "type": "ProjectedScene",
@@ -139,34 +139,6 @@
             }
         },
         {
-            "id": "Annotation",
-            "type": "Annotation",
-            "order": 75,
-            "dependsOn": ["Preview", "ProjectedScene"],
-            "options": {
-                "requireProjectedSceneDependency": true,
-                "markRadius": 6,
-                "markerValue": 144,
-                "drawLabels": true,
-                "maximumLabelMagnitude": 2.5,
-                "labelScale": 2,
-                "drawConstellationLines": true,
-                "constellationIds": ["ORI", "UMA", "UMI", "CAS", "CYG", "LYR"],
-                "constellationLineValue": 160,
-                "constellationLineRed": 96,
-                "constellationLineGreen": 160,
-                "constellationLineBlue": 255,
-                "constellationLineThickness": 2,
-                "constellationLineOpacity": 0.8,
-                "drawImageCircle": true,
-                "drawCardinalDirections": true,
-                "imageCircleValue": 96,
-                "cardinalValue": 255,
-                "cardinalScale": 2,
-                "recipeVersion": "named-object-compass-annotation-v3"
-            }
-        },
-        {
             "id": "Calibration",
             "type": "Calibration",
             "order": -1000,
@@ -191,7 +163,7 @@
         },
         {
             "id": "ScenePresentation",
-            "type": "ScenePresentationLayer",
+            "type": "SceneStylePresentationLayerV1",
             "order": 70,
             "dependsOn": ["ProjectedScene"],
             "publication": { "persistence": "durable-local" },
@@ -210,11 +182,11 @@
         },
         {
             "id": "EnvironmentPresentation",
-            "type": "EnvironmentPresentationLayer",
+            "type": "FrameFactsPresentationLayerV1",
             "order": 72,
             "dependsOn": ["ProjectedScene", "Preview"],
             "publication": { "persistence": "durable-local" },
-            "options": { "widthPixels": 484, "heightPixels": 304, "stackPreviewVariant": "default" }
+            "options": { "widthPixels": 484, "heightPixels": 304, "stackPreviewVariant": "default", "topLeftSizeMilliPixels": 7000, "topRightSizeMilliPixels": 7000, "bottomLeftSizeMilliPixels": 7000, "bottomRightSizeMilliPixels": 6000, "environmentalKinds": ["AirTemperature", "RelativeHumidity", "AtmosphericPressure", "WindSpeed", "RainState", "CloudCover"], "topLeftTemplate": "CAPTURE {{capture.sequence}}\n{{capture.width}} × {{capture.height}} PIXELS\nUTC {{time.captureLegacyUtc}}", "topRightTemplate": "ACQUISITION\nSCHEDULE {{acquisition.scheduleProfile}}\nEXPOSURE {{acquisition.exposureSeconds|fixed3}} S\nGAIN {{acquisition.gain|fixed3}}\nOFFSET {{acquisition.offset|fixed1}}\nSETPOINT {{acquisition.sensorSetpointC|fixed1}} C", "bottomLeftTemplate": "ENVIRONMENT\nAirTemperature {{environment.airTemperature}} C\nRelativeHumidity {{environment.relativeHumidity}} %\nAtmosphericPressure {{environment.atmosphericPressure}} Pa\nWindSpeed {{environment.windSpeed}} m/s\nRainState {{environment.rainState}} TRUE/FALSE\nCloudCover {{environment.cloudCover}} fraction [0,1]", "bottomRightTemplate": "LINEAGE\nCATALOG {{lineage.catalog.name}}\nCATALOG VERSION {{lineage.catalog.version}}\nCALIBRATION {{lineage.calibration.version}}\nCAL HASH {{lineage.calibration.shortHash}}\nSTACK {{stack.count}} {{stack.integrationSeconds|fixed3}} S\nPROFILE {{lineage.processing.version}}\nPROFILE HASH {{lineage.processing.shortHash}}" }
         },
         {
             "id": "OverlayManifest",
@@ -222,7 +194,7 @@
             "order": 80,
             "dependsOn": ["Preview", "ScenePresentation", "EnvironmentPresentation", "CloudPresentation"],
             "publication": { "persistence": "durable-local" },
-            "options": { "basePreviewVariant": "default" }
+            "options": { "basePreviewVariant": "default", "useSceneStyle": true, "useRichFrameFacts": true, "environmentFactsVariant": "presentation-metadata-facts-v3", "environmentVariant": "environment-layer-v2" }
         },
         {
             "id": "PresentationMaterializer",
@@ -230,13 +202,13 @@
             "order": 81,
             "dependsOn": ["Preview", "ScenePresentation", "EnvironmentPresentation", "CloudPresentation", "OverlayManifest"],
             "publication": { "persistence": "durable-local" },
-            "options": { "basePreviewVariant": "default", "outputVariant": "cloud-profile-annotated" }
+            "options": { "basePreviewVariant": "default", "outputVariant": "cloud-profile-annotated", "useSceneStyle": true, "useRichFrameFacts": true, "environmentFactsVariant": "presentation-metadata-facts-v3", "environmentVariant": "environment-layer-v2" }
         },
         {
             "id": "LocalStorage",
             "type": "Storage",
             "order": 100,
-            "dependsOn": ["$raw", "RollingCombination", "Annotation", "CalibratedPreview", "ProjectedScene", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"],
+            "dependsOn": ["$raw", "RollingCombination", "CalibratedPreview", "ProjectedScene", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"],
             "options": {
                 "updateLatestFrame": true
             }
@@ -245,7 +217,7 @@
             "id": "ArchiveStorage",
             "type": "Storage",
             "order": 110,
-            "dependsOn": ["Annotation", "CalibratedPreview", "ProjectedScene", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"],
+            "dependsOn": ["CalibratedPreview", "ProjectedScene", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"],
             "options": {
                 "updateLatestFrame": false,
                 "publishArchive": true
@@ -255,7 +227,7 @@
             "id": "Telemetry",
             "type": "Telemetry",
             "order": 1000,
-            "dependsOn": ["Calibration", "RollingCombination", "CalibratedPreview", "Preview", "Annotation", "LocalStorage", "ArchiveStorage", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"]
+            "dependsOn": ["Calibration", "RollingCombination", "CalibratedPreview", "Preview", "LocalStorage", "ArchiveStorage", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"]
         }]
     },
     "schedule": {

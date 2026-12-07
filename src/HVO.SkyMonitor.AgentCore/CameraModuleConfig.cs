@@ -60,7 +60,7 @@ public sealed record CapturePipelineConfig(
     [property: JsonRequired] IReadOnlyList<CaptureProcessingStepConfig> Steps,
     [property: JsonRequired] string SchemaVersion = CapturePipelineSchemaVersions.ExplicitV2,
     [property: JsonRequired]
-    CapturePipelineDependencyPolicy DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledDependent)
+    CapturePipelineDependencyPolicy DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
 {
     public static CapturePipelineConfig Empty { get; } = new(Array.Empty<CaptureProcessingStepConfig>());
 }
@@ -71,13 +71,27 @@ public static class CapturePipelineSchemaVersions
     public const string ExplicitV2 = "cameraagent-capture-pipeline-v2";
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<CapturePipelineDependencyPolicy>))]
 public enum CapturePipelineDependencyPolicy
 {
     [System.Text.Json.Serialization.JsonStringEnumMemberName("legacy-inference-v1")]
     LegacyInference,
 
-    [System.Text.Json.Serialization.JsonStringEnumMemberName("reject-enabled-dependent-v1")]
-    RejectEnabledDependent
+    /// <summary>Retained for reading and verifying v0.10.0-beta.1 configurations and durable records.</summary>
+    [JsonStringEnumMemberName("reject-enabled-dependent-v1")]
+    Beta1RejectEnabledDependent = 1,
+
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("reject-enabled-hard-dependent-v1")]
+    RejectEnabledHardDependent = 2
+}
+
+public static class CapturePipelineDependencyPolicies
+{
+    /// <summary>Gets the policy used at runtime for an already loaded configuration or revision.</summary>
+    public static CapturePipelineDependencyPolicy ForLoadedPolicy(CapturePipelineDependencyPolicy policy)
+        => policy == CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent
+            ? CapturePipelineDependencyPolicy.RejectEnabledHardDependent
+            : policy;
 }
 
 public sealed record CaptureProcessingStepConfig(

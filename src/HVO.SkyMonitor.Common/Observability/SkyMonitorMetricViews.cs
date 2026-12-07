@@ -57,6 +57,8 @@ internal sealed class SkyMonitorMetricViews
         Camera + "CaptureLanes" => ["lane", "required", "outcome", "result"],
         // A stored step, recipe, variant, failure reason or lock caller can carry arbitrary text.
         Camera + "ProcessingGraph" when name == "camera_agent.processing.replay.dispositions" => ["outcome"],
+        Camera + "ProcessingGraph" when name is "camera_agent.silo.archive.exact_version.misses" or
+            "camera_agent.silo.archive.read.duration" => ["kind"],
         Camera + "ProcessingGraph" => ["role", "required", "outcome", "state", "execution.class"],
         Camera + "Calibration" => ["kind", "outcome", "state", "source", "boundary", "reason"],
         Camera + "Automation" => ["trigger", "outcome"],
@@ -65,6 +67,7 @@ internal sealed class SkyMonitorMetricViews
             "skymonitor.environment.local.journal.commit.duration" or "skymonitor.environment.local.payload.size" => ["schema", "outcome"],
         Camera + "EnvironmentalAcquisition" => ["trigger", "observation_kind", "outcome", "reason", "association_status"],
         Camera + "OrbitalElements" => ["outcome", "disposition"],
+        Camera + "SmallBodies" when name == "hvo.small_bodies.refresh.attempts" => ["outcome"],
         Camera + "SpaceWeather" => ["product", "outcome", "family", "kind", "scope"],
         Camera + "ReplayRunner" => ["outcome", "direction", "kind"],
         Camera + "CausalSatellite" => ["outcome", "disposition"],

@@ -830,8 +830,8 @@ public sealed class NamedOrbitalPassCaptureTests
                 Step("Calibration", "linear", ["$raw"]),
                 Step("RollingCombination", "single-contributor-base", ["linear"], new { windowSize = 1 }),
                 Step("Preview", "preview", ["single-contributor-base"]),
-                Step("ScenePresentationLayer", "scene-layer", ["scene"]),
-                Step("EnvironmentPresentationLayer", "environment", ["scene", "preview"],
+                Step("SceneStylePresentationLayerV1", "scene-layer", ["scene"]),
+                Step("FrameFactsPresentationLayerV1", "environment", ["scene", "preview"],
                     new { widthPixels = 640, heightPixels = 640, stackPreviewVariant = "default" }),
                 Step("CaptureSatelliteTracks", "satellite", ["$raw"], new CaptureSatelliteTracksOptions
                 {
@@ -839,7 +839,7 @@ public sealed class NamedOrbitalPassCaptureTests
                 }),
                 Step("CaptureSatelliteLayer", "satellite-layer", ["satellite"]),
                 Step("OverlayManifest", "overlay", ["preview", "scene-layer", "environment", "satellite-layer", "satellite"],
-                    new { basePreviewVariant = "default", satelliteVariant = "capture-satellites-v1-layer",
+                    new { useSceneStyle = true, useRichFrameFacts = true, environmentFactsVariant = "presentation-metadata-facts-v3", environmentVariant = "environment-layer-v2", basePreviewVariant = "default", satelliteVariant = "capture-satellites-v1-layer",
                         satelliteStatusVariant = "capture-satellites-v1-status" }),
                 new("Storage", "storage", DependsOn: ["$raw", "scene", "linear", "single-contributor-base", "preview", "scene-layer", "environment",
                     "satellite", "satellite-layer", "overlay"], Options: JsonSerializer.SerializeToElement(

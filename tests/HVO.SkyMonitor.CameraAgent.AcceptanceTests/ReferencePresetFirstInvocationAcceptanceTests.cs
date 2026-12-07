@@ -86,15 +86,7 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
                       "dependsOn":["ProjectedScene"], "required":false,
                       "publication":{"persistence":"durable-local"} }
                     """));
-                steps.Add(JsonNode.Parse("""
-                    { "type":"Preview", "id":"AnnotationPreview", "dependsOn":["$raw"],
-                      "options":{"outputEncoding":"Packed"} }
-                    """));
-                steps.Add(JsonNode.Parse("""
-                    { "type":"Annotation", "id":"Annotation", "required":false,
-                      "dependsOn":["AnnotationPreview","ProjectedScene","Measured"],
-                      "options":{"requireProjectedSceneDependency":true} }
-                    """));
+                Find("ScenePresentation")["dependsOn"] = new JsonArray("ProjectedScene", "Measured");
             }
             await File.WriteAllTextAsync(Path.Combine(root, "cameraagent.browser.json"), config.ToJsonString()).ConfigureAwait(false);
             await File.WriteAllTextAsync(Path.Combine(evidenceRoot, "config.json"), config.ToJsonString()).ConfigureAwait(false);
@@ -107,6 +99,7 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
                 ["CameraAgent:Observatory:ElevationMeters"] = "1100",
                 ["CameraAgent:Observatory:TimeZoneId"] = "America/Phoenix"
             }).ConfigureAwait(false);
+        await WaitForPresetConfigurationAsync(host).ConfigureAwait(false);
         using var client = await host.CreateOwnerClientAsync().ConfigureAwait(false);
         var registry = await ReadPresetRegistryAsync(client, evidenceRoot, "before").ConfigureAwait(false);
         var basis = registry.GetProperty("activeRevisionId").GetString()!;
@@ -193,6 +186,7 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
             await ReserveThroughNextPresetFitAsync(host).ConfigureAwait(false);
         var restartedAt = DateTimeOffset.UtcNow;
         await host.RestartAsync().ConfigureAwait(false);
+        await WaitForPresetConfigurationAsync(host).ConfigureAwait(false);
         using var reopened = await host.CreateOwnerClientAsync().ConfigureAwait(false);
         var restarted = await ReadPresetRegistryAsync(reopened, evidenceRoot, "restart").ConfigureAwait(false);
         Assert.AreEqual(revision, restarted.GetProperty("activeRevisionId").GetString());
@@ -258,6 +252,13 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
         Assert.AreEqual(secondRevision, activeAgain.GetProperty("activeRevisionId").GetString());
     }
 
+    private static async Task WaitForPresetConfigurationAsync(CameraAgentKestrelFixture host)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>()
+            .WaitForConfigurationAsync(timeout.Token).ConfigureAwait(false);
+    }
+
     private static async Task<string> CreateDeclaredPredictionBasisAsync(
         HttpClient client, CameraAgentKestrelFixture host, string sourceBasis, string evidenceRoot)
     {
@@ -309,6 +310,8 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
         var renderer = config["module"]!["options"]!.AsObject();
         renderer.Remove("asi174Sensor");
         renderer["magnitudeZeroElectronsPerSecond"] = 60000;
+        // Keep faint rendered stars from blending with the bright catalog references in the fit fixture.
+        renderer["minimumStellarSignalToNoise"] = 25;
         renderer["backgroundElectronsPerSecond"] = 16;
         renderer["psfSigmaPixels"] = 1;
         renderer["psfRadiusPixels"] = 4;
@@ -324,6 +327,14 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
             step!["options"]!["widthPixels"] = 1024;
             step["options"]!["heightPixels"] = 1024;
         }
+
+        // Keep the stock Frame Facts templates within the smaller test image's quadrants.
+        var frameFacts = config["pipeline"]!["steps"]!.AsArray()
+            .Single(step => step!["id"]!.GetValue<string>() == "EnvironmentPresentation")!["options"]!;
+        frameFacts["topLeftSizeMilliPixels"] = 12_000;
+        frameFacts["topRightSizeMilliPixels"] = 12_000;
+        frameFacts["bottomLeftSizeMilliPixels"] = 12_000;
+        frameFacts["bottomRightSizeMilliPixels"] = 12_000;
     }
 
     private static async Task ReserveThroughNextPresetFitAsync(CameraAgentKestrelFixture host)

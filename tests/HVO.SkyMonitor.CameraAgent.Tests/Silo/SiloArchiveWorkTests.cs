@@ -14,7 +14,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 [TestClass]
 [TestCategory("Unit")]
 [TestProperty("Area", "Silo")]
-public sealed class SiloArchiveWorkTests
+public sealed partial class SiloArchiveWorkTests
 {
     public TestContext TestContext { get; set; } = null!;
 

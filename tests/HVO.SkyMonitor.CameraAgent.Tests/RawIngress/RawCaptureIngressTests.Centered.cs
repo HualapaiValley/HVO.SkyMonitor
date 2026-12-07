@@ -1894,7 +1894,7 @@ public sealed partial class RawCaptureIngressTests
         {
             CenteredExposure = new(camera, CenteredExposureProfile.CurrentExecutionVersion),
             Pipeline = new([new("Calibration", "linear", DependsOn: ["$raw"], Required: false)],
-                DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             DeploymentLocation = DeploymentLocationSnapshot.Create("test-site", 1, "test", null,
                 DateTimeOffset.UnixEpoch, null, 35, -113, 500, "UTC")
         };
@@ -1980,9 +1980,11 @@ public sealed partial class RawCaptureIngressTests
             Ingress = _services.GetRequiredService<RawCaptureIngress>();
         }
 
-        internal async Task<CenteredExposureReservation> DispatchAsync(CameraModuleConfig config)
+        internal async Task<CenteredExposureReservation> DispatchAsync(
+            CameraModuleConfig config, CenteredScheduleBinding? schedule = null)
         {
-            var reservation = await Ingress.ReserveCenteredAsync(config, CenteredTestResources, null, CancellationToken.None)
+            var reservation = await Ingress.ReserveCenteredAsync(config, CenteredTestResources, null, CancellationToken.None,
+                schedule: schedule)
                 .ConfigureAwait(false);
             await Ingress.DispatchCenteredAsync(reservation.Pending.Key, CenteredTestSettings, null, "fixture",
                 CancellationToken.None).ConfigureAwait(false);

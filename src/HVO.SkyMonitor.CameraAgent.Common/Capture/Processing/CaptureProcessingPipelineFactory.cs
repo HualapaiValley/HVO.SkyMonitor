@@ -6,17 +6,15 @@ using System.Linq;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Logging;
-using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Reflection;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using System.Diagnostics;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 
-internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipelineFactory
+internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcessingPipelineFactory
 {
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<CaptureProcessingPipelineFactory> _logger;
@@ -63,11 +61,14 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         .ToArray();
 
     public CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config)
+        => PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);
+
+    public CaptureProcessingPlanPreview PreviewConfiguredPlan(
+        CameraModuleConfig config, IReadOnlyList<CaptureProcessingStepConfig> basisSteps)
     {
         ArgumentNullException.ThrowIfNull(config);
-        if (_registrationsByCanonicalAlias.ContainsKey(ExposureMeasurementProducts.StepAlias))
-            ExposureMeasurementGraphPlan.EnsureMatchesProfile(config.Pipeline, config.CenteredExposure);
-        return PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);
+        EnsureRetiredStepsAreCarriedForward(config.Pipeline.Steps, basisSteps);
+        return PreviewPlan(config, CaptureProcessingGraphCompilation.ConfiguredBootstrap);
     }
 
     public CaptureProcessingPlanPreview PreviewRetainedPlan(CameraModuleConfig config)
@@ -76,23 +77,27 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
     private CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config, CaptureProcessingGraphCompilation compilation)
     {
         ArgumentNullException.ThrowIfNull(config);
-        var pipeline = config.Pipeline;
-        var schemaVersion = pipeline.SchemaVersion;
-        var desired = pipeline.Steps.Select(static step => new CaptureProcessingPlanNode(
-            string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim(),
-            step.Type,
-            step.Enabled != false,
-            step.Required,
-            step.Order,
-            step.Options,
-            step.DependsOn?.ToArray(),
-            null,
-            null,
-            null,
-            step.Publication)).ToArray();
+        if (compilation != CaptureProcessingGraphCompilation.RetainedCapture &&
+            _registrationsByCanonicalAlias.ContainsKey(ExposureMeasurementProducts.StepAlias))
+            ExposureMeasurementGraphPlan.EnsureMatchesProfile(config.Pipeline, config.CenteredExposure);
+        var schemaVersion = config.Pipeline.SchemaVersion;
         var graph = CreateGraph(config, "cameraagent-capture-processing", schemaVersion, compilation);
         try
         {
+            var pipeline = graph.LoadedPipeline ?? config.Pipeline;
+            var appliedPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(pipeline.DependencyPolicy);
+            var desired = pipeline.Steps.Select(static step => new CaptureProcessingPlanNode(
+                ConfiguredId(step),
+                step.Type,
+                step.Enabled != false,
+                step.Required,
+                step.Order,
+                step.Options,
+                step.DependsOn?.ToArray(),
+                null,
+                null,
+                null,
+                step.Publication)).ToArray();
             var configuredById = desired.ToDictionary(static node => node.Id, StringComparer.OrdinalIgnoreCase);
             var effective = graph.Nodes.Select(node => new CaptureProcessingPlanNode(
                 node.Id,
@@ -116,23 +121,24 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             }).ToArray();
             return new CaptureProcessingPlanPreview(
                 schemaVersion,
-                pipeline.DependencyPolicy,
+                appliedPolicy,
                 CaptureContractJson.ComputeCanonicalJsonSha256(CaptureContractJson.SerializeToElement(new
                 {
                     SchemaVersion = schemaVersion,
-                    pipeline.DependencyPolicy,
+                    DependencyPolicy = appliedPolicy,
                     Nodes = desired
                 })),
                 CaptureContractJson.ComputeCanonicalJsonSha256(CaptureContractJson.SerializeToElement(new
                 {
                     SchemaVersion = schemaVersion,
-                    pipeline.DependencyPolicy,
+                    DependencyPolicy = appliedPolicy,
                     Nodes = graph.Nodes.Select(static node => node.PlanSha256).ToArray()
                 })),
                 projectedDesired,
                 projectedEffective)
             {
-                NodeVersions = graph.SharedPlan is { } plan ? new(plan.CanonicalDefinition, pipeline) : null
+                NodeVersions = graph.SharedPlan is { } plan ? new(plan.CanonicalDefinition, pipeline) : null,
+                NodeCatalog = graph.NodeCatalog
             };
         }
         finally
@@ -150,6 +156,9 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         string definitionRevision)
         => CreateGraph(config, definitionName, definitionRevision, CaptureProcessingGraphCompilation.Proposal);
 
+    public CaptureProcessingGraph CreateBootstrapGraph(CameraModuleConfig config)
+        => CreateGraph(config, "cameraagent-capture-processing", config.Pipeline.SchemaVersion, CaptureProcessingGraphCompilation.ConfiguredBootstrap);
+
     public CaptureProcessingGraph CreateActiveProfileGraph(CameraModuleConfig config)
         => CreateGraph(config, "cameraagent-capture-processing", config.Pipeline.SchemaVersion, CaptureProcessingGraphCompilation.ActiveProfile);
 
@@ -165,11 +174,11 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         var stopwatch = Stopwatch.StartNew();
         using var activity = CaptureProcessingTelemetry.ActivitySource.StartActivity("processing-graph.validate");
         ArgumentNullException.ThrowIfNull(config);
-        var explicitV2 = config.Pipeline is
-        {
-            SchemaVersion: CapturePipelineSchemaVersions.ExplicitV2,
-            DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledDependent
-        };
+        var dependencyPolicy = config.Pipeline.DependencyPolicy;
+        if (compilation != CaptureProcessingGraphCompilation.Proposal)
+            dependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(dependencyPolicy);
+        var explicitV2 = config.Pipeline.SchemaVersion == CapturePipelineSchemaVersions.ExplicitV2 &&
+            dependencyPolicy == CapturePipelineDependencyPolicy.RejectEnabledHardDependent;
         var legacyV1 = config.Pipeline is
         {
             SchemaVersion: CapturePipelineSchemaVersions.LegacyV1,
@@ -186,11 +195,21 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             throw new InvalidOperationException(
                 $"Capture pipeline schema '{config.Pipeline.SchemaVersion}' cannot use dependency policy '{config.Pipeline.DependencyPolicy}'.");
         }
-        var configuredSteps = config.Pipeline.Steps;
+        var originalSteps = config.Pipeline.Steps;
+        var retired = originalSteps.Where(static step => IsRetiredPresentationKind(step.Type)).ToArray();
+        if (compilation == CaptureProcessingGraphCompilation.Proposal && retired.Length > 0)
+        {
+            throw new InvalidOperationException(
+                $"Capture processing step type '{retired[0].Type}' is retired and cannot be used in a new graph.");
+        }
+        var configuredSteps = retired.Length == 0
+            ? originalSteps
+            : originalSteps.Where(step => !IsRetiredPresentationKind(step.Type)).ToArray();
         var effectiveLayout = config.Rig.Readout is null
             ? null
             : SensorReadoutResolver.Resolve(config.Rig.Sensor, config.Rig.Readout).Layout;
         IReadOnlyList<CaptureProcessingStepConfig> pipelineConfig = configuredSteps;
+        Dictionary<string, CaptureProcessingStepConfig>? explicitSteps = null;
         if (legacyV1 && configuredSteps.Any(static step => step.Enabled is not null))
         {
             throw new InvalidOperationException("The top-level enabled field is supported only by capture pipeline v2.");
@@ -201,10 +220,10 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         }
         if (explicitV2)
         {
-            ValidateExplicitConfiguration(configuredSteps);
+            if (retired.Length == 0) explicitSteps = ValidateExplicitConfiguration(configuredSteps);
             pipelineConfig = configuredSteps.Where(static step => step.Enabled != false).ToArray();
         }
-        if (legacyV1 && pipelineConfig.Count == 0 && _registrationsByType.Count > 0)
+        if (legacyV1 && originalSteps.Count == 0 && _registrationsByType.Count > 0)
         {
             var effectivePixelFormat = effectiveLayout?.PixelFormat ?? config.Rig.Sensor.PixelFormat;
             pipelineConfig = _registrationsByType.Values
@@ -216,11 +235,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 .Select(static registration => new CaptureProcessingStepConfig(
                     registration.Alias,
                     registration.Alias,
-                    registration.DefaultOrder,
-                    null,
-                    string.Equals(registration.Alias, "Annotation", StringComparison.OrdinalIgnoreCase)
-                        ? ["Preview"]
-                        : null))
+                    registration.DefaultOrder))
                 .ToArray();
         }
 
@@ -251,9 +266,23 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 configured.Add((effectiveConfig, step));
             }
 
+            CapturePipelineConfig? loadedPipeline = null;
+            if (retired.Length > 0)
+            {
+                configuredSteps = OmitRetiredNodesAndBrokenInputs(retired, configuredSteps, configured);
+                if (explicitV2) explicitSteps = ValidateExplicitConfiguration(configuredSteps);
+                loadedPipeline = config.Pipeline with { Steps = configuredSteps };
+            }
             if (legacyV1)
             {
                 InferLegacyDependencies(configured);
+            }
+
+            var catalog = explicitSteps is null ? [] : BuildNodeCatalog(explicitSteps, configured, compilation);
+            var catalogById = catalog.ToDictionary(static node => node.Id, StringComparer.OrdinalIgnoreCase);
+            if (explicitSteps is not null)
+            {
+                ApplyDependencyPolicy(catalog, catalogById, configured);
             }
 
             var nodesById = configured.ToDictionary(
@@ -280,6 +309,15 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 }
             }
 
+            if (configured.Count(static item => item.Step is CaptureSmallBodyLayerProcessingStep) > 1)
+                throw new InvalidOperationException("A capture graph supports one predicted small-body layer producer.");
+            foreach (var layer in configured.Where(static item => item.Step is CaptureSmallBodyLayerProcessingStep))
+            {
+                if (!explicitV2 || layer.Config.DependsOn?.Count != 1 ||
+                    !IsRawDependency(layer.Config.DependsOn[0]) ||
+                    layer.Config.Publication?.Persistence != CaptureProcessingPersistenceMode.DurableLocal)
+                    throw new InvalidOperationException("PredictedSmallBodyLayer requires an explicit v2 raw dependency and durable local publication.");
+            }
             ValidateOutputs(config, effectiveLayout, configured, nodesById, explicitV2);
             if (configured.Count(static item => item.Step is MeasuredAstrometryCaptureProcessingStep) > 1)
                 throw new InvalidOperationException("A capture graph supports one bounded astrometry producer.");
@@ -305,7 +343,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 if (measuredScenes is not [var measuredScene] ||
                     !string.Equals(measuredScene, sceneId, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (compilation == CaptureProcessingGraphCompilation.Proposal)
+                    if (compilation is CaptureProcessingGraphCompilation.Proposal or CaptureProcessingGraphCompilation.ConfiguredBootstrap)
                     {
                         throw new InvalidOperationException(
                             $"MeasuredAstrometry step '{astrometry.Step.Name}' and its association producer '{measurement.Step.Name}' must depend on the same scene producer.");
@@ -333,7 +371,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             ValidateStoragePublication(configured, explicitV2);
             if (compilation != CaptureProcessingGraphCompilation.RetainedCapture) ValidateProjectedSceneDependencies(config, configured);
             var sharedPlan = explicitV2
-                ? CompileSharedPlan(configuredSteps, configured, nodesById, definitionName, definitionRevision)
+                ? CompileSharedPlan(configuredSteps, configured, nodesById, catalogById, definitionName, definitionRevision)
                 : null;
             Lazy<ProcessingGraphExecutionPlan>? previousAstrometryPlan = null;
             if (compilation == CaptureProcessingGraphCompilation.RetainedCapture &&
@@ -341,7 +379,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                     IsSupplementaryAstrometryDependency(item.Step, dependency, nodesById)) == true))
             {
                 previousAstrometryPlan = new(() => CompileSharedPlan(
-                    configuredSteps, configured, nodesById, definitionName, definitionRevision,
+                    configuredSteps, configured, nodesById, catalogById, definitionName, definitionRevision,
                     recordSupplementaryAstrometry: false));
             }
             var nodes = sharedPlan is null
@@ -352,7 +390,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             activity?.SetStatus(ActivityStatusCode.Ok);
             _logger.CaptureProcessingGraphValidated(nodes.Count);
             _logger.CaptureProcessingPipelineBuilt(nodes.Count);
-            return new CaptureProcessingGraph(nodes, sharedPlan, previousAstrometryPlan);
+            return new CaptureProcessingGraph(nodes, sharedPlan, previousAstrometryPlan, catalog) { LoadedPipeline = loadedPipeline };
         }
         catch
         {
@@ -407,11 +445,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
     {
         var scenes = configured.Where(static item =>
             item.Step is ProjectedSceneCaptureProcessingStep { IsAstrometryPrediction: false, IsExposurePrediction: false }).ToArray();
-        var annotations = configured.Where(static item => item.Step is AnnotationCaptureProcessingStep).ToArray();
-        var sceneBearing = string.Equals(config.ModuleType, "VirtualSky", StringComparison.OrdinalIgnoreCase) ||
-            annotations.Any(static item =>
-                ((AnnotationCaptureProcessingStep)item.Step).ConfiguredOptions is
-                { DrawConstellationLines: true, ConstellationIds.Count: > 0 });
+        var sceneBearing = string.Equals(config.ModuleType, "VirtualSky", StringComparison.OrdinalIgnoreCase);
         if (scenes.Length > 1 || sceneBearing && scenes.Length != 1)
             throw new InvalidOperationException(
                 "Scene-bearing captures require exactly one explicitly configured, enabled ProjectedScene node.");
@@ -419,17 +453,116 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         if (scenes[0].Config.DependsOn?.Any(IsRawDependency) != true ||
             scenes[0].Config.Publication?.Persistence == CaptureProcessingPersistenceMode.MemoryOnly)
             throw new InvalidOperationException("The canonical ProjectedScene node must explicitly depend on '$raw' and persist durably.");
-        var sceneId = scenes[0].Step.Name;
-        foreach (var annotation in annotations)
+    }
+
+    internal static bool HasRetiredPresentationKinds(CapturePipelineConfig pipeline)
+        => pipeline.Steps.Any(static step => IsRetiredPresentationKind(step.Type));
+
+    internal static void EnsureRetiredStepsAreCarriedForward(
+        IReadOnlyList<CaptureProcessingStepConfig> steps, IReadOnlyList<CaptureProcessingStepConfig> basisSteps)
+    {
+        var remaining = basisSteps.Where(static step => IsRetiredPresentationKind(step.Type))
+            .GroupBy(RetiredStepIdentity)
+            .ToDictionary(static group => group.Key, static group => group.Count());
+        foreach (var step in steps.Where(static step => IsRetiredPresentationKind(step.Type)))
         {
-            if (!((AnnotationCaptureProcessingStep)annotation.Step).ConfiguredOptions.RequireProjectedSceneDependency ||
-                annotation.Config.DependsOn?.Contains(sceneId, StringComparer.OrdinalIgnoreCase) != true)
-                throw new InvalidOperationException(
-                    $"Annotation step '{annotation.Step.Name}' must require and explicitly depend on ProjectedScene step '{sceneId}'.");
+            var key = RetiredStepIdentity(step);
+            if (remaining.GetValueOrDefault(key) == 0)
+                throw new ArgumentException($"Capture processing step type '{step.Type}' is retired and cannot be added to a schedule profile.", nameof(steps));
+            remaining[key]--;
+        }
+
+        static (string Id, string Type) RetiredStepIdentity(CaptureProcessingStepConfig step)
+            => (ConfiguredId(step).ToUpperInvariant(), step.Type.ToUpperInvariant());
+    }
+
+    private static bool IsRetiredPresentationKind(string? type)
+    {
+        // Match the removed aliases and legacy CLR spellings only at the load boundary.
+        if (string.IsNullOrWhiteSpace(type)) return false;
+        var implementation = type.Split(',', 2)[0].Trim();
+        var kind = implementation[(implementation.LastIndexOf('.') + 1)..];
+        return kind.Equals("ScenePresentationLayer", StringComparison.OrdinalIgnoreCase) ||
+            kind.Equals("ScenePresentationLayerCaptureProcessingStep", StringComparison.OrdinalIgnoreCase) ||
+            kind.Equals("EnvironmentPresentationLayer", StringComparison.OrdinalIgnoreCase) ||
+            kind.Equals("EnvironmentPresentationLayerCaptureProcessingStep", StringComparison.OrdinalIgnoreCase) ||
+            kind.Equals("Annotation", StringComparison.OrdinalIgnoreCase) ||
+            kind.Equals("AnnotationCaptureProcessingStep", StringComparison.OrdinalIgnoreCase) ||
+            kind.Equals("projected-annotation-v5", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private CaptureProcessingStepConfig[] OmitRetiredNodesAndBrokenInputs(
+        IReadOnlyList<CaptureProcessingStepConfig> retired,
+        IReadOnlyList<CaptureProcessingStepConfig> remaining,
+        List<(CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> configured)
+    {
+        var omitted = retired.Select(ConfiguredId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var step in retired)
+        {
+            _logger.CaptureProcessingRetiredNodeIgnored(ConfiguredId(step), step.Type);
+        }
+        var active = configured.ToDictionary(static item => item.Step.Name, static item => item.Step, StringComparer.OrdinalIgnoreCase);
+        if (active.Keys.Any(omitted.Contains))
+            throw new InvalidOperationException("A retired and an enabled processing step use the same identifier.");
+
+        // A missing optional edge is pruned. If a consumer can no longer bind its required
+        // inputs, omit it too, then apply the same rule to its consumers.
+        bool changed;
+        do
+        {
+            changed = false;
+            for (var index = configured.Count - 1; index >= 0; index--)
+            {
+                var item = configured[index];
+                var declared = item.Config.DependsOn;
+                if (declared is null || !declared.Any(omitted.Contains)) continue;
+                var dependencies = declared.Where(id => !omitted.Contains(id)).ToArray();
+                if (dependencies.Length == 0 || LostRequiredInputs(item.Step, dependencies, active))
+                {
+                    omitted.Add(item.Step.Name);
+                    active.Remove(item.Step.Name);
+                    configured.RemoveAt(index);
+                    (item.Step as IDisposable)?.Dispose();
+                    _logger.CaptureProcessingDependentNodeIgnored(item.Step.Name);
+                    changed = true;
+                }
+                else
+                {
+                    configured[index] = (item.Config with { DependsOn = dependencies }, item.Step);
+                }
+            }
+        } while (changed);
+
+        return remaining.Where(step => !omitted.Contains(ConfiguredId(step)))
+            .Select(step => step.DependsOn?.Any(omitted.Contains) == true
+                ? step with { DependsOn = step.DependsOn.Where(id => !omitted.Contains(id)).ToArray() }
+                : step)
+            .ToArray();
+
+        static bool LostRequiredInputs(
+            ICaptureProcessingStep step, string[] dependencies, Dictionary<string, ICaptureProcessingStep> active)
+        {
+            if (step is not ICaptureProcessingGraphStep graphStep) return false;
+            var producers = dependencies.Where(id => !IsRawDependency(id)).Select(id => active.GetValueOrDefault(id)).ToArray();
+            // Leave unrelated invalid references to the normal validator.
+            if (!producers.All(static producer => producer is ICaptureProcessingGraphStep)) return false;
+            var inputSteps = producers.Cast<ICaptureProcessingGraphStep>().ToArray();
+            var matching = inputSteps.Where(producer => graphStep.AcceptedInputRoles.Contains(producer.OutputRole)).ToArray();
+            return step switch
+            {
+                IRequiredCaptureProcessingDependencies required => !TryAssignRequiredDependencies(
+                    step is ICenteredRawPrimaryCaptureProcessingStep ? inputSteps : matching, required.DependencyRequirements, out _),
+                ICompoundCaptureProcessingGraphStep compound => !HasRequiredCompoundInputs(compound, matching, inputSteps.Length),
+                _ => false
+            };
         }
     }
 
-    private void ValidateExplicitConfiguration(IReadOnlyList<CaptureProcessingStepConfig> configuredSteps)
+    private static string ConfiguredId(CaptureProcessingStepConfig step)
+        => string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim();
+
+    private Dictionary<string, CaptureProcessingStepConfig> ValidateExplicitConfiguration(
+        IReadOnlyList<CaptureProcessingStepConfig> configuredSteps)
     {
         var byId = new Dictionary<string, CaptureProcessingStepConfig>(StringComparer.OrdinalIgnoreCase);
         foreach (var step in configuredSteps)
@@ -441,7 +574,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 throw new InvalidOperationException(
                     $"Capture pipeline v2 step type '{step.Type}' is not a registered stable alias.");
             }
-            var id = string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim();
+            var id = ConfiguredId(step);
             if (IsRawDependency(id))
             {
                 throw new InvalidOperationException("'$raw' is reserved and cannot be used as a processing step identifier.");
@@ -480,18 +613,14 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 {
                     continue;
                 }
-                if (!byId.TryGetValue(dependency, out var producer))
+                if (!byId.ContainsKey(dependency))
                 {
                     throw new InvalidOperationException(
                         $"Capture processing step '{id}' depends on missing step '{dependency}'.");
                 }
-                if (producer.Enabled == false)
-                {
-                    throw new InvalidOperationException(
-                        $"Capture pipeline v2 step '{id}' depends on disabled step '{dependency}'.");
-                }
             }
         }
+        return byId;
     }
 
     private static void ValidateStoragePublication(
@@ -608,7 +737,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 (centeredRawPrimary || item.Step is CalibrationCaptureProcessingStep or ProjectedSceneCaptureProcessingStep) &&
                 (effectiveLayout?.StoredCodeTransform == FrameStoredCodeTransform.OpaqueContainerV1 ||
                  CenteredLinearQualification.TryResolveLevels(effectiveLayout, out _, out _, out _));
-            if (effectiveLayout is not null && dependencies.Length == 0 &&
+            if (effectiveLayout is not null && dependencies.Length == 0 && (!explicitV2 || usesRaw) &&
                 ((!centeredHandlesDeclaredLayout && !ProcessingStoredCodeIsSupported(effectiveLayout)) ||
                  effectiveLayout.ContainerDepthBits > 8 && effectiveLayout.ByteOrder != FrameByteOrder.LittleEndian))
             {
@@ -630,7 +759,9 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             }
             if (dependencies.Length == 0 && !centeredRawPrimary)
             {
-                if (!graphStep.AcceptedInputRoles.Contains(FrameArtifactRole.Raw))
+                if (!graphStep.AcceptedInputRoles.Contains(FrameArtifactRole.Raw) &&
+                    !(explicitV2 && item.Step is IRequiredCaptureProcessingDependencies typed &&
+                        typed.DependencyRequirements.All(static requirement => !requirement.Required)))
                 {
                     throw new InvalidOperationException(
                         $"Capture processing step '{item.Step.Name}' requires one explicit producing dependency.");
@@ -660,13 +791,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             }
             if (item.Step is ICompoundCaptureProcessingGraphStep compound)
             {
-                if (matching.Length != producers.Length ||
-                    matching.Length != compound.RequiredDependencyRoleGroups.Count ||
-                    compound.RequiredDependencyRoleGroups.Any(group =>
-                        matching.Count(dependency => group.Contains(dependency.OutputRole)) != 1) ||
-                    compound.RequiredDependencyRecipes.Any(requirement =>
-                        matching.Count(dependency => dependency.OutputRole == requirement.Key &&
-                            requirement.Value.Contains(dependency.RecipeName)) != 1))
+                if (!HasRequiredCompoundInputs(compound, matching, producers.Length))
                 {
                     throw new InvalidOperationException(
                         $"Capture processing step '{item.Step.Name}' does not have its required compound inputs.");
@@ -680,6 +805,16 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             }
         }
     }
+
+    private static bool HasRequiredCompoundInputs(
+        ICompoundCaptureProcessingGraphStep compound, ICaptureProcessingGraphStep[] matching, int producerCount)
+        => matching.Length == producerCount &&
+            matching.Length == compound.RequiredDependencyRoleGroups.Count &&
+            compound.RequiredDependencyRoleGroups.All(group =>
+                matching.Count(dependency => group.Contains(dependency.OutputRole)) == 1) &&
+            compound.RequiredDependencyRecipes.All(requirement =>
+                matching.Count(dependency => dependency.OutputRole == requirement.Key &&
+                    requirement.Value.Contains(dependency.RecipeName)) == 1);
 
     private static bool TryAssignRequiredDependencies(
         ICaptureProcessingGraphStep[] dependencies,
@@ -799,6 +934,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         IReadOnlyList<CaptureProcessingStepConfig> configuredSteps,
         List<(CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> configured,
         Dictionary<string, (CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> nodesById,
+        Dictionary<string, CaptureProcessingCatalogNode> catalogById,
         string definitionName,
         string definitionRevision,
         bool recordSupplementaryAstrometry = true)
@@ -807,7 +943,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             "$raw",
             [new(FrameArtifactRole.Raw, "source", ProcessingProductKind.PixelData)]);
         var definitions = configured
-            .Select(item => CreateSharedNodeDefinition(item, nodesById, recordSupplementaryAstrometry))
+            .Select(item => CreateSharedNodeDefinition(item, nodesById, catalogById[item.Step.Name].Dependencies, recordSupplementaryAstrometry))
             .ToList();
         definitions.AddRange(configuredSteps
             .Where(static step => step.Enabled == false)
@@ -853,15 +989,10 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
     private static ProcessingGraphNodeDefinition CreateSharedNodeDefinition(
         (CaptureProcessingStepConfig Config, ICaptureProcessingStep Step) item,
         Dictionary<string, (CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> nodesById,
+        IReadOnlyList<CaptureProcessingCatalogDependency> declaredDependencies,
         bool recordSupplementaryAstrometry)
     {
         var graphStep = item.Step as ICaptureProcessingGraphStep;
-        var declaredDependencies = item.Config.DependsOn?.ToArray() ?? [];
-        var normalizedDependencies = declaredDependencies
-            .Select(dependency => IsRawDependency(dependency)
-                ? "$raw"
-                : nodesById.TryGetValue(dependency, out var producer) ? producer.Step.Name : dependency)
-            .ToArray();
         var dependencyKind = item.Step switch
         {
             ICaptureProcessingOutcomeConsumer => ProcessingGraphDependencyKind.Outcome,
@@ -869,17 +1000,12 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             ICaptureProcessingGraphStep { AcceptedInputRoles.Count: > 0 } => ProcessingGraphDependencyKind.Artifact,
             _ => ProcessingGraphDependencyKind.Ordering
         };
-        var optionalDependencies = ResolveOptionalDependencyIds(item.Step, normalizedDependencies, nodesById);
-        if (recordSupplementaryAstrometry)
-        {
-            optionalDependencies.UnionWith(normalizedDependencies.Where(dependency =>
-                IsSupplementaryAstrometryDependency(item.Step, dependency, nodesById)));
-        }
-        var dependencies = normalizedDependencies.Select(dependency => new ProcessingGraphDependencyDefinition(
-            dependency,
+        var dependencies = declaredDependencies.Select(dependency => new ProcessingGraphDependencyDefinition(
+            dependency.ProducerId,
             dependencyKind,
-            !optionalDependencies.Contains(dependency))).ToImmutableArray();
-        var inputs = CreateSharedInputs(item.Step, normalizedDependencies, nodesById, optionalDependencies);
+            dependency.Required || !recordSupplementaryAstrometry &&
+                IsSupplementaryAstrometryDependency(item.Step, dependency.ProducerId, nodesById))).ToImmutableArray();
+        var inputs = CreateSharedInputs(item.Step, dependencies, nodesById);
         var operationKind = ResolveSharedOperationKind(graphStep, item.Step);
         var outputs = graphStep is null
             ? ImmutableArray<ProcessingGraphProductContract>.Empty
@@ -935,9 +1061,8 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
 
     private static ImmutableArray<ProcessingGraphInputContract> CreateSharedInputs(
         ICaptureProcessingStep step,
-        IReadOnlyList<string> dependencies,
-        Dictionary<string, (CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> nodesById,
-        HashSet<string> optionalDependencies)
+        ImmutableArray<ProcessingGraphDependencyDefinition> dependencies,
+        Dictionary<string, (CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> nodesById)
     {
         if (step is IRequiredCaptureProcessingDependencies required)
         {
@@ -979,9 +1104,9 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         }
         if (step is ICaptureProcessingArtifactConsumer consumer)
         {
-            return dependencies.SelectMany(dependency => GetDependencyOutputs(dependency, nodesById)
+            return dependencies.SelectMany(dependency => GetDependencyOutputs(dependency.ProducerId, nodesById)
                     .Where(output => consumer.AcceptedDependencyRoles.Contains(output.Role))
-                    .Select(output => (Output: output, Required: !optionalDependencies.Contains(dependency))))
+                    .Select(output => (Output: output, dependency.Required)))
                 .Select((binding, index) => new ProcessingGraphInputContract(
                     [binding.Output.Role],
                     [binding.Output.ProductKind],
@@ -1031,26 +1156,6 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
            nodesById.TryGetValue(dependency, out var producer) &&
            producer is { Config.Required: false, Step: MeasuredAstrometryCaptureProcessingStep };
 
-    private static HashSet<string> ResolveOptionalDependencyIds(
-        ICaptureProcessingStep step,
-        string[] dependencies,
-        Dictionary<string, (CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> nodesById)
-    {
-        if (step is not IRequiredCaptureProcessingDependencies required ||
-            step is not ICenteredRawPrimaryCaptureProcessingStep && dependencies.Any(IsRawDependency))
-        {
-            return new(StringComparer.Ordinal);
-        }
-        var producers = step is ICenteredRawPrimaryCaptureProcessingStep
-            ? dependencies.Where(static dependency => !IsRawDependency(dependency)).ToArray()
-            : dependencies;
-        var producerSteps = producers.Select(dependency =>
-            (ICaptureProcessingGraphStep)nodesById[dependency].Step).ToArray();
-        return TryAssignRequiredDependencies(producerSteps, required.DependencyRequirements, out var optionalIndexes)
-            ? optionalIndexes.Select(index => producers[index]).ToHashSet(StringComparer.Ordinal)
-            : new(StringComparer.Ordinal);
-    }
-
     private static ProcessingRecipeDefinition ResolveRecipeDefinition(
         CaptureProcessingOutputDescriptor output,
         string stepAlias,
@@ -1069,9 +1174,9 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
 
     private static string ResolveSharedInputRecipeName(string recipeName) => recipeName switch
     {
-        ScenePresentationLayerCaptureProcessingStep.Recipe or
+        SceneStylePresentationCaptureProcessingStep.Recipe or
         CloudPresentationLayerCaptureProcessingStep.Recipe or
-        EnvironmentPresentationLayerCaptureProcessingStep.Recipe => PresentationProcessingProducts.LayerRecipeName,
+        FrameFactsPresentationCaptureProcessingStep.Recipe => PresentationProcessingProducts.LayerRecipeName,
         _ => recipeName
     };
 
@@ -1164,15 +1269,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             var graphStep = item.Step as ICaptureProcessingGraphStep;
             var dependencies = item.Config.DependsOn?.Where(static dependency => !IsRawDependency(dependency)).ToArray() ?? [];
             IReadOnlySet<string>? optionalDependencies = null;
-            if (item.Step is IRequiredCaptureProcessingDependencies required && graphStep is not null)
-            {
-                var producerSteps = dependencies.Select(dependency =>
-                    (ICaptureProcessingGraphStep)nodesById[dependency].Step).ToArray();
-                if (!TryAssignRequiredDependencies(producerSteps, required.DependencyRequirements, out var optionalIndexes))
-                    throw new InvalidOperationException($"Capture processing step '{item.Step.Name}' dependency assignment changed during ordering.");
-                optionalDependencies = optionalIndexes.Select(index => dependencies[index]).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            }
-            else if (planNode.Definition.Dependencies.Any(static dependency => !dependency.Required))
+            if (planNode.Definition.Dependencies.Any(static dependency => !dependency.Required))
             {
                 optionalDependencies = planNode.Definition.Dependencies
                     .Where(static dependency => !dependency.Required)
@@ -1369,7 +1466,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             id,
             registration.ImplementationType.FullName ?? registration.ImplementationType.Name,
             order);
-        var allowRetainedLegacyDeepSkyFont = compilation != CaptureProcessingGraphCompilation.Proposal;
+        var allowRetainedLegacyDeepSkyFont = compilation is CaptureProcessingGraphCompilation.ActiveProfile or CaptureProcessingGraphCompilation.RetainedCapture;
         if (registration.Alias == SceneStylePresentation.StepAlias)
         {
             var decoded = ProcessingNodeOptionsCodec.Decode(
@@ -1381,16 +1478,6 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             if (!decoded.IsValid) throw new ValidationException(string.Join(' ', decoded.Diagnostics.Select(item => item.Message)));
         }
         var options = CreateOptionsInstance(config.Options, registration.OptionsType, allowRetainedLegacyDeepSkyFont);
-        if (options is EnvironmentPresentationLayerProcessingStepOptions environment)
-        {
-            var acquisition = _serviceProvider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value.EnvironmentalAcquisition;
-            if (acquisition.Enabled)
-            {
-                var unavailable = environment.EnvironmentalKinds.Except(acquisition.Sources.Select(static source => source.Kind)).Order().ToArray();
-                if (unavailable.Length > 0)
-                    throw new ValidationException($"Environmental observations {string.Join(", ", unavailable)} are outside the configured association policy. Choose configured kinds or an empty selection; selecting a kind does not enable a sensor or provider.");
-            }
-        }
         var effectiveOptions = SerializeEffectiveOptions(options, aliasesOnly);
         effectiveConfig = aliasesOnly
             ? config with
@@ -1412,12 +1499,12 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
     private static JsonElement SerializeEffectiveOptions(object options, bool omitLegacyEnabled)
     {
         var serialized = CaptureContractJson.SerializeToElement(options);
-        var sceneLayer = options as ScenePresentationLayerProcessingStepOptions;
+        var sceneLayer = options as SceneStylePresentationStepOptions;
         // New optional query/layer controls must not invalidate retained graphs that never enabled them.
         var omitDeepSky = options switch
         {
             ProjectedSceneCaptureProcessingStepOptions query => !query.DeepSkyEnabled,
-            ScenePresentationLayerProcessingStepOptions layer => !layer.IncludeDeepSkyLayer && !layer.ApplyInlineDeepSkyStyle,
+            SceneStylePresentationStepOptions layer => !layer.IncludeDeepSkyLayer && !layer.ApplyInlineDeepSkyStyle,
             _ => false
         };
         if ((!omitLegacyEnabled && !omitDeepSky && sceneLayer is null) || serialized.ValueKind is not JsonValueKind.Object)
@@ -1439,12 +1526,21 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                     continue;
                 property.WriteTo(writer);
             }
+            if (sceneLayer is not null)
+            {
+                // The current scene style never uses these fields. Keep their frozen nulls
+                // so a saved graph using the current kind keeps its effective plan identity.
+                writer.WriteNull("markerValue");
+                writer.WriteNull("labelValue");
+                writer.WriteNull("imageCircleValue");
+                writer.WriteNull("cardinalValue");
+            }
             writer.WriteEndObject();
         }
         using var document = JsonDocument.Parse(stream.ToArray());
         return document.RootElement.Clone();
 
-        static bool IsDefaultExtendedDeepSkyProperty(ScenePresentationLayerProcessingStepOptions layer, string name) =>
+        static bool IsDefaultExtendedDeepSkyProperty(SceneStylePresentationStepOptions layer, string name) =>
             string.Equals(name, "deepSkyMaximumLabels", StringComparison.OrdinalIgnoreCase) && layer.DeepSkyMaximumLabels == 24 ||
             string.Equals(name, "deepSkyMaximumLabelCharacters", StringComparison.OrdinalIgnoreCase) && layer.DeepSkyMaximumLabelCharacters == 24 ||
             string.Equals(name, "deepSkyLabelCatalogObjects", StringComparison.OrdinalIgnoreCase) && layer.DeepSkyLabelCatalogObjects ||
@@ -1606,7 +1702,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         options ??= Activator.CreateInstance(optionsType)
             ?? throw new InvalidOperationException($"Unable to create options type '{optionsType.Name}'.");
 
-        if (allowRetainedLegacyDeepSkyFont && options is ScenePresentationLayerProcessingStepOptions sceneOptions)
+        if (allowRetainedLegacyDeepSkyFont && options is SceneStylePresentationStepOptions sceneOptions)
         {
             sceneOptions.AllowRetainedLegacyDeepSkyFont = true;
         }

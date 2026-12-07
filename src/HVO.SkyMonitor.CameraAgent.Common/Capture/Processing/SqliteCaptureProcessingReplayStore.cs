@@ -480,7 +480,10 @@ internal sealed partial class SqliteCaptureProcessingStore
             var regionalVisibility = revision.Pipeline.Steps.Any(step => step.Enabled != false &&
                 string.Equals(step.Type, RegionalStellarVisibilityProducts.StepAlias, StringComparison.OrdinalIgnoreCase) &&
                 (string.IsNullOrWhiteSpace(step.Id) ? RegionalStellarVisibilityProducts.StepAlias : step.Id.Trim()) == node.NodeId);
-            if (astrometry || regionalVisibility || revision.Pipeline.Steps.Any(step => step.Enabled != false &&
+            var smallBodyLayer = revision.Pipeline.Steps.Any(step => step.Enabled != false &&
+                string.Equals(step.Type, PredictedSmallBodyLayer.LayerKind, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim()) == node.NodeId);
+            if (astrometry || regionalVisibility || smallBodyLayer || revision.Pipeline.Steps.Any(step => step.Enabled != false &&
                 string.Equals(step.Type, CaptureSatelliteTracksProcessingStep.Alias, StringComparison.OrdinalIgnoreCase) &&
                 (string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim()) == node.NodeId))
             {
@@ -504,9 +507,10 @@ internal sealed partial class SqliteCaptureProcessingStore
                 auxiliary.Parameters.AddWithValue("$raw", source.RawCapture.Manifest.Descriptor.Artifact.ArtifactId.ToString("N"));
                 auxiliary.Parameters.AddWithValue("$node", node.NodeId);
                 var inputSchema = regionalVisibility ? RegionalStellarVisibilityProducts.SchemaVersion :
-                    astrometry ? MeasuredAstrometryContextV1.CurrentSchemaVersion : CaptureSatelliteProducts.InputSchema;
+                    astrometry ? MeasuredAstrometryContextV1.CurrentSchemaVersion :
+                    smallBodyLayer ? PredictedSmallBodyLayer.EvidenceSchema : CaptureSatelliteProducts.InputSchema;
                 auxiliary.Parameters.AddWithValue("$input", inputSchema);
-                auxiliary.Parameters.AddWithValue("$result", regionalVisibility ? DBNull.Value :
+                auxiliary.Parameters.AddWithValue("$result", regionalVisibility || smallBodyLayer ? DBNull.Value :
                     astrometry ? MeasuredAstrometrySolutionV1.CurrentSchemaVersion : CaptureOrbitalPredictionJson.SchemaVersion);
                 var pinned = new List<ProcessingFrozenOutputInput>();
                 var schemas = new HashSet<string>(StringComparer.Ordinal);
@@ -1286,7 +1290,10 @@ internal sealed partial class SqliteCaptureProcessingStore
                   AND $terminal = 1 AND $status != 'Completed';
                 """;
             update.Parameters.AddWithValue("$work_state", workState);
-            update.Parameters.AddWithValue("$available", now.AddSeconds(Math.Min(60, 1 << Math.Min(current.AttemptCount, 6))).ToUnixTimeMilliseconds());
+            var retryDelaySeconds = deferred && CaptureLaneHandlerResult.IsSiloWaitReason(result.Reason)
+                ? 1 << Math.Clamp(lease.ClaimCount - 1, 0, 3)
+                : Math.Min(60, 1 << Math.Min(current.AttemptCount, 6));
+            update.Parameters.AddWithValue("$available", now.AddSeconds(retryDelaySeconds).ToUnixTimeMilliseconds());
             update.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
             update.Parameters.AddWithValue("$work", lease.WorkId);
             update.Parameters.AddWithValue("$status", executionStatus.ToString());

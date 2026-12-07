@@ -12,6 +12,10 @@ On 2026-11-26 Roy approved the primary source, refresh and attribution policies,
 along with the account and polling conditions for optional Space-Track use
 (#527 comment `7185255149`).
 PRs #2221 and #2226 recorded that approval and aligned the operations guidance.
+On 2026-12-06 Roy approved wider population coverage, optional authenticated
+acquisition and consecutive live CelesTrak observations for 0.10.0-beta.2.
+[Closure decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-7466340691)
+· [Acceptance evidence](../validation/orbital-source-closure-527.md)
 [Shared orbital contract](../contracts/orbital-elements-v1.md)
 · [Refresh runbook](../runbooks/orbital-elements-refresh.md)
 
@@ -36,10 +40,11 @@ unresolved qualification has no approver or approval date.
 | Identity, replay, and retention | Approved | Roy | 2026-10-19 | Preserve distinct object, record, payload, manifest and product identities. Pin original inputs for replay and append retrospective assessments. [Retention and replay policy](#durable-acquisition-state-and-retention) |
 | Sampling / performance | Approved | Roy | 2026-10-19 | Bound exposure-track sampling to a one-second maximum step and 0.25-pixel maximum chord error, with explicit query budgets. #529 owns numerical evidence and #1395 owns integrated cadence. [Software and virtual evidence](#acceptance-portable-evidence-and-retained-research) |
 | Topology | Approved | Roy | 2026-10-19 | Each standalone installation has one local refresh authority and reads its immutable snapshots. Installations sharing egress share a request budget. [Site and fleet fetch budget](#site-and-fleet-fetch-budget) |
-| Additional population coverage | Unresolved | — | — | Inactive payload, rocket body, debris and analyst coverage require completeness, terms and access evidence before any expansion. [V1 coverage boundary](#source-terms-and-coverage-evidence) |
-| Live CSV change rate and volume | Unresolved | — | — | The retained historical acquisition, CSV fixture and synthetic refresh sequence bound the planning estimate. Observed live CSV volumes and record changes across update windows remain open on #527. [Change and volume evidence](#csv-change-volume-and-storage) |
-| Multi-update measurement | Proposed | — | — | Compare consecutive snapshots from an existing authorized schedule and report aggregate changes and sizes. [Measurement and closure](#remaining-research-and-qualification) |
-| Supplemental integration | Unresolved | — | — | Qualify Space-Track dataset eligibility and obtain explicit approval of terms, precedence and redistribution before enabling a client. SupGP terms, validity and precedence need separate decisions before selection. [Source and access evidence](#source-terms-and-coverage-evidence) |
+| Additional population coverage | Approved | Roy | 2026-12-06 | The optional, operator-private on-orbit GP query includes active and inactive payloads, rocket bodies and debris with available records. Analyst identities and inaccessible data are excluded. [Coverage](#source-terms-and-coverage-evidence) |
+| Live CSV change rate and volume | Measured | — | 2026-12-07 | Two consecutive HTTP 200 responses contained 2,558,977 and 2,531,874 wire bytes and the same 16,930 identifiers. Canonical record sets changed for 7,453 (44.0224%). [Live observation](../validation/orbital-source-closure-527.md#live-celestrak-observation) |
+| Multi-update measurement | Approved | Roy | 2026-12-06 | Compare consecutive observations within one shared-egress budget. Publish aggregate measurements and hashes. [Measurement and closure](#remaining-research-and-qualification) |
+| Supplemental integration | Approved | Roy | 2026-12-06 | Optional per-operator Space-Track acquisition for local planning. Live account and dataset access verification requires operator credentials. SupGP retains separate decisions. [Source and access evidence](#optional-space-track) |
+| Current planning snapshot precedence | Implemented; separate approval unrecorded | — | — | CelesTrak remains primary. The private supplement can serve a current planning request only when it passes both freshness checks and a verified public snapshot is no newer by either measure. [Selection and fallback](#optional-space-track) |
 | Physical and integrated qualification | Unresolved | — | — | Record age and maneuvers, solar/shadow, real images and target-machine cadence and resources retain their issue-specific evidence gates. [Qualification owners](#remaining-research-and-qualification) |
 
 ## Source, terms and coverage evidence
@@ -48,7 +53,7 @@ unresolved qualification has no approver or approval date.
 | --- | --- | --- | --- |
 | CelesTrak GP | Public HTTPS and CSV/OMM from US Space Force / Space-Track GP | The provider usage policy governs requests. HVO approval covers local use and credited research facts. [Shipped source and terms reference](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/CelesTrakGpSource.cs) | Primary, `GROUP=active` |
 | CelesTrak SupGP | Public operator or mission inputs fitted into mean elements, which can contain multiple records and forward intervals | Provider request limits still apply. Data-origin terms, validity and source priority require separate decisions. | Deferred |
-| Space-Track | Account access to current GP, historical GP and catalog metadata, subject to dataset permissions | Individual credentials and local use only. [Optional Space-Track policy](#optional-space-track) | Optional policy, integration deferred |
+| Space-Track | Account access to current GP, historical GP and catalog metadata, subject to dataset permissions | Individual credentials and local use only. [Optional Space-Track policy](#optional-space-track) | Optional, private current on-orbit GP |
 | NASA ISS trajectory | Public ISS Orbit Ephemeris Message | NASA publishes the trajectory for public use. Its schema, validity and use are specific to ISS. | Research comparison |
 
 Provider references reviewed on 2026-12-01 include CelesTrak Usage Policy
@@ -66,17 +71,20 @@ replay. `CLASSIFICATION_TYPE=U` describes security classification.
 [Shared normalization contract](../contracts/orbital-elements-v1.md#identity-units-and-source-normalization)
 · [CSV and legacy JSON refresh integration evidence](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Orbital/OrbitalCsvRefreshIntegrationTests.cs)
 
-The installed profile fetches only `active`. It includes ISS and Starlink and can
-include objects named for attached rocket bodies. Public GP listings also offer
-a separate Analyst Satellites group and named debris groups such as Fengyun 1C
-and the Iridium 33 and Cosmos 2251 debris. Each accessible group covers a specific
-population. Coverage of inactive payloads, unattached rocket bodies, debris and
-unpublicized objects is incomplete, and wider coverage needs its own documented
-dataset, terms and request budget. An analyst record can lack a name or
-international designator, and historical analyst numbers may be reused. Broader
-analyst adoption needs a way to resolve that identity. A no-match result means
-unidentified within the retained coverage. Source-asserted type and status
-remain unknown when absent. [Coverage, identity and source binding](../contracts/orbital-elements-v1.md#identity-units-and-source-normalization)
+The public profile fetches `active`. It includes ISS and Starlink and can
+include attached rocket bodies. CelesTrak publishes independent analyst and
+named debris subsets. The published GP group index offers no single bulk
+group for all wanted populations. CameraAgent uses one public GP request
+within the shared-egress budget, with broad coverage supplied separately by
+the optional Space-Track GP query. That query covers the returned payloads,
+rocket bodies and debris with propagable on-orbit elements newer than ten
+days, subject to the account's dataset access. It has no operational-status
+filter. A record whose status is absent participates with unknown status.
+The optional profile excludes analyst numbers 80,000–89,999 because
+Space-Track can reuse those numbers. Both profiles have incomplete global
+coverage, including restricted and missing records. No match means
+unidentified within the retained coverage.
+[Coverage, identity and source binding](../contracts/orbital-elements-v1.md#identity-units-and-source-normalization)
 
 CelesTrak SupGP and operator ephemerides remain outside the v1 fetch and
 selection profile. Review the upstream source and redistribution terms for
@@ -137,9 +145,25 @@ Space-Track references reviewed on 2026-12-01 include API Use Guidelines
 
 Direct Space-Track GP shares upstream lineage with CelesTrak GP. Record
 `US Space Force / Space-Track` and the actual Space-Track dataset for direct data.
-Qualify dataset access and obtain explicit integration approval covering dataset
-selection, terms, precedence and redistribution before enabling a client.
-The installed refresh accepts only CelesTrak GP. [Installed provider and credential boundary](../runbooks/orbital-elements-refresh.md#credentials)
+Use the documented GP class with `decay_date/null-val/epoch/%3Enow-10` and
+CSV format. One opted-in site process makes at most one login POST and
+one bulk GP GET per poll, with its own durable halt and recovery.
+The next admission is at least an hour after the last attempt settled.
+The seeded UTC minute falls in `:05`–`:24` or `:35`–`:54`. A slot permits
+at most one execution attempt, including a failed admission.
+
+The current planning reader may use a verified private snapshot whose
+retrieval is within `StaleAfterHours` (12 hours by default) and whose newest
+element epoch is at most 48 hours old. If a verified public snapshot exists,
+the private one must also be at least as recent in both retrieval time and
+newest element epoch. Otherwise planning uses CelesTrak. A halted catalog can
+serve its last verified snapshot within these limits. Explicit historical
+lookups still use the requested manifest identity. Individual records retain
+the same epoch and validity checks. Keep private raw files, records and
+derived results within the account holder's site. Public refresh, capture,
+replay and standard backups retain the CelesTrak store. Live authenticated
+dataset and CSV shape verification are pending operator-provided credentials.
+[Installed provider and credential boundary](../runbooks/orbital-elements-refresh.md#optional-space-track-credentials-and-private-storage)
 
 ### Retained scale sample (one acquisition, not a time series)
 
@@ -175,13 +199,15 @@ records change. [Fetch client](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbit
 | Retained October active-group acquisition | The pinned reference pack carries six selected records from the original 16,754-record JSON body. [Acquisition provenance](../validation/orbital-reference-v1/manifest.json) |
 | Frozen ISS CSV/OMM fixture, PR #2139 | One historical record transcribed offline, 377 raw CSV bytes, 1,295 normalized bytes and a 1,589-byte manifest. Its timestamp identifies the original JSON retrieval. [CSV fixture and hashes](../../tests/fixtures/orbital/csv-omm-v1/manifest.json) |
 | Full-size synthetic CSV refresh sequence, #528 | Three in-process fetches two hours apart exercise first publication, identical content (0 of 16,754 rows changed), then a one-row change (about 0.006%) and retention. [Synthetic generator](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Orbital/OrbitalPerformanceWorkload.cs) · [Refresh workload](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Orbital/OrbitalElementsRefreshPerformanceTests.cs) |
+| CelesTrak live consecutive windows, 2026-12-06–07 | HTTP 200 in both windows, 7,205.191 seconds from first completion to next request. Wire bodies were 2,558,977 and 2,531,874 bytes. Of 16,930 objects, 7,453 changed their canonical record sets. Additions and removals were both zero. [Observation record](../validation/orbital-source-closure-527.md#live-celestrak-observation) |
 
 CelesTrak's published guidance estimates GP JSON at about three times the CSV
 size. Applying that ratio to the October sample gives about 2.35 MB of decoded
 CSV per fetch, or 9.41 MB/day at four polls and 28.23 MB/day at twelve polls,
-using decimal MB. Treat these as sizing estimates. Live CSV response size,
-content coding, wire size and per-window changes remain unmeasured in the
-retained evidence.
+using decimal MB. The observed mean CSV size corresponds to 10.18 MB/day
+at four polls and 30.55 MB/day at twelve. Those rates use the measured
+identity-coded wire bodies and exclude protocol overhead. The larger
+observed body corresponds to 30.71 MB/day at twelve polls.
 
 The CSV client allows at most 30 seconds, 32 MiB of accepted wire body and
 32 MiB decoded. It asks for gzip and accepts a single checked gzip member or
@@ -198,6 +224,12 @@ or 24 at a two-hour interval with steady successful refresh. The default
 quarantine keeps up to four raw bodies of at most 32 MiB each. Disk budgeting
 also includes protected snapshots, the database and pending cleanup. Retention
 can reuse shared files and does not impose an aggregate storage cap.
+At the mean observed public size, 24 distinct raw bodies would occupy
+61.09 MB, and their combined raw, normalized and manifest files would
+occupy 585.29 MB before protected state. A continuously successful
+private hourly refresh can retain about 48 ordinary manifests over 48 hours.
+At the per-snapshot ceiling this is 7,728 MiB before protected snapshots,
+the database and pending cleanup. Private failures retain no quarantined body.
 [Storage, retention and quarantine](../runbooks/orbital-elements-refresh.md#storage-layout-retention-and-quarantine)
 · [Retention implementation](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/SqliteOrbitalElementsStore.Retention.cs)
 
@@ -227,6 +259,12 @@ accepted response bodies, excluding protocol overhead. For a fleet of `E`
 independently eligible egresses, the aggregate ceiling is `12 × E` attempts per
 day and `384 × E` MiB/day of accepted bodies. Each standalone installation owns
 its local data and retained snapshots. [Standalone refresh and data use](../runbooks/orbital-elements-refresh.md#provider-policy)
+
+Each Space-Track account has one independent polling authority, with at
+most 24 GP response bodies or 768 MiB of accepted bodies per 24 hours at
+the wire limit. Share this budget across all clients using that account,
+including software outside CameraAgent. Its GP data and retained files
+stay within the account holder's site. [Private poll and storage policy](#optional-space-track)
 
 ## Propagator and exact software notices
 
@@ -362,19 +400,10 @@ fixtures. The exploratory 640-square, 20-second virtual images in #527 comment
 
 ### Remaining research and qualification
 
-- **#527 live CSV measurement.** Use consecutive snapshots from an already
-  authorized installation and identify the observed windows and gaps. Compare
-  record-hash sets by object, preserving multiple records per object. Report
-  added and removed objects, changed sets for surviving objects, raw and
-  normalized bytes, and distinct retained storage. Report wire bytes and
-  content coding where captured, including the sample count and range. Keep
-  provider payloads local and apply the aggregate measurements to the site
-  and fleet budgets. [CSV change, volume and storage](#csv-change-volume-and-storage)
-- **#527 coverage and supplemental integration.** Complete the coverage, terms
-  and access evidence for inactive payloads, rocket bodies, debris and analyst
-  records. Qualify Space-Track datasets and resolve terms, precedence and
-  redistribution. Resolve SupGP terms, validity and precedence separately.
-  [Source, terms and coverage evidence](#source-terms-and-coverage-evidence)
+- **#527 supplemental qualification.** Exercise live authenticated GP with
+  the operator's own account and verify its access, CSV shape, population and
+  provenance. Resolve SupGP terms, validity and precedence separately.
+  [Qualification and credential boundary](../validation/orbital-source-closure-527.md)
 - **#529 physical uncertainty and illumination.** The signed epoch envelope
   governs eligibility. Angular and timing error versus record age, population
   and maneuvers remain unqualified. The current producer emits
@@ -405,7 +434,6 @@ fixtures. The exploratory 640-square, 20-second virtual images in #527 comment
   · [Component resource evidence](../validation/orbital-prediction-v1/component-resources.md)
   · [ReadyToRun trial](../runbooks/releases.md#cameraagent-readytorun-trial)
 
-The standalone v1 policy is finalized. Keep #527 open until live CSV change
-rates and volumes across update windows are recorded and the **Additional
-population coverage** and **Supplemental integration** ledger decisions are
-resolved. Scientific and hardware claims remain with the owners above.
+The consecutive CelesTrak observation is recorded. Keep #527 open until
+live authenticated Space-Track evidence and the required review are
+recorded. Scientific and hardware claims remain with the owners above.

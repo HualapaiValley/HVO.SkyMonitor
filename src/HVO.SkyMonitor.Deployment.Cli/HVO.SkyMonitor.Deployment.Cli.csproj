@@ -16,6 +16,15 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RuntimeIdentifiers>linux-x64;linux-arm64</RuntimeIdentifiers>
   </PropertyGroup>
+  <!-- Ordinary restore prefetches the publish packs for both RIDs. The default runtime minimum stays SDK-owned. -->
+  <ItemGroup>
+    <KnownFrameworkReference Update="Microsoft.NETCore.App;Microsoft.AspNetCore.App">
+      <LatestRuntimeFrameworkVersion Condition="'%(TargetFramework)' == 'net10.0'">$(HvoCliRuntimePackVersion)</LatestRuntimeFrameworkVersion>
+    </KnownFrameworkReference>
+    <KnownAppHostPack Update="Microsoft.NETCore.App">
+      <AppHostPackVersion Condition="'%(TargetFramework)' == 'net10.0'">$(HvoCliRuntimePackVersion)</AppHostPackVersion>
+    </KnownAppHostPack>
+  </ItemGroup>
   <!--
     The installer's build identity (install contract section 1, #1312): its informational version is
     <version>+<40-character commit>, which the installer's version option prints. The version is the product version
@@ -51,6 +60,9 @@
     <!-- CameraAgent owns how an owner password file is read; the installer compiles the same reader so it validates,
          authenticates with, and classifies exactly the password CameraAgent seeds (#1278). -->
     <Compile Include="..\HVO.SkyMonitor.CameraAgent\Configuration\OwnerPasswordFileText.cs" Link="Shared/OwnerPasswordFileText.cs" />
+    <!-- Earlier defaults are reproduced from the frozen validation record when recognizing an installed identity. -->
+    <EmbeddedResource Include="../../tests/fixtures/installer-configuration-defaults/installer-defaults-2.camera-module.json"
+                      LogicalName="HVO.SkyMonitor.Deployment.HistoricalInstallerDefaults.json" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.DataProtection" />

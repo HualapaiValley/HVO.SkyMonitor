@@ -1,3 +1,6 @@
+extern alias InstallerRuntime;
+
+using System.Text.Json.Nodes;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
@@ -6,6 +9,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Hosting;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using Installer = InstallerRuntime::HVO.SkyMonitor.Deployment;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Configuration;
 
@@ -14,6 +18,65 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Configuration;
 [TestProperty("Area", "Configuration")]
 public sealed class FileCameraAgentConfigurationLoaderIdentityTests
 {
+    [TestMethod]
+    [DataRow(2, "reject-enabled-dependent-v1")]
+    [DataRow(3, "reject-enabled-dependent-v1")]
+    [DataRow(4, "reject-enabled-hard-dependent-v1")]
+    public async Task LoadAsync_AcceptsInstalledSiloDefaultsBeforeAndAfterPolicyUpgrade(int generation, string storedPolicy)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The installer targets Linux.");
+            return;
+        }
+
+        var installed = Installer.CameraConfiguration.Generate(new Installer.InstallRequest { FriendlyName = "Test camera" },
+            Guid.NewGuid(), generation);
+        var json = JsonNode.Parse(installed.Json)!;
+        Assert.AreEqual(storedPolicy, json["pipeline"]!["dependencyPolicy"]!.GetValue<string>());
+
+        var configuration = await LoadCameraModuleFileAsync(installed.Json).ConfigureAwait(false);
+
+        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, configuration.Pipeline.DependencyPolicy);
+    }
+
+    [TestMethod]
+    public async Task LoadAsync_AppliesHardDependencyPolicyToHandEditedBeta1FileWithoutRewritingIt()
+    {
+        var sample = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "cameraagent.sample.json"))
+            .ConfigureAwait(false);
+        var json = JsonNode.Parse(sample)!;
+        json["pipeline"]!["dependencyPolicy"] = "reject-enabled-dependent-v1";
+        json["pipeline"]!["steps"]![0]!["enabled"] = false;
+        var configuration = await LoadCameraModuleFileAsync(json.ToJsonString()).ConfigureAwait(false);
+
+        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, configuration.Pipeline.DependencyPolicy);
+        Assert.IsFalse(configuration.Pipeline.Steps[0].Enabled);
+    }
+
+    private static async Task<CameraModuleConfig> LoadCameraModuleFileAsync(string json)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = Path.Combine(root.FullName, "camera-module.json");
+            await File.WriteAllTextAsync(path, json).ConfigureAwait(false);
+            var loader = new FileCameraAgentConfigurationLoader(Options.Create(new CameraAgentHostOptions
+            {
+                ConfigFilePath = path,
+                AgentId = "synthetic",
+                Observatory = new ObservatoryLocation(0, 0, 0, "UTC")
+            }), NullLogger<FileCameraAgentConfigurationLoader>.Instance);
+            var configuration = await loader.LoadAsync(CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(json, await File.ReadAllTextAsync(path).ConfigureAwait(false));
+            return configuration;
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [TestMethod]
     public async Task CaptureInitializationDefersRetainedRecoveryUntilHostHasStarted()
     {

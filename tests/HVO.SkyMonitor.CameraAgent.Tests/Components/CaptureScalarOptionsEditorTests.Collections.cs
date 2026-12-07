@@ -86,12 +86,12 @@ public sealed partial class CaptureScalarOptionsEditorTests
     }
 
     [TestMethod]
-    [DataRow("projected-scene-presentation-v12-plain-circle-markers")]
-    [DataRow("projected-scene-presentation-v15-plain-circle-bounded-point-source-labels")]
-    public void BothSceneLayerVersionsUseTheSameOrderedSelectionControls(string version)
+    [DataRow("projected-scene-presentation-v14-explicit-style")]
+    [DataRow("projected-scene-presentation-v15-explicit-style")]
+    public void SceneStyleDescriptorsUseTheSameOrderedSelectionControls(string version)
     {
         using var context = new BunitContext();
-        var descriptor = ProcessingNodeOptionsCatalog.BuiltIn.Resolve("ScenePresentationLayer", version).Descriptor!;
+        var descriptor = ProcessingNodeOptionsCatalog.BuiltIn.Resolve("SceneStylePresentationLayerV1", version).Descriptor!;
         const string source = """{ "ConstellationIds":[ "retained-id", "Ori", "Ori" ], "future":1e+02 }""";
         var form = new ProcessingNodeOptionsForm(descriptor, System.Text.Json.JsonDocument.Parse(source).RootElement.Clone());
         var cut = context.Render<HVO.SkyMonitor.CameraAgent.Components.Operations.ProcessingNodeOptionsEditor>(parameters =>

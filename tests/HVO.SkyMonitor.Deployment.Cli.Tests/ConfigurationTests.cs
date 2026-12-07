@@ -80,7 +80,11 @@ public sealed class ConfigurationTests
         CollectionAssert.AreEquivalent(
             ExpectedTelemetryDependencies,
             Dependencies(steps.Single(static step => step.GetProperty("id").GetString() == "Telemetry")));
-        Assert.IsFalse(steps.Any(static step => step.GetProperty("id").GetString() == "Annotation"));
+        Assert.AreEqual("SceneStylePresentationLayerV1", steps.Single(static step =>
+            step.GetProperty("id").GetString() == "ScenePresentation").GetProperty("type").GetString());
+        var facts = steps.Single(static step => step.GetProperty("id").GetString() == "EnvironmentPresentation");
+        Assert.AreEqual("FrameFactsPresentationLayerV1", facts.GetProperty("type").GetString());
+        Assert.IsFalse(string.IsNullOrWhiteSpace(facts.GetProperty("options").GetProperty("topLeftTemplate").GetString()));
         CollectionAssert.AreEqual(ExpectedManifestDependencies,
             Dependencies(steps.Single(static step => step.GetProperty("id").GetString() == "OverlayManifest")));
         CollectionAssert.AreEqual(ExpectedMaterializerDependencies,

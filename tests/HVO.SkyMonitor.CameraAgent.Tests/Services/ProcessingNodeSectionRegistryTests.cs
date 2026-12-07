@@ -45,7 +45,7 @@ public sealed class ProcessingNodeSectionRegistryTests
                     $"Section '{slug}' must match alias '{registration.Alias}'.");
                 Assert.IsFalse(string.IsNullOrWhiteSpace(ProcessingNodeSectionRegistry.FindSection(slug)!.MissingNodeMessage));
 
-                if (registration.Alias is not (ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias or SceneStylePresentation.StepAlias))
+                if (registration.Alias != SceneStylePresentation.StepAlias)
                 {
                     Assert.AreNotEqual("constellations", slug, $"'{registration.Alias}' must not fall back to the constellations anchor.");
                     Assert.IsTrue(slugsByNonSceneAlias.Add(slug), $"Section slug '{slug}' must be unique (collision on '{registration.Alias}').");
@@ -72,21 +72,11 @@ public sealed class ProcessingNodeSectionRegistryTests
     }
 
     [TestMethod]
-    public void FrameFactsSectionMatchesOnlyRichFrameFactsAndNotLegacyAnnotation()
-    {
-        Assert.IsTrue(ProcessingNodeSectionRegistry.MatchesSection("frame-facts", FrameFactsPresentation.StepAlias));
-        Assert.IsFalse(ProcessingNodeSectionRegistry.MatchesSection("frame-facts", "Annotation"));
-        Assert.IsTrue(ProcessingNodeSectionRegistry.MatchesSection("legacy-annotation", "Annotation"));
-        Assert.AreEqual("legacy-annotation", ProcessingNodeSectionRegistry.SectionForAlias("Annotation"));
-    }
-
-    [TestMethod]
-    public void DeepSkySectionMatchesBothSceneAliasesAndNotLegacyAnnotation()
+    public void DeepSkySectionMatchesOnlyTheSceneStyleAlias()
     {
         Assert.IsTrue(ProcessingNodeSectionRegistry.IsKnownSection("deep-sky"));
-        Assert.IsTrue(ProcessingNodeSectionRegistry.MatchesSection("deep-sky", ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias));
         Assert.IsTrue(ProcessingNodeSectionRegistry.MatchesSection("deep-sky", SceneStylePresentation.StepAlias));
-        Assert.IsFalse(ProcessingNodeSectionRegistry.MatchesSection("deep-sky", "Annotation"));
+        Assert.IsFalse(ProcessingNodeSectionRegistry.MatchesSection("deep-sky", "Preview"));
         Assert.IsFalse(ProcessingNodeSectionRegistry.MatchesSection("deep-sky", "ProjectedScene"));
     }
 

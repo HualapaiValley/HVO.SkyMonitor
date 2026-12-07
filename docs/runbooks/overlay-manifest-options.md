@@ -6,9 +6,10 @@ In CameraAgent **Operations → Processing graphs**, open a draft and its
 
 Add a **Layer override** to choose an existing case-sensitive kind, its
 **Enabled by default** flag and optional **Layer order**. The native selects,
-inputs and add/remove/move buttons support keyboards and narrow screens. At most
-ten rows are accepted. Legacy aliases remain supported; a kind and its alias
-cannot both appear. Unknown fields inside rows travel with their row when moved.
+inputs and add/remove/move buttons support keyboards and narrow screens. The row
+counter shows the limit of one row per supported canonical kind. Legacy aliases
+remain supported, and a kind and its alias cannot both appear. Unknown fields
+inside rows travel with their row when moved.
 
 **Use producer defaults** clears the overrides. Empty overrides preserve the
 producer defaults: constellations at 10, image circle at 15, annotations at 20,

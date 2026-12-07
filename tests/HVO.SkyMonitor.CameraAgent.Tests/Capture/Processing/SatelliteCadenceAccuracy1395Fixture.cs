@@ -242,7 +242,7 @@ internal static class SatelliteCadenceAccuracy1395Fixture
         double fieldDegrees, VirtualTransientScenarioDefinition optics)
     {
         using var profile = JsonDocument.Parse(ReadPinned(RigSource,
-            "970A1BAFACD4F5CB1C1C554E38B2B2D1BEF6ACC512397EBDAB3A7AB079DFFA24"));
+            "D41B8190875020C213F86187E8DF9D33E0315658C0C0020157F2D2F249C39F47"));
         var rig = profile.RootElement.GetProperty("rig").Deserialize<CameraRigConfig>(SatelliteCadenceHarness.EvidenceJson)!;
         rig = rig with
         {

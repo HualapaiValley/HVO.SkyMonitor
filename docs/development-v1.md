@@ -45,15 +45,16 @@ Microsoft NuGet package pins are listed in [Directory.Packages.props](../Directo
 
 The branch currently requires:
 
-- **Development v1 / Preflight** on a GitHub-hosted runner: exact-range whitespace and changelog fragment validation, pinned workflow linting, shell syntax, the mandatory documentation fast-path certificate check, the inexpensive CI-control regression checks, coverage baseline policy, the full-history [secret scan](runbooks/ci-pipeline.md#secret-scan), and, when the classifier selects them, the [release script tests](runbooks/ci-pipeline.md#release-script-tests).
-  Preflight requires the hosted **Development v1 / Wave 4 Contracts** job to succeed. A failed, cancelled, skipped, or missing prerequisite result fails Preflight before checkout. See the [Wave 4 offline contract tests](runbooks/ci-pipeline.md#wave-4-offline-contract-tests).
+- **Development v1 / Preflight** runs on a GitHub-hosted runner and aggregates Wave 4 Contracts, Secret History, Secret Scan Contract, and Release Scripts before running its own controls. Missing, failed, cancelled, and unauthorized skipped results fail the required check. Its own controls include exact-range whitespace and changelog checks, workflow linting, documentation inventory, CI control contracts, and coverage baseline policy. The companion jobs use separate hosted runners and advisory check names.
 - **Development v1 / Build and Unit** runs its full workload on a self-hosted x64 runner with pinned SDK setup, solution restore, a warning-clean Release build, the [Docker-disabled Unit selection for active test projects](runbooks/ci-pipeline.md#active-test-selection), and [canonical per-file coverage floors](runbooks/ci-pipeline.md#development-v1-per-file-coverage). On `pull_request` runs, Build and Unit uses the base-controlled `scripts/ci:classify` rules (`complete`, `delivery`, and `deployment`) to path-filter `HVO.SkyMonitor.Deployment.Cli.Tests` out only when a PR touches no deployment, delivery, shared, linked-input (including CameraAgent files linked by `Deployment.Cli` or `Deployment.Cli.Tests`, such as `hvo-dark.css`, and `docs/runbooks/cameraagent-silo-runtime.md`), or complete-matrix files and no active canonical coverage floor depends on `Deployment.Cli.Tests`; `merge_group` and full `push` runs always execute `HVO.SkyMonitor.Deployment.Cli.Tests` unconditionally (#2071). Collection targets the assemblies owning those floors. Catalog-dependent ReleaseTool and full-suite aggregate/component coverage retain their documented local/full-qualification scope.
 
 The [Pi 5 performance workflow](runbooks/ci-pipeline.md#raspberry-pi-5-performance) runs independently of these checks. Build and Unit excludes the Performance category.
 
 Ready PRs can use a documentation fast path after Preflight succeeds. Hosted Preflight and full `CI / Quality` run the SDK-free `./scripts/ci:classify --check-docs-inventory HEAD` gate, which validates file modes, audit rules, source inventory bytes, certificate schema, `sourceSha256`, the committed `global.json` SDK version pin, and the committed restored project set (solution projects plus the coverage-gate project when present) — failing closed whenever the source inventory or restore-import certificate is stale, drifted, missing, or unsafe. SDK-backed full restore replay (`./scripts/ci:classify --verify-docs-restore`) validates the observed Linux x64 SDK binary digest, package sources and archive/payload digests, and each project's resolved graph and generated `.nuget.g.props`/`.nuget.g.targets` imports; full-mode `CI / Quality` runs both the offline `./scripts/test:ci-docs-restore-import` proof and `./scripts/ci:classify --verify-docs-restore HEAD` under the pinned `.NET` SDK. Build and Unit verifies the checked-out merge parents and runs the first parent's classifier against both exact endpoints, the PR head and the merge tree. Only regular, non-executable added or modified UTF-8 text without control characters under `docs/` with `.md`, `.markdown` or `.txt` extensions, plus root `README.md`, `AGENTS.md` and `CLAUDE.md`, can qualify. Catalog, contracts, Silo qualification (`docs/silo-qualification/**`), validation, generated evidence, merge-queue drill artifacts, the test-executed Silo replacement runbook (`docs/runbooks/cameraagent-silo-runtime.md`), images and upgrade notes are excluded. Both endpoint inventories must pass the existing project and import audit and match the base inventory. A tree with SDK or package restore inputs also requires a successful replay against the base's reviewed restore-import certificate. The fast path skips the ordinary workload, including the solution build, Unit, coverage and terminal screenshots. A missing, stale or unverifiable certificate or any uncertain classification still selects full validation and never produces a skipped-green required result. Build and Unit records the merge, base and PR head, decision, reason and Preflight dependency. See the [restore-import runbook](runbooks/development-v1-restore-imports.md) for capture, review and diagnosis. Refs #1989, #1995 and #1996.
 
-Draft pull requests run the hosted Wave 4 Contracts and Preflight jobs. Marking a reviewed pull request ready starts the self-hosted Build and Unit check. A merge-queue group (`merge_group`) runs both checks with the full workload on the group's temporary commit, together with the [queue's reviewed-head gate](#merge-queue). Pushes to `development/v1` also run both checks. After a queue-generated push, Build and Unit uses a short hosted job when Preflight verifies that the exact pushed SHA already passed the Development v1 merge-group workflow. Direct pushes and inconclusive lookups select the full workload. The full workload runs four `CameraAgent.Tests` Unit shards alongside the remaining Unit projects and enforces the canonical floors across their combined coverage. See [post-merge push validation](runbooks/ci-pipeline.md#development-v1-post-merge-pushes).
+Ready PRs that only add or modify regular, non-executable C# files directly in `tests/HVO.SkyMonitor.Deployment.Distribution.Tests/` can use the scoped Unit pilot. Both endpoints must agree using the trusted base classifier. Linked inputs, fixtures, project or package definitions and lock files, `Directory.*`, shared libraries, test support, CI scripts, and mixed changes select the full Unit profile. The pilot keeps the Release solution build and retains an informational coverage report for the Distribution Unit tests. Full Unit runs and merge groups enforce all 27 canonical per-file coverage floors.
+
+Drafts run hosted PR planning, selected companions and Preflight. Ready PRs start Build and Unit after Preflight passes. Merge groups and unverified pushes run all four companion suites and the full Build and Unit workload. A queue-generated push can reuse an exact-SHA successful merge-group attempt after the validation plan confirms success for Wave 4 Contracts, all three companions, Preflight, and Build and Unit. Preflight still runs its own controls. See [post-merge push validation](runbooks/ci-pipeline.md#development-v1-post-merge-pushes).
 
 ### Workflow contract YAML parser
 
@@ -93,7 +94,7 @@ requires `Development v1 / Preflight`, `Development v1 / Build and Unit` and
 who enqueues.
 
 Both v1 checks are wired for `merge_group`, which tests the combined changes of
-the queued PR and entries ahead of it. Preflight has six minutes for all events; push/queue events select full classifier mode. This changes the timeout, not the qualification profile.
+the queued PR and entries ahead of it. Preflight has six minutes for all events. Merge groups and unverified pushes select full validation.
 
 The queue's temporary commit has no operator review status. The
 `merge-queue-reviewed-head.yml` job checks out the **fresh `development/v1` tip**
@@ -201,10 +202,21 @@ a failure does not retract an already successful queue check.
 The target controlling path is under ten minutes, with a 1080-second cumulative
 workload budget and a 22-minute hard job timeout. Each self-hosted run retains
 restore/build/Unit/coverage timing, largest-process RSS, Unit TRX and raw/merged
-coverage evidence in the `hvo-development-v1-ci-v6` manifest. Failed runs retain
+coverage evidence in the `hvo-development-v1-ci-v7` manifest. Failed runs retain
 their evidence too.
 
-### Short checks and full qualification
+### CI tiers
+
+| Tier | Scope |
+| --- | --- |
+| Fast `development/v1` gate | `Development v1 / Preflight` and `Development v1 / Build and Unit` validate PRs and merge groups. The merge queue also verifies `hvo/reviewed-head`. |
+| PR advisory | Installer, catalog and CI-definition paths select heavy job families from full CI on clean hosted runners, including on draft PR opens. |
+| Nightly advisory | Full qualification of the default branch runs at 07:00 UTC (11 PM PST, midnight PDT) and can be dispatched manually on `development/v1`. Pi 5 Performance runs in the same nightly tier on a separate ARM64 runner. |
+| Promotion and release | `ci.yml` supplies `Required CI` for promotion to `main` and qualification on `release/**`. The release workflow calls the same qualification before building release assets. |
+
+The PR and nightly advisories report failures in GitHub Actions under **Advisory
+Qualification**. Check the nightly **Advisory Summary** before promotion. See
+the [advisory path table and triage procedure](runbooks/ci-pipeline.md#development-v1-advisory-qualification).
 
 The operator-approved #1142 split keeps these checks off the short path:
 
@@ -215,18 +227,17 @@ The operator-approved #1142 split keeps these checks off the short path:
 | Integration, full-suite aggregate/component coverage, architecture/publish and migrations | Existing full-matrix jobs; measurable canonical per-file floors run in Build and Unit |
 | Deployment qualification | Existing selected Deployment Contracts job |
 
-The catalog reproducibility regressions are full-qualification only as well
-(Refs #1774): Catalog Contracts rebuilds HYG 4.4 and Catalog Reproducibility
+The qualification and catalog advisory workloads include the catalog
+reproducibility regressions (Refs #1774). Catalog Contracts rebuilds HYG 4.4 and Catalog Reproducibility
 rebuilds HYG 4.4, OpenNGC and the catalog test fixtures, each under both SQLite
 `secure_delete` defaults. Neither required v1 check runs them or reads the
 classifier's `catalog_recipe` output; see
 [Catalog Reproducibility](runbooks/ci-pipeline.md#catalog-reproducibility).
 
-The short run still builds the entire solution warning-clean and executes the
-positive Unit selection for active assemblies with an invalid Docker endpoint. It does not
-claim exhaustive category or full qualification evidence. Changes to shell or
-category behavior require focused local checks; an inventory/category defect
-not exercised by Unit remains a promotion blocker when full CI discovers it.
+The ordinary short run builds the entire solution warning-clean and executes
+the positive Unit selection for active assemblies with an invalid Docker
+endpoint. Changes to shell or category behavior require focused local checks.
+Full qualification supplies exhaustive category and promotion evidence.
 
 For ordinary v1 PRs, agents must use these two branch-required checks. Record
 `profile=development-v1` with local validation and review evidence.

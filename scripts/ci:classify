@@ -25,6 +25,7 @@ catalog_recipe="true"
 path_count=0
 docs_fast_path="false"
 docs_fast_path_reason="non-pull-request events require full validation"
+distribution_unit_only="false"
 restore_certificate_path='scripts/ci:restore-import-certificate.json'
 docs_restore_required=false
 
@@ -57,10 +58,10 @@ finish() {
     "$mode" "$deployment" "$complete" "$shared" "$cameraagent" \
     "$delivery" "$secret_scan_contract" "$release_scripts" "$wave4_contracts" "$catalog_recipe" "$reason" "$deployment_reason" \
     "$complete_reason" "$path_count" >&2
-  printf 'mode=%s\ndeployment=%s\ndeployment_catalog=%s\ndeployment_installer=%s\ncomplete=%s\nshared=%s\ncameraagent=%s\ndelivery=%s\nsecret_scan_contract=%s\nrelease_scripts=%s\nwave4_contracts=%s\ncatalog_recipe=%s\n' \
+  printf 'mode=%s\ndeployment=%s\ndeployment_catalog=%s\ndeployment_installer=%s\ncomplete=%s\nshared=%s\ncameraagent=%s\ndelivery=%s\nsecret_scan_contract=%s\nrelease_scripts=%s\nwave4_contracts=%s\ncatalog_recipe=%s\ndistribution_unit_only=%s\n' \
     "$mode" "$deployment" "$deployment_catalog" "$deployment_installer" \
     "$complete" "$shared" "$cameraagent" "$delivery" "$secret_scan_contract" \
-    "$release_scripts" "$wave4_contracts" "$catalog_recipe"
+    "$release_scripts" "$wave4_contracts" "$catalog_recipe" "$distribution_unit_only"
   printf 'docs_fast_path=%s\ndocs_fast_path_reason=%s\n' "$docs_fast_path" "$docs_fast_path_reason"
 }
 
@@ -83,6 +84,7 @@ is_release_scripts_path() {
   # (Directory.Build.props) or the release tool change, or the Preflight wiring that runs it. Its CameraAgent tests
   # (scripts/test:cameraagent-r2r) also prove the bundled time-data update's rollback with fake curl and dotnet,
   # and scripts/test:cameraagent-image-reproducibility protects the image build scripts and Dockerfile.
+  # The main-push CI lookup contract also checks the full CI graph against the required job inventory.
   case "$1" in
     scripts/build:cameraagent-image | scripts/test:cameraagent-image-reproducibility | scripts/release:check-cameraagent-image | \
       scripts/test:cameraagent-arm64-ci | src/HVO.SkyMonitor.CameraAgent/Dockerfile | \
@@ -91,6 +93,7 @@ is_release_scripts_path() {
       scripts/release:prerelease-gate | scripts/release:prerelease-check | scripts/release:publish-prerelease | \
       scripts/release:version | scripts/release:notes | scripts/release:changelog | scripts/release:gate | scripts/release:check-environment | \
       scripts/release:publish | scripts/release:tag-latest | \
+      scripts/release:find-main-ci | scripts/ci/release-main-ci-jobs.json | tests/scripts/test_release_main_ci.py | .github/workflows/ci.yml | \
       scripts/test:release-images | scripts/test:release-install | scripts/test:release-scripts | scripts/lib/deployment-installer-qualification.sh | \
       scripts/lib/github-api.sh | scripts/lib/releases.sh | scripts/test:lib-github-api-releases | tests/scripts/test_lib_github_api_releases.py | \
       src/HVO.SkyMonitor.Deployment.Cli/install.sh | scripts/test:install-sh | tests/fixtures/install-sh/* | \
@@ -875,15 +878,28 @@ docs_fast_path_reason="exact diff failed or is empty"
 if git diff --name-status --no-renames --ignore-submodules=none -z "$base_sha" "$head_sha" -- > "$fast_diff"; then
   fast_ok=true
   fast_count=0
+  distribution_sources=true
+  distribution_path='^tests/HVO\.SkyMonitor\.Deployment\.Distribution\.Tests/[A-Za-z_][A-Za-z0-9_]*\.cs$'
   [[ -z "$summary_file" ]] || printf '\nExact base/head paths for docs fast path:\n' >> "$summary_file"
   while IFS= read -r -d '' fast_status || [[ -n "$fast_status" ]]; do
     if ! IFS= read -r -d '' fast_path || [[ -z "$fast_path" ]]; then
       fast_ok=false
+      distribution_sources=false
       docs_fast_path_reason="malformed exact diff"
       break
     fi
     ((fast_count += 1))
     [[ -z "$summary_file" ]] || printf -- '- %q %q\n' "$fast_status" "$fast_path" >> "$summary_file"
+    # Restrict the pilot to regular test sources. Build inputs and shared
+    # fixtures (including Distribution's release.json) need the full workload.
+    if [[ "$distribution_sources" == true ]]; then
+      if [[ ! "$fast_path" =~ $distribution_path || ( "$fast_status" != A && "$fast_status" != M ) ]] ||
+        ! entry="$(git ls-tree "$head_sha" -- ":(literal)$fast_path")" || [[ "${entry%% *}" != 100644 ]] ||
+        { [[ "$fast_status" == M ]] &&
+          { ! entry="$(git ls-tree "$base_sha" -- ":(literal)$fast_path")" || [[ "${entry%% *}" != 100644 ]]; }; }; then
+        distribution_sources=false
+      fi
+    fi
     [[ "$fast_ok" == true ]] || continue
     if [[ "$fast_status" != A && "$fast_status" != M ]]; then
       fast_ok=false; docs_fast_path_reason="deleted or type-changed path in exact diff"
@@ -1018,6 +1034,7 @@ while IFS= read -r -d '' status || [[ -n "$status" ]]; do
     complete_reason="missing or non-regular paths require the complete solution matrix"
   else
     linked_projects="$(list_linked_projects "$path")"
+    [[ -z "$linked_projects" ]] || distribution_sources=false
     if [[ -n "$linked_projects" ]] || ! is_reduced_path "$path"; then
       mode="full"
       if [[ -n "$linked_projects" ]] && is_reduced_path "$path"; then
@@ -1056,6 +1073,11 @@ if [[ "$mode" == "full" && "$complete" == "false" ]] \
   && [[ "$shared" == "false" && "$cameraagent" == "false" && "$delivery" == "false" ]]; then
   complete_reason="full mode selected no component lane"
   select_complete_matrix
+fi
+
+if [[ "${distribution_sources:-false}" == true && "${fast_count:-0}" -gt 0 &&
+      "$complete" == false && "$shared" == false && "$cameraagent" == false && "$delivery" == true ]]; then
+  distribution_unit_only=true
 fi
 
 finish

@@ -110,11 +110,22 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
     internal async ValueTask<IReadOnlyList<SiloArchiveWork>> ReadDueAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        // Bound each queue using archive_due before interleaving by rank. Either queue can fill unused slots.
         using var command = CreateCommand(connection, null, """
+            WITH fresh AS (
+                SELECT *, ROW_NUMBER() OVER (ORDER BY generation, sequence, record_index) AS batch_rank FROM archive_work
+                WHERE state <> 'policy-expired' AND next_ticks = 0
+                ORDER BY generation, sequence, record_index LIMIT $limit
+            ), retries AS (
+                SELECT *, ROW_NUMBER() OVER (ORDER BY next_ticks, generation, sequence, record_index) AS batch_rank FROM archive_work
+                WHERE state <> 'policy-expired' AND next_ticks > 0 AND next_ticks <= $now
+                ORDER BY next_ticks, generation, sequence, record_index LIMIT $limit
+            ), eligible AS (
+                SELECT * FROM fresh UNION ALL SELECT * FROM retries
+            )
             SELECT group_id, revision_id, generation, sequence, record_index, attempts,
-                receipt_generation, receipt_sequence, receipt_sha256, receipt_version FROM archive_work
-            WHERE state <> 'policy-expired' AND next_ticks <= $now
-            ORDER BY next_ticks, generation, sequence, record_index LIMIT $limit;
+                receipt_generation, receipt_sequence, receipt_sha256, receipt_version FROM eligible
+            ORDER BY batch_rank, (next_ticks = 0) LIMIT $limit;
             """, ("$now", Ticks(now)), ("$limit", limit));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var result = new List<SiloArchiveWork>();
@@ -129,7 +140,16 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
         return result;
     }
 
-    internal async ValueTask CompleteAttemptAsync(SiloArchiveWork work, string state, string? reason, DateTimeOffset next,
+    internal async ValueTask<bool> HasDueAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT EXISTS(SELECT 1 FROM archive_work WHERE state <> 'policy-expired' AND next_ticks BETWEEN 0 AND $now);
+            """, ("$now", Ticks(now)));
+        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! != 0;
+    }
+
+    internal async ValueTask<bool> CompleteAttemptAsync(SiloArchiveWork work, string state, string? reason, DateTimeOffset next,
         SiloCommittedSegment? receipt, DateTimeOffset verifiedUtc, bool resetAttempts, CancellationToken cancellationToken,
         SiloJournalPosition? expiryPosition = null)
     {
@@ -155,6 +175,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
             ("$verified", receipt is null ? null : Ticks(verifiedUtc)),
             ("$g", work.Publication.Position.Generation), ("$s", work.Publication.Position.Sequence), ("$i", work.Publication.Index))
             .ConfigureAwait(false);
+        return state is "reachable" or "policy-expired";
     }
 
     internal async ValueTask<(SiloJournalPosition Position, string? Sha256)> ReadPrefixAsync(CancellationToken cancellationToken)
@@ -207,7 +228,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1849", Justification = "SQLite exposes deferred read transactions through this overload.")]
-    internal async ValueTask<SiloArchiveBacklog> ReadBacklogAsync(CancellationToken cancellationToken)
+    internal async ValueTask<SiloArchiveBacklog> ReadBacklogAsync(CancellationToken cancellationToken, DateTimeOffset? measureDueAt = null)
     {
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
         using var transaction = connection.BeginTransaction(deferred: true);
@@ -224,6 +245,15 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
             await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             (count, bytes, blocked, failed) = (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(3), reader.GetInt64(4));
             oldest = NullableLong(reader, 2) is { } ticks ? FromTicks(ticks) : null;
+        }
+        if (measureDueAt is { } now)
+        {
+            using var due = CreateCommand(connection, transaction, """
+                SELECT MIN(created_ticks) FROM archive_work
+                WHERE state <> 'policy-expired' AND state <> 'reachable' AND next_ticks BETWEEN 0 AND $now;
+                """, ("$now", Ticks(now)));
+            var oldestDue = await due.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            SiloOperationsTelemetry.RecordOldestDueReceipt(oldestDue is long ticks ? now - FromTicks(ticks) : TimeSpan.Zero);
         }
         using var cutoff = CreateCommand(connection, transaction, """
             WITH first_gap AS (

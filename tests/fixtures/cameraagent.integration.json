@@ -134,7 +134,7 @@
   },
   "pipeline": {
     "schemaVersion": "cameraagent-capture-pipeline-v2",
-    "dependencyPolicy": "reject-enabled-dependent-v1",
+    "dependencyPolicy": "reject-enabled-hard-dependent-v1",
     "steps": [{
       "id": "ProjectedScene",
       "type": "ProjectedScene",
@@ -200,24 +200,22 @@
       }
     },
     {
-      "id": "Annotation",
-      "type": "Annotation",
+      "id": "ScenePresentation",
+      "type": "SceneStylePresentationLayerV1",
       "order": 75,
-      "dependsOn": ["Preview", "ProjectedScene", "MeasuredStellarAssociations"],
+      "dependsOn": ["ProjectedScene", "MeasuredStellarAssociations"],
       "options": {
-        "requireProjectedSceneDependency": true,
         "drawLabels": true,
         "drawConstellationLines": false,
         "drawImageCircle": true,
-        "drawCardinalDirections": true,
-        "recipeVersion": "integration-annotation-v2"
+        "drawCardinalDirections": true
       }
     },
     {
       "id": "LocalStorage",
       "type": "Storage",
       "order": 100,
-      "dependsOn": ["$raw", "RollingCombination", "Annotation", "CalibratedPreview", "ProjectedScene"],
+      "dependsOn": ["$raw", "RollingCombination", "ScenePresentation", "CalibratedPreview", "ProjectedScene"],
       "options": {
         "updateLatestFrame": true
       }
@@ -226,7 +224,7 @@
       "id": "Telemetry",
       "type": "Telemetry",
       "order": 1000,
-      "dependsOn": ["CloudObservation", "Calibration", "RollingCombination", "CalibratedPreview", "Preview", "Annotation", "LocalStorage"]
+      "dependsOn": ["CloudObservation", "Calibration", "RollingCombination", "CalibratedPreview", "Preview", "ScenePresentation", "LocalStorage"]
     }]
   },
   "schedule": {

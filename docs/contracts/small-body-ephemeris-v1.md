@@ -868,3 +868,57 @@ CameraAgent.Common exposes an operational status DTO mirroring
   operator resume (respecting `nextPermittedAttemptUtc`).
 - Last-known-good data is never erased by halts, transport failures, partial
   per-body failures (via carry-forward), or quarantined candidates.
+
+### CameraAgent operation
+
+Set `CameraAgent:SmallBodies:Enabled` to enable local snapshot reads, and
+`CameraAgent:SmallBodies:NetworkEnabled` to allow JPL acquisition. Both default
+to false. `CameraAgent:SmallBodies:Watchlist` seeds an installation with up to
+32 distinct SPK IDs. A watchlist saved by the owner in Software & Catalog takes
+precedence over that seed across restarts. An empty saved watchlist pauses
+acquisition and leaves the last verified snapshot retained.
+
+Software & Catalog links to the reserved Local Automation definition. The
+periodic definition supplies the cadence (six hours through seven days, with a
+daily default). `SmallBodies:RefreshInterval` supplies the default for direct
+refresh helpers. Refresh now queues a durable occurrence of the enabled
+definition. Every scheduled and manual attempt is still subject to the
+six-hour provider floor and any persisted backoff. When network acquisition is
+enabled, the existing runner polls at most every 120 seconds. A scheduled
+attempt up to 120 seconds before the provider permits it waits off the sweep
+and rechecks durable admission. Longer waits are recorded as skipped and
+handled on a later occurrence. Provider resume compares the currently
+displayed halt and preserves the next permitted attempt.
+
+The owner API is under `/api/v1/operations/small-bodies`.
+
+| Method and suffix | Operation |
+| --- | --- |
+| `GET /` | Read verified catalog and refresh status |
+| `GET /watchlist` | Read targets and the revision SHA-256 |
+| `PUT /watchlist` | Replace targets with `expectedRevisionSha256` and `targets` |
+| `POST /refresh` | Queue refresh using `Idempotency-Key` and a bounded `reason` |
+| `POST /resume` | Resume using the displayed `expectedHaltSinceUtc` |
+
+All commands require owner write access. Owner sessions also supply
+antiforgery. Watchlist replacement is conditional on the retained revision and
+a repeated replacement with the same targets is safe. A repeated resume
+cannot clear a different halt.
+
+### Capture presentation
+
+In an explicit graph, add a `PredictedSmallBodyLayer` node depending on
+`$raw`, then supply its `outputVariant` (default `capture-small-bodies-v1`)
+as `smallBodyVariant` on the dependent `OverlayManifest` node. Publish
+the layer and its evidence durably for archived replay. The manifest defaults
+the layer to off and the materializer can select it independently.
+
+The node uses the capture's site and configured rig and evaluates its recorded
+exposure midpoint for up to 32 targets. For exposures up to 10 minutes, it also
+samples the recorded start and end for short paths. Positions and time-data
+identities are retained in a capture evidence payload bounded to 256 KiB per
+exposure, and archived replay consumes that evidence. Live lookup uses the
+verified in-memory snapshot and time bundles warmed on startup, on successful
+refresh, and when Observatory reads the catalog. The layer uses the configured
+geometry basis for planning annotations. It leaves measured calibration
+evaluation to the exact evidence path in §4.2.

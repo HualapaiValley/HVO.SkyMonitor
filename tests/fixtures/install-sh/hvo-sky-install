@@ -31,5 +31,5 @@ for argument in "$@"; do
   previous=${argument}
 done
 [ -t 0 ] || printf 'stdin=%s\n' "$(wc -c | tr -d ' ')" >>"${log}"
-echo "hvo-sky-install ran"
+printf '%s\n' "${FAKE_INSTALLER_OUTPUT:-hvo-sky-install ran}"
 exit "${FAKE_INSTALLER_EXIT:-0}"

@@ -105,13 +105,13 @@ public sealed partial class ProcessingGraphOperationsTests
             new("RollingCombination", "rolling", 20, DependsOn: ["calibration"]),
             new("CombinedPreview", "preview", 30, DependsOn: ["rolling"]),
             new("ProjectedScene", "scene", 40, DependsOn: ["$raw"]),
-            new("ScenePresentationLayer", "scene-layer", 50, DependsOn: ["scene"]),
-            new("EnvironmentPresentationLayer", "environment", 60,
+            new("SceneStylePresentationLayerV1", "scene-layer", 50, DependsOn: ["scene"]),
+            new("FrameFactsPresentationLayerV1", "environment", 60,
                 JsonDocument.Parse("""{"widthPixels":2,"heightPixels":2}""").RootElement.Clone(), ["scene", "preview"]),
-            new("OverlayManifest", "manifest", 70, DependsOn: ["preview", "scene-layer", "environment"]),
+            new("OverlayManifest", "manifest", 70, JsonSerializer.SerializeToElement(new { useSceneStyle = true, useRichFrameFacts = true, environmentFactsVariant = "presentation-metadata-facts-v3", environmentVariant = "environment-layer-v2" }), DependsOn: ["preview", "scene-layer", "environment"]),
             new("PresentationMaterializer", "materialized", 80,
-                JsonDocument.Parse("""{ "UseRichFrameFacts":false, "OutputVariant":"saved", "future":1e+02 }""").RootElement.Clone(),
+                JsonDocument.Parse("""{ "useSceneStyle":true,"useRichFrameFacts":true,"environmentFactsVariant":"presentation-metadata-facts-v3","environmentVariant":"environment-layer-v2", "OutputVariant":"saved", "future":1e+02 }""").RootElement.Clone(),
                 ["preview", "manifest", "scene-layer", "environment"])
-        ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+        ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
     };
 }

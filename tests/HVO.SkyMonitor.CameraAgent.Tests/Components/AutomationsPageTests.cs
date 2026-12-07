@@ -3,6 +3,7 @@ using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
@@ -48,6 +49,39 @@ public sealed partial class AutomationsPageTests
         Assert.IsTrue(request.Enabled);
         Assert.IsNotEmpty(request.IdempotencyKey);
         Assert.Contains("first Refresh now", cut.Find("#orbital-setup-guide").TextContent, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void GuidedSmallBodySetup_UsesItsOwnBoundsAndSavesTheReservedWatchlist()
+    {
+        using var context = CreateContext();
+        var state = Automation(definitions: [], calendar: [], runs: []);
+        var descriptor = new LocalAutomationTaskDescriptor(LocalAutomationTaskKind.SmallBodyEphemerisRefresh,
+            "Refreshes the JPL watchlist.", [LocalAutomationTriggerKind.Periodic], [SmallBodyRefreshService.TaskTarget],
+            true, null);
+        var service = Register(context, state with { Registry = [.. state.Registry, descriptor] });
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/automations?setup=small-bodies");
+        var cut = context.Render<AutomationsPage>();
+        cut.WaitForElement("#automation-interval");
+        Assert.AreEqual("86400", cut.Find("#automation-interval").GetAttribute("value"));
+        Assert.AreEqual("/operations/software#small-body-snapshot-heading",
+            cut.Find("#small-body-setup-guide a").GetAttribute("href"));
+
+        cut.Find("#automation-interval").Change("21599");
+        cut.Find($"#{AutomationsPage.SaveTriggerId}").Click();
+        Assert.IsEmpty(cut.FindAll($"#{AutomationsPage.ConfirmId}"));
+        Assert.IsEmpty(service.SaveRequests);
+        Assert.Contains("The interval must be between 21600 and 604800.", cut.Markup, StringComparison.Ordinal);
+
+        cut.Find("#automation-interval").Change("604800");
+        cut.Find($"#{AutomationsPage.SaveTriggerId}").Click();
+        cut.Find($"#{AutomationsPage.ConfirmId}").Click();
+        var request = service.SaveRequests.Single();
+        Assert.AreEqual(SmallBodyRefreshService.DefinitionId, request.DefinitionId);
+        Assert.AreEqual(SmallBodyRefreshService.TaskTarget, request.TaskTarget);
+        Assert.AreEqual(LocalAutomationTaskKind.SmallBodyEphemerisRefresh, request.TaskKind);
+        Assert.AreEqual(LocalAutomationTriggerKind.Periodic, request.TriggerKind);
+        Assert.AreEqual(604_800, request.TriggerInterval);
     }
 
     [TestMethod]

@@ -3,6 +3,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.CameraAgent.Common.SkyMap;
 using Microsoft.Extensions.Configuration;
@@ -52,7 +53,8 @@ public static class CameraAgentSatellitePlanningExtensions
             provider.GetRequiredService<ICameraAgentOrbitalTimeSource>(),
             provider.GetRequiredService<ICameraAgentOrbitalPlanningEngineFactory>(),
             provider.GetRequiredService<IOptionsMonitor<CameraAgentSatellitePlanningOptions>>(),
-            provider.GetRequiredService<TimeProvider>(), provider.GetService<IOrbitalSnapshotReader>(),
+            provider.GetRequiredService<TimeProvider>(),
+            provider.GetService<SpaceTrackPlanningSnapshotReader>() ?? provider.GetService<IOrbitalSnapshotReader>(),
             provider.GetService<CaptureScheduleRuntimeCoordinator>()));
         return services;
     }

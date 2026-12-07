@@ -1,6 +1,7 @@
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
@@ -268,6 +269,8 @@ public sealed class SoftwarePageTests
     private static (TestSystemUiService System, TestOrbitalUiService Orbital) ConfigureWithOrbital(BunitContext context)
     {
         context.JSInterop.Mode = JSRuntimeMode.Loose;
+        context.ComponentFactories.AddStub<MeteorShowerSnapshotPanel>();
+        context.ComponentFactories.AddStub<SmallBodySnapshotPanel>();
         var system = new TestSystemUiService();
         var orbital = new TestOrbitalUiService();
         context.Services.AddSingleton<ICameraAgentSystemUiService>(system);

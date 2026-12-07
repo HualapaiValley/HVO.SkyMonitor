@@ -65,7 +65,10 @@ public sealed class CelesTrakGpClient : IOrbitalElementsProviderClient
         this.settings = settings;
     }
 
-    public async ValueTask<OrbitalFetchResult> FetchAsync(CancellationToken cancellationToken)
+    public ValueTask<OrbitalFetchResult> FetchAsync(CancellationToken cancellationToken) =>
+        FetchCsvAsync(CelesTrakGpSource.RequestUri, null, cancellationToken);
+
+    internal async ValueTask<OrbitalFetchResult> FetchCsvAsync(Uri uri, string? sessionCookie, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var state = new AttemptState(timeProvider.GetUtcNow().ToUniversalTime());
@@ -73,7 +76,7 @@ public sealed class CelesTrakGpClient : IOrbitalElementsProviderClient
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         try
         {
-            return await FetchCoreAsync(state, linked.Token).ConfigureAwait(false);
+            return await FetchCoreAsync(state, uri, sessionCookie, linked.Token).ConfigureAwait(false);
         }
         catch (Exception exception) when (IsTransportOutcome(exception))
         {
@@ -94,18 +97,21 @@ public sealed class CelesTrakGpClient : IOrbitalElementsProviderClient
         }
     }
 
-    private async Task<OrbitalFetchResult> FetchCoreAsync(AttemptState state, CancellationToken token)
+    private async Task<OrbitalFetchResult> FetchCoreAsync(AttemptState state, Uri uri, string? sessionCookie, CancellationToken token)
     {
-        using var request = CreateRequest();
+        using var request = CreateRequest(uri, sessionCookie);
         using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
             .ConfigureAwait(false);
         var status = (int)response.StatusCode;
         state.HttpStatusCode = status;
-        state.EntityTag = CelesTrakGpSource.SanitizeValidator(
-            CelesTrakGpSource.SingleHeaderValue(response.Headers, "ETag"), CelesTrakGpSource.MaximumEntityTagLength);
-        state.LastModified = CelesTrakGpSource.SanitizeValidator(
-            CelesTrakGpSource.SingleHeaderValue(response.Content.Headers, "Last-Modified"),
-            CelesTrakGpSource.MaximumLastModifiedLength);
+        if (sessionCookie is null)
+        {
+            state.EntityTag = CelesTrakGpSource.SanitizeValidator(
+                CelesTrakGpSource.SingleHeaderValue(response.Headers, "ETag"), CelesTrakGpSource.MaximumEntityTagLength);
+            state.LastModified = CelesTrakGpSource.SanitizeValidator(
+                CelesTrakGpSource.SingleHeaderValue(response.Content.Headers, "Last-Modified"),
+                CelesTrakGpSource.MaximumLastModifiedLength);
+        }
 
         // RFC 9110 defines status codes only in 100..599; anything else is not a status the halt record can name, but
         // the request did reach something answering for the provider. Fail safe: it halts provider-wide with no
@@ -192,14 +198,18 @@ public sealed class CelesTrakGpClient : IOrbitalElementsProviderClient
             FormattableString.Invariant($"status=200 raw-bytes={raw.Length} wire-bytes={wire.Length}"));
     }
 
-    private HttpRequestMessage CreateRequest()
+    private HttpRequestMessage CreateRequest(Uri uri, string? sessionCookie)
     {
-        var request = new HttpRequestMessage(HttpMethod.Get, CelesTrakGpSource.RequestUri);
+        var request = new HttpRequestMessage(HttpMethod.Get, uri);
         // The constructor proved the value parses, so the exact configured text goes on the wire unaltered.
         request.Headers.TryAddWithoutValidation("User-Agent", settings.UserAgent);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/csv"));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/plain", 0.9));
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("gzip"));
+        if (sessionCookie is not null)
+        {
+            request.Headers.Add("Cookie", sessionCookie);
+        }
         return request;
     }
 
@@ -396,7 +406,7 @@ public sealed class CelesTrakGpClient : IOrbitalElementsProviderClient
 
     private static int Grow(int current, int maximum) => (int)Math.Min((long)maximum, Math.Max(current * 2L, InitialBufferBytes));
 
-    private static bool IsTransportOutcome(Exception exception) => exception is HttpRequestException or IOException or
+    internal static bool IsTransportOutcome(Exception exception) => exception is HttpRequestException or IOException or
         AuthenticationException or SocketException or OperationCanceledException;
 
     internal static string ClassifyTransport(Exception exception)

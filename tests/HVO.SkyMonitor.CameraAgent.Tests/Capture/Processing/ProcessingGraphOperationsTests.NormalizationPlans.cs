@@ -556,7 +556,7 @@ public sealed partial class ProcessingGraphOperationsTests
             Pipeline = new CapturePipelineConfig(
                 [new CaptureProcessingStepConfig("Preview", PlanNode, DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         var ingress = provider.GetRequiredService<IRawCaptureIngress>();
         await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);

@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.Processing;
 
@@ -109,7 +110,9 @@ internal sealed class GainNormalizationPreparer(
             return GainNormalizationPreparation.Failed(ProcessingOutcome.TerminalFailure(
                 CalibrationFamilyReasonCodes.MasterMissing, GainNormalizationCompatibility.PlanInputName));
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        catch (Exception exception) when (
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+            exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             return GainNormalizationPreparation.Failed(ProcessingOutcome.TerminalFailure(
                 CalibrationFamilyReasonCodes.MasterCorrupt, GainNormalizationCompatibility.PlanInputName));

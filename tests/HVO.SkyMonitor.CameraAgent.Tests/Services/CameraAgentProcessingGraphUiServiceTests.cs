@@ -124,7 +124,7 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     [TestMethod]
     public async Task EnvironmentPolicyFailureIsInvalidAndExplainedWithoutExposingInternalDetails()
     {
-        var pipeline = new CapturePipelineConfig([new("EnvironmentPresentationLayer", "environment",
+        var pipeline = new CapturePipelineConfig([new("FrameFactsPresentationLayerV1", "environment",
             Options: JsonSerializer.Deserialize<JsonElement>("""{"widthPixels":1936,"heightPixels":1216,"environmentalKinds":["SkyQuality"]}"""))]);
         var failure = new ValidationException("Environmental observations SkyQuality are outside the configured association policy. /private/configuration.json");
         var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
@@ -466,7 +466,6 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     }
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer")]
     [DataRow("SceneStylePresentationLayerV1")]
     public async Task RevisionDetailCompilesRetainedPlexRegularGraphWithDisabledDeepSkyLabelsWhileProposalsRemainRejected(string alias)
     {
@@ -730,198 +729,13 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     }
 
     [TestMethod]
-    [DataRow("+6")]
-    [DataRow("+2.5")]
-    public async Task RevisionDetailAndRetainedDraftCompileAndPreserveLeadingPlusQuotedDecimalOptions(string quotedMagnitude)
-    {
-        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-retained-plus-decimal");
-        try
-        {
-            var sceneLayerJson = $$"""{ "maximumLabelMagnitude": "{{quotedMagnitude}}", "future": 1e+02 }""";
-            using var provider = ProcessingGraphOperationsTests.CreateRemainingOptionsProvider(root);
-            var pipeline = new CapturePipelineConfig(
-            [
-                new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 20, JsonDocument.Parse(sceneLayerJson).RootElement.Clone(), ["scene"], Enabled: true)
-            ]);
-            var config = ProcessingGraphOperationsTests.CreateProjectedSceneConfiguration() with
-            {
-                Pipeline = pipeline
-            };
-            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
-            var factory = provider.GetRequiredService<ICaptureProcessingPipelineFactory>();
-            var initial = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
-            var storedInitialPipeline = await operations.ReadRevisionPipelineAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
-            var storedInitialOptions = storedInitialPipeline!.Steps.Single(static step => step.Id == "scene-layer").Options!.Value;
-            var storedInitialRaw = storedInitialOptions.GetRawText();
-            var storedMagnitude = storedInitialOptions.GetProperty("maximumLabelMagnitude");
-            Assert.AreEqual(JsonValueKind.String, storedMagnitude.ValueKind);
-            Assert.AreEqual(quotedMagnitude, storedMagnitude.GetString());
-
-            var accessor = new CameraAgentConfigurationAccessor();
-            accessor.SetConfiguration(config);
-            var user = new ClaimsPrincipal(new ClaimsIdentity(
-            [
-                new Claim(ClaimTypes.NameIdentifier, "owner-id"),
-                new Claim(CanonicalCredentialClaims.AccountTypeClaim, CanonicalCredentialClaims.UserAccountType)
-            ], Microsoft.AspNetCore.Identity.IdentityConstants.ApplicationScheme));
-            var authorization = new Mock<IAuthorizationService>(MockBehavior.Strict);
-            authorization.Setup(auth => auth.AuthorizeAsync(user, null, It.IsAny<string>()))
-                .ReturnsAsync(AuthorizationResult.Success());
-            var service = new CameraAgentProcessingGraphUiService(
-                new StubAuthenticationStateProvider(user),
-                authorization.Object,
-                operations,
-                factory,
-                accessor,
-                null,
-                new ProcessingExecutionPagesTests.FixedTimeProvider(Now),
-                NullLogger<CameraAgentProcessingGraphUiService>.Instance);
-
-            var detail = await service.GetRevisionDetailAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(detail.IsSuccess, detail.Message);
-            Assert.IsNotNull(detail.Value!.Plan, $"Retained revision with maximumLabelMagnitude='{quotedMagnitude}' must compile on Graph Revision Details; failure={detail.Value.PlanFailure}");
-            Assert.IsNull(detail.Value.PlanFailure);
-
-            using var context = new BunitContext();
-            context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(service);
-            var cut = context.Render<ProcessingGraphDetailPage>(parameters => parameters
-                .Add(static page => page.RevisionId, initial.ActiveRevisionId));
-            cut.WaitForElement(".definition-list");
-            StringAssert.Contains(cut.Markup, "Effective graph", StringComparison.Ordinal);
-            Assert.IsFalse(cut.Markup.Contains("does not compile today", StringComparison.Ordinal));
-
-            // Strict mode without sourceRevisionId still rejects the quoted decimal token.
-            var strictPreview = await service.PreviewAsync(storedInitialPipeline, CancellationToken.None).ConfigureAwait(false);
-            var strictCreate = await service.CreateRevisionAsync("strict", "2", storedInitialPipeline, "strict-key", null, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(OperatorUiResultKind.Invalid, strictPreview.Kind);
-            Assert.AreEqual(OperatorUiResultKind.Invalid, strictCreate.Kind);
-            StringAssert.Contains(strictPreview.Message!, "processing.options.wrong-type", StringComparison.Ordinal);
-            StringAssert.Contains(strictCreate.Message!, "processing.options.wrong-type", StringComparison.Ordinal);
-
-            // Retained draft preview and save with sourceRevisionId preserve the untouched quoted decimal step byte-for-byte.
-            var retainedPreview = await service.PreviewAsync(storedInitialPipeline, initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(retainedPreview.IsSuccess, retainedPreview.Message);
-            var retainedCreated = await service.CreateRevisionAsync("retained", "2", storedInitialPipeline, "retained-key", null, initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(retainedCreated.IsSuccess, retainedCreated.Message);
-            var savedPipeline = await operations.ReadRevisionPipelineAsync(retainedCreated.Value!.RevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(storedInitialRaw, savedPipeline!.Steps.Single(static step => step.Id == "scene-layer").Options!.Value.GetRawText());
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
-    }
-
-    [TestMethod]
-    public async Task RevisionDetailAndRetainedDraftRejectTrailingNulQuotedDecimalWithWrongType()
-    {
-        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-retained-nul-decimal");
-        try
-        {
-            using var provider = ProcessingGraphOperationsTests.CreateRemainingOptionsProvider(root);
-            var validPipeline = new CapturePipelineConfig(
-            [
-                new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 20,
-                    JsonDocument.Parse("""{"maximumLabelMagnitude":"+1.5"}""").RootElement.Clone(), ["scene"], Enabled: true)
-            ]);
-            var config = ProcessingGraphOperationsTests.CreateProjectedSceneConfiguration() with
-            {
-                Pipeline = validPipeline
-            };
-            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
-            var factory = provider.GetRequiredService<ICaptureProcessingPipelineFactory>();
-            var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
-            var initial = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
-            var baselineSnapshot = await operations.ReadRevisionSnapshotAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
-
-            var nulOptions = JsonDocument.Parse("""{"maximumLabelMagnitude":"+1.5\u0000"}""").RootElement.Clone();
-            var nulPipeline = new CapturePipelineConfig(
-            [
-                new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 20, nulOptions, ["scene"], Enabled: true)
-            ]);
-            var nulPipelineText = System.Text.Encoding.UTF8.GetString(baselineSnapshot.PipelineJson)
-                .Replace("\"\\u002B1.5\"", "\"+1.5\\u0000\"", StringComparison.Ordinal);
-            Assert.AreNotEqual(System.Text.Encoding.UTF8.GetString(baselineSnapshot.PipelineJson), nulPipelineText);
-            var nulSnapshot = baselineSnapshot with
-            {
-                State = baselineSnapshot.State with
-                {
-                    RevisionId = new string('a', 64),
-                    Name = "retained-nul-decimal",
-                    Revision = "1",
-                    Lifecycle = ProcessingGraphRevisionLifecycle.Draft,
-                    DefinitionIdentitySha256 = new string('1', 64),
-                    SharedPlanIdentitySha256 = new string('2', 64),
-                    LocalPlanIdentitySha256 = new string('3', 64)
-                },
-                Pipeline = nulPipeline,
-                PipelineJson = System.Text.Encoding.UTF8.GetBytes(nulPipelineText)
-            };
-            var seeded = await store.InsertNamedRevisionAsync(
-                nulSnapshot, "seed-retained-nul-decimal", "owner-id", null, CancellationToken.None).ConfigureAwait(false);
-            var storedNulPipeline = await operations.ReadRevisionPipelineAsync(seeded.RevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsNotNull(storedNulPipeline);
-            Assert.AreEqual("+1.5\0",
-                storedNulPipeline.Steps.Single(static step => step.Id == "scene-layer").Options!.Value
-                    .GetProperty("maximumLabelMagnitude").GetString());
-
-            var accessor = new CameraAgentConfigurationAccessor();
-            accessor.SetConfiguration(config);
-            var user = new ClaimsPrincipal(new ClaimsIdentity(
-            [
-                new Claim(ClaimTypes.NameIdentifier, "owner-id"),
-                new Claim(CanonicalCredentialClaims.AccountTypeClaim, CanonicalCredentialClaims.UserAccountType)
-            ], Microsoft.AspNetCore.Identity.IdentityConstants.ApplicationScheme));
-            var authorization = new Mock<IAuthorizationService>(MockBehavior.Strict);
-            authorization.Setup(auth => auth.AuthorizeAsync(user, null, It.IsAny<string>()))
-                .ReturnsAsync(AuthorizationResult.Success());
-            var service = new CameraAgentProcessingGraphUiService(
-                new StubAuthenticationStateProvider(user),
-                authorization.Object,
-                operations,
-                factory,
-                accessor,
-                null,
-                new ProcessingExecutionPagesTests.FixedTimeProvider(Now),
-                NullLogger<CameraAgentProcessingGraphUiService>.Instance);
-
-            var detail = await service.GetRevisionDetailAsync(seeded.RevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(detail.IsSuccess, detail.Message);
-            Assert.IsNull(detail.Value!.Plan);
-            Assert.IsNotNull(detail.Value.PlanFailure);
-            StringAssert.Contains(detail.Value.PlanFailure, "processing.options.wrong-type", StringComparison.Ordinal);
-            StringAssert.Contains(detail.Value.PlanFailure, "steps[1].options.maximumLabelMagnitude", StringComparison.Ordinal);
-
-            var retainedPreview = await service.PreviewAsync(storedNulPipeline, seeded.RevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(OperatorUiResultKind.Invalid, retainedPreview.Kind);
-            StringAssert.Contains(retainedPreview.Message!, "processing.options.wrong-type", StringComparison.Ordinal);
-            StringAssert.Contains(retainedPreview.Message!, "steps[1].options.maximumLabelMagnitude", StringComparison.Ordinal);
-
-            var retainedCreate = await service.CreateRevisionAsync(
-                "nul-draft", "2", storedNulPipeline, "nul-create-key", null, seeded.RevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(OperatorUiResultKind.Invalid, retainedCreate.Kind);
-            StringAssert.Contains(retainedCreate.Message!, "processing.options.wrong-type", StringComparison.Ordinal);
-            StringAssert.Contains(retainedCreate.Message!, "steps[1].options.maximumLabelMagnitude", StringComparison.Ordinal);
-
-            var registry = await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false);
-            Assert.IsFalse(registry.Revisions.Any(static revision => revision.Name == "nul-draft"));
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
-    }
-
-    [TestMethod]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineThickness\":0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineThickness\":\"2\"}", "processing.options.wrong-type")]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineRed\":256}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineRed\":96,\"CONSTELLATIONLINERED\":96}", "processing.options.duplicate-member")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineThickness\":0}", "processing.options.out-of-range")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineThickness\":\"2\"}", "processing.options.wrong-type")]
+    [DataRow("SceneStylePresentationLayerV1", """{"maximumLabelMagnitude":"+6"}""", "processing.options.wrong-type")]
+    [DataRow("SceneStylePresentationLayerV1", """{"maximumLabelMagnitude":"+2.5"}""", "processing.options.wrong-type")]
+    [DataRow("SceneStylePresentationLayerV1", """{"maximumLabelMagnitude":"+1.5\u0000"}""", "processing.options.wrong-type")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineRed\":256}", "processing.options.out-of-range")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineRed\":96,\"CONSTELLATIONLINERED\":96}", "processing.options.duplicate-member")]
     [DataRow("ProjectedScene", "{\"maximumMagnitude\":-30.01}", "processing.options.out-of-range")]
     [DataRow("ProjectedScene", "{\"maximumMagnitude\":30.01}", "processing.options.out-of-range")]
     [DataRow("ProjectedScene", "{\"maximumResults\":0}", "processing.options.out-of-range")]
@@ -935,19 +749,6 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     [DataRow("JpegEncoding", "{\"MaximumDimension\":\"4\"}", "processing.options.wrong-type")]
     [DataRow("JpegEncoding", "{\"MaximumDimension\":true}", "processing.options.wrong-type")]
     [DataRow("JpegEncoding", "{\"MaximumDimension\":null,\"maximumDimension\":4}", "processing.options.duplicate-member")]
-    [DataRow("ScenePresentationLayer", "{\"markerValue\":256}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"labelValue\":-1}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"imageCircleValue\":true}", "processing.options.wrong-type")]
-    [DataRow("ScenePresentationLayer", "{\"cardinalValue\":1.5}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"environmentalKinds\":[999]}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"environmentalKinds\":[\"Unknown\"]}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"value\":1e400}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"Value\":null,\"value\":0}", "processing.options.duplicate-member")]
-    [DataRow("ScenePresentationLayer", "{\"markerValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"labelValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"imageCircleValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"cardinalValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("EnvironmentPresentationLayer", "{\"value\":-0}", "processing.options.out-of-range")]
     [DataRow("SceneStylePresentationLayerV1", "{\"pointGlyph\":\"star\"}", "processing.options.not-allowed")]
     [DataRow("SceneStylePresentationLayerV1", "{\"labelFont\":\"PlexBold\"}", "processing.options.not-allowed")]
     [DataRow("SceneStylePresentationLayerV1", "{\"markerBlue\":256}", "processing.options.out-of-range")]
@@ -975,9 +776,6 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     [TestMethod]
     [DataRow("ProjectedScene", "{\"maximumMagnitude\":2,\"maximumResults\":1,\"includeConstellationEndpointStars\":true}")]
     [DataRow("JpegEncoding", "{\"maximumDimension\":4}")]
-    [DataRow("ScenePresentationLayer", "{\"markerValue\":0,\"labelValue\":255}")]
-    [DataRow("EnvironmentPresentationLayer", "{\"environmentalKinds\":[\"WindDirection\"]}")]
-    [DataRow("EnvironmentPresentationLayer", "{\"value\":null}")]
     [DataRow("SceneStylePresentationLayerV1", "{\"labelFont\":\"PlexRegular\",\"pointGlyph\":\"Crosshair\"}")]
     public async Task TypedDraftPreviewAndCreateRequireAuthorization(string alias, string json)
     {

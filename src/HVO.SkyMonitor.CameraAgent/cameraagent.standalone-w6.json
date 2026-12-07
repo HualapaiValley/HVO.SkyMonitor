@@ -221,7 +221,7 @@
   },
   "pipeline": {
     "schemaVersion": "cameraagent-capture-pipeline-v2",
-    "dependencyPolicy": "reject-enabled-dependent-v1",
+    "dependencyPolicy": "reject-enabled-hard-dependent-v1",
     "steps": [
       {
         "id": "projected-scene",
@@ -306,7 +306,7 @@
       },
       {
         "id": "scene-presentation",
-        "type": "ScenePresentationLayer",
+        "type": "SceneStylePresentationLayerV1",
         "order": 70,
         "dependsOn": [ "projected-scene" ],
         "publication": { "persistence": "durable-local" },
@@ -334,7 +334,7 @@
       },
       {
         "id": "environment-presentation",
-        "type": "EnvironmentPresentationLayer",
+        "type": "FrameFactsPresentationLayerV1",
         "order": 72,
         "dependsOn": [ "projected-scene", "combined-preview" ],
         "publication": { "persistence": "durable-local" },
@@ -342,7 +342,12 @@
           "factsOutputVariant": "w6-presentation-metadata-facts",
           "outputVariant": "w6-environment-layer",
           "widthPixels": 3552,
-          "heightPixels": 3552
+          "heightPixels": 3552,
+          "environmentalKinds": ["AirTemperature", "RelativeHumidity", "AtmosphericPressure", "WindSpeed", "RainState", "CloudCover"],
+          "topLeftTemplate": "CAPTURE {{capture.sequence}}\n{{capture.width}} × {{capture.height}} PIXELS\nUTC {{time.captureLegacyUtc}}",
+          "topRightTemplate": "ACQUISITION\nSCHEDULE {{acquisition.scheduleProfile}}\nEXPOSURE {{acquisition.exposureSeconds|fixed3}} S\nGAIN {{acquisition.gain|fixed3}}\nOFFSET {{acquisition.offset|fixed1}}\nSETPOINT {{acquisition.sensorSetpointC|fixed1}} C",
+          "bottomLeftTemplate": "ENVIRONMENT\nAirTemperature {{environment.airTemperature}} C\nRelativeHumidity {{environment.relativeHumidity}} %\nAtmosphericPressure {{environment.atmosphericPressure}} Pa\nWindSpeed {{environment.windSpeed}} m/s\nRainState {{environment.rainState}} TRUE/FALSE\nCloudCover {{environment.cloudCover}} fraction [0,1]",
+          "bottomRightTemplate": "LINEAGE\nCATALOG {{lineage.catalog.name}} {{lineage.catalog.version}}\nCALIBRATION {{lineage.calibration.version}} / {{lineage.calibration.shortHash}}\nSTACK {{stack.count}} {{stack.integrationSeconds|fixed3}} S\nPROFILE {{lineage.processing.version}} / {{lineage.processing.shortHash}}"
         }
       },
       {
@@ -360,7 +365,9 @@
           "cloudMaskVariant": "w6-cloud-mask-layer",
           "cloudLabelVariant": "w6-cloud-label-layer",
           "environmentFactsVariant": "w6-presentation-metadata-facts",
-          "environmentVariant": "w6-environment-layer"
+          "environmentVariant": "w6-environment-layer",
+          "useSceneStyle": true,
+          "useRichFrameFacts": true
         }
       },
       {
@@ -378,7 +385,9 @@
           "cloudMaskVariant": "w6-cloud-mask-layer",
           "cloudLabelVariant": "w6-cloud-label-layer",
           "environmentFactsVariant": "w6-presentation-metadata-facts",
-          "environmentVariant": "w6-environment-layer"
+          "environmentVariant": "w6-environment-layer",
+          "useSceneStyle": true,
+          "useRichFrameFacts": true
         }
       },
       {

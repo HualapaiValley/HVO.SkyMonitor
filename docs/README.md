@@ -24,6 +24,7 @@ documents link back without maintaining competing status.
 | Processing recipes v1 | `docs/contracts/processing-recipes-v1.md` | Canonical recipe identity, selectors, variants, products, outcomes, algorithms, memory ownership, and host-adapter boundaries. |
 | CameraAgent execution evidence v1 | `docs/contracts/cameraagent-execution-evidence-v1.md` | Historical contract for central transfer of CameraAgent execution evidence. |
 | CameraAgent operator settings and API keys v1 | `docs/contracts/cameraagent-operator-settings-v1.md` | The settings catalogue, values with their sources, version-checked group writes, and owner-created scoped API keys for the operations API. |
+| CameraAgent processing graph dependencies | [Dependency policy and validation API](contracts/cameraagent-processing-graph-dependencies-v1.md) | Required and optional edges, preview catalog, and structured disable conflicts. |
 | Transient contracts v1 | `docs/contracts/transient-contracts-v1.md` | Versioned event evidence, source locators, assessments, canonical JSON, and validated linear detector-input ownership. |
 | Transient extraction and assessment v1 | `docs/contracts/transient-extraction-assessment-v1.md` | Deterministic residual components, mask and saturation semantics, geometry, receipts, observation promotion, assessment, and bounded execution. |
 | Fireball/transient architecture | `docs/projects/fireball-transient-detection.md` | Historical design for the original transient workflow. |

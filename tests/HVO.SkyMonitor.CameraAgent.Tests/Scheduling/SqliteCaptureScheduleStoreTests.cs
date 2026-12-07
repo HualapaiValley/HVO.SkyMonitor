@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
@@ -21,6 +23,11 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Scheduling;
 [TestProperty("Area", "Scheduling")]
 public sealed class SqliteCaptureScheduleStoreTests
 {
+    private static readonly JsonSerializerOptions ProfileJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+    };
+
     [TestMethod]
     public async Task NamedRigPreview_RejectsModuleIncompatibilityBeforeStage()
     {
@@ -1399,7 +1406,7 @@ public sealed class SqliteCaptureScheduleStoreTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Calibration", "calibration", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
                 Schedule = Definition("night", 2)
             };
 
@@ -1547,6 +1554,79 @@ public sealed class SqliteCaptureScheduleStoreTests
             {
                 Directory.Delete(root, recursive: true);
             }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task InitializeAsync_VerifiesBeta1ProfileChecksumsBeforeApplyingHardDependencyPolicy(bool corruptChecksum)
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            var options = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root });
+            var initializer = new JournalInitializer(root);
+            var configuration = HostConfiguration();
+            using var store = new SqliteCaptureScheduleStore(initializer, options, TimeProvider.System);
+            var initial = await store.InitializeAsync(configuration, token).ConfigureAwait(false);
+            var authored = LocalCaptureProfileDefinition.CreateV2(configuration, Definition("operator", 2));
+            var staged = await store.StageAsync(authored, "operator-stage", initial.Version, "owner", null, token)
+                .ConfigureAwait(false);
+            Assert.IsNotNull(staged.PendingRevision);
+            var active = await store.ActivateAsync(staged.PendingRevision.RevisionId, "operator-activate",
+                staged.Version, "owner", null, token).ConfigureAwait(false);
+
+            using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")};Pooling=False");
+            await connection.OpenAsync(token).ConfigureAwait(false);
+            foreach (var revision in new[] { initial.ActiveRevision, active.ActiveRevision })
+            {
+                // beta.1 wrote these JSON bytes and hashed the canonical JSON, including the old policy ID.
+                var json = CaptureContractJson.SerializeToElement(revision.Profile).GetRawText().Replace(
+                    "\"reject-enabled-hard-dependent-v1\"", "\"reject-enabled-dependent-v1\"", StringComparison.Ordinal);
+                using var document = JsonDocument.Parse(json);
+                var sha256 = CaptureContractJson.ComputeCanonicalJsonSha256(document.RootElement);
+                var legacy = JsonSerializer.Deserialize<LocalCaptureProfileDefinition>(json, ProfileJsonOptions)!;
+                Assert.AreEqual(json, CaptureContractJson.SerializeToElement(legacy).GetRawText());
+                Assert.AreEqual(sha256, LocalCaptureProfileContract.ComputePersistedRevisionSha256(legacy));
+                Assert.AreEqual("localProfile.dependencyPolicy", LocalCaptureProfileContract.Validate(legacy).FieldPath);
+
+                using var update = connection.CreateCommand();
+                update.CommandText = """
+                    UPDATE capture_schedule_revisions SET profile_json = $json, profile_sha256 = $sha
+                    WHERE revision_id = $id;
+                    """;
+                update.Parameters.AddWithValue("$json", Encoding.UTF8.GetBytes(json));
+                update.Parameters.AddWithValue("$sha", corruptChecksum && revision == initial.ActiveRevision
+                    ? revision.ProfileSha256 : sha256);
+                update.Parameters.AddWithValue("$id", revision.RevisionId);
+                Assert.AreEqual(1, await update.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            }
+
+            using var restarted = new SqliteCaptureScheduleStore(initializer, options, TimeProvider.System);
+            if (corruptChecksum)
+            {
+                var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => restarted.InitializeAsync(configuration, token))
+                    .ConfigureAwait(false);
+                StringAssert.Contains(error.Message, "profile checksum", StringComparison.Ordinal);
+                return;
+            }
+
+            var recovered = await restarted.InitializeAsync(configuration, token).ConfigureAwait(false);
+            Assert.AreEqual(active.ActiveRevision.RevisionId, recovered.ActiveRevision.RevisionId);
+            Assert.AreEqual(active.ActiveRevision.ProfileSha256, recovered.ActiveRevision.ProfileSha256);
+            Assert.AreEqual(active.Version, recovered.Version);
+            Assert.IsNull(recovered.PendingRevision, "An unchanged beta.1 file must not replace an operator's active schedule.");
+            Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, recovered.ActiveRevision.Profile.DependencyPolicy);
+            using var retained = connection.CreateCommand();
+            retained.CommandText = "SELECT COUNT(*) FROM capture_schedule_revisions WHERE instr(profile_json, $policy) > 0;";
+            retained.Parameters.AddWithValue("$policy", Encoding.UTF8.GetBytes("reject-enabled-dependent-v1"));
+            Assert.AreEqual(2L, await retained.ExecuteScalarAsync(token).ConfigureAwait(false));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
         }
     }
 

@@ -457,7 +457,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                     Catalog = snapshot,
                     Recipe = new(Solver: new(MaximumCatalogMagnitude: magnitude), MaximumExecutionMilliseconds: 5000)
                 })),
-            new("ScenePresentationLayer", "sky-layers", DependsOn: ["scene"], Required: false, Publication: durable,
+            new("SceneStylePresentationLayerV1", "sky-layers", DependsOn: ["scene"], Required: false, Publication: durable,
                 Options: JsonSerializer.SerializeToElement(new { includeDeepSkyLayer = true }))
         ];
     }

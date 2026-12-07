@@ -24,7 +24,7 @@ internal static class BuiltInProcessingProductContracts
             LinearNormalization or ReferenceCalibration => FrameArtifactRole.Calibrated,
             EncodedPreview or FixedPreview => FrameArtifactRole.Preview,
             JpegEncoding when primary is not null => primary.Role,
-            Annotation or WeatherCloudOverlay => FrameArtifactRole.AnnotatedPreview,
+            WeatherCloudOverlay => FrameArtifactRole.AnnotatedPreview,
             RollingMean => FrameArtifactRole.Combined,
             ImageQuality or ExposureMeasurement or NoOpAnalyzer or CloudAssessment or ProjectedScene or AstrometryPrediction or MeasuredStellarAssociations or MeasuredAstrometry =>
                 FrameArtifactRole.Metadata,
@@ -38,8 +38,6 @@ internal static class BuiltInProcessingProductContracts
                 ProcessingRecipeSupport.ResolveMany(request, out _),
                 ProcessingRecipeSupport.ParseOptions<RollingMeanOptions>(
                     identity.Descriptor.Options.GetProperty("parameters"))),
-            Annotation when primary is not null =>
-                [primary, .. ResolveArtifactAuxiliaries(request)],
             CloudAssessment when primary is not null =>
                 ResolveOptionalAuxiliarySources(request, primary, "clear-reference"),
             WeatherCloudOverlay when primary is not null =>
@@ -372,7 +370,6 @@ internal static class BuiltInProcessingProductContracts
                 FixedPreviewRecipe.Algorithms(primary.Layout), primary),
             EncodedPreview => CreateEncodedPreviewDetails(identity, primary),
             JpegEncoding => CreateJpegDetails(identity, primary),
-            Annotation => CreateAnnotationDetails(request, identity, primary),
             RollingMean => new(
                 "application/x-hvo-linear-frame",
                 true,
@@ -489,39 +486,6 @@ internal static class BuiltInProcessingProductContracts
             algorithms,
             primary,
             ProcessingRecipeSupport.CreatePackedLayout(width, height, layout.PixelFormat));
-    }
-
-    private static ProductDetails CreateAnnotationDetails(
-        ProcessingExecutionRequest request,
-        ProcessingRecipeIdentity identity,
-        ProcessingArtifact primary)
-    {
-        var options = ProcessingRecipeSupport.ParseOptions<AnnotationRecipeOptions>(
-            identity.Descriptor.Options.GetProperty("parameters"));
-        var algorithms = CreateDisplayAlgorithms(primary, out var exactLayout);
-        algorithms.Add(new("annotation-renderer", request.Annotation is { } annotation
-            ? AnnotationRenderer.AlgorithmVersionFor(annotation.Objects, annotation.ProjectionOverlay, options.ExpectedPositionDiagnostics)
-            : AnnotationRenderer.AlgorithmVersion));
-        var curatedSources = (request.AuxiliaryInputs ?? [])
-            .Where(static value => value.Kind == ProcessingAuxiliaryInputKind.Artifact)
-            .Select(value => request.Inputs.SingleOrDefault(source => source.ArtifactId == value.ArtifactId));
-        var curatedScene = CuratedDeepSkyAnnotation.FindScene(primary, curatedSources);
-        var curatedHorizon = CuratedDeepSkyAnnotation.ResolveHorizon(request, curatedScene);
-        if (curatedScene is not null)
-            algorithms.InsertRange(algorithms.Count - 1, CuratedDeepSkyAnnotation.Algorithms(curatedScene, curatedHorizon));
-        algorithms.Add(new("stellar-label-policy", StellarLabelPolicy.Version));
-        var packed = string.Equals(options.OutputEncoding, "Packed", StringComparison.Ordinal);
-        if (!packed)
-        {
-            algorithms.Add(new("jpeg", JpegImageCodec.AlgorithmVersion));
-        }
-        return PixelDetails(
-            packed ? "application/x-hvo-packed-image" : JpegImageCodec.MediaType,
-            packed,
-            packed ? exactLayout : null,
-            algorithms,
-            primary,
-            packed ? null : exactLayout);
     }
 
     private static ProductDetails CreateCloudAssessmentDetails(
@@ -733,12 +697,6 @@ internal static class BuiltInProcessingProductContracts
         ProcessingCompatibilityIdentity Compatibility,
         FrameLayoutDescriptor? EncodedLayout,
         string? ExpectedPayloadSha256);
-
-    private static ProcessingArtifact[] ResolveArtifactAuxiliaries(ProcessingExecutionRequest request) =>
-        (request.AuxiliaryInputs ?? [])
-            .Where(static auxiliary => auxiliary.Kind == ProcessingAuxiliaryInputKind.Artifact)
-            .Select(auxiliary => ResolveRequiredArtifactAuxiliary(request, auxiliary.Name))
-            .ToArray();
 
     private static IReadOnlyList<ProcessingArtifact> ResolveOptionalAuxiliarySources(
         ProcessingExecutionRequest request,

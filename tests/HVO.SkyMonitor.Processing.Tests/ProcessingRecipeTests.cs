@@ -674,268 +674,6 @@ public sealed class ProcessingRecipeTests
 
     [TestMethod]
     [TestCategory("Unit")]
-    public async Task AnnotationAcceptsExactPreviewRecipeResultAndBindsGeometryProvenance()
-    {
-        var raw = CreateArtifact(FrameArtifactRole.Raw, "source", CameraPixelFormat.Mono16, 8, 8,
-            Enumerable.Range(0, 64).SelectMany(value => new[] { (byte)value, (byte)0 }).ToArray());
-        var executor = new ProcessingRecipeExecutor();
-        var preview = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.EncodedPreview, EmptyOptions(), ProcessingInputSelector.Raw(), [raw], "display")).ConfigureAwait(false);
-        var previewProduct = preview.Products[0];
-        var previewArtifact = new ProcessingArtifact(
-            Guid.Parse("20000000-0000-0000-0000-000000000001"),
-            previewProduct.Role,
-            previewProduct.Variant,
-            previewProduct.Recipe.IdentitySha256,
-            previewProduct.MediaType,
-            previewProduct.Layout,
-            previewProduct.Payload,
-            DateTimeOffset.Parse("2025-01-15T08:00:01Z", CultureInfo.InvariantCulture),
-            previewProduct.TotalIntegration,
-            previewProduct.Compatibility);
-        var annotation = new ProcessingAnnotationInput(
-            [new ProjectedAnnotationObject("star:1", "STAR", new PixelPoint(4, 4))],
-            [new ProjectedAnnotationSegment("ORI", new PixelPoint(0, 0), new PixelPoint(7, 7))],
-            new PreviewTransform(1, 1),
-            null,
-            new string('A', 64));
-
-        var request = Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview,
-                previewProduct.Variant,
-                previewProduct.Recipe.IdentitySha256),
-            [previewArtifact],
-            "stars",
-            annotation);
-        var outcome = await executor.ExecuteAsync(request).ConfigureAwait(false);
-
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, outcome.Status);
-        Assert.AreEqual(FrameArtifactRole.AnnotatedPreview, outcome.Products[0].Role);
-        Assert.AreEqual(previewArtifact.ArtifactId, outcome.Products[0].SourceArtifactIds[0]);
-        Assert.IsTrue(outcome.Products[0].Algorithms.Any(item => item.Name == "jpeg-decode"));
-        Assert.AreEqual(8, JpegImageCodec.DecodeJpeg(outcome.Products[0].Payload).Width);
-        AssertProductMatchesContract(request, outcome.Products[0]);
-
-        var sceneArtifact = previewArtifact with
-        {
-            ArtifactId = Guid.Parse("30000000-0000-0000-0000-000000000001"),
-            Role = FrameArtifactRole.Metadata,
-            Variant = "projected-scene-v1",
-            RecipeIdentitySha256 = new string('C', 64),
-            MediaType = "application/json",
-            Layout = null,
-            Payload = "{}"u8.ToArray()
-        };
-        var sceneAuxiliary = new ProcessingAuxiliaryInput(
-            "projected-scene", ProcessingAuxiliaryInputKind.Artifact,
-            ProcessingInputSelector.RecipeResult(
-                sceneArtifact.Role, sceneArtifact.Variant, sceneArtifact.RecipeIdentitySha256),
-            ArtifactId: sceneArtifact.ArtifactId);
-        var withScene = await executor.ExecuteAsync(new ProcessingExecutionRequest(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview, previewProduct.Variant, previewProduct.Recipe.IdentitySha256),
-            [previewArtifact, sceneArtifact],
-            "stars",
-            annotation,
-            AuxiliaryInputs: [sceneAuxiliary],
-            InputArtifactId: previewArtifact.ArtifactId)).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, withScene.Status);
-        CollectionAssert.AreEqual(
-            new[] { previewArtifact.ArtifactId, sceneArtifact.ArtifactId },
-            withScene.Products[0].SourceArtifactIds.ToArray());
-        Assert.AreNotEqual(outcome.Products[0].Recipe.IdentitySha256, withScene.Products[0].Recipe.IdentitySha256);
-        Assert.AreNotEqual(outcome.Products[0].OutputIdentitySha256, withScene.Products[0].OutputIdentitySha256);
-
-        var metadata = new MetadataCornerOverlay(["identity"], ["schedule"], ["environment"], ["provenance"]);
-        var metadataOutcome = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview,
-                previewProduct.Variant,
-                previewProduct.Recipe.IdentitySha256),
-            [previewArtifact],
-            "metadata",
-            annotation with { MetadataOverlay = metadata })).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, metadataOutcome.Status);
-
-        MetadataCornerOverlay[] invalidMetadata =
-        [
-            metadata with { Scale = 0 },
-            metadata with { Inset = 65 },
-            metadata with { LineSpacing = 17 },
-            metadata with { TopLeft = null! },
-            metadata with { TopLeft = Enumerable.Repeat("line", 9).ToArray() },
-            metadata with { TopLeft = [""] },
-            metadata with { TopLeft = [new string('X', 65)] },
-            metadata with { TopLeft = ["control\nline"] }
-        ];
-        foreach (var invalid in invalidMetadata)
-        {
-            var invalidMetadataOutcome = await executor.ExecuteAsync(Request(
-                BuiltInProcessingRecipes.Annotation,
-                EmptyOptions(),
-                ProcessingInputSelector.RecipeResult(
-                    FrameArtifactRole.Preview,
-                    previewProduct.Variant,
-                    previewProduct.Recipe.IdentitySha256),
-                [previewArtifact],
-                "invalid-metadata",
-                annotation with { MetadataOverlay = invalid })).ConfigureAwait(false);
-            Assert.AreEqual(ProcessingReasonCodes.InvalidAnnotation, invalidMetadataOutcome.ReasonCode);
-        }
-
-        var differentGeometry = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview,
-                previewProduct.Variant,
-                previewProduct.Recipe.IdentitySha256),
-            [previewArtifact],
-            "stars",
-            annotation with { ProvenanceSha256 = new string('B', 64) })).ConfigureAwait(false);
-        Assert.AreNotEqual(outcome.Products[0].Recipe.IdentitySha256, differentGeometry.Products[0].Recipe.IdentitySha256);
-
-        var lowercaseProvenance = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview,
-                previewProduct.Variant,
-                previewProduct.Recipe.IdentitySha256),
-            [previewArtifact],
-            "stars",
-            annotation with { ProvenanceSha256 = new string('a', 64) })).ConfigureAwait(false);
-        Assert.AreEqual(outcome.Products[0].Recipe.IdentitySha256, lowercaseProvenance.Products[0].Recipe.IdentitySha256);
-
-        var differentTransform = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview,
-                previewProduct.Variant,
-                previewProduct.Recipe.IdentitySha256),
-            [previewArtifact],
-            "stars",
-            annotation with { Transform = new PreviewTransform(0.5, 0.5) })).ConfigureAwait(false);
-        Assert.AreNotEqual(outcome.Products[0].Recipe.IdentitySha256, differentTransform.Products[0].Recipe.IdentitySha256);
-
-        var linearInputs = new[]
-        {
-            (Artifact: raw, Selector: ProcessingInputSelector.Raw()),
-            (Artifact: raw with { ArtifactId = Guid.NewGuid(), Role = FrameArtifactRole.Calibrated },
-                Selector: ProcessingInputSelector.Calibrated()),
-            (Artifact: raw with { ArtifactId = Guid.NewGuid(), Role = FrameArtifactRole.Combined },
-                Selector: ProcessingInputSelector.Combined())
-        };
-        foreach (var (artifact, selector) in linearInputs)
-        {
-            var linearAnnotation = await executor.ExecuteAsync(Request(
-                BuiltInProcessingRecipes.Annotation,
-                Json("""{"outputEncoding":"Packed"}"""),
-                selector,
-                [artifact],
-                "linear-annotation",
-                annotation)).ConfigureAwait(false);
-            Assert.AreEqual(ProcessingOutcomeStatus.Produced, linearAnnotation.Status);
-            Assert.AreEqual("application/x-hvo-packed-image", linearAnnotation.Products[0].MediaType);
-        }
-
-        var formatInputs = new[]
-        {
-            CreateArtifact(FrameArtifactRole.Raw, "bayer", CameraPixelFormat.BayerRggb16, 2, 2,
-                [0, 16, 0, 32, 0, 48, 0, 64]),
-            CreateArtifact(FrameArtifactRole.Calibrated, "mono8", CameraPixelFormat.Mono8, 2, 2,
-                [0, 64, 128, 255]) with { ArtifactId = Guid.NewGuid() },
-            CreateArtifact(FrameArtifactRole.Combined, "rgb", CameraPixelFormat.Rgb24, 2, 2,
-                [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]) with { ArtifactId = Guid.NewGuid() }
-        };
-        foreach (var artifact in formatInputs)
-        {
-            var selector = artifact.Role switch
-            {
-                FrameArtifactRole.Raw => ProcessingInputSelector.Raw(artifact.Variant),
-                FrameArtifactRole.Calibrated => ProcessingInputSelector.Calibrated(artifact.Variant),
-                _ => ProcessingInputSelector.Combined(artifact.Variant)
-            };
-            var formattedRequest = Request(
-                BuiltInProcessingRecipes.Annotation,
-                Json("""{"outputEncoding":"Packed"}"""),
-                selector,
-                [artifact],
-                "formatted",
-                annotation);
-            var formatted = await executor.ExecuteAsync(formattedRequest).ConfigureAwait(false);
-            Assert.AreEqual(ProcessingOutcomeStatus.Produced, formatted.Status);
-            AssertProductMatchesContract(formattedRequest, formatted.Products[0]);
-        }
-
-        var missingAnnotation = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.Raw(),
-            [raw],
-            "missing")).ConfigureAwait(false);
-        var invalidRecipeResult = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Metadata, "metadata", new string('A', 64)),
-            [raw with
-            {
-                ArtifactId = Guid.NewGuid(),
-                Role = FrameArtifactRole.Metadata,
-                Variant = "metadata",
-                RecipeIdentitySha256 = new string('A', 64)
-            }],
-            "invalid",
-            annotation)).ConfigureAwait(false);
-        var missingInput = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.Raw("missing"),
-            [raw],
-            "missing",
-            annotation)).ConfigureAwait(false);
-        var invalidLayout = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.Raw(),
-            [raw with { Layout = null }],
-            "invalid-layout",
-            annotation)).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingReasonCodes.MissingAnnotation, missingAnnotation.ReasonCode);
-        Assert.AreEqual(ProcessingReasonCodes.InvalidSelector, invalidRecipeResult.ReasonCode);
-
-        var jpegWithLayout = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview, previewProduct.Variant, previewProduct.Recipe.IdentitySha256),
-            [previewArtifact with { Layout = raw.Layout }],
-            "invalid-jpeg",
-            annotation)).ConfigureAwait(false);
-        var rawJpeg = await executor.ExecuteAsync(Request(
-            BuiltInProcessingRecipes.Annotation,
-            EmptyOptions(),
-            ProcessingInputSelector.Raw("source"),
-            [previewArtifact with { Role = FrameArtifactRole.Raw, Variant = "source" }],
-            "invalid-jpeg",
-            annotation)).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingReasonCodes.InvalidLayout, jpegWithLayout.ReasonCode);
-        Assert.AreEqual(ProcessingReasonCodes.InvalidLayout, rawJpeg.ReasonCode);
-        Assert.AreEqual(ProcessingReasonCodes.MissingInput, missingInput.ReasonCode);
-        Assert.AreEqual(ProcessingReasonCodes.InvalidLayout, invalidLayout.ReasonCode);
-    }
-
-    [TestMethod]
-    [TestCategory("Unit")]
     public async Task RollingMeanUsesNewestCompatibleWindowAndOrderedLineage()
     {
         var ids = new[]
@@ -1424,19 +1162,6 @@ public sealed class ProcessingRecipeTests
             (BuiltInProcessingRecipes.EncodedPreview, """{"jpegQuality":101}"""),
             (BuiltInProcessingRecipes.EncodedPreview, """{"outputEncoding":"Png"}"""),
             (BuiltInProcessingRecipes.EncodedPreview, """{"blackPercentile":-0.1}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"jpegQuality":0}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"jpegQuality":101}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"outputEncoding":"Png"}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"markRadius":-1}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"markRadius":33}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"labelScale":0}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"labelScale":9}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"cardinalScale":0}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"cardinalScale":9}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"constellationLineThickness":0}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"constellationLineThickness":9}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"constellationLineOpacity":-0.1}"""),
-            (BuiltInProcessingRecipes.Annotation, """{"constellationLineOpacity":1.1}"""),
             (BuiltInProcessingRecipes.RollingMean, """{"maximumFrameCount":0}"""),
             (BuiltInProcessingRecipes.RollingMean, """{"maximumFrameCount":101}"""),
             (BuiltInProcessingRecipes.RollingMean, """{"maximumIntegrationMilliseconds":0}"""),
@@ -1484,36 +1209,53 @@ public sealed class ProcessingRecipeTests
             Assert.AreEqual(ProcessingReasonCodes.InvalidInput, malformed.ReasonCode);
         }
 
+        // These remain accepted execution inputs for shared recipes. Exercise their
+        // bounds at the executor so malformed inputs cannot reach recipe normalization.
+        var overlay = new ProjectedAnnotationOverlay(
+            new PixelPoint(1, 1), 1, new PixelPoint(1, 0), new PixelPoint(2, 1),
+            new PixelPoint(1, 2), new PixelPoint(0, 1));
+        var corners = new MetadataCornerOverlay(["identity"], ["schedule"], ["environment"], ["provenance"]);
         var validAnnotation = new ProcessingAnnotationInput(
             [new ProjectedAnnotationObject("star:1", "STAR", new PixelPoint(0, 0))],
             [new ProjectedAnnotationSegment("ORI", new PixelPoint(0, 0), new PixelPoint(1, 1))],
             new PreviewTransform(1, 1),
-            null,
-            new string('A', 64));
+            overlay,
+            new string('A', 64),
+            corners);
+        var validRequest = Request(BuiltInProcessingRecipes.NoOpAnalyzer, EmptyOptions(),
+            ProcessingInputSelector.Raw(), [input], "analysis", validAnnotation);
+        var accepted = await executor.ExecuteAsync(validRequest).ConfigureAwait(false);
+        Assert.AreEqual(ProcessingOutcomeStatus.Produced, accepted.Status);
+        var nanPoint = new PixelPoint(double.NaN, 0);
         var malformedAnnotations = new[]
         {
             validAnnotation with { ProvenanceSha256 = "invalid" },
             validAnnotation with { Transform = new PreviewTransform(0, 1) },
             validAnnotation with { Objects = null! },
+            validAnnotation with { Segments = null! },
             validAnnotation with { Objects = [new ProjectedAnnotationObject(" ", "STAR", new PixelPoint(0, 0))] },
             validAnnotation with { Objects = [new ProjectedAnnotationObject("star:1", null!, new PixelPoint(0, 0))] },
             validAnnotation with { Segments = [new ProjectedAnnotationSegment(" ", new PixelPoint(0, 0), new PixelPoint(1, 1))] },
-            validAnnotation with
-            {
-                ProjectionOverlay = new ProjectedAnnotationOverlay(
-                    new PixelPoint(0, 0), 0, new PixelPoint(0, 0), new PixelPoint(0, 0),
-                    new PixelPoint(0, 0), new PixelPoint(0, 0))
-            }
+            validAnnotation with { ProjectionOverlay = overlay with { ImageCircleRadius = 0 } },
+            validAnnotation with { ProjectionOverlay = overlay with { ImageCircleRadius = double.PositiveInfinity } },
+            validAnnotation with { ProjectionOverlay = overlay with { Center = nanPoint } },
+            validAnnotation with { ProjectionOverlay = overlay with { North = nanPoint } },
+            validAnnotation with { ProjectionOverlay = overlay with { East = nanPoint } },
+            validAnnotation with { ProjectionOverlay = overlay with { South = nanPoint } },
+            validAnnotation with { ProjectionOverlay = overlay with { West = nanPoint } },
+            validAnnotation with { MetadataOverlay = corners with { Scale = 0 } },
+            validAnnotation with { MetadataOverlay = corners with { Inset = 65 } },
+            validAnnotation with { MetadataOverlay = corners with { LineSpacing = 17 } },
+            validAnnotation with { MetadataOverlay = corners with { TopLeft = null! } },
+            validAnnotation with { MetadataOverlay = corners with { TopRight = Enumerable.Repeat("line", 9).ToArray() } },
+            validAnnotation with { MetadataOverlay = corners with { BottomLeft = [""] } },
+            validAnnotation with { MetadataOverlay = corners with { BottomRight = [new string('X', 65)] } },
+            validAnnotation with { MetadataOverlay = corners with { BottomRight = ["control\nline"] } },
+            validAnnotation with { MetadataOverlay = corners with { BottomRight = ["\uD800"] } }
         };
         foreach (var malformedAnnotation in malformedAnnotations)
         {
-            var malformed = await executor.ExecuteAsync(Request(
-                BuiltInProcessingRecipes.NoOpAnalyzer,
-                EmptyOptions(),
-                ProcessingInputSelector.Raw(),
-                [input],
-                "invalid",
-                malformedAnnotation)).ConfigureAwait(false);
+            var malformed = await executor.ExecuteAsync(validRequest with { Annotation = malformedAnnotation }).ConfigureAwait(false);
             Assert.AreEqual(ProcessingOutcomeStatus.TerminalFailure, malformed.Status);
             Assert.AreEqual(ProcessingReasonCodes.InvalidAnnotation, malformed.ReasonCode);
         }

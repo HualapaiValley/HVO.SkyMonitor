@@ -16,6 +16,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Operations;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Data;
+using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 using HVO.SkyMonitor.Astronomy;
 using Microsoft.AspNetCore.Identity;
@@ -39,8 +40,7 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         FrameArtifactRole.Raw,
         FrameArtifactRole.Calibrated,
         FrameArtifactRole.Combined,
-        FrameArtifactRole.Preview,
-        FrameArtifactRole.AnnotatedPreview
+        FrameArtifactRole.Preview
     ];
 
     [TestMethod]
@@ -512,6 +512,10 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             {
                 var roles = candidate.Artifacts.Select(static artifact => artifact.Role).Distinct().ToArray();
                 if (!ExpectedRoles.All(roles.Contains) ||
+                    !candidate.Artifacts.Any(static artifact =>
+                        artifact.Role == FrameArtifactRole.Metadata &&
+                        artifact.Variant == "scene-annotation-layer-v1" &&
+                        artifact.ProductSchemaVersion == PresentationLayerPayloadV1.SceneStyleSchemaVersion) ||
                     candidate.ProcessingNodes.Any(static node => node.Status != "Completed"))
                 {
                     continue;

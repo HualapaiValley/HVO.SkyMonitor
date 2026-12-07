@@ -89,7 +89,7 @@ internal sealed partial class SiloCatalogIndex
                 target.store_id, target.bucket, target.key, target.version_id,
                 m.media_type, p.group_kind,
                 json_extract(raw.manifest_json, '$.provenance.captureCondition.windowId'),
-                json_extract(raw.manifest_json, '$.provenance.captureCondition.skyCondition'), m.variant
+                json_extract(raw.manifest_json, '$.provenance.captureCondition.skyCondition'), m.variant, raw.group_id, raw.from_utc_ticks
             FROM physical picked JOIN locators source USING(key, version_id)
                 JOIN roles r USING(kind, id, revision)
                 JOIN locators target USING(kind, id, revision)
@@ -128,7 +128,8 @@ internal sealed partial class SiloCatalogIndex
                 var sky = NullableString(reader, 16);
                 found = (new(identity, NullableString(reader, 7), NullableLong(reader, 8) is { } ticks ? new(ticks, TimeSpan.Zero) : null,
                     copies, NullableString(reader, 13), NullableString(reader, 14),
-                    window is null && sky is null ? null : new(window, sky), NullableString(reader, 17)), copies);
+                    window is null && sky is null ? null : new(window, sky), NullableString(reader, 17), NullableString(reader, 18),
+                    NullableLong(reader, 19) is { } started ? FromTicks(started) : null), copies);
                 roles.Add(role, found);
             }
             found.Copies.Add(new(reader.GetString(9), reader.GetString(10), reader.GetString(11), reader.GetString(12)));

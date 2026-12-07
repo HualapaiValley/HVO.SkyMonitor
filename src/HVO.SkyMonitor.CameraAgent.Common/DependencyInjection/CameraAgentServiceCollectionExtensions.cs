@@ -3,6 +3,7 @@ using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Fetch;
 using System.Globalization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.Astronomy.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
@@ -10,6 +11,8 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Focus;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Frames;
+using HVO.SkyMonitor.CameraAgent.Common.MeteorShowers;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using HVO.SkyMonitor.CameraAgent.Common.Modules;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
@@ -214,10 +217,6 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<ProcessingGraphOperationsCoordinator>(),
             (provider.GetRequiredService<ICelestialCatalog>() as IDeepSkyCatalogSource)?.DeepSky?.Semantics.SnapshotIdentity is not null));
         services.AddSingleton<IConstellationTopology>(StandardConstellationTopology.CreateD3Celestial());
-        services.AddSingleton<IAnnotationSceneProvider>(provider => new AnnotationSceneProvider(
-            () => provider.GetService<ICelestialCatalog>(),
-            provider.GetRequiredService<IConstellationTopology>(),
-            () => provider.GetService<IDeploymentLocationStore>()));
         services.AddSingleton<IPlanetEphemeris, AstronomyEnginePlanetEphemeris>();
         services.AddSingleton(CreateSceneObjectBound(configuration));
         services.AddSingleton<ICameraAgentSkyMapProjection>(provider =>
@@ -481,8 +480,6 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton(new CaptureProcessingStepRegistration(
             "RollingCombination", typeof(RollingCombinationCaptureProcessingStep), typeof(RollingCombinationProcessingStepOptions), 25));
         services.AddSingleton(new CaptureProcessingStepRegistration(
-            "Annotation", typeof(AnnotationCaptureProcessingStep), typeof(AnnotationProcessingStepOptions), 75));
-        services.AddSingleton(new CaptureProcessingStepRegistration(
             "JpegEncoding", typeof(JpegEncodingCaptureProcessingStep),
             typeof(JpegEncodingProcessingStepOptions), 80, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
@@ -529,17 +526,14 @@ public static class CameraAgentServiceCollectionExtensions
             SceneStylePresentation.StepAlias, typeof(SceneStylePresentationCaptureProcessingStep),
             typeof(SceneStylePresentationStepOptions), 70, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
-            "ScenePresentationLayer", typeof(ScenePresentationLayerCaptureProcessingStep),
-            typeof(ScenePresentationLayerProcessingStepOptions), 70, AutoInclude: false));
-        services.AddSingleton(new CaptureProcessingStepRegistration(
             "CloudPresentationLayer", typeof(CloudPresentationLayerCaptureProcessingStep),
             typeof(CloudPresentationLayerProcessingStepOptions), 71, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
-            "EnvironmentPresentationLayer", typeof(EnvironmentPresentationLayerCaptureProcessingStep),
-            typeof(EnvironmentPresentationLayerProcessingStepOptions), 72, AutoInclude: false));
-        services.AddSingleton(new CaptureProcessingStepRegistration(
             FrameFactsPresentation.StepAlias, typeof(FrameFactsPresentationCaptureProcessingStep),
             typeof(FrameFactsPresentationProcessingStepOptions), 72, AutoInclude: false));
+        services.AddSingleton(new CaptureProcessingStepRegistration(
+            PredictedSmallBodyLayer.LayerKind, typeof(CaptureSmallBodyLayerProcessingStep),
+            typeof(CaptureSmallBodyLayerOptions), 74, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
             "OverlayManifest", typeof(OverlayManifestCaptureProcessingStep),
             typeof(OverlayManifestProcessingStepOptions), 80, AutoInclude: false));
@@ -548,6 +542,15 @@ public static class CameraAgentServiceCollectionExtensions
             typeof(PresentationMaterializerProcessingStepOptions), 81, AutoInclude: false));
         // Registers the orbital store initializer, so it runs before the automation runner's first sweep.
         services.AddCameraAgentOrbitalElements();
+
+        services.AddOptions<MeteorShowerOptions>().Bind(configuration.GetSection(MeteorShowerOptions.Section));
+        services.AddSingleton<MeteorShowerSnapshotStore>();
+        services.AddHostedService(provider => provider.GetRequiredService<MeteorShowerSnapshotStore>());
+        services.AddSingleton<IMeteorShowerSnapshotReader>(provider => provider.GetRequiredService<MeteorShowerSnapshotStore>());
+        services.TryAddSingleton<ISolarEventCalculator, AstronomyEngineSolarEventCalculator>();
+        services.AddSingleton<MeteorShowerObservingService>();
+        services.AddSmallBodyEphemeris(configuration.GetSection("CameraAgent"));
+        services.TryAddSingleton<SmallBodyOperations>();
         services.AddCameraAgentSpaceWeather();
         services.AddSingleton<LocalAutomationOffSweepWorker>();
         services.AddSingleton<LocalAutomationScriptCommands>();

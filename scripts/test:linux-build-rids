@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate Linux dev/test RIDs with the pinned SDK and exercise ARM64 lane arguments.
+"""Evaluate Linux dev/test RIDs and CLI servicing with the pinned SDK, and exercise ARM64 lane arguments.
 
 Run after installing global.json's SDK; no build, restore, Docker or ARM hardware is needed.
 An early SDK host RID models ARM64 evaluation on x64. The native case also exercises
@@ -82,6 +82,47 @@ def assert_fallbacks(directory, source):
     return results
 
 
+def assert_cli_servicing():
+    # Exercise SDK pack resolution so a missing or ineffective override fails even
+    # when the SDK can still build and publish using its older bundled defaults.
+    dockerfile = (ROOT / "src/HVO.SkyMonitor.CameraAgent/Dockerfile").read_text()
+    pin = re.search(r"(?m)^FROM mcr\.microsoft\.com/dotnet/aspnet:(\d+\.\d+\.\d+)@sha256:", dockerfile)
+    assert pin, "CameraAgent image must specify a .NET servicing version"
+    version = pin[1]
+    evaluations = []
+    for name in ("CameraAgent", "Deployment"):
+        project = f"src/HVO.SkyMonitor.{name}.Cli/HVO.SkyMonitor.{name}.Cli.csproj"
+        for rid in ("linux-x64", "linux-arm64"):
+            for self_contained in ("false", "true"):
+                command = ["dotnet", "msbuild", project, "-t:ProcessFrameworkReferences",
+                           f"-p:RuntimeIdentifier={rid}", f"-p:_IsPublishing={self_contained}",
+                           "-getProperty:SelfContained,PublishSingleFile",
+                           "-getItem:RuntimeFramework,RuntimePack,SingleFileHostPack"]
+                result = subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True)
+                evaluation = json.loads(result.stdout)
+                assert evaluation["Properties"] == {"SelfContained": self_contained, "PublishSingleFile": "true"}, command
+                items = evaluation["Items"]
+                packs = {pack["Identity"]: pack["NuGetPackageVersion"] for pack in items["RuntimePack"]}
+                frameworks = {framework["Identity"]: framework["Version"] for framework in items["RuntimeFramework"]}
+                host, = items["SingleFileHostPack"]
+                host_id = f"Microsoft.NETCore.App.Host.{rid}"
+                if "Path" in host:
+                    version_dir = Path(host["Path"]).parents[3]
+                    host_pack = {"id": version_dir.parent.name, "version": version_dir.name}
+                else:
+                    host_pack = {"id": host["NuGetPackageId"], "version": host["NuGetPackageVersion"]}
+                assert packs == {f"Microsoft.NETCore.App.Runtime.{rid}": version,
+                                 f"Microsoft.AspNetCore.App.Runtime.{rid}": version}, (project, rid, packs)
+                assert host_pack == {"id": host_id, "version": version}, (project, rid, host_pack)
+                runtime_version = version if self_contained == "true" else "10.0.0"
+                assert frameworks == {"Microsoft.NETCore.App": runtime_version,
+                                      "Microsoft.AspNetCore.App": runtime_version}, (project, rid, frameworks)
+                evaluations.append({"project": project, "rid": rid, "selfContained": self_contained,
+                                    "runtimePacks": packs, "singleFileHostPack": host_pack,
+                                    "runtimeFrameworks": frameworks})
+    return version, evaluations
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="Retain the evaluated properties and forwarded commands as JSON.")
@@ -137,11 +178,14 @@ def main():
             else:
                 raise AssertionError(f"ARM64 lane accepted missing explicit RID for {verb}")
 
+        version, cli_evaluations = assert_cli_servicing()
+        print(f"CLI runtime servicing: {len(cli_evaluations)} evaluations passed at {version} for both Linux RIDs.")
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps({"nativeRid": native_rid, "evaluations": evaluations,
                                                "fallbackEvaluations": fallbacks, "rejectedFallbackMutations": 1,
                                                "arm64LaneCalls": calls, "rejectedLaneMutations": 3,
+                                               "cliServicingEvaluations": cli_evaluations,
                                                "result": "PASS"}, indent=2) + "\n")
         print(f"Linux build RIDs: {len(evaluations)} project and {len(fallbacks)} OS fallback evaluations, 16 ARM64 lane calls and 4 negative mutations passed (native {native_rid}).")
 

@@ -20,7 +20,7 @@ public sealed class BayerPhaseRecipeTests
     [DataRow(1, 0, BayerPattern.Grbg, BayerRggb16Demosaicer.GrbgAlgorithmVersion, LinearBayerReconstruction.AlgorithmVersion + "-grbg")]
     [DataRow(0, 1, BayerPattern.Gbrg, BayerRggb16Demosaicer.GbrgAlgorithmVersion, LinearBayerReconstruction.AlgorithmVersion + "-gbrg")]
     [DataRow(1, 1, BayerPattern.Bggr, BayerRggb16Demosaicer.BggrAlgorithmVersion, LinearBayerReconstruction.AlgorithmVersion + "-bggr")]
-    public async Task BuiltInPreviewAnnotationAndTimeLapseRecipesPreserveAllFourBayerPhasesAsync(
+    public async Task BuiltInPreviewAndTimeLapseRecipesPreserveAllFourBayerPhasesAsync(
         int originX,
         int originY,
         BayerPattern expectedPattern,
@@ -104,37 +104,7 @@ public sealed class BayerPhaseRecipeTests
             Width, Height, CameraPixelFormat.Rgb24, Width * 3, fixedProduct.Payload, "packed", "test");
         AssertColorTargets(fixedDecoded, $"FixedPreview-{expectedPattern}");
 
-        // 3. Raw-input Annotation preserves RGB targets and phase-distinct algorithm contract.
-        var annotationReq = new ProcessingExecutionRequest(
-            BuiltInProcessingRecipes.Annotation,
-            JsonSerializer.SerializeToElement(new
-            {
-                drawLabels = false,
-                drawImageCircle = false,
-                drawCardinalDirections = false,
-                jpegQuality = 90
-            }),
-            selector,
-            [rawArtifact],
-            "annotated",
-            Annotation: new ProcessingAnnotationInput(
-                [],
-                [],
-                new PreviewTransform(1, 1),
-                null,
-                new string('C', 64)),
-            InputArtifactId: rawArtifact.ArtifactId);
-        var annotationOutcome = await executor.ExecuteAsync(annotationReq).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, annotationOutcome.Status, annotationOutcome.ReasonCode);
-        var annotationProduct = annotationOutcome.Products[0];
-        var annotationContract = BuiltInProcessingRecipes.CreateProductContract(annotationReq, annotationProduct.Recipe);
-        Assert.IsTrue(annotationProduct.Algorithms.SequenceEqual(annotationContract.Algorithms));
-        Assert.AreEqual(expectedDemosaicVersion,
-            annotationProduct.Algorithms.Single(a => a.Name == "rggb-demosaic").Version);
-        var decodedAnnotated = JpegImageCodec.DecodeJpeg(annotationProduct.Payload);
-        AssertColorTargets(decodedAnnotated, $"Annotation-{expectedPattern}");
-
-        // 4. TimeLapseFrameRenderer preserves RGB targets on both daytime and nighttime paths.
+        // 3. TimeLapseFrameRenderer preserves RGB targets on both daytime and nighttime paths.
         var timeLapseOptions = new TimeLapseFrameOptions(
             CardinalDirections: false, CornerMetadata: false, ImageCircle: false, JpegQuality: 90);
         var nightFrame = TimeLapseFrameRenderer.Render([rawArtifact], rig, timeLapseOptions, daytime: false, Width, Height);
@@ -211,22 +181,6 @@ public sealed class BayerPhaseRecipeTests
 
         var encodedOptions = JsonSerializer.SerializeToElement(new { outputEncoding = "Jpeg", jpegQuality = 90 });
         var fixedOptions = JsonSerializer.SerializeToElement(new FixedDisplayTransferOptions(64, 4095, 2.2));
-        var annotationOptions = JsonSerializer.SerializeToElement(new
-        {
-            drawLabels = false,
-            drawImageCircle = false,
-            drawCardinalDirections = false,
-            jpegQuality = 90
-        });
-        var annotationInput = new ProcessingAnnotationInput(
-            [],
-            [],
-            new PreviewTransform(1, 1),
-            null,
-            new string('C', 64));
-
-        // Verify EncodedPreview, FixedPreview, and raw-input Annotation bind non-(0,0) CFA phase into both
-        // Recipe.IdentitySha256 and OutputIdentitySha256 while preserving historical (0,0) RGGB and legacy keys.
         var recipeCases = new (string RecipeName, JsonElement Options, string Variant, ProcessingAnnotationInput? Annotation, string GoldenRggbRecipe, string GoldenRggbOutput)[]
         {
             (BuiltInProcessingRecipes.EncodedPreview, encodedOptions, "preview", null,
@@ -235,9 +189,6 @@ public sealed class BayerPhaseRecipeTests
             (BuiltInProcessingRecipes.FixedPreview, fixedOptions, "fixed-preview", null,
                 "15A1782B2ABA9DD9CDFBA461BBA4CC6FF3D0D8BCDBC9217C266C6F4A90D7DB81",
                 "CCD5E9D7CC90B35EE2D8BEB39053C2CA4D398E57618AB95408AF5B2CBD5C18E5"),
-            (BuiltInProcessingRecipes.Annotation, annotationOptions, "annotated", annotationInput,
-                "CAADC0B2498AFBAD59F8DEB7ECACF5CD6D8232DAA0EB9D4DC9596868B5FD0611",
-                "450A3454CFF62AF6A6AF245AB907644FB67C0253287E44D96A565435C21F1842")
         };
 
         foreach (var (recipeName, options, variant, annotation, goldenRggbRecipe, goldenRggbOutput) in recipeCases)

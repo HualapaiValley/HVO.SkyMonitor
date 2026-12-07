@@ -21,6 +21,8 @@
     <AppendRuntimeIdentifierToOutputPath Condition="'$(_IsPublishing)' != 'true' and '$(AppendRuntimeIdentifierToOutputPath)' == ''">false</AppendRuntimeIdentifierToOutputPath>
     <!-- Keep runtime bundling a publish concern. -->
     <SelfContained Condition="'$(SelfContained)' == ''">false</SelfContained>
+    <!-- The two CLI projects use the CameraAgent image's servicing patch for their runtime packs and apphosts. -->
+    <HvoCliRuntimePackVersion>10.0.15</HvoCliRuntimePackVersion>
   </PropertyGroup>
   <!--
     The product version (install contract section 1, #1310): one version for every program and image, the next

@@ -266,6 +266,7 @@ internal static class RawCaptureDescriptorFactory
             ? CaptureContractJson.SerializeToElement(new
             {
                 schemaVersion = CapturePipelineSchemaVersions.ExplicitV2,
+                // The bound revision's policy is part of the retained processing identity.
                 dependencyPolicy = configuration.Pipeline.DependencyPolicy,
                 steps
             })

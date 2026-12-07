@@ -503,7 +503,7 @@ public sealed class CaptureControlConfigurationTests
           },
           "pipeline": {
             "schemaVersion": "cameraagent-capture-pipeline-v2",
-            "dependencyPolicy": "reject-enabled-dependent-v1",
+            "dependencyPolicy": "reject-enabled-hard-dependent-v1",
             "steps": []
           },
           "schedule": {

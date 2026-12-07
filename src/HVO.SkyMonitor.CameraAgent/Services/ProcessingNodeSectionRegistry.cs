@@ -25,32 +25,29 @@ internal static class ProcessingNodeSectionRegistry
     private static readonly ImmutableArray<SectionEntry> Entries =
     [
         new("scene-overlay", "Scene overlay",
-            [ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias, SceneStylePresentation.StepAlias],
-            "This graph has no supported scene overlay node. Add ScenePresentationLayer with its ProjectedScene input to configure visibility, sizes and constellation style."),
+            [SceneStylePresentation.StepAlias],
+            "This graph has no supported scene overlay node. Add SceneStylePresentationLayerV1 with its ProjectedScene input to configure visibility, sizes and constellation style."),
         new("constellations", "Constellations",
-            [ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias, SceneStylePresentation.StepAlias],
-            "This graph has no supported scene overlay node. Add ScenePresentationLayer with its ProjectedScene input to configure visibility, sizes and constellation style."),
+            [SceneStylePresentation.StepAlias],
+            "This graph has no supported scene overlay node. Add SceneStylePresentationLayerV1 with its ProjectedScene input to configure visibility, sizes and constellation style."),
         new("deep-sky", "Deep-sky overlay",
-            [ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias, SceneStylePresentation.StepAlias],
-            "This graph has no supported scene overlay node for deep-sky styling. Add ScenePresentationLayer or SceneStylePresentationLayerV1 with its ProjectedScene input to configure deep-sky style and label settings; saving, validation and activation remain separate."),
+            [SceneStylePresentation.StepAlias],
+            "This graph has no supported scene overlay node for deep-sky styling. Add SceneStylePresentationLayerV1 with its ProjectedScene input to configure deep-sky style and label settings; saving, validation and activation remain separate."),
         new("frame-facts", "Frame Facts",
             [FrameFactsPresentation.StepAlias],
             "This graph has no Frame Facts node. Add FrameFactsPresentationLayerV1 with its ProjectedScene and combined-preview inputs, and explicitly opt manifest/materializer consumers in before previewing the plan."),
-        new("legacy-annotation", "Legacy annotation",
-            ["Annotation"],
-            "This graph has no supported legacy Annotation node. Select a retained graph with Annotation to edit its existing styling. Missing or unsupported nodes are not replaced or upgraded; saving, validation and activation remain separate."),
         new("weather-cloud-overlay", "Weather and cloud overlay",
             ["WeatherCloudOverlay"],
             "This graph has no weather and cloud overlay node. Add WeatherCloudOverlay with an explicit preview and CloudAssessment dependency to configure it; saving and activation remain separate."),
         new("cloud-layer", "Cloud layer",
             ["CloudPresentationLayer"],
             "This graph has no supported cloud layer node. Select a retained graph with CloudPresentationLayer to edit labels and line thickness. Dimensions and assessment bindings must already be configured; missing or unsupported nodes are not created or upgraded. Saving, validation and activation remain separate."),
-        new("environment-layer", "Environment layer",
-            ["EnvironmentPresentationLayer"],
-            "This graph has no supported environment layer node. Select a retained graph with EnvironmentPresentationLayer to edit scale, inset and line spacing. Dimensions and source/stack bindings must already be configured; missing or unsupported nodes are not created or upgraded. Saving, validation and activation remain separate."),
         new("predicted-satellite-layer", "Predicted satellite layer",
             ["CaptureSatelliteLayer"],
             "This graph has no supported predicted satellite layer node. Select a saved graph with CaptureSatelliteLayer and its capture-bound prediction inputs. Saving, validation and activation remain separate."),
+        new("predicted-small-body-layer", "Predicted comet and asteroid layer",
+            [PredictedSmallBodyLayer.LayerKind],
+            "Add PredictedSmallBodyLayer with an explicit raw dependency and connect its output to an Overlay manifest."),
         new("overlay-manifest", "Overlay manifest",
             ["OverlayManifest"],
             "This graph has no supported Overlay manifest node. Existing layer producers and required dependencies must be configured explicitly."),
@@ -140,7 +137,7 @@ internal static class ProcessingNodeSectionRegistry
             entry.Aliases.Any(alias => string.Equals(alias, stepAlias, StringComparison.OrdinalIgnoreCase));
 
     public static bool IsSceneAlias(string? stepAlias)
-        => stepAlias is ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias or SceneStylePresentation.StepAlias;
+        => stepAlias is SceneStylePresentation.StepAlias;
 
     public static string OptionsSectionId(IReadOnlyList<ProcessingGraphDraftModel.NodeRow> nodes, ProcessingGraphDraftModel.NodeRow node)
     {
@@ -189,10 +186,8 @@ internal static class ProcessingNodeSectionRegistry
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            [ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias] = "constellations",
             [SceneStylePresentation.StepAlias] = "constellations",
-            [FrameFactsPresentation.StepAlias] = "frame-facts",
-            ["Annotation"] = "legacy-annotation"
+            [FrameFactsPresentation.StepAlias] = "frame-facts"
         };
         foreach (var entry in Entries)
         {

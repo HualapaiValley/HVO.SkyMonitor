@@ -6,7 +6,8 @@ name: Release
 #   gate          admit the tag, read-only: annotated, names the product version (Directory.Build.props), on main, a
 #                 final release's notes present, not yet released, and the production-release environment requires a
 #                 reviewer (scripts/release:gate)
-#   ci            the CI qualification of the tagged commit: the whole CI workflow, called (ci.yml, workflow_call)
+#   ci-fallback   call the full CI workflow when Gate cannot verify an existing main-push CI attempt
+#   ci            require verified reuse or successful full CI for the tagged commit
 #   image jobs    build amd64 and arm64 natively on GitHub-hosted runners, after the gate/qualification
 #   build         verify and combine their OCI archives, then build every release file from the qualified commit, read-only (scripts/release:assets)
 #   draft         push the image by its version tag, attest the image and every file, and create a draft release
@@ -55,6 +56,10 @@ jobs:
       commit: ${{ steps.gate.outputs.commit }}
       created: ${{ steps.gate.outputs.created }}
       prerelease: ${{ steps.gate.outputs.prerelease }}
+      reuse_ci: ${{ steps.main-ci.outputs.reuse_ci }}
+      ci_run_id: ${{ steps.main-ci.outputs.ci_run_id }}
+      ci_run_attempt: ${{ steps.main-ci.outputs.ci_run_attempt }}
+      ci_run_url: ${{ steps.main-ci.outputs.ci_run_url }}
     steps:
       - name: Checkout the tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,18 +77,52 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]
           # Final release notes are assembled in the release PR and checked from this tag.
           ./scripts/release:gate "$TAG" "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
+      - name: Look for verified full CI on main
+        id: main-ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.gate.outputs.commit }}
+        run: ./scripts/release:find-main-ci "$COMMIT" >> "$GITHUB_OUTPUT"
 
-  # The qualification main's pushes run, for the tagged commit, before anything is built from it.
-  ci:
+  ci-fallback:
     name: Release / CI
     needs: gate
+    if: needs.gate.outputs.reuse_ci != '1'
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
 
+  ci:
+    name: Release / CI Qualification
+    needs: [gate, ci-fallback]
+    if: ${{ !failure() && !cancelled() && needs.gate.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require full CI for the tagged commit
+        env:
+          REUSE_CI: ${{ needs.gate.outputs.reuse_ci }}
+          CI_RUN_ID: ${{ needs.gate.outputs.ci_run_id }}
+          CI_RUN_ATTEMPT: ${{ needs.gate.outputs.ci_run_attempt }}
+          CI_RUN_URL: ${{ needs.gate.outputs.ci_run_url }}
+          FALLBACK_RESULT: ${{ needs.ci-fallback.result }}
+        run: |
+          if [[ "$REUSE_CI" == 1 && "$FALLBACK_RESULT" == skipped &&
+                -n "$CI_RUN_ID" && -n "$CI_RUN_ATTEMPT" && -n "$CI_RUN_URL" ]]; then
+            printf 'Verified main-push CI run %s attempt %s: %s\n' "$CI_RUN_ID" "$CI_RUN_ATTEMPT" "$CI_RUN_URL"
+          elif [[ "$REUSE_CI" != 1 && "$FALLBACK_RESULT" == success ]]; then
+            echo 'Full CI fallback succeeded for the tagged commit.'
+          else
+            printf 'CI qualification rejected: reuse_ci=%s, ci-fallback=%s\n' "$REUSE_CI" "$FALLBACK_RESULT" >&2
+            exit 1
+          fi
+
+  # Explicit success checks let these jobs run after a skipped ci-fallback ancestor.
   build-amd64:
     name: Release / Image (amd64)
     needs: [gate, ci]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.ci.result == 'success' }}
     uses: ./.github/workflows/release-image.yml
     with:
       architecture: amd64
@@ -94,6 +133,7 @@ jobs:
   build-arm64:
     name: Release / Image (arm64)
     needs: [gate, ci]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.ci.result == 'success' }}
     uses: ./.github/workflows/release-image.yml
     with:
       architecture: arm64
@@ -104,6 +144,9 @@ jobs:
   build:
     name: Release / Build
     needs: [gate, build-amd64, build-arm64]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' &&
+          needs.build-amd64.result == 'success' && needs.build-arm64.result == 'success' }}
     runs-on: ubuntu-24.04
     # Native image builds run in parallel above; this job verifies, combines and packages their output.
     timeout-minutes: 120
@@ -170,6 +213,7 @@ jobs:
   draft:
     name: Release / Draft
     needs: [gate, build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # The job that pushes, attests and creates the draft. It builds nothing: it runs the tagged commit's own scripts on
@@ -320,7 +364,9 @@ jobs:
     name: Release / Install and Upgrade
     needs: [gate, draft]
     # Tag pushes alone; the arm64 runner never runs a pull request's code.
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' && needs.draft.result == 'success' &&
+          github.event_name == 'push' && github.ref_type == 'tag' }}
     strategy:
       fail-fast: false
       matrix:
@@ -363,6 +409,9 @@ jobs:
   publish:
     name: Release / Publish
     needs: [gate, draft, install-test]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' &&
+          needs.draft.result == 'success' && needs.install-test.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # GitHub holds this job until a required reviewer of production-release approves it. The first step checks the
@@ -431,7 +480,9 @@ jobs:
     name: Release / Latest Image
     needs: [gate, draft, publish]
     # Only after publishing made this release the latest release. Re-running this job alone moves latest again.
-    if: needs.publish.outputs.moved == 'true'
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' && needs.draft.result == 'success' &&
+          needs.publish.result == 'success' && needs.publish.outputs.moved == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # The publish job's group: another release is published or tagged latest before or after this, never meanwhile.

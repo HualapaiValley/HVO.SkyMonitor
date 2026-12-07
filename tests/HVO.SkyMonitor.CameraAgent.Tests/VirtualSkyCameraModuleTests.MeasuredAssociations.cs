@@ -259,7 +259,7 @@ public sealed partial class VirtualSkyCameraModuleTests
     [TestMethod]
     public void OptInExpectedNotDetectedAndExposureAssociationOptionsPreserveLegacyDefaults()
     {
-        var legacyScene = new ScenePresentationLayerProcessingStepOptions();
+        var legacyScene = new SceneStylePresentationStepOptions();
         var legacySceneJson = JsonSerializer.SerializeToElement(legacyScene);
         Assert.IsFalse(legacySceneJson.TryGetProperty("IncludeExpectedNotDetectedLayer", out _));
         Assert.IsFalse(legacySceneJson.TryGetProperty("ExpectedNotDetectedOutputVariant", out _));
@@ -270,12 +270,8 @@ public sealed partial class VirtualSkyCameraModuleTests
         Assert.IsFalse(legacyManifestJson.TryGetProperty("IncludeExpectedNotDetectedLayer", out _));
         Assert.IsFalse(legacyManifestJson.TryGetProperty("ExpectedNotDetectedVariant", out _));
 
-        var legacyAnnotation = new AnnotationProcessingStepOptions();
-        var legacyAnnotationJson = JsonSerializer.SerializeToElement(legacyAnnotation);
-        Assert.IsFalse(legacyAnnotationJson.TryGetProperty("UseExposureAssociations", out _));
-
-        var optedScene = new ScenePresentationLayerCaptureProcessingStep(
-            new("scene-overlay", "ScenePresentationLayer", 20),
+        var optedScene = new SceneStylePresentationCaptureProcessingStep(
+            new("scene-overlay", "SceneStylePresentationLayerV1", 20),
             new() { IncludeExpectedNotDetectedLayer = true, UseExposureAssociations = true });
         Assert.IsTrue(optedScene.Outputs.Any(static o => o.Variant == "expected-not-detected-layer-v1"));
         Assert.IsTrue(optedScene.DependencyRequirements.Any(static r =>
@@ -286,22 +282,14 @@ public sealed partial class VirtualSkyCameraModuleTests
             new() { IncludeExpectedNotDetectedLayer = true });
         Assert.IsTrue(optedManifest.DependencyRequirements.Any(static r => r.Variant == "expected-not-detected-layer-v1"));
 
-        var optedAnnotation = new AnnotationCaptureProcessingStep(
-            new("annotation", "Annotation", 70),
-            new() { UseExposureAssociations = true },
-            new ProjectedSceneStore(),
-            new StubAnnotationSceneProvider(),
-            new CameraAgentRecipeExecutionAdapter(new ProcessingRecipeExecutor()));
-        Assert.IsTrue(optedAnnotation.DependencyRequirements.Any(static r =>
-            r.RecipeNames?.Contains(ExposureAssociationProducts.RecipeName) == true));
     }
 
     [TestMethod]
-    public async Task UseExposureAssociationsExecutesEndToEndOnVirtualSkyForScenePresentationAndAnnotation()
+    public async Task UseExposureAssociationsExecutesEndToEndOnVirtualSkyForScenePresentation()
     {
         // Sol M3: ordinary VirtualSky graph where ProjectedScene is VirtualRenderAuthoritative,
         // ExposureCatalogPrediction is Predicted, ExposureStellarAssociations binds ExposureCatalogPrediction,
-        // and downstream ScenePresentationLayer + Annotation both opt into UseExposureAssociations = true.
+        // and downstream SceneStylePresentationLayerV1 opts into UseExposureAssociations = true.
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-m3-use-exposure");
         var token = TestContext.CancellationToken;
         var start = new DateTimeOffset(2026, 11, 20, 22, 30, 0, TimeSpan.Zero);
@@ -351,8 +339,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                     new("MeasuredStellarAssociations", "associated", DependsOn: ["scene"], Required: false, Publication: durable),
                     new("Preview", "preview", DependsOn: ["$raw"], Required: false, Publication: durable,
                         Options: JsonSerializer.SerializeToElement(new { outputVariant = "m3-preview" })),
-                    new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                        Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                    new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                        Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                         {
                             UseExposureAssociations = true,
                             IncludeExpectedNotDetectedLayer = true,
@@ -360,14 +348,6 @@ public sealed partial class VirtualSkyCameraModuleTests
                             LabelScale = 1,
                             MaximumLabelMagnitude = 6.5
                         })),
-                    new("Annotation", "annotated", DependsOn: ["preview", "scene", "associated"], Required: false, Publication: durable,
-                        Options: JsonSerializer.SerializeToElement(new
-                        {
-                            requireProjectedSceneDependency = true,
-                            useExposureAssociations = true,
-                            expectedPositionDiagnostics = false,
-                            maximumLabelMagnitude = 6.5
-                        }))
                 ]
             }
         };
@@ -419,7 +399,7 @@ public sealed partial class VirtualSkyCameraModuleTests
             var detail = await store.ReadExecutionDetailAsync(linear!.Product!.Slot.ExecutionId, token).ConfigureAwait(false);
             Assert.IsNotNull(detail);
 
-            // Confirm VirtualRenderAuthoritative scene != ExposureCatalogPrediction scene, yet BOTH consumers completed cleanly!
+            // Confirm VirtualRenderAuthoritative scene != ExposureCatalogPrediction scene, and scene presentation accepts the measured associations.
             var persistence = provider.GetRequiredService<CaptureProcessingPersistence>();
             var renderSceneOutput = Assert.ContainsSingle(detail.Nodes.Single(static n => n.NodeId == "scene").Outputs);
             var renderScene = ProjectedSceneJson.Parse((await persistence.ReadCenteredViewParentAsync(captureId, renderSceneOutput.ArtifactId, token).ConfigureAwait(false)).Payload).Scene!;
@@ -431,13 +411,10 @@ public sealed partial class VirtualSkyCameraModuleTests
             var starPayload = PresentationLayerPayloadJson.Parse(
                 (await persistence.ReadCenteredViewParentAsync(captureId, starLayerOutput.ArtifactId, token).ConfigureAwait(false)).Payload).Payload!;
             Assert.IsTrue(starPayload.TextBlocks.Any(static b => b.Lines[0] == "M3 Matched"),
-                $"ScenePresentationLayer must label matched star. labels=[{string.Join(", ", starPayload.TextBlocks.Select(b => b.Lines[0]))}]");
+                $"SceneStylePresentationLayerV1 must label matched star. labels=[{string.Join(", ", starPayload.TextBlocks.Select(b => b.Lines[0]))}]");
             Assert.IsTrue(starPayload.TextBlocks.Any(static b => b.Lines[0] == "Jupiter"),
-                $"ScenePresentationLayer must label matched Jupiter. labels=[{string.Join(", ", starPayload.TextBlocks.Select(b => b.Lines[0]))}]");
+                $"SceneStylePresentationLayerV1 must label matched Jupiter. labels=[{string.Join(", ", starPayload.TextBlocks.Select(b => b.Lines[0]))}]");
 
-            var annotatedNode = detail.Nodes.Single(static n => n.NodeId == "annotated");
-            Assert.AreEqual(nameof(DurableProcessingNodeStatus.Completed), annotatedNode.Status, annotatedNode.Reason);
-            Assert.ContainsSingle(annotatedNode.Outputs);
         }
         finally
         {
@@ -449,7 +426,7 @@ public sealed partial class VirtualSkyCameraModuleTests
     public async Task CenteredExpectedNotDetectedHasSingleAuthoritativeProducerInBothArrivalOrders()
     {
         // Sol M4 + Opus L5: when a centered graph includes both ExposureStellarAssociations and
-        // ScenePresentationLayer(IncludeExpectedNotDetectedLayer = true), ExposureStellarAssociations is the
+        // SceneStylePresentationLayerV1(IncludeExpectedNotDetectedLayer = true), ExposureStellarAssociations is the
         // sole authoritative centered producer of expected-not-detected regardless of arrival order.
         var token = TestContext.CancellationToken;
         var start = new DateTimeOffset(2026, 11, 20, 22, 30, 0, TimeSpan.Zero);
@@ -482,8 +459,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                     ?
                     [
                         .. subProfile.Pipeline.Steps,
-                        new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 IncludeExpectedNotDetectedLayer = true
                             })),
@@ -493,8 +470,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                     [
                         .. subProfile.Pipeline.Steps,
                         new("MeasuredStellarAssociations", "associated", DependsOn: ["scene"], Required: false, Publication: durable),
-                        new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 UseExposureAssociations = true,
                                 IncludeExpectedNotDetectedLayer = true
@@ -546,7 +523,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                 Assert.AreEqual("associated", soleWriter.Key.Producer);
                 Assert.IsFalse(configured.Keys.Any(static k =>
                     k.Producer == "scene-overlay" && k.Variant == "expected-not-detected-layer-v1"),
-                    "ScenePresentationLayer must not also bind centered expected-not-detected when ExposureStellarAssociations is configured.");
+                    "SceneStylePresentationLayerV1 must not also bind centered expected-not-detected when ExposureStellarAssociations is configured.");
 
                 var setpoint = new CaptureSetpoint(TimeSpan.FromSeconds(1), 1, null, null);
                 await ingress.DispatchCenteredAsync(reservation.Pending.Key, setpoint, null, "m4-order", token).ConfigureAwait(false);
@@ -1311,8 +1288,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                                     .. profile.Pipeline.Steps,
                                     new("MeasuredStellarAssociations", "associated", DependsOn: ["scene"], Required: false,
                                         Options: assocOptions, Publication: durable),
-                                    new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                                        Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                                    new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                                        Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                                         {
                                             UseExposureAssociations = true,
                                             IncludeExpectedNotDetectedLayer = true
@@ -1595,8 +1572,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                     new("MeasuredStellarAssociations", "associated", DependsOn: ["scene"], Required: false, Publication: durable),
                     new("Preview", "preview", DependsOn: ["$raw"], Required: false, Publication: durable,
                         Options: JsonSerializer.SerializeToElement(new { outputVariant = "opm1-preview" })),
-                    new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                        Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                    new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                        Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                         {
                             UseExposureAssociations = true,
                             IncludeExpectedNotDetectedLayer = true,
@@ -1604,14 +1581,6 @@ public sealed partial class VirtualSkyCameraModuleTests
                             LabelScale = 1,
                             MaximumLabelMagnitude = 6.5
                         })),
-                    new("Annotation", "annotated", DependsOn: ["preview", "scene", "associated"], Required: false, Publication: durable,
-                        Options: JsonSerializer.SerializeToElement(new
-                        {
-                            requireProjectedSceneDependency = true,
-                            useExposureAssociations = true,
-                            expectedPositionDiagnostics = false,
-                            maximumLabelMagnitude = 6.5
-                        }))
                 ]
             }
         };
@@ -1673,7 +1642,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                 "Production VirtualSky render epoch and ms-truncated ExposureCatalogPrediction epoch must genuinely differ.");
             Assert.AreNotEqual(renderScene.SceneIdentitySha256, assocEvidence.Scene.SceneIdentitySha256);
 
-            // Both scene-overlay and annotated MUST succeed (Completed, NOT TerminalFailure)!
+            // Scene style must accept the association across the compatible exposure epochs.
             var sceneOverlayNode = detail.Nodes.Single(static n => n.NodeId == "scene-overlay");
             Assert.AreEqual(nameof(DurableProcessingNodeStatus.Completed), sceneOverlayNode.Status, sceneOverlayNode.Reason);
             var starLayerOut = sceneOverlayNode.Outputs.Single(static o => o.Variant == "scene-annotation-layer-v1");
@@ -1683,9 +1652,6 @@ public sealed partial class VirtualSkyCameraModuleTests
             Assert.IsTrue(starPayload.TextBlocks.Any(static b => b.Lines[0] == "Jupiter"));
             Assert.IsFalse(starPayload.TextBlocks.Any(static b => b.Lines[0].Contains("OpM1 Absent", StringComparison.Ordinal)));
 
-            var annotatedNode = detail.Nodes.Single(static n => n.NodeId == "annotated");
-            Assert.AreEqual(nameof(DurableProcessingNodeStatus.Completed), annotatedNode.Status, annotatedNode.Reason);
-            Assert.ContainsSingle(annotatedNode.Outputs);
         }
         finally
         {
@@ -1739,8 +1705,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                                 Steps =
                                 [
                                     .. profile.Pipeline.Steps,
-                                    new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
-                                        Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                                    new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
+                                        Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                                         {
                                             IncludeExpectedNotDetectedLayer = true
                                         }))
@@ -1956,8 +1922,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                             new("MeasuredStellarAssociations", "associated", DependsOn: ["scene"], Required: false,
                                 Options: JsonSerializer.SerializeToElement(new { outputVariant = "custom-exposure-assoc" }),
                                 Publication: durable),
-                            new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                                Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                            new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                                Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                                 {
                                     UseExposureAssociations = true,
                                     IncludeExpectedNotDetectedLayer = true
@@ -2112,8 +2078,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                     Steps =
                     [
                         .. profile.Pipeline.Steps,
-                        new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 AnnotationOutputVariant = annotationVariant,
                                 IncludeExpectedNotDetectedLayer = true,
@@ -2266,7 +2232,7 @@ public sealed partial class VirtualSkyCameraModuleTests
         Assert.IsTrue(System.ComponentModel.DataAnnotations.Validator.TryValidateObject(
             manifestOverrideOptions, new(manifestOverrideOptions), new List<System.ComponentModel.DataAnnotations.ValidationResult>(), true));
 
-        // Execute ScenePresentationLayer -> OverlayManifest -> PresentationMaterializer end-to-end on a real scene.
+        // Execute SceneStylePresentationLayerV1 -> OverlayManifest -> PresentationMaterializer end-to-end on a real scene.
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-d7-materializer");
         try
         {
@@ -2333,7 +2299,7 @@ public sealed partial class VirtualSkyCameraModuleTests
             context.RegisterProcessingProduct(sceneProduct);
 
             context.BeginNode("scene-layer", ["scene"]);
-            await new ScenePresentationLayerCaptureProcessingStep(new("scene-layer", "ScenePresentationLayer", 20),
+            await new SceneStylePresentationCaptureProcessingStep(new("scene-layer", "SceneStylePresentationLayerV1", 20),
                 new() { IncludeExpectedNotDetectedLayer = true, ExpectedPositionDiagnostics = false })
                 .ProcessAsync(context, token).ConfigureAwait(false);
 
@@ -2431,8 +2397,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                         new("MeasuredStellarAssociations", "associated", DependsOn: ["scene"], Required: false,
                             Options: JsonSerializer.SerializeToElement(new { outputVariant = "custom-exposure-assoc" }),
                             Publication: durable),
-                        new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 UseExposureAssociations = true,
                                 IncludeExpectedNotDetectedLayer = true
@@ -2590,7 +2556,7 @@ public sealed partial class VirtualSkyCameraModuleTests
         bool clearProvenanceJson,
         bool clearNodeOutputs)
     {
-        // Astra D5-M3 + Opus D6-L1: with two ScenePresentationLayer nodes (scene-overlay vs scene-overlay-z) carrying
+        // Astra D5-M3 + Opus D6-L1: with two SceneStylePresentationLayerV1 nodes (scene-overlay vs scene-overlay-z) carrying
         // distinct variants and settings, archive reconstruction without the frozen graph must deterministically select
         // the exact same diagnostic AND star-annotations artifact as ReadConfigured(graph), regardless of execution
         // order, arrival order, custom variants, renamed legacy aliases, cleared provenance_json, or retained/cleared
@@ -2607,7 +2573,7 @@ public sealed partial class VirtualSkyCameraModuleTests
             var loc = profile.DeploymentLocation!;
             var ra = AstronomyTime.LocalMeanSiderealDegrees(start, loc.LongitudeDegrees) / 15d;
             // Two scene stars with distinct magnitudes (0.4 vs 3.5) so MaximumLabelMagnitude 2.0 vs 6.5 produces
-            // genuinely distinct diagnostic payloads and artifact IDs on the two ScenePresentationLayer nodes.
+            // genuinely distinct diagnostic payloads and artifact IDs on the two SceneStylePresentationLayerV1 nodes.
             var brightStar = new CelestialCatalogObject("star:d5m3-bright", "D5M3 Bright", ra, loc.LatitudeDegrees, 0.4, 0.65);
             var fainterStar = new CelestialCatalogObject("star:d5m3-faint", "D5M3 Faint", (ra + 1.2) % 24, loc.LatitudeDegrees + 12, 3.5, 0.65);
             var predCat = new TestMetadataCatalog([brightStar, fainterStar]);
@@ -2619,10 +2585,10 @@ public sealed partial class VirtualSkyCameraModuleTests
             var secondDiagVariant = renamedAlias ? "expected-not-detected-layer-v1" : "second-diag";
 
             var firstStep = new CaptureProcessingStepConfig(
-                "ScenePresentationLayer", "scene-overlay",
+                "SceneStylePresentationLayerV1", "scene-overlay",
                 Order: reverseExecutionOrder ? 30 : 25,
                 DependsOn: ["scene"], Required: false, Publication: durable,
-                Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                 {
                     AnnotationOutputVariant = firstAnnotVariant,
                     CardinalOutputVariant = "scene-cardinal-a",
@@ -2633,10 +2599,10 @@ public sealed partial class VirtualSkyCameraModuleTests
                     MaximumLabelMagnitude = 2.0
                 }));
             var secondStep = new CaptureProcessingStepConfig(
-                "ScenePresentationLayer", "scene-overlay-z",
+                "SceneStylePresentationLayerV1", "scene-overlay-z",
                 Order: reverseExecutionOrder ? 25 : 30,
                 DependsOn: ["scene"], Required: false, Publication: durable,
-                Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                 {
                     AnnotationOutputVariant = secondAnnotVariant,
                     CardinalOutputVariant = "scene-cardinal-z",
@@ -2716,9 +2682,9 @@ public sealed partial class VirtualSkyCameraModuleTests
             var firstAnnot = sources.Single(s => s.Slot.Producer == "scene-overlay" && s.Slot.Variant == firstAnnotVariant);
             var secondAnnot = sources.Single(s => s.Slot.Producer == "scene-overlay-z" && s.Slot.Variant == secondAnnotVariant);
             Assert.AreNotEqual(firstDiag.Product!.ArtifactId, secondDiag.Product!.ArtifactId,
-                "The two ScenePresentationLayer nodes must produce genuinely distinct diagnostic artifacts.");
+                "The two SceneStylePresentationLayerV1 nodes must produce genuinely distinct diagnostic artifacts.");
             Assert.AreNotEqual(firstAnnot.Product!.ArtifactId, secondAnnot.Product!.ArtifactId,
-                "The two ScenePresentationLayer nodes must produce genuinely distinct annotation artifacts.");
+                "The two SceneStylePresentationLayerV1 nodes must produce genuinely distinct annotation artifacts.");
             if (reverseExecutionOrder)
                 Assert.IsLessThan(firstDiag.Revision!.Value, secondDiag.Revision!.Value);
 
@@ -2827,8 +2793,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                     Steps =
                     [
                         .. profile.Pipeline.Steps,
-                        new("ScenePresentationLayer", "scene-overlay", Order: 30, DependsOn: ["scene"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", Order: 30, DependsOn: ["scene"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 AnnotationOutputVariant = "custom-stars-a",
                                 CardinalOutputVariant = "scene-cardinal-a",
@@ -2838,8 +2804,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                                 ExpectedNotDetectedOutputVariant = "scene-annotation-layer-v1",
                                 MaximumLabelMagnitude = 2.0
                             })),
-                        new("ScenePresentationLayer", "scene-overlay-z", Order: 25, DependsOn: ["scene"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay-z", Order: 25, DependsOn: ["scene"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 AnnotationOutputVariant = "custom-stars-z",
                                 CardinalOutputVariant = "scene-cardinal-z",
@@ -2972,8 +2938,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                     Steps =
                     [
                         .. profile.Pipeline.Steps,
-                        new("ScenePresentationLayer", "scene-overlay", Order: 30, DependsOn: ["scene"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", Order: 30, DependsOn: ["scene"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 AnnotationOutputVariant = "custom-stars-a",
                                 CardinalOutputVariant = "scene-cardinal-a",
@@ -2983,8 +2949,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                                 ExpectedNotDetectedOutputVariant = "scene-annotation-layer-v1",
                                 MaximumLabelMagnitude = 2.0
                             })),
-                        new("ScenePresentationLayer", "scene-overlay-z", Order: 25, DependsOn: ["scene"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay-z", Order: 25, DependsOn: ["scene"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 AnnotationOutputVariant = "custom-stars-z",
                                 CardinalOutputVariant = "scene-cardinal-z",
@@ -3128,8 +3094,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                         new("MeasuredStellarAssociations", "associated", Order: 30, DependsOn: ["scene"], Required: false,
                             Options: JsonSerializer.SerializeToElement(new { outputVariant = "custom-assoc" }),
                             Publication: durable),
-                        new("ScenePresentationLayer", "scene-overlay", Order: 35, DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", Order: 35, DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 UseExposureAssociations = true,
                                 IncludeExpectedNotDetectedLayer = true
@@ -3329,8 +3295,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                         new("MeasuredStellarAssociations", "associated", Order: 30, DependsOn: ["scene"], Required: false,
                             Options: JsonSerializer.SerializeToElement(new { outputVariant = "custom-assoc" }),
                             Publication: durable),
-                        new("ScenePresentationLayer", "scene-overlay", Order: 35, DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", Order: 35, DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 UseExposureAssociations = true,
                                 IncludeExpectedNotDetectedLayer = true
@@ -3502,8 +3468,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                         new("MeasuredStellarAssociations", "zz-associated", DependsOn: ["scene"], Required: false,
                             Options: JsonSerializer.SerializeToElement(new { outputVariant = "custom-zz-assoc" }),
                             Publication: durable),
-                        new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "zz-associated"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "zz-associated"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 UseExposureAssociations = true,
                                 IncludeExpectedNotDetectedLayer = true
@@ -3677,8 +3643,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                         new("MeasuredStellarAssociations", "associated", DependsOn: ["scene"], Required: false,
                             Options: JsonSerializer.SerializeToElement(new { outputVariant = "custom-assoc" }),
                             Publication: durable),
-                        new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
-                            Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+                        new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene", "associated"], Required: false, Publication: durable,
+                            Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                             {
                                 UseExposureAssociations = true,
                                 IncludeExpectedNotDetectedLayer = true,
@@ -3831,14 +3797,4 @@ public sealed partial class VirtualSkyCameraModuleTests
             _inner.QueryCandidatesAsync(query, cancellationToken);
     }
 
-    private sealed class StubAnnotationSceneProvider : IAnnotationSceneProvider
-    {
-        public ValueTask<AnnotationSceneResult> BuildAsync(
-            CameraModuleConfig config,
-            ReconstructionDescriptor? descriptor,
-            CameraFrame rawFrame,
-            IReadOnlyList<string> constellationIds,
-            CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
-    }
 }

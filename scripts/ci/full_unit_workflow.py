@@ -34,6 +34,13 @@ def validate(workflow, shards):
     coverage = jobs["coverage"]
     required = jobs["required"]
     complete = "needs.changes.outputs.complete == 'true'"
+    advisory_shards = "needs.changes.outputs.advisory_shards == 'true'"
+    shard_selection = f"{complete} || {advisory_shards}"
+    aggregate_selection = f"always() && ({shard_selection})"
+    qualification_runner = (
+        "${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '[\"ubuntu-24.04\"]' || "
+        "'[\"self-hosted\", \"linux\", \"x64\", \"hvo-skymonitor\", \"hvo-qualification\"]') }}"
+    )
     checkout = "actions/checkout@"
     upload = "actions/upload-artifact@"
     download = "actions/download-artifact@"
@@ -63,7 +70,7 @@ def validate(workflow, shards):
         require(jobs[job].get("runs-on") == "ubuntu-24.04", f"{job} must run on ubuntu-24.04")
     common = {"name", "needs", "if", "runs-on", "timeout-minutes", "steps"}
     require(matrix.keys() == (common - {"name"}) | {"strategy", "env"} and matrix["timeout-minutes"] == 45
-            and matrix["needs"] == ["changes", "catalog-contracts"] and matrix["if"] == complete,
+            and matrix["needs"] == ["changes", "catalog-contracts"] and matrix["if"] == shard_selection,
             "unexpected Unit shard job context or timeout")
     require(matrix["strategy"] == {"fail-fast": False, "matrix": {"shard": list(shards)}},
             "Unit shard matrix differs from the complete partition")
@@ -94,7 +101,7 @@ def validate(workflow, shards):
 
     require(unit.keys() == common and unit["name"] == "Unit Tests"
             and unit["timeout-minutes"] == 45 and unit["needs"] == ["changes", "unit-shards", "architecture"]
-            and unit["if"] == "always() && " + complete, "Unit Tests must gate the entire selected matrix and Architecture & Publish")
+            and unit["if"] == aggregate_selection, "Unit Tests must gate the entire selected matrix and Architecture & Publish")
     gate, get_checkout, get_shards, get_architecture, assemble, bind, publish = steps(unit, [
         "Require successful Unit producers", "Checkout", "Download Unit shard evidence", "Download architecture Unit evidence",
         "Verify and assemble Unit evidence", "Bind Unit evidence", "Upload Unit evidence",
@@ -111,7 +118,8 @@ def validate(workflow, shards):
     action(publish, upload, {"name": artifact, "path": "TestResults/unit/", **upload_inputs})
 
     require(architecture.keys() == common and architecture["name"] == "Architecture & Publish"
-            and architecture["needs"] == "changes" and architecture["if"] == "needs.changes.outputs.mode == 'full'",
+            and architecture["needs"] == "changes" and architecture["runs-on"] == qualification_runner
+            and architecture["if"] == f"needs.changes.outputs.mode == 'full' || {advisory_shards}",
             "Architecture & Publish must provide Unit evidence for full qualification")
     (get_checkout, setup, build, run, _, _, _, bind, unit_upload, coverage_upload, publish_upload) = steps(architecture, [
         "Checkout", "Setup .NET from global.json", "Restore and build Release", "Validate architecture unit contracts",
@@ -147,9 +155,9 @@ def validate(workflow, shards):
     integration_artifact = "integration-test-evidence"
     integration_env = {"INTEGRATION_SHARD": "${{ matrix.shard }}"}
     require(integration_matrix.keys() == (common - {"name"}) | {"strategy", "env"}
-            and integration_matrix["needs"] == "changes" and integration_matrix["if"] == complete
+            and integration_matrix["needs"] == "changes" and integration_matrix["if"] == shard_selection
             and integration_matrix["timeout-minutes"] == 35
-            and integration_matrix["runs-on"] == ["self-hosted", "linux", "x64", "hvo-skymonitor", "hvo-qualification"]
+            and integration_matrix["runs-on"] == qualification_runner
             and integration_matrix["env"] == integration_env, "unexpected Integration shard execution context")
     require(integration_matrix["strategy"] == {"fail-fast": False, "matrix": {
         "shard": list(FULL_UNIT["INTEGRATION_SHARDS"]),
@@ -191,7 +199,7 @@ def validate(workflow, shards):
 
     require(integration.keys() == common and integration["name"] == "Integration Tests"
             and integration["timeout-minutes"] == 35 and integration["needs"] == ["changes", "integration-shards"]
-            and integration["if"] == "always() && " + complete, "Integration Tests must gate the entire selected matrix")
+            and integration["if"] == aggregate_selection, "Integration Tests must gate the entire selected matrix")
     gate, get_checkout, get_shards, assemble, bind, publish = steps(integration, [
         "Require successful Integration shards", "Checkout", "Download Integration shard evidence",
         "Verify and assemble Integration evidence", "Bind Integration evidence", "Upload Integration evidence",
@@ -226,7 +234,7 @@ def validate(workflow, shards):
             './scripts/coverage:enforce --merged coverage-report/Cobertura.xml\n'
             'cat coverage-report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"\n')
 
-    require(required["name"] == "Required CI" and required["if"] == "always()"
+    require(required["name"] == "Required CI" and required["if"] == "always() && !inputs.advisory"
             and {"unit-shards", "unit", "integration-shards", "integration", "architecture", "coverage"} <= set(required["needs"]),
             "Required CI must depend on both matrices, their aggregates, Architecture & Publish and Coverage")
     gate = next(step for step in required["steps"] if step["name"] == "Require every current-head gate")

@@ -1078,7 +1078,7 @@ public sealed class LocalReplayRunnerPerformanceTests
             new CapturePipelineConfig(
                 [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             "issue-425-w6-sized-preview");
 
     private static async Task<RawCaptureReceipt> AcceptDurableLiveAsync(

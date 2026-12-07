@@ -38,4 +38,8 @@
     </None>
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="../fixtures/meteor-showers/v1/identity-only.json" Link="Fixtures/meteor-showers/identity-only.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

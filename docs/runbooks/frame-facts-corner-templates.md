@@ -5,28 +5,10 @@ of the active graph at its Frame Facts section. Alternatively, open **Operations
 → Pipeline → Named graphs**, choose a retained revision, then **Draft a new
 revision from this one**. The source revision remains immutable.
 
-## Convert existing presets explicitly
-
-A legacy `EnvironmentPresentationLayer` node keeps its existing presets until
-you select **Review whole-draft Frame Facts conversion**. Inspect both complete
-pipeline definitions, then choose **Apply conversion to draft** or **Cancel
-conversion**. The proposal must compile before it can be accepted.
-
-Conversion changes every legacy preset node to the opt-in
-`FrameFactsPresentationLayerV1` alias and enables `useRichFrameFacts` on the
-existing manifest/materializer nodes together. It preserves node IDs, order,
-dependencies, publication policy, variant names, selected environment kinds,
-unknown option members and their spelling/content. Omitted legacy environment
-selection, inset and variant defaults are frozen explicitly where the rich
-version has different defaults. Legacy automatic typography becomes explicit
-16-pixel packaged Mono typography; inspect the new appearance. A legacy
-selection with more than seven environment kinds cannot become a single
-8-line corner preset; conversion rejects the whole proposal. Reduce that
-selection explicitly before conversion or author a rich node separately.
-
-No saved revision, current selection or historical product changes when you
-review or accept the proposal. Conversion is a draft operation; saving,
-validation, activation and rollback remain separate.
+The installer defaults include `FrameFactsPresentationLayerV1` with four
+editable templates. In a custom graph, connect the node to `ProjectedScene`
+and the stack preview. Select its facts and layer variants and set
+`useRichFrameFacts: true` in the manifest and materializer options.
 
 ## Edit any corner
 

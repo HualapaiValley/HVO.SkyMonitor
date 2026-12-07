@@ -99,7 +99,7 @@ internal sealed class TelemetryWorkload : IAsyncDisposable
         // Same shipped preview recipe in every arm. No rolling history or optional subscriptions.
         profile["pipeline"]!["steps"] = JsonNode.Parse("""[{"id":"scene","type":"ProjectedScene","order":5,"dependsOn":["$raw"]},{"id":"preview","type":"Preview","order":10,"dependsOn":["$raw"]}]""");
         profile["pipeline"]!["schemaVersion"] = "cameraagent-capture-pipeline-v2";
-        profile["pipeline"]!["dependencyPolicy"] = "reject-enabled-dependent-v1";
+        profile["pipeline"]!["dependencyPolicy"] = "reject-enabled-hard-dependent-v1";
         var options = profile["module"]!["options"]!;
         options["fixedSceneUtc"] = Epoch;
         options["fixedSequenceStartUtc"] = Epoch;

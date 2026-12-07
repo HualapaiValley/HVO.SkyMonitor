@@ -13,7 +13,7 @@ base_ref="${2:-}"
 
 usage() {
   printf 'Usage: scripts/coverage:policy pull_request <base-branch>\n' >&2
-  printf '       scripts/coverage:policy <push|merge_group|workflow_dispatch|workflow_call> [empty-base-ref]\n' >&2
+  printf '       scripts/coverage:policy <push|merge_group|workflow_dispatch|workflow_call|schedule> [empty-base-ref]\n' >&2
   exit 2
 }
 
@@ -27,7 +27,7 @@ case "$event_name" in
       exit 2
     fi
     ;;
-  push | merge_group | workflow_dispatch | workflow_call)
+  push | merge_group | workflow_dispatch | workflow_call | schedule)
     [[ -z "$base_ref" ]] || usage
     ;;
   *) usage ;;

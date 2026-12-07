@@ -11,10 +11,12 @@ public static class PresentationLayerKindSelection
         "cloud-mask", "cloud-labels", "environment",
         "star-annotations", "cardinal-directions", "image-circle", "constellations", "corner-annotations",
         OrbitalTrackPresentation.LayerKind, "scene-deep-sky",
-        MeasuredAssociationPresentation.ExpectedNotDetectedLayerKind
+        MeasuredAssociationPresentation.ExpectedNotDetectedLayerKind, PredictedSmallBodyLayer.LayerKind
     ];
 
     public static bool IsSupported(string kind) => Supported.Contains(kind, StringComparer.Ordinal);
+
+    public static int MaximumSelectionCount { get; } = Supported.Select(Canonicalize).Distinct(StringComparer.Ordinal).Count();
 
     public static string Canonicalize(string kind) => kind switch
     {
@@ -37,7 +39,8 @@ public static class PresentationMaterializerOptionDescriptors
         [
             ProcessingOptionDescriptor.ChoiceCollection("enabledLayerKinds", "enabledLayerKinds", "Enabled layer kinds",
                 "An empty list uses each manifest layer's enabled-by-default setting; it does not hide all layers. An explicit list selects matching retained kinds, including layers disabled by default. Names are case-sensitive and legacy aliases remain supported. Scene-annotation selection retains its existing grouped scene matching. Missing-layer and dependency rules still apply; selecting a kind does not add its producer or dependency.",
-                PresentationLayerKindSelection.Supported, 10, PresentationLayerKindSelection.Canonicalize,
+                PresentationLayerKindSelection.Supported, PresentationLayerKindSelection.MaximumSelectionCount,
+                PresentationLayerKindSelection.Canonicalize,
                 "Using manifest defaults.", "Use manifest defaults")
         ]);
 }

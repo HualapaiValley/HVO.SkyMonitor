@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
@@ -107,8 +108,10 @@ internal sealed class CalibrationCaptureProcessingStep(
                         AuxiliaryInputs: bundle.AuxiliaryInputs,
                         InputArtifactId: input.ArtifactId), cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception exception) when (exception is InvalidDataException or IOException or
-                                                   UnauthorizedAccessException or CalibrationLibraryStoreConflictException)
+                catch (Exception exception) when (
+                    exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+                    exception is InvalidDataException or IOException or
+                        UnauthorizedAccessException or CalibrationLibraryStoreConflictException)
                 {
                     outcome = ProcessingOutcome.TerminalFailure(
                         ProcessingReasonCodes.CalibrationReferenceChecksumMismatch,
@@ -198,7 +201,9 @@ internal sealed class CalibrationCaptureProcessingStep(
                             AuxiliaryInputs: auxiliary,
                             InputArtifactId: input.ArtifactId), cancellationToken).ConfigureAwait(false);
                     }
-                    catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+                    catch (Exception exception) when (
+                        exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+                        exception is InvalidDataException or IOException or UnauthorizedAccessException)
                     {
                         outcome = ProcessingOutcome.TerminalFailure(
                             CalibrationLibraryReasonCodes.Corrupt,

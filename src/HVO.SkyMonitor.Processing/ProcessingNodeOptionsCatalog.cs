@@ -111,11 +111,7 @@ public sealed class ProcessingNodeOptionsCatalog
         }
     }
 
-    /// <summary>Shipped descriptors and explicitly requested upgrades; reads never apply them.</summary>
-    public static ProcessingNodeOptionsCatalog BuiltIn { get; } = new(ProcessingNodeOptionsDescriptors.All,
-        [new SceneStylePresentationUpgrade(ProcessingNodeOptionsDescriptors.ScenePresentationLayerV12.StepVersion),
-         new SceneStylePresentationUpgrade(ProcessingNodeOptionsDescriptors.ScenePresentationLayerV13.StepVersion),
-         new SceneStylePresentationUpgrade(ProcessingNodeOptionsDescriptors.ScenePresentationLayer.StepVersion)]);
+    public static ProcessingNodeOptionsCatalog BuiltIn { get; } = new(ProcessingNodeOptionsDescriptors.All);
 
     public ImmutableArray<ProcessingNodeOptionsDescriptor> Descriptors { get; }
 
@@ -247,18 +243,6 @@ public sealed class ProcessingNodeOptionsCatalog
             return new(null, diagnostics.ToImmutable());
         }
 
-        var sceneVariants = nodes.Where(node => string.Equals(node.StepAlias, SceneStylePresentation.StepAlias, StringComparison.OrdinalIgnoreCase))
-            .SelectMany(node => node.Outputs).Select(output => output.Variant).ToHashSet(StringComparer.Ordinal);
-        if (sceneVariants.Count > 0)
-            for (var index = 0; index < nodes.Count; index++)
-                if (nodes[index].StepAlias.Equals("OverlayManifest", StringComparison.OrdinalIgnoreCase) ||
-                    nodes[index].StepAlias.Equals("PresentationMaterializer", StringComparison.OrdinalIgnoreCase))
-                {
-                    try { nodes[index] = SceneStylePresentationUpgrade.UpgradeConsumer(nodes[index], sceneVariants); }
-                    catch (ArgumentException exception)
-                    { diagnostics.Add(new(ProcessingOptionReasonCodes.NotAllowed, $"nodes[{index}].effectiveOptions", exception.Message)); }
-                }
-        if (diagnostics.Count > 0) return new(null, diagnostics.ToImmutable());
         var result = draft with { Revision = revision, Nodes = nodes.ToImmutable() };
         var compiled = ProcessingGraphCompiler.Compile(result);
         return compiled.IsValid ? new(result, []) : new(null, compiled.Diagnostics);

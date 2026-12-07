@@ -3,6 +3,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using Microsoft.AspNetCore.Components;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Operations;
@@ -121,7 +122,15 @@ internal static class ReservedAutomationTasks
         "time-data-setup-guide",
         new MarkupString(TimeDataBanner));
 
-    internal static IReadOnlyList<ReservedAutomationTask> All { get; } = [Orbital, SpaceWeather, TimeData, Restart];
+    internal static readonly ReservedAutomationTask SmallBodies = new(
+        LocalAutomationTaskKind.SmallBodyEphemerisRefresh,
+        SmallBodyRefreshService.DefinitionId, SmallBodyRefreshService.TaskTarget, LocalAutomationTriggerKind.Periodic,
+        SmallBodyAutomationAdapter.MinimumIntervalSeconds, SmallBodyAutomationAdapter.MaximumIntervalSeconds,
+        SmallBodyAutomationAdapter.DefaultIntervalSeconds, "orbital", "Reserved for the local JPL watchlist.",
+        "21,600 to 604,800 seconds. JPL attempts are at least six hours apart.", "small-bodies", "Small-body ephemeris refresh",
+        "small-body-setup-guide", new MarkupString("Set the JPL watchlist and check refresh status in <a href=\"/operations/software#small-body-snapshot-heading\">Software &amp; Catalog</a>. A daily interval is the default. Acquisition requires the small-body catalog and network access to be enabled in configuration."));
+
+    internal static IReadOnlyList<ReservedAutomationTask> All { get; } = [Orbital, SpaceWeather, TimeData, Restart, SmallBodies];
 
     /// <summary>The reserved task of <paramref name="kind"/>, or null for a task the generic editor configures.</summary>
     internal static ReservedAutomationTask? ForKind(LocalAutomationTaskKind kind)

@@ -161,6 +161,8 @@ public sealed class OrbitalTimeData
     private void RequireDailyBracket(int i) => OrbitalContract.Require(i + 1 < _earthOrientation.Length &&
         _earthOrientation[i + 1].Utc - _earthOrientation[i].Utc == TimeSpan.FromDays(1), "eop-missing-daily-bracket");
 
+    internal int TaiMinusUtcAt(DateTimeOffset utc) => LeapOffset(utc);
+
     private int LeapOffset(DateTimeOffset utc)
     {
         OrbitalContract.Require(utc >= LeapTableCoverage.StartUtc && utc < LeapTableExpiresUtc, "leap-outside-coverage");

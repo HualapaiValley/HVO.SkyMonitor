@@ -22,10 +22,8 @@ Object properties are sorted by `CaptureContractJson`; array and source order ar
 significant. The output identity additionally covers the target role, target
 variant, recipe identity, and ordered immediate source artifact IDs. The target
 variant does not change recipe identity, but does change output identity.
-`CreateRequestedIdentity` binds normalized configuration and the input selector
-without runtime annotation geometry. Annotation execution adds its provenance
-identity, so a catalog request identity is intentionally distinct from the
-identity of each produced annotated artifact.
+`CreateRequestedIdentity` binds normalized configuration and the input selector.
+Execution identities also bind the canonical auxiliary inputs supplied to the recipe.
 
 ## Inputs And Outcomes
 
@@ -59,7 +57,6 @@ filesystem, logging, stream, or disposable Skia types.
 | `linear-normalization` | Transform | Raw | Packed calibrated linear frame | O(pixels), input plus one output |
 | `reference-calibration` | Transform | Raw plus named bias, dark, flat, defect, and profile inputs | Packed calibrated linear frame | O(pixels), five borrowed frames plus one output |
 | `encoded-preview` | Transform | Raw or calibrated | JPEG by default; packed compatibility projection | O(pixels), Mono16 input/histogram/display/output or CFA input/mosaic/RGB/output; JPEG may add one RGBA/native codec copy |
-| `annotation` | Transform | Raw, calibrated, combined, or exact preview result | JPEG by default; packed compatibility projection | O(pixels + rendered geometry), input/display/mask/output; hosts supply projected geometry |
 | `mixed-gain-normalized-mean` | Window, opt-in | Frozen ordered raw inputs, per-gain family masters and normalization plan | Packed combined frame, bounded diagnostic JSON and two UInt8 support rasters | O(pixels x sources), bounded row bands/distinct master tuples plus combined/count/mask outputs (4 bytes per photosite total) |
 | `rolling-mean` | Window | Explicit ordered compatible linear sources | Packed combined linear frame | O(pixels x sources), sources plus UInt64 accumulator and one output; no source is retained |
 | `image-quality` | Analyzer | Any supported unpacked image | Canonical JSON integer statistics | O(samples), no full-frame output |

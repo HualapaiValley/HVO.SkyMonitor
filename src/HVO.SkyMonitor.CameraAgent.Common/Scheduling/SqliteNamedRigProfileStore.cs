@@ -477,7 +477,7 @@ public sealed class SqliteNamedRigProfileStore(
         // The active revision must still be the one used to build the candidate.
         if (scheduleRuntime is not null && scheduleRuntime.Snapshot?.Revision.RevisionId != schedule.ActiveRevision.RevisionId)
             throw new CaptureScheduleStoreConflictException("The active runtime profile is unavailable or changed during staging.");
-        if (scheduleRuntime is not null) _ = scheduleRuntime.Preview(profile, 1);
+        if (scheduleRuntime is not null) _ = scheduleRuntime.Preview(profile, 1, current);
         var hash = LocalCaptureProfileContract.ComputeSha256(profile);
         var number = await ScalarLongAsync(connection, transaction,
             "SELECT COALESCE(MAX(revision_number), 0) + 1 FROM capture_schedule_revisions;", cancellationToken).ConfigureAwait(false);
@@ -755,7 +755,7 @@ public sealed class SqliteNamedRigProfileStore(
                     failure = "rig.sensor.simulationResponse";
                 if (failure is null && scheduleRuntime?.Snapshot is { } snapshot &&
                     snapshot.Revision.RevisionId == schedule.ActiveRevision.RevisionId)
-                    _ = scheduleRuntime.Preview(candidate, 1);
+                    _ = scheduleRuntime.Preview(candidate, 1, current);
             }
             catch (CaptureProfileCompatibilityException exception)
             {

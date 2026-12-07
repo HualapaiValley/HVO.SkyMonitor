@@ -313,7 +313,7 @@ public sealed class JournalNightlyProductSourceReaderTests
             new CapturePipelineConfig(
                 [new CaptureProcessingStepConfig("Preview", NightlyProductFixture.NodeId, DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             "nightly-agent");
 
     private static CaptureLoopSubmission Submission(int index)

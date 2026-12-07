@@ -214,7 +214,7 @@ public sealed record ProcessingGraphNodeDefinition
 
     public JsonElement EffectiveOptions { get; }
 
-    public ImmutableArray<ProcessingGraphDependencyDefinition> Dependencies { get; }
+    public ImmutableArray<ProcessingGraphDependencyDefinition> Dependencies { get; internal init; }
 
     public ImmutableArray<ProcessingGraphInputContract> Inputs { get; }
 

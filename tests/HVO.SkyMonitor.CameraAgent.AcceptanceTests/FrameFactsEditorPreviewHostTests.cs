@@ -51,9 +51,9 @@ public sealed class FrameFactsEditorPreviewHostTests
                   {"id":"ProjectedScene","type":"ProjectedScene","order":15,"dependsOn":["$raw"],"publication":{"persistence":"durable-local"}},
                   {"id":"Stack","type":"RollingCombination","order":25,"dependsOn":["Calibration"],"options":{"windowSize":1,"outputVariant":"rolling-mean"},"publication":{"persistence":"durable-local"}},
                   {"id":"CombinedPreview","type":"CombinedPreview","order":50,"dependsOn":["Stack"],"options":{"outputVariant":"combined-preview"},"publication":{"persistence":"durable-local"}},
-                  {"id":"SceneOverlay","type":"ScenePresentationLayer","order":65,"dependsOn":["ProjectedScene"],"publication":{"persistence":"durable-local"}},
-                  {"id":"FrameFacts","type":"EnvironmentPresentationLayer","order":72,"dependsOn":["ProjectedScene","CombinedPreview"],"options":{"widthPixels":1936,"heightPixels":1216,"environmentalKinds":[],"future":{"keep":[1,2]}},"publication":{"persistence":"durable-local"}},
-                  {"id":"Manifest","type":"OverlayManifest","order":73,"dependsOn":["CombinedPreview","SceneOverlay","FrameFacts"],"publication":{"persistence":"durable-local"}}
+                  {"id":"SceneOverlay","type":"SceneStylePresentationLayerV1","order":65,"dependsOn":["ProjectedScene"],"publication":{"persistence":"durable-local"}},
+                  {"id":"FrameFacts","type":"FrameFactsPresentationLayerV1","order":72,"dependsOn":["ProjectedScene","CombinedPreview"],"options":{"widthPixels":1936,"heightPixels":1216,"environmentalKinds":[],"topLeftTemplate":"CAPTURE {{capture.sequence}}","future":{"keep":[1,2]}},"publication":{"persistence":"durable-local"}},
+                  {"id":"Manifest","type":"OverlayManifest","order":73,"dependsOn":["CombinedPreview","SceneOverlay","FrameFacts"],"options":{"useSceneStyle":true,"useRichFrameFacts":true,"environmentFactsVariant":"presentation-metadata-facts-v3","environmentVariant":"environment-layer-v2"},"publication":{"persistence":"durable-local"}}
                 ]
                 """);
             config["pipeline"]!["steps"]!.AsArray().Add(storage);
@@ -68,15 +68,21 @@ public sealed class FrameFactsEditorPreviewHostTests
         var stop = DateTimeOffset.UtcNow.AddMinutes(20);
         byte[]? originalLayer = null;
         Guid originalLayerId = default;
-        var collectedLegacy = false;
-        var collectedRich = false;
+        var collectedOriginal = false;
+        var collectedEdited = false;
         while (DateTimeOffset.UtcNow < stop && !File.Exists(Path.Combine(evidence, "browser-complete")))
         {
             var page = await archive.GetProductPageAsync(new(PageSize: 50, Role: FrameArtifactRole.Metadata), CancellationToken.None).ConfigureAwait(false);
-            foreach (var product in page.Items.Where(product => product.ProductSchemaVersion is PresentationMetadataFactsProductV1.CurrentSchemaVersion or PresentationMetadataFactsProductV1.RichTextSchemaVersion))
+            foreach (var product in page.Items.Where(product =>
+                product.ProductSchemaVersion == PresentationMetadataFactsProductV1.RichTextSchemaVersion))
             {
-                var rich = product.ProductSchemaVersion == PresentationMetadataFactsProductV1.RichTextSchemaVersion;
-                if (rich ? collectedRich : collectedLegacy) continue;
+                var executionId = await operations.ReadLiveExecutionIdAsync(product.CaptureId, CancellationToken.None).ConfigureAwait(false);
+                if (executionId is null) continue;
+                var execution = await operations.ReadExecutionAsync(executionId.Value, CancellationToken.None).ConfigureAwait(false);
+                if (execution is null) continue;
+                var edited = execution.GraphRevisionId != registry.ActiveRevisionId;
+                if (edited ? collectedEdited : collectedOriginal) continue;
+                var name = edited ? "retained-edited" : "retained-original";
                 var opened = await artifacts.OpenContentAsync(product.ArtifactId, CancellationToken.None).ConfigureAwait(false);
                 if (opened.Content is not { } content) continue;
                 await using (content.ConfigureAwait(false))
@@ -85,16 +91,12 @@ public sealed class FrameFactsEditorPreviewHostTests
                     await content.CopyToAsync(buffer).ConfigureAwait(false);
                     var bytes = buffer.ToArray();
                     var facts = PresentationProcessingProducts.ParseMetadataFacts(bytes);
-                    await File.WriteAllBytesAsync(Path.Combine(evidence, rich ? "retained-rich-facts.json" : "retained-legacy-facts.json"), bytes).ConfigureAwait(false);
-                    if (!rich && content.Descriptor is { } descriptor)
+                    await File.WriteAllBytesAsync(Path.Combine(evidence, name + "-facts.json"), bytes).ConfigureAwait(false);
+                    if (!edited)
                     {
-                        var snapshot = FrameFactsSnapshotV1.Create(FrameFactsRetainedContext.Create(new(descriptor)));
                         await File.WriteAllBytesAsync(Path.Combine(evidence, "retained-snapshot.json"),
-                            JsonSerializer.SerializeToUtf8Bytes(snapshot, SnapshotJson)).ConfigureAwait(false);
+                            JsonSerializer.SerializeToUtf8Bytes(facts.FrameFacts, SnapshotJson)).ConfigureAwait(false);
                     }
-                    var legacyLayer = PresentationLayerProducers.FromMetadataFacts(facts.Corners, 1936, 1216);
-                    await File.WriteAllBytesAsync(Path.Combine(evidence, rich ? "rich-legacy-comparison-payload.json" : "retained-legacy-layer.json"),
-                        PresentationLayerPayloadJson.Serialize(legacyLayer)).ConfigureAwait(false);
                 }
                 var layers = await archive.GetProductPageAsync(new(PageSize: 50, Role: FrameArtifactRole.Metadata), CancellationToken.None).ConfigureAwait(false);
                 var layer = layers.Items.FirstOrDefault(layer => layer.CaptureId == product.CaptureId && layer.NodeId == "FrameFacts" && layer.ProductSchemaVersion != product.ProductSchemaVersion);
@@ -110,18 +112,17 @@ public sealed class FrameFactsEditorPreviewHostTests
                     var layout = new ImageLayout(1936, 1216, CameraPixelFormat.Mono8, 1936);
                     var raster = PresentationLayerCompositor.CompositeDisplay(layout, new byte[layout.RequiredByteLength],
                         [new(payload, true, PresentationRasterBlendMode.Normal, 1_000_000)]);
-                    var name = rich ? "retained-rich" : "retained-legacy";
                     await File.WriteAllBytesAsync(Path.Combine(evidence, name + "-payload.json"), bytes).ConfigureAwait(false);
                     await File.WriteAllBytesAsync(Path.Combine(evidence, name + "-render.jpg"), JpegImageCodec.EncodeToJpeg(raster.Layout, raster.Pixels, 95)).ConfigureAwait(false);
-                    if (!rich) { originalLayer = bytes; originalLayerId = layer.ArtifactId; }
+                    if (!edited) { originalLayer = bytes; originalLayerId = layer.ArtifactId; }
                 }
-                if (rich) collectedRich = true; else collectedLegacy = true;
+                if (edited) collectedEdited = true; else collectedOriginal = true;
             }
             await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
         }
         Assert.IsTrue(File.Exists(Path.Combine(evidence, "browser-complete")), "Collaborative-browser checklist did not complete within 20 minutes.");
-        Assert.IsTrue(collectedLegacy, "No actual virtual legacy facts were produced.");
-        Assert.IsTrue(collectedRich, "No actual virtual rich facts were produced after explicit activation.");
+        Assert.IsTrue(collectedOriginal, "The original revision published no Frame Facts.");
+        Assert.IsTrue(collectedEdited, "The edited revision published no Frame Facts after explicit activation.");
         var after = await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false);
         await File.WriteAllTextAsync(Path.Combine(evidence, "registry-after.json"), JsonSerializer.Serialize(after)).ConfigureAwait(false);
         var retained = await artifacts.OpenContentAsync(originalLayerId, CancellationToken.None).ConfigureAwait(false);

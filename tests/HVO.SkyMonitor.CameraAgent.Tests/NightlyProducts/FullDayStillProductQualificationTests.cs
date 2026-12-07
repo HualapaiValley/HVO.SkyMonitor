@@ -352,7 +352,7 @@ public sealed class FullDayStillProductQualificationTests
                 TimeSpan.FromMicroseconds(1), TimeSpan.FromSeconds(20), 0, 0)),
         new CapturePipelineConfig([new CaptureProcessingStepConfig("Preview", NightlyProductFixture.NodeId,
                 Options: JsonSerializer.SerializeToElement(new { fixedTransfer = new FixedDisplayTransferOptions(), recipeVersion = "fixed-native-gamma-v1" }), DependsOn: ["$raw"])],
-            CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent), "issue993-full-day-qualification");
+            CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent), "issue993-full-day-qualification");
 
     private static CaptureLoopSubmission Submission(DateTimeOffset utc, CaptureSetpoint setpoint, CameraFrame frame) =>
         new(new CaptureRequest(utc, TimeSpan.FromMinutes(1), CaptureMode.Still, setpoint),

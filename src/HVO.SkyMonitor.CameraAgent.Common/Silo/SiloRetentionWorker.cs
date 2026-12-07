@@ -8,6 +8,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -41,12 +42,15 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         return new(ToPublicPolicy(policy), pins.Take(pageSize).ToArray(), pins.Count > pageSize ? pins[pageSize - 1].PinId : null);
     }
 
+    public ValueTask<CameraAgentSiloStorageForecast> ReadStorageForecastAsync(CancellationToken cancellationToken) =>
+        storage.Index.ReadStorageForecastAsync(clock.GetUtcNow(), cancellationToken);
+
     private static CameraAgentSiloRetentionPolicy ToPublicPolicy(SiloRetentionPolicy policy) => new(policy.ExpiryHeld,
         policy.Roles.Select(static role => new CameraAgentSiloRolePolicy(role.Role, role.MaximumAge, role.ExpireUnderPressure,
             role.AllowLastCopyExpiry)).ToArray(),
         policy.CaptureProfiles?.Select(static profile => new CameraAgentSiloCaptureRetentionProfile(profile.Name,
             profile.Variants.Select(static variant => new CameraAgentSiloCaptureVariantRetention(variant.Role, variant.MaximumAge,
-                variant.MediaType, variant.Variant)).ToArray(), profile.WindowIds, profile.SkyConditions)).ToArray());
+                variant.MediaType, variant.Variant, variant.MaximumAgeWithoutDetection)).ToArray(), profile.WindowIds, profile.SkyConditions)).ToArray());
 
     public ValueTask SetPolicyAsync(CameraAgentSiloRetentionPolicy policy, CancellationToken cancellationToken) =>
         storage.Retention.SetPolicyAsync(ToInternalPolicy(policy), cancellationToken);
@@ -64,7 +68,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             return new SiloCaptureRetentionProfile(profile.Name, profile.Variants.Select(static variant =>
             {
                 ArgumentNullException.ThrowIfNull(variant);
-                return new SiloCaptureVariantRetention(variant.Role, variant.MaximumAge, variant.MediaType, variant.Variant);
+                return new SiloCaptureVariantRetention(variant.Role, variant.MaximumAge, variant.MediaType, variant.Variant,
+                    variant.MaximumAgeWithoutDetection);
             }).ToArray(), profile.WindowIds, profile.SkyConditions);
         }).ToArray();
         var converted = new SiloRetentionPolicy(policy.ExpiryHeld, policy.Roles.Select(static role =>
@@ -114,7 +119,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         {
             lifecycle.Release();
         }
-        var candidates = await storage.Retention.DryRunAsync(asOfUtc, underPressure, holds, cancellationToken, proposed).ConfigureAwait(false);
+        var candidates = await storage.Retention.DryRunAsync(asOfUtc, underPressure, holds, cancellationToken, proposed,
+            ReadDetectionExpiryEvidenceAsync).ConfigureAwait(false);
         return candidates.Select(static item => new CameraAgentSiloRetentionCandidate(item.Locator.Key, item.Locator.VersionId,
             item.Decision, item.References.Select(static reference => reference.Role).OfType<string>().Distinct(StringComparer.Ordinal).ToArray(),
             item.References.Count > 0 ? item.References[0].Identity.Length : item.OrphanLength ?? 0)
@@ -226,7 +232,34 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             lifecycle: RawIngressLifecycleLock.ForRoot(root),
             enterMaintenance: maintenance.TryEnterIfInitialized,
             reclaimAuxiliary: reclaimSatelliteWork ? token => ReclaimSatelliteWorkAsync(root, controls, token) : null,
-            storageLifecycle: StorageLifecycleLock.ForRoot(root));
+            storageLifecycle: StorageLifecycleLock.ForRoot(root),
+            readNoDetection: ReadDetectionExpiryEvidenceAsync);
+    }
+
+    private async ValueTask<SiloDetectionExpiryEvidence> ReadDetectionExpiryEvidenceAsync(IReadOnlyCollection<string> captureIds,
+        IReadOnlyDictionary<string, DateTimeOffset> rawCaptureTimes, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var negatives = await services.GetRequiredService<SqliteTransientRuntimeStore>()
+            .ReadCompletedNoDetectionAsync(captureIds, cancellationToken).ConfigureAwait(false);
+        var unfrozenSources = new HashSet<string>(StringComparer.Ordinal);
+        DateTimeOffset? automaticCutoff = null;
+        if (rawCaptureTimes.Count > 0)
+        {
+            var videos = services.GetRequiredService<SqliteTimeLapseStore>();
+            var unfrozen = await videos.ReadUnfrozenSourceWindowsAsync(cancellationToken).ConfigureAwait(false);
+            // One reporting period can span up to 48 hours, plus up to one day of processing settle time.
+            var lookback = TimeSpan.FromDays(LocalAutomationWindowPlanner.MaximumLookbackDays + 3) +
+                TimeLapseSourceReader.PredecessorLookback;
+            if (options.Value.TimeLapses.Enabled)
+                automaticCutoff = now - DateTimeOffset.MinValue < lookback ? DateTimeOffset.MinValue : now - lookback;
+            foreach (var (id, exposure) in rawCaptureTimes)
+            {
+                if (unfrozen.Any(window =>
+                    exposure >= window.StartUtc - TimeLapseSourceReader.PredecessorLookback && exposure < window.EndUtc))
+                    unfrozenSources.Add(id);
+            }
+        }
+        return new(negatives, unfrozenSources, automaticCutoff);
     }
 
     private async ValueTask ReclaimSatelliteWorkAsync(string root, CameraAgentControlStore? controls, CancellationToken cancellationToken)
