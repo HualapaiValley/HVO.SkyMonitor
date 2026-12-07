@@ -76,7 +76,7 @@ public sealed partial class SiloStockStoreTests
         var config = NightlyProductFixture.Configuration() with
         {
             Pipeline = new([new("ProjectedScene", "scene", DependsOn: ["$raw"])],
-                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         var options = new TimeLapseOptions { RigProfileSha256 = NightlyProductFixture.RigProfileSha256, MaximumDimension = 128 };
         var preset = options.Freeze(config);

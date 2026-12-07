@@ -811,7 +811,7 @@ public sealed class ProcessingGraphExecutionPerformanceTests
                     CreateProbeNode("analyze", FrameArtifactRole.AnnotatedPreview, ["decode"], workload.PayloadBytes),
                     CreateProbeNode("checkpoint", FrameArtifactRole.Metadata, ["analyze"], workload.PayloadBytes)
                 ], CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             $"performance-{workload.Id}");
 
     private static CaptureProcessingStepConfig CreateProbeNode(

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -73,7 +74,9 @@ public sealed partial class ProcessingGraphOperationsTests
         {
             var current = await ReadInstallerGraphAsync(3, token).ConfigureAwait(false);
             var historical = await ReadBeta1SiloGraphAsync(generation, current, token).ConfigureAwait(false);
+            Assert.AreEqual(CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent, historical.Pipeline.DependencyPolicy);
             var logger = new RetiredGraphLogger();
+            CaptureScheduleRevisionSnapshot[] beta1Revisions;
             using (var installed = CreateBeta1InstallerProvider(root, logger))
             {
                 var installedStore = installed.GetRequiredService<SqliteCaptureScheduleStore>();
@@ -83,8 +86,27 @@ public sealed partial class ProcessingGraphOperationsTests
                 {
                     Rig = original.Rig with { Optics = original.Rig.Optics with { CalibrationVersion = "updated-optics" } }
                 };
-                await installedStore.StageWithCurrentFromBasisAsync(draft, initial.ActiveRevision.RevisionId,
+                var staged = await installedStore.StageWithCurrentFromBasisAsync(draft, initial.ActiveRevision.RevisionId,
                     "saved-beta1-draft", initial.Version, "owner", null, token).ConfigureAwait(false);
+                Assert.IsNotNull(staged.Current.PendingRevision);
+                beta1Revisions = [initial.ActiveRevision, staged.Current.PendingRevision];
+            }
+            using (var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")};Pooling=False"))
+            {
+                await connection.OpenAsync(token).ConfigureAwait(false);
+                foreach (var revision in beta1Revisions)
+                {
+                    var persisted = revision.Profile with { DependencyPolicy = historical.Pipeline.DependencyPolicy };
+                    using var update = connection.CreateCommand();
+                    update.CommandText = """
+                        UPDATE capture_schedule_revisions SET profile_json = $json, profile_sha256 = $sha
+                        WHERE revision_id = $id;
+                        """;
+                    update.Parameters.AddWithValue("$json", Encoding.UTF8.GetBytes(CaptureContractJson.SerializeToElement(persisted).GetRawText()));
+                    update.Parameters.AddWithValue("$sha", LocalCaptureProfileContract.ComputePersistedRevisionSha256(persisted));
+                    update.Parameters.AddWithValue("$id", revision.RevisionId);
+                    Assert.AreEqual(1, await update.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+                }
             }
 
             using var provider = CreateBeta1InstallerProvider(root, logger);
@@ -114,6 +136,15 @@ public sealed partial class ProcessingGraphOperationsTests
 
             foreach (var revision in new[] { state.ActiveRevision, state.PendingRevision })
             {
+                var previousProfile = revision.Profile with { DependencyPolicy = historical.Pipeline.DependencyPolicy };
+                var previousSha = LocalCaptureProfileContract.ComputePersistedRevisionSha256(previousProfile);
+                Assert.AreEqual(previousSha, revision.PersistedProfileSha256);
+                Assert.AreNotEqual(previousSha, revision.ProfileSha256);
+                Assert.IsTrue(revision.MatchesProfileSha256(previousSha));
+                Assert.IsTrue(revision.MatchesProfileSha256(LocalCaptureProfileContract.ComputeEffectiveSha256(revision.Profile)));
+                Assert.IsFalse(revision.MatchesProfileSha256(new string('0', 64)));
+                Assert.IsTrue(CaptureProcessingPipelineFactory.HasRetiredPresentationKinds(revision.Profile.ApplyTo(configuration).Pipeline));
+
                 var json = CameraAgentScheduleUiService.SerializeProfile(revision.Profile);
                 var schedule = await ui.PreviewAsync(json, revision.RevisionId, 1, token).ConfigureAwait(false);
                 Assert.IsTrue(schedule.IsSuccess, schedule.Message);
@@ -132,6 +163,12 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.IsFalse(toggle.Value!.Plan.DesiredNodes.Single(node => node.Id == "Telemetry").Enabled);
             Assert.IsFalse(toggle.Value.Plan.EffectiveNodes.Any(node => node.Id == "Telemetry"));
             AssertInstallerGraphNotices(logger);
+
+            var blocked = await ui.TogglePipelineAsync(CameraAgentScheduleUiService.SerializeProfile(basis.Profile),
+                basis.RevisionId, "RollingCombination", enabled: false, token).ConfigureAwait(false);
+            Assert.IsFalse(blocked.IsSuccess);
+            StringAssert.Contains(blocked.Message, "Disabled node 'RollingCombination' is required by:", StringComparison.Ordinal);
+            StringAssert.Contains(blocked.Message, "CombinedPreview", StringComparison.Ordinal);
 
             if (generation == 2)
             {
@@ -191,8 +228,12 @@ public sealed partial class ProcessingGraphOperationsTests
             }
 
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            var proposal = historical.Pipeline with
+            {
+                DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent
+            };
             var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
-                await operations.CreateRevisionAsync(historical, "new-retired-graph", "1", historical.Pipeline,
+                await operations.CreateRevisionAsync(historical, "new-retired-graph", "1", proposal,
                     "reject-retired-proposal", "owner", null, token).ConfigureAwait(false)).ConfigureAwait(false);
             StringAssert.Contains(error.Message, "is retired and cannot be used in a new graph", StringComparison.Ordinal);
 
@@ -221,9 +262,10 @@ public sealed partial class ProcessingGraphOperationsTests
             var logger = new RetiredGraphLogger();
             using var provider = CreateBeta1InstallerProvider(root, logger);
             await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(token).ConfigureAwait(false);
-            await provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>().InitializeAsync(historical, token).ConfigureAwait(false);
+            var runtime = await provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>()
+                .InitializeAsync(historical, token).ConfigureAwait(false);
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
-            var configured = await operations.EnsureConfiguredBasicAsync(historical, token).ConfigureAwait(false);
+            var configured = await operations.EnsureConfiguredBasicAsync(runtime.Configuration, token).ConfigureAwait(false);
             var basic = await operations.ReadRevisionSnapshotAsync(configured.ConfiguredBasicRevisionId, token).ConfigureAwait(false);
             AssertInstallerGraphProjection(basic.Pipeline);
             AssertInstallerGraphNotices(logger);
@@ -624,11 +666,15 @@ public sealed partial class ProcessingGraphOperationsTests
 
     private static void AssertInstallerPlanProjection(CaptureProcessingPlanPreview plan, int generation)
     {
+        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, plan.DependencyPolicy);
         foreach (var id in new[] { "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer" })
         {
             Assert.IsFalse(plan.DesiredNodes.Any(node => node.Id == id), id);
             Assert.IsFalse(plan.EffectiveNodes.Any(node => node.Id == id), id);
+            Assert.IsFalse(plan.NodeCatalog.Any(node => node.Id == id), id);
         }
+        Assert.IsTrue(plan.NodeCatalog.Single(node => node.Id == "CombinedPreview").Dependencies
+            .Single(dependency => dependency.ProducerId == "RollingCombination").Required);
         CollectionAssert.AreEqual(InstallerStorageInputs,
             plan.EffectiveNodes.Single(node => node.Id == "LocalStorage").Dependencies!.ToArray());
         CollectionAssert.AreEqual(InstallerTelemetryInputs,

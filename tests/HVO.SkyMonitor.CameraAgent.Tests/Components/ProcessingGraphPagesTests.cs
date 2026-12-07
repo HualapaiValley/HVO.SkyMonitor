@@ -119,7 +119,7 @@ public sealed class ProcessingGraphPagesTests
             new CaptureProcessingStepConfig("Preview", "preview", 10, null, ["$raw"], Enabled: true),
             new CaptureProcessingStepConfig("Telemetry", "telemetry", 20, null, ["preview"], Required: false, Enabled: false)
         ]);
-        var plan = new CaptureProcessingPlanPreview(CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent, new string('D', 64), new string('E', 64),
+        var plan = new CaptureProcessingPlanPreview(CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent, new string('D', 64), new string('E', 64),
             [new CaptureProcessingPlanNode("preview", "Preview", true, true, 10, null, ["$raw"], "encoded-preview", FrameArtifactRole.Preview, "display")],
             [new CaptureProcessingPlanNode("preview", "Preview", true, true, 10, null, ["$raw"], "encoded-preview", FrameArtifactRole.Preview, "display")]);
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService

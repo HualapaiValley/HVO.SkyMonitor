@@ -118,6 +118,34 @@ public sealed class ProcessingGraphCompilerTests
     }
 
     [TestMethod]
+    public void Compile_OmitsDisabledOptionalProducerFromExecutionAndRetainsItsDeclaredEdge()
+    {
+        var graph = Graph(
+            Node("preview", 0, [Dependency("$raw")], [Input(FrameArtifactRole.Raw)],
+                [Output(FrameArtifactRole.Preview, "display")]),
+            Node("facts", 0, [Dependency("$raw")], [Input(FrameArtifactRole.Raw)],
+                [Output(FrameArtifactRole.Metadata, "facts", ProcessingProductKind.Metadata, "facts-v1")], enabled: false),
+            Node("consumer", 10, [Dependency("preview"), Dependency("facts", required: false)],
+                [Input(FrameArtifactRole.Preview, variants: ["display"], name: "display"),
+                    Input(FrameArtifactRole.Metadata, variants: ["facts"], required: false, name: "facts")],
+                [Output(FrameArtifactRole.AnnotatedPreview, "composed")]));
+
+        var result = ProcessingGraphCompiler.Compile(graph);
+
+        Assert.IsTrue(result.IsValid, Format(result));
+        var plan = result.Plan!;
+        Assert.IsFalse(plan.Nodes.Any(node => node.Definition.Id == "facts"));
+        var consumer = plan.Nodes.Single(node => node.Definition.Id == "consumer");
+        Assert.AreEqual("preview", Assert.ContainsSingle(consumer.Definition.Dependencies).ProducerId);
+        Assert.AreEqual("preview", Assert.ContainsSingle(consumer.InputBindings).ProducerId);
+        var nodes = plan.CanonicalDefinition.GetProperty("nodes").EnumerateArray().ToArray();
+        Assert.IsFalse(nodes.Single(node => node.GetProperty("id").GetString() == "facts").GetProperty("enabled").GetBoolean());
+        var declared = nodes.Single(node => node.GetProperty("id").GetString() == "consumer").GetProperty("dependencies");
+        var optional = declared.EnumerateArray().Single(edge => edge.GetProperty("producerId").GetString() == "facts");
+        Assert.IsFalse(optional.GetProperty("required").GetBoolean());
+    }
+
+    [TestMethod]
     public void Compile_ExcludesPolicyContradictionsFromInputAmbiguity()
     {
         var graph = Graph(

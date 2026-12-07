@@ -227,7 +227,10 @@ public sealed class FileCameraAgentConfigurationLoader(
             Observatory: _options.Observatory,
             Module: document.Module,
             Rig: document.Rig,
-            Pipeline: document.Pipeline,
+            Pipeline: document.Pipeline with
+            {
+                DependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(document.Pipeline.DependencyPolicy)
+            },
             AgentId: agentId)
         {
             DeploymentLocation = location,
@@ -376,7 +379,7 @@ public sealed class FileCameraAgentConfigurationLoader(
             throw new InvalidOperationException(
                 $"Unsupported current capture pipeline schema '{config.Pipeline.SchemaVersion}'.");
         }
-        if (config.Pipeline.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledDependent)
+        if (config.Pipeline.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         {
             throw new InvalidOperationException(
                 $"Unsupported current capture pipeline dependency policy '{config.Pipeline.DependencyPolicy}'.");

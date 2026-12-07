@@ -190,7 +190,7 @@ public sealed partial class ProcessingGraphOperationsTests
             var config = CreateConfiguration() with
             {
                 Pipeline = new([new("Preview", "preview", DependsOn: ["$raw"]), new("Telemetry", "telemetry", DependsOn: ["preview"])],
-                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
@@ -216,7 +216,7 @@ public sealed partial class ProcessingGraphOperationsTests
         var config = CreateConfiguration() with
         {
             Pipeline = new([new("Preview", "preview", DependsOn: ["$raw"])],
-                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
         var ingress = provider.GetRequiredService<IRawCaptureIngress>();

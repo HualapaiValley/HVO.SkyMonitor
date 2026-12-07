@@ -333,7 +333,7 @@ public sealed partial class DurableCaptureDistributionTests
                 }
             },
             Pipeline = new CapturePipelineConfig([oldStep], CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         var submission = fixture.CreateSubmission(0);
         _ = await fixture.Ingress.AcceptAsync(oldConfiguration, submission, CancellationToken.None).ConfigureAwait(false);
@@ -356,7 +356,7 @@ public sealed partial class DurableCaptureDistributionTests
         {
             Pipeline = new CapturePipelineConfig([
                 new CaptureProcessingStepConfig("OverlayManifest", "overlay-manifest", DependsOn: ["combined-preview"])
-            ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+            ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
 
         var restarted = fixture.RestartLaneStore();

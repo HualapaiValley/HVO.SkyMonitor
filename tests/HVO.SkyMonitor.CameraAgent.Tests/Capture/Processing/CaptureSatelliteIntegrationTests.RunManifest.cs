@@ -26,7 +26,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
             {
                 Pipeline = new(source.Pipeline.Steps.Where(step => step.Type != "SatelliteFixtureManifest")
                     .Select(step => step.Type == "Storage" ? step with { DependsOn = ["$raw", "preview", "satellite", "satellite-layer"] } : step).ToArray(),
-                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);

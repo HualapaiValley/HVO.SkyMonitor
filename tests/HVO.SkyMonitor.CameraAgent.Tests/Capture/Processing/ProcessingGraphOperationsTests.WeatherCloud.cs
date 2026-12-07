@@ -70,7 +70,10 @@ public sealed partial class ProcessingGraphOperationsTests
                     Steps = [.. config.Pipeline.Steps.Select(step => step.Id == "cloud" ? step with { Enabled = false } : step)]
                 }
             };
-            Assert.ThrowsExactly<InvalidOperationException>(() => factory.PreviewPlan(disabledProducer));
+            var failure = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.PreviewPlan(disabledProducer));
+            var conflict = Assert.ContainsSingle(failure.Conflicts);
+            Assert.AreEqual("cloud", conflict.DisabledNodeId);
+            Assert.AreEqual("weather", Assert.ContainsSingle(conflict.BlockingDependents));
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var initial = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
             async Task<ProcessingGraphExecutionDetail> Capture(int sequence)

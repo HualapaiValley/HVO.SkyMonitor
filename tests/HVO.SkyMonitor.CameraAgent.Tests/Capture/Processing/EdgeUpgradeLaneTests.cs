@@ -350,7 +350,7 @@ public sealed class EdgeUpgradeLaneTests
                 new RigOrientation(90, 0, 0),
                 new PipelineExposureProfile(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), 1, 1)),
             new CapturePipelineConfig([new("ProjectedScene", "scene", DependsOn: ["$raw"])],
-                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             AgentId: "edge-upgrade-agent");
 
     internal sealed class MutableTimeProvider(DateTimeOffset now) : TimeProvider

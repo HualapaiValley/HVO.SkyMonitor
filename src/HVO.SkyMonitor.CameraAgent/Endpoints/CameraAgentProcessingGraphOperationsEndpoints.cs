@@ -391,6 +391,10 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         {
             return Problem(StatusCodes.Status429TooManyRequests, "The local processing replay queue is at capacity.");
         }
+        catch (CaptureProcessingDisabledDependencyException exception)
+        {
+            return CameraAgentPipelineOperationsEndpoints.DisabledDependencyProblem(exception);
+        }
         catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException)
         {
             return Problem(StatusCodes.Status422UnprocessableEntity, "The processing graph or replay input is not usable.");

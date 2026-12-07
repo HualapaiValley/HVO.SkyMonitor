@@ -27,6 +27,9 @@ public sealed class CaptureProcessingGraphTests
     ];
 
     private static readonly string[] AutomaticAliases = ["Preview", "RollingCombination"];
+    private static readonly string[] ExpectedBlockingDependents = ["another-required", "required", "required-tail"];
+    private static readonly string[] EnabledBranch = ["z-source", "z-consumer"];
+    private static readonly string[] CyclicDependents = ["cycle-a", "cycle-b"];
 
     [TestMethod]
     [DataRow("missing")]
@@ -87,7 +90,7 @@ public sealed class CaptureProcessingGraphTests
             Pipeline = config.Pipeline with
             {
                 SchemaVersion = CapturePipelineSchemaVersions.ExplicitV2,
-                DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledDependent
+                DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent
             }
         };
         var graph = factory.CreateGraph(config);
@@ -546,18 +549,172 @@ public sealed class CaptureProcessingGraphTests
     }
 
     [TestMethod]
-    public void CreateGraph_ExplicitV2RejectsEnabledDependentOnDisabledNode()
+    public void CreateGraph_ExplicitV2ListsOnlyRequiredDirectAndTransitiveDependents()
     {
         using var telemetry = new CaptureProcessingTelemetry();
         using var services = new ServiceCollection().BuildServiceProvider();
-        var factory = CreateFactory(services, telemetry);
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
         var config = CreateExplicitConfig(
-            new CaptureProcessingStepConfig("Calibrated", "producer", DependsOn: ["$raw"], Enabled: false),
-            new CaptureProcessingStepConfig("Consumer", "consumer", DependsOn: ["producer"]));
+            new CaptureProcessingStepConfig("Schema", "producer", DependsOn: ["$raw"], Enabled: false),
+            new CaptureProcessingStepConfig("Required", "required", DependsOn: ["PRODUCER"]),
+            new CaptureProcessingStepConfig("Optional", "optional", DependsOn: ["producer"]),
+            Step("required-tail", 0, ["required"]),
+            Step("another-required", 0, ["producer"]),
+            Step("optional-tail", 0, ["optional"]),
+            Step("disabled-consumer", 0, ["producer"]) with { Enabled = false });
 
-        var exception = Assert.ThrowsExactly<InvalidOperationException>(() => factory.CreateGraph(config));
+        var exception = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.CreateGraph(config));
 
-        StringAssert.Contains(exception.Message, "depends on disabled step 'producer'", StringComparison.Ordinal);
+        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, exception.DependencyPolicy);
+        var conflict = Assert.ContainsSingle(exception.Conflicts);
+        Assert.AreEqual("producer", conflict.DisabledNodeId);
+        CollectionAssert.AreEqual(ExpectedBlockingDependents, conflict.BlockingDependents.ToArray());
+    }
+
+    [TestMethod]
+    public void CreateGraph_ReportsMultipleConflictsAndAllowsDisablingASoleDependentTogether()
+    {
+        using var telemetry = new CaptureProcessingTelemetry();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
+        var first = Step("a-source", 0, ["$raw"]) with { Enabled = false };
+        var last = Step("z-source", 0, ["$raw"]) with { Enabled = false };
+        var firstConsumer = Step("a-consumer", 1, [first.Id!]);
+        var lastConsumer = Step("z-consumer", 1, [last.Id!]);
+
+        var error = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.CreateGraph(
+            CreateExplicitConfig(last, lastConsumer, firstConsumer, first)));
+
+        Assert.HasCount(2, error.Conflicts);
+        Assert.AreEqual(first.Id, error.Conflicts[0].DisabledNodeId);
+        Assert.AreEqual(firstConsumer.Id, Assert.ContainsSingle(error.Conflicts[0].BlockingDependents));
+        Assert.AreEqual(last.Id, error.Conflicts[1].DisabledNodeId);
+        Assert.AreEqual(lastConsumer.Id, Assert.ContainsSingle(error.Conflicts[1].BlockingDependents));
+        var preview = factory.PreviewPlan(CreateExplicitConfig(first, firstConsumer with { Enabled = false },
+            last with { Enabled = true }, lastConsumer));
+        CollectionAssert.AreEqual(EnabledBranch, preview.EffectiveNodes.Select(node => node.Id).ToArray());
+    }
+
+    [TestMethod]
+    public void CreateGraph_StopsBlockerTraversalAtAnOptionalEdgeAfterARequiredEdge()
+    {
+        using var telemetry = new CaptureProcessingTelemetry();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
+        var config = CreateExplicitConfig(
+            Step("a", 0, ["$raw"]) with { Enabled = false },
+            new CaptureProcessingStepConfig("Schema", "b", DependsOn: ["a"]),
+            new CaptureProcessingStepConfig("Optional", "c", DependsOn: ["b"]));
+
+        var error = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.CreateGraph(config));
+
+        var conflict = Assert.ContainsSingle(error.Conflicts);
+        Assert.AreEqual("a", conflict.DisabledNodeId);
+        Assert.AreEqual("b", Assert.ContainsSingle(conflict.BlockingDependents));
+    }
+
+    [TestMethod]
+    [Timeout(5_000)]
+    public void CreateGraph_BlockerTraversalTerminatesOnARequiredCycle()
+    {
+        using var telemetry = new CaptureProcessingTelemetry();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
+        var config = CreateExplicitConfig(
+            Step("disabled", 0, ["$raw"]) with { Enabled = false },
+            Step("cycle-b", 0, ["cycle-a"]),
+            Step("cycle-a", 0, ["disabled", "cycle-b"]));
+
+        var error = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.CreateGraph(config));
+
+        var conflict = Assert.ContainsSingle(error.Conflicts);
+        Assert.AreEqual("disabled", conflict.DisabledNodeId);
+        CollectionAssert.AreEqual(CyclicDependents, conflict.BlockingDependents.ToArray());
+    }
+
+    [TestMethod]
+    public async Task PreviewPlan_OptionalDisabledInputIsOmittedAndRestoredWhenReenabled()
+    {
+        using var telemetry = new CaptureProcessingTelemetry();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
+        var producer = new CaptureProcessingStepConfig("Schema", "producer", DependsOn: ["$raw"]);
+        var optional = new CaptureProcessingStepConfig("Optional", "optional", DependsOn: ["producer"]);
+        var tail = Step("tail", 0, ["optional"]);
+        var disabled = CreateExplicitConfig(producer with { Enabled = false }, optional, tail);
+
+        var graph = factory.CreateGraph(disabled);
+        try
+        {
+            var consumer = graph.Nodes.Single(node => node.Id == "optional");
+            Assert.IsEmpty(consumer.Dependencies);
+            Assert.IsEmpty(consumer.DeclaredDependencies!);
+            var sharedConsumer = graph.SharedPlan!.Nodes.Single(node => node.Definition.Id == "optional");
+            Assert.IsEmpty(sharedConsumer.Definition.Dependencies);
+            Assert.IsEmpty(sharedConsumer.InputBindings);
+            Assert.AreEqual("optional", Assert.ContainsSingle(graph.Nodes.Single(node => node.Id == "tail").Dependencies));
+            var definition = graph.SharedPlan.CanonicalDefinition.GetProperty("nodes").EnumerateArray()
+                .Single(node => node.GetProperty("id").GetString() == "optional");
+            Assert.IsFalse(definition.GetProperty("dependencies")[0].GetProperty("required").GetBoolean());
+
+            var exposure = TimeSpan.FromSeconds(1);
+            var submission = new CaptureLoopSubmission(
+                new CaptureRequest(DateTimeOffset.UnixEpoch, exposure, CaptureMode.Still),
+                new CaptureResult(null, new CaptureSetpoint(exposure, 1, null, null), TimeSpan.Zero, CaptureMode.Still, false),
+                DateTimeOffset.UnixEpoch, exposure, TimeSpan.Zero);
+            var result = await FrameProcessingWorker.ProcessGraphItemAsync(
+                new FrameProcessingItem(disabled, submission), graph, null, telemetry, 1, NullLogger.Instance,
+                CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, result.Outcome, result.Reason);
+            Assert.IsTrue(((GraphOptionalContractStep)consumer.Step).RanWithoutProducts);
+        }
+        finally
+        {
+            graph.DisposeSteps();
+        }
+
+        var preview = factory.PreviewPlan(disabled);
+        var edge = Assert.ContainsSingle(preview.NodeCatalog.Single(node => node.Id == "optional").Dependencies);
+        Assert.AreEqual(new CaptureProcessingCatalogDependency("producer", false), edge);
+        Assert.AreEqual(new CaptureProcessingCatalogDependency("optional", true),
+            Assert.ContainsSingle(preview.NodeCatalog.Single(node => node.Id == "tail").Dependencies));
+        Assert.AreEqual("producer", Assert.ContainsSingle(preview.DesiredNodes.Single(node => node.Id == "optional").Dependencies!));
+        Assert.IsEmpty(preview.EffectiveNodes.Single(node => node.Id == "optional").Dependencies!);
+        var enabled = factory.PreviewPlan(CreateExplicitConfig(producer, optional, tail));
+        Assert.HasCount(3, enabled.EffectiveNodes);
+        Assert.AreEqual("producer", Assert.ContainsSingle(enabled.EffectiveNodes.Single(node => node.Id == "optional").Dependencies!));
+        Assert.AreNotEqual(preview.EffectiveSha256, enabled.EffectiveSha256);
+        var retained = disabled with
+        {
+            Pipeline = disabled.Pipeline with
+            {
+                DependencyPolicy = CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent
+            }
+        };
+        Assert.ThrowsExactly<InvalidOperationException>(() => factory.PreviewPlan(retained));
+        var retainedPreview = factory.PreviewRetainedPlan(retained);
+        Assert.AreEqual(preview.DependencyPolicy, retainedPreview.DependencyPolicy);
+        Assert.AreEqual(preview.EffectiveSha256, retainedPreview.EffectiveSha256);
+        Assert.IsEmpty(retainedPreview.EffectiveNodes.Single(node => node.Id == "optional").Dependencies!);
+
+        var retired = new CaptureProcessingStepConfig("Annotation", "retired", DependsOn: ["$raw"]);
+        var carried = retained with
+        {
+            Pipeline = retained.Pipeline with
+            {
+                Steps = [producer with { Enabled = false }, optional with { DependsOn = ["producer", "retired"] }, tail, retired]
+            }
+        };
+        foreach (var carriedPreview in new[]
+        {
+            factory.PreviewRetainedPlan(carried),
+            factory.PreviewConfiguredPlan(carried, carried.Pipeline.Steps)
+        })
+        {
+            Assert.AreEqual(preview.DesiredSha256, carriedPreview.DesiredSha256);
+            Assert.AreEqual(preview.EffectiveSha256, carriedPreview.EffectiveSha256);
+            Assert.AreEqual(edge, Assert.ContainsSingle(carriedPreview.NodeCatalog.Single(node => node.Id == "optional").Dependencies));
+        }
     }
 
     [TestMethod]
@@ -665,7 +822,7 @@ public sealed class CaptureProcessingGraphTests
         var preview = factory.PreviewPlan(config);
 
         Assert.AreEqual(CapturePipelineSchemaVersions.ExplicitV2, preview.SchemaVersion);
-        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledDependent, preview.DependencyPolicy);
+        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, preview.DependencyPolicy);
         Assert.HasCount(3, preview.DesiredNodes);
         Assert.HasCount(2, preview.EffectiveNodes);
         Assert.IsFalse(preview.DesiredNodes.Single(static node => node.Id == "disabled").Enabled);
@@ -766,11 +923,11 @@ public sealed class CaptureProcessingGraphTests
         Assert.IsTrue(serialized.TryGetProperty("dependencyPolicy", out _));
         Assert.IsFalse(serializedLegacy.TryGetProperty("dependencyPolicy", out _));
         Assert.AreEqual(
-            "reject-enabled-dependent-v1",
+            "reject-enabled-hard-dependent-v1",
             serialized.GetProperty("dependencyPolicy").GetString());
         Assert.AreEqual(CapturePipelineSchemaVersions.ExplicitV2, applied.Pipeline.SchemaVersion);
         Assert.AreEqual(
-            CapturePipelineDependencyPolicy.RejectEnabledDependent,
+            CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
             applied.Pipeline.DependencyPolicy);
         Assert.AreEqual(CapturePipelineSchemaVersions.LegacyV1, appliedLegacy.Pipeline.SchemaVersion);
         Assert.AreEqual(CapturePipelineDependencyPolicy.LegacyInference, appliedLegacy.Pipeline.DependencyPolicy);
@@ -944,7 +1101,7 @@ public sealed class CaptureProcessingGraphTests
             Pipeline = new CapturePipelineConfig(
                 [],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         legacyPolicy = legacyPolicy with
         {
@@ -1091,6 +1248,17 @@ public sealed class CaptureProcessingGraphTests
             NullLogger<CaptureProcessingPipelineFactory>.Instance,
             telemetry);
 
+    private static CaptureProcessingPipelineFactory CreateDependencyPolicyFactory(
+        IServiceProvider services, CaptureProcessingTelemetry telemetry)
+        => new(services,
+            [
+                new("Schema", typeof(GraphSchemaV1Step), typeof(GraphTestOptions)),
+                new("Required", typeof(GraphRequiredContractStep), typeof(GraphTestOptions)),
+                new("Optional", typeof(GraphOptionalContractStep), typeof(GraphTestOptions)),
+                new("Test", typeof(GraphTestStep), typeof(GraphTestOptions))
+            ],
+            NullLogger<CaptureProcessingPipelineFactory>.Instance, telemetry);
+
     private static CaptureProcessingStepConfig Step(string id, int order, IReadOnlyList<string>? dependencies = null)
         => new("Test", id, order, JsonSerializer.SerializeToElement(new { }), dependencies);
 
@@ -1233,9 +1401,18 @@ internal class GraphRequiredContractStep(
 internal sealed class GraphOptionalContractStep(CaptureProcessingStepMetadata metadata, GraphTestOptions options)
     : GraphRequiredContractStep(metadata, options)
 {
+    public bool RanWithoutProducts { get; private set; }
+
     public override IReadOnlyList<CaptureProcessingDependencyRequirement> DependencyRequirements =>
     [new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Preview },
         new HashSet<string> { "schema-product" }, new HashSet<string> { "schema-v1" }, "preview", Required: false)];
+
+    public override ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
+    {
+        RanWithoutProducts = context.GetDependencyProducts().Count == 0;
+        context.AddProcessingOutcome(ProcessingOutcome.Produced());
+        return ValueTask.CompletedTask;
+    }
 }
 
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1812", Justification = "Instantiated through ActivatorUtilities in plan contract tests.")]

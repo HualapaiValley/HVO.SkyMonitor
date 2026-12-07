@@ -86,7 +86,7 @@ public sealed partial class ProcessingGraphOperationsTests
             var config = CreateConfiguration() with
             {
                 Pipeline = new([new("FailureAfterProduced", "preview", Required: false, DependsOn: ["$raw"])],
-                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var ingress = provider.GetRequiredService<IRawCaptureIngress>();

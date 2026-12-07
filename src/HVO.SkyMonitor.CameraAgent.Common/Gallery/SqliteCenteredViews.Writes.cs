@@ -1,4 +1,6 @@
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 
@@ -228,22 +230,40 @@ internal sealed partial class SqliteCenteredViews
         // Sample them under the publication transaction so a stale wake cannot
         // issue another revision after activation replaced its frozen profile.
         using var command = CreateCommand(connection, transaction, """
-            SELECT EXISTS(
-                SELECT 1 FROM capture_schedule_state state
-                JOIN capture_schedule_revisions profile ON profile.revision_id = state.active_revision_id
-                JOIN capture_control_state control ON control.state_key = 1
-                JOIN centered_exposure_runs run ON run.run_id = $run AND run.agent_id = $agent
-                    AND run.camera_id = $camera AND run.closed_reason IS NULL
-                WHERE state.state_key = 1 AND control.state = 'running'
-                    AND state.last_decision_admitted IS NOT 0
-                    AND json_extract(CAST(profile.profile_json AS TEXT), '$.centeredExposure.cameraId') = $camera
-                    AND json_extract(CAST(profile.profile_json AS TEXT), '$.centeredExposure.executionVersion') = $version
-                    AND json_extract(CAST(run.snapshot_json AS TEXT), '$.Schedule.LocalProfile') = profile.profile_sha256
-                    AND json_extract(CAST(run.snapshot_json AS TEXT), '$.Schedule.Revision') = profile.schedule_sha256
-            );
+            SELECT profile.profile_json, profile.profile_sha256,
+                   json_extract(CAST(run.snapshot_json AS TEXT), '$.Schedule.LocalProfile')
+            FROM capture_schedule_state state
+            JOIN capture_schedule_revisions profile ON profile.revision_id = state.active_revision_id
+            JOIN capture_control_state control ON control.state_key = 1
+            JOIN centered_exposure_runs run ON run.run_id = $run AND run.agent_id = $agent
+                AND run.camera_id = $camera AND run.closed_reason IS NULL
+            WHERE state.state_key = 1 AND control.state = 'running'
+                AND state.last_decision_admitted IS NOT 0
+                AND json_extract(CAST(run.snapshot_json AS TEXT), '$.Schedule.Revision') = profile.schedule_sha256;
             """, ("$run", stream.RunId.ToString("N")), ("$agent", stream.Camera.AgentId),
-            ("$camera", stream.Camera.CameraId), ("$version", CenteredExposureProfile.CurrentExecutionVersion));
-        return await command.ExecuteScalarAsync(token).ConfigureAwait(false) is 1L;
+            ("$camera", stream.Camera.CameraId));
+        using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        if (!await reader.ReadAsync(token).ConfigureAwait(false) || reader.GetValue(2) is not string runLocalProfile)
+            return false;
+
+        var persistedSha256 = reader.GetString(1);
+        try
+        {
+            var persisted = SqliteCaptureScheduleStore.DeserializePersistedProfile((byte[])reader.GetValue(0));
+            if (persisted?.CenteredExposure is not { ExecutionVersion: CenteredExposureProfile.CurrentExecutionVersion } centered ||
+                !string.Equals(centered.CameraId, stream.Camera.CameraId, StringComparison.Ordinal) ||
+                !string.Equals(LocalCaptureProfileContract.ComputePersistedRevisionSha256(persisted), persistedSha256,
+                    StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var effectiveSha256 = LocalCaptureProfileContract.ComputeEffectiveSha256(persisted.NormalizePersistedRevisionForRead());
+            return string.Equals(runLocalProfile, effectiveSha256, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(runLocalProfile, persistedSha256, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception exception) when (exception is JsonException or ArgumentException)
+        {
+            return false;
+        }
     }
 
     public async ValueTask<CenteredViewSavedSelection?> SaveAsync(

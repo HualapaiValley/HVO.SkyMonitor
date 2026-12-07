@@ -262,7 +262,7 @@ public sealed class W6RollingWindowCaptureTimingTests
                         DependsOn: ["calibration"])
                 ],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             "w6-timing-agent");
 
     private static CaptureLoopSubmission CreateSubmission(byte[] payload, int index)

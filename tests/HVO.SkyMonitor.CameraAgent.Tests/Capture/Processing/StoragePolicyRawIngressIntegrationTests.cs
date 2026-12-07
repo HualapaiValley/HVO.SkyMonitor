@@ -212,7 +212,7 @@ public sealed partial class StoragePolicyRawIngressIntegrationTests
                 new("Preview", "preview", DependsOn: ["$raw"], Publication: new(CaptureProcessingPersistenceMode.DurableLocal)),
                 new("Storage", "storage", DependsOn: ["preview"], Options: JsonSerializer.SerializeToElement(new SiloCaptureProcessingStepOptions
                 { UpdateLatestFrame = false }))
-            ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+            ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
     }
 

@@ -54,7 +54,7 @@ public sealed class ProcessingGraphDraftModelTests
         Assert.AreEqual("rev-1", model.SourceRevisionId);
         Assert.HasCount(2, built.Steps);
         Assert.AreEqual(CapturePipelineSchemaVersions.ExplicitV2, built.SchemaVersion);
-        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledDependent, built.DependencyPolicy);
+        Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, built.DependencyPolicy);
         Assert.AreEqual(options.GetRawText(), built.Steps[0].Options!.Value.GetRawText());
         Assert.IsTrue(built.Steps[0].Enabled);
         Assert.IsFalse(built.Steps[1].Enabled);

@@ -150,7 +150,7 @@ public sealed partial class ProcessingGraphOperationsTests
             Pipeline = new CapturePipelineConfig(
                 [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
 
     private static async Task AssertSecondaryGraphUnchangedAsync(ProcessingGraphOperationsCoordinator operations,

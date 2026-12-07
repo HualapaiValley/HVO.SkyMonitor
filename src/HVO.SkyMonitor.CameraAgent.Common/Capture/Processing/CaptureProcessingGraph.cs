@@ -149,8 +149,35 @@ public sealed record CaptureProcessingPlanPreview(
     IReadOnlyList<CaptureProcessingPlanNode> DesiredNodes,
     IReadOnlyList<CaptureProcessingPlanNode> EffectiveNodes)
 {
+    public IReadOnlyList<CaptureProcessingCatalogNode> NodeCatalog { get; init; } = [];
+
     [System.Text.Json.Serialization.JsonIgnore]
     public ProcessingGraphNodeVersions? NodeVersions { get; init; }
+}
+
+public sealed record CaptureProcessingCatalogNode(
+    string Id, string Alias, bool Enabled, IReadOnlyList<CaptureProcessingCatalogDependency> Dependencies);
+
+public sealed record CaptureProcessingCatalogDependency(string ProducerId, bool Required);
+
+public sealed record CaptureProcessingDisabledDependencyConflict(
+    string DisabledNodeId, IReadOnlyList<string> BlockingDependents);
+
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1032:Implement standard exception constructors",
+    Justification = "The exception must carry the policy and blocking graph edges.")]
+public sealed class CaptureProcessingDisabledDependencyException : InvalidOperationException
+{
+    internal CaptureProcessingDisabledDependencyException(CapturePipelineDependencyPolicy dependencyPolicy,
+        IReadOnlyList<CaptureProcessingDisabledDependencyConflict> conflicts)
+        : base("Enabled processing nodes require disabled inputs.")
+    {
+        DependencyPolicy = dependencyPolicy;
+        Conflicts = conflicts;
+    }
+
+    public CapturePipelineDependencyPolicy DependencyPolicy { get; }
+
+    public IReadOnlyList<CaptureProcessingDisabledDependencyConflict> Conflicts { get; }
 }
 
 public sealed class CaptureProcessingGraph
@@ -163,11 +190,13 @@ public sealed class CaptureProcessingGraph
     internal CaptureProcessingGraph(
         IReadOnlyList<CaptureProcessingGraphNode> nodes,
         ProcessingGraphExecutionPlan? sharedPlan,
-        Lazy<ProcessingGraphExecutionPlan>? previousAstrometryPlan = null)
+        Lazy<ProcessingGraphExecutionPlan>? previousAstrometryPlan = null,
+        IReadOnlyList<CaptureProcessingCatalogNode>? nodeCatalog = null)
     {
         Nodes = nodes;
         SharedPlan = sharedPlan;
         _previousAstrometryPlan = previousAstrometryPlan;
+        NodeCatalog = nodeCatalog ?? [];
     }
 
     private readonly Lazy<ProcessingGraphExecutionPlan>? _previousAstrometryPlan;
@@ -178,6 +207,8 @@ public sealed class CaptureProcessingGraph
     public IReadOnlyList<CaptureProcessingGraphNode> Nodes { get; }
 
     public ProcessingGraphExecutionPlan? SharedPlan { get; }
+
+    internal IReadOnlyList<CaptureProcessingCatalogNode> NodeCatalog { get; }
 
     internal CapturePipelineConfig? LoadedPipeline { get; init; }
 

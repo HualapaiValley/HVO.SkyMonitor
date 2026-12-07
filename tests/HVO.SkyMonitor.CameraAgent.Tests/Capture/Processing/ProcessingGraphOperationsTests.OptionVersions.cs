@@ -161,8 +161,8 @@ public sealed partial class ProcessingGraphOperationsTests
     }
 
     [TestMethod]
-    [DataRow("cameraagent.standalone-w6.json", "48279F04C32D20D3A3B5BD2E24D16A754AF47C40982668A5367569A21102287C")]
-    [DataRow("cameraagent.standalone-w6-mono8.json", "0E90EBCFB3B2E4062C33FB1A42C92A9AA04654D9DC553C6F6A028148805C872F")]
+    [DataRow("cameraagent.standalone-w6.json", "6ADBD69D2054B7CD6085D69652EBE265A43F0091853E7F6BAFEDF368AA6F8108")]
+    [DataRow("cameraagent.standalone-w6-mono8.json", "EA6EC9280B9C76003F2F91A5B883C490C302BC933F811BEF705D750D3B9C518E")]
     public async Task OpeningShippedPipelineWithProducerPinsPreservesNoOpIdentities(string fileName, string baseline)
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-option-identity");

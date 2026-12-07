@@ -79,7 +79,7 @@ internal sealed class ProcessingGraphDraftModel
     /// <summary>Carried from the source revision and shown read-only; a new draft uses the current explicit schema.</summary>
     public string SchemaVersion { get; private set; } = CapturePipelineSchemaVersions.ExplicitV2;
 
-    public CapturePipelineDependencyPolicy DependencyPolicy { get; private set; } = CapturePipelineDependencyPolicy.RejectEnabledDependent;
+    public CapturePipelineDependencyPolicy DependencyPolicy { get; private set; } = CapturePipelineDependencyPolicy.RejectEnabledHardDependent;
 
     public static ProcessingGraphDraftModel Empty() => new();
 
@@ -95,7 +95,7 @@ internal sealed class ProcessingGraphDraftModel
             _sourcePipeline = pipeline,
             _sourceVersions = sourceVersions,
             SchemaVersion = pipeline.SchemaVersion,
-            DependencyPolicy = pipeline.DependencyPolicy
+            DependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(pipeline.DependencyPolicy)
         };
         foreach (var step in pipeline.Steps)
         {

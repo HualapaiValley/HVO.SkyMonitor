@@ -634,7 +634,7 @@ public sealed class SchedulePageTests
         var profile = Profile() with
         {
             SchemaVersion = LocalCaptureProfileDefinition.CurrentSchemaVersion,
-            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledDependent,
+            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
             ProcessingSteps =
             [
                 new CaptureProcessingStepConfig(
@@ -661,7 +661,7 @@ public sealed class SchedulePageTests
         var canonical = baseline with
         {
             SchemaVersion = LocalCaptureProfileDefinition.CurrentSchemaVersion,
-            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledDependent,
+            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
             Rig = baseline.Rig with
             {
                 ControlPolicy = new CameraControlPolicy
@@ -884,7 +884,7 @@ public sealed class SchedulePageTests
         var basis = profile with
         {
             SchemaVersion = LocalCaptureProfileDefinition.CurrentSchemaVersion,
-            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledDependent,
+            DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
             ProcessingSteps =
             [
                 new CaptureProcessingStepConfig(
@@ -1271,7 +1271,7 @@ public sealed class SchedulePageTests
                 "encoded-preview", FrameArtifactRole.Preview, "display");
             var plan = new CaptureProcessingPlanPreview(
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent,
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
                 new string('D', 64),
                 new string('E', 64),
                 [node],

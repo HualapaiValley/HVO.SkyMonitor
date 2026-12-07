@@ -28,34 +28,46 @@ public sealed partial class InstallerFlowTests
     private const string CloudDefaults = "installer-defaults-2";
     private const string PresentationDefaults = "installer-defaults-3";
     private const string PresentationChange = "presentation: replaces the scene and environment layers with Scene Style and Frame Facts";
+    private const string GraphPolicyDefaults = "installer-defaults-4";
+    private const string GraphPolicyChange = "processing graph: optional inputs can be disabled independently";
     private const string NothingToChangeSummary = "Nothing to change: the instance is installed as the answers describe.";
     private static readonly string[] CloudSteps = ["CloudAssessment", "CloudPresentation"];
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow(1)]
-    [DataRow(2)]
-    public async Task Beta1Install_AdoptsPresentationDefaultsAfterImageUpgrade(int installedGeneration)
+    [DataRow(1, 3)]
+    [DataRow(2, 3)]
+    [DataRow(1, 4)]
+    [DataRow(2, 4)]
+    [DataRow(3, 4)]
+    public async Task InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade(int installedGeneration, int targetGeneration)
     {
         var (installed, root) = ResourceRequest(RequireProductionCatalogBundle(), Guid.NewGuid());
         installed = installed with { Port = 5130 };
-        var beta1 = DefaultsDaemon(installed, root, CloudDefaults);
+        var previous = DefaultsDaemon(installed, root, targetGeneration == 4 ? PresentationDefaults : CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
             InstalledFiles files;
             using (CameraConfigurationDefaults.Use(CameraConfigurationDefaults.Shipped.Take(installedGeneration).ToArray()))
-                files = InstalledFiles.Of(await InstallResourceRequestAsync(installed, beta1, owner), root);
+                files = InstalledFiles.Of(await InstallResourceRequestAsync(installed, previous, owner), root);
 
             var original = await files.ManifestAsync();
-            AssertFrozenGeneration(await File.ReadAllTextAsync(files.Configuration), original.ApplicationIdentity, installedGeneration);
+            var installedJson = await File.ReadAllTextAsync(files.Configuration);
+            if (installedGeneration <= 2)
+                AssertFrozenGeneration(installedJson, original.ApplicationIdentity, installedGeneration);
+            else
+                Assert.AreEqual(CameraConfigurationDefaults.Shipped[2].Generate(installed, original.ApplicationIdentity).Json,
+                    installedJson);
 
-            var refused = await RunInstallProgramAsync(installed, beta1, owner);
+            using var target = CameraConfigurationDefaults.Use(CameraConfigurationDefaults.Shipped.Take(targetGeneration).ToArray());
+            var requiredImage = targetGeneration == 4 ? GraphPolicyDefaults : PresentationDefaults;
+            var refused = await RunInstallProgramAsync(installed, previous, owner);
             Assert.AreEqual((int)InstallerExitCode.Refused, refused.ExitCode, refused.Output);
-            StringAssert.Contains(refused.Error, $"{PresentationDefaults} or later", StringComparison.Ordinal);
-            refused.AssertChangedNothing("the beta.1 image cannot run the new layers");
+            StringAssert.Contains(refused.Error, $"{requiredImage} or later", StringComparison.Ordinal);
+            refused.AssertChangedNothing("the previously installed image cannot run the target defaults");
 
-            var candidate = await LifecycleContractTests.UpgradeInstalledRootAsync(root, installed.InstanceId!.Value, PresentationDefaults);
+            var candidate = await LifecycleContractTests.UpgradeInstalledRootAsync(root, installed.InstanceId!.Value, requiredImage);
             var retained = await files.ManifestAsync();
             Assert.AreEqual(original.ConfigurationSha256, retained.ConfigurationSha256);
             var retainedResult = await files.ResultAsync();
@@ -69,8 +81,11 @@ public sealed partial class InstallerFlowTests
 
             var plan = await RunInstallProgramAsync(request with { DryRun = true }, upgraded, owner);
             Assert.AreEqual((int)InstallerExitCode.Done, plan.ExitCode, plan.Error);
-            Assert.IsTrue(plan.PlanLines.Any(line => line.Contains(PresentationChange, StringComparison.Ordinal)), plan.Output);
-            plan.AssertChangedNothing("a plan must leave the beta.1 configuration in place");
+            Assert.AreEqual(installedGeneration < 3,
+                plan.PlanLines.Any(line => line.Contains(PresentationChange, StringComparison.Ordinal)), plan.Output);
+            Assert.AreEqual(targetGeneration == 4,
+                plan.PlanLines.Any(line => line.Contains(GraphPolicyChange, StringComparison.Ordinal)), plan.Output);
+            plan.AssertChangedNothing("a plan must leave the installed configuration in place");
 
             var adopted = await RunInstallProgramAsync(request, upgraded, owner);
             Assert.AreEqual((int)InstallerExitCode.Done, adopted.ExitCode, adopted.Error);

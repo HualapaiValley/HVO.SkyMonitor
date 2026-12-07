@@ -353,28 +353,31 @@ public sealed partial class PipelineSummaryPage : ComponentBase, IAsyncDisposabl
         {
             return "Select a configured step first.";
         }
-        return DependencyBlockedReason(_pipeline.Active.Plan.DesiredNodes, node);
+        return DependencyBlockedReason(_pipeline.Active.Plan.NodeCatalog, node);
     }
 
     /// <summary>
-    /// The profile rejects any step that is on while a step it depends on is off, so name the steps that stand in the
-    /// way here rather than letting the operator open a change that can only fail.
+    /// Names the required input conflicts using the same dependency catalog as the server preview.
     /// </summary>
-    private static string? DependencyBlockedReason(IReadOnlyList<CaptureProcessingPlanNode> nodes, CaptureProcessingPlanNode node)
+    private static string? DependencyBlockedReason(IReadOnlyList<CaptureProcessingCatalogNode> catalog, CaptureProcessingPlanNode node)
     {
         if (node.Enabled)
         {
-            var dependents = nodes
-                .Where(other => other.Enabled && (other.Dependencies ?? []).Contains(node.Id, StringComparer.OrdinalIgnoreCase))
+            var dependents = catalog
+                .Where(other => other.Enabled && other.Dependencies.Any(edge => edge.Required &&
+                    string.Equals(edge.ProducerId, node.Id, StringComparison.OrdinalIgnoreCase)))
                 .Select(static other => Label(other.Id))
                 .ToArray();
             return dependents.Length == 0
                 ? null
                 : $"{Names(dependents)} {(dependents.Length == 1 ? "depends" : "depend")} on this step. Turn {(dependents.Length == 1 ? "it" : "them")} off first.";
         }
-        var off = (node.Dependencies ?? [])
-            .Where(dependency => nodes.Any(other => !other.Enabled && string.Equals(other.Id, dependency, StringComparison.OrdinalIgnoreCase)))
-            .Select(Label)
+        var dependencies = catalog.FirstOrDefault(other => string.Equals(other.Id, node.Id, StringComparison.OrdinalIgnoreCase))
+            ?.Dependencies ?? [];
+        var off = dependencies
+            .Where(edge => edge.Required && catalog.Any(other => !other.Enabled &&
+                string.Equals(other.Id, edge.ProducerId, StringComparison.OrdinalIgnoreCase)))
+            .Select(static edge => Label(edge.ProducerId))
             .ToArray();
         return off.Length == 0
             ? null
@@ -786,15 +789,16 @@ public sealed partial class PipelineSummaryPage : ComponentBase, IAsyncDisposabl
         checks.Add(dangling.Id is null
             ? new("Every dependency names an available step identity or the raw frame.", true)
             : new($"{dangling.Id} depends on {dangling.Dependency}, which is not configured.", false));
-        checks.Add(IsAcyclic(nodes)
+        checks.Add(IsAcyclic(plan.EffectiveNodes)
             ? new("Dependencies form an acyclic graph.", true)
             : new("Dependencies contain a cycle.", false));
         var off = nodes.Where(static node => !node.Enabled).Select(static node => node.Id)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var blocked = nodes.FirstOrDefault(node => node.Enabled && node.Dependencies!.Any(off.Contains));
+        var blocked = plan.NodeCatalog.FirstOrDefault(node => node.Enabled &&
+            node.Dependencies.Any(edge => edge.Required && off.Contains(edge.ProducerId)));
         checks.Add(blocked is null
-            ? new("No step that is on depends on a step that is off.", true)
-            : new($"{blocked.Id} is on but depends on a step that is off.", false));
+            ? new("No enabled step requires a disabled step.", true)
+            : new($"{blocked.Id} is on but requires a step that is off.", false));
         return checks;
     }
 
@@ -911,7 +915,7 @@ public sealed partial class PipelineSummaryPage : ComponentBase, IAsyncDisposabl
 
     private static string Policy(CapturePipelineDependencyPolicy policy) => policy switch
     {
-        CapturePipelineDependencyPolicy.RejectEnabledDependent => "Explicit dependencies",
+        CapturePipelineDependencyPolicy.RejectEnabledHardDependent => "Explicit dependencies",
         _ => "Inferred (legacy)",
     };
 

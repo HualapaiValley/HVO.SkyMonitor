@@ -112,6 +112,6 @@ public sealed partial class ProcessingGraphOperationsTests
             new("PresentationMaterializer", "materialized", 80,
                 JsonDocument.Parse("""{ "useSceneStyle":true,"useRichFrameFacts":true,"environmentFactsVariant":"presentation-metadata-facts-v3","environmentVariant":"environment-layer-v2", "OutputVariant":"saved", "future":1e+02 }""").RootElement.Clone(),
                 ["preview", "manifest", "scene-layer", "environment"])
-        ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+        ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
     };
 }

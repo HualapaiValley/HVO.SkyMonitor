@@ -660,5 +660,5 @@ public sealed partial class MixedGainRollingWindowEndToEndTests
                     Options: JsonSerializer.SerializeToElement(new { updateLatestFrame = true }))
             ],
             CapturePipelineSchemaVersions.ExplicitV2,
-            CapturePipelineDependencyPolicy.RejectEnabledDependent);
+            CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
 }

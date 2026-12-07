@@ -116,7 +116,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 [
                     new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
                     new(alias, "overlay", 20, optionsJson is null ? null : JsonDocument.Parse(optionsJson).RootElement.Clone(), ["scene"], Enabled: true)
-                ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent);
+                ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
                 var graph = factory.CreateGraph(baseConfig with { Pipeline = pipeline });
                 try
                 {
@@ -156,7 +156,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 [
                     new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
                     new(alias, "overlay", 20, JsonDocument.Parse(activePlexJson).RootElement.Clone(), ["scene"], Enabled: true)
-                ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent);
+                ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
                 Assert.ThrowsExactly<ValidationException>(() => factory.CreateGraph(baseConfig with { Pipeline = activePlexPipeline }));
                 var retainedActive = factory.CreateRetainedGraph(baseConfig with { Pipeline = activePlexPipeline });
                 retainedActive.DisposeSteps();
@@ -228,7 +228,7 @@ public sealed partial class ProcessingGraphOperationsTests
             [
                 new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
                 new(alias, "overlay", 20, JsonDocument.Parse(legacyOptionsJson).RootElement.Clone(), ["scene"], Enabled: true)
-            ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent);
+            ], CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
             var upgradedConfig = baseConfig with { Pipeline = pipeline };
 
             string revisionId;

@@ -30,7 +30,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 var configuration = CreateConfiguration() with
                 {
                     Pipeline = new CapturePipelineConfig([new("Preview", previewNodeId, DependsOn: ["$raw"])],
-                        CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                        CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
                 };
                 var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
                 var ingress = provider.GetRequiredService<IRawCaptureIngress>();
@@ -89,7 +89,7 @@ public sealed partial class ProcessingGraphOperationsTests
             var configuration = CreateConfiguration() with
             {
                 Pipeline = new CapturePipelineConfig([new("Preview", "preview", DependsOn: ["$raw"])],
-                        CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                        CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var ingress = provider.GetRequiredService<IRawCaptureIngress>();

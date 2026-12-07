@@ -8,12 +8,15 @@ using System.Text.Json.Nodes;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.HealthChecks;
 using HVO.SkyMonitor.Imaging;
@@ -25,6 +28,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging;
 using HVO.SkyMonitor.CameraAgent.Tests.Contracts;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
 
@@ -245,6 +249,121 @@ public sealed partial class TransientWorkerRuntimeTests
         {
             Cleanup(root);
         }
+    }
+
+    [TestMethod]
+    [DataRow(CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent, false, DisplayName = "Retained beta.1 admission")]
+    [DataRow(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, false, DisplayName = "Effective beta.2 admission")]
+    [DataRow(CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent, true, DisplayName = "Different persisted profile")]
+    public async Task CaptureTimeRig_ScheduleFallbackUsesVerifiedHistoricalIdentity(
+        CapturePipelineDependencyPolicy capturePolicy, bool mismatch)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-schedule-fallback", Guid.NewGuid().ToString("N"));
+        var token = CancellationToken.None;
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var config = CreateConfiguration();
+            var location = DeploymentLocationSnapshot.Create("site", 1, "test", null, DateTimeOffset.UnixEpoch,
+                null, config.Observatory.LatitudeDegrees, config.Observatory.LongitudeDegrees, 0, "America/Phoenix");
+            var locations = new Mock<IDeploymentLocationStore>();
+            locations.SetupGet(store => store.Active).Returns(location);
+            locations.Setup(store => store.Resolve(location.ToProvenance(), It.IsAny<DateTimeOffset?>())).Returns(location);
+            using var provider = CreateProvider(root, configureServices: services => services.AddSingleton(locations.Object));
+            config = config with
+            {
+                DeploymentLocation = location,
+                Schedule = new("capture-schedule-v1",
+                    [new("night", TimeSpan.FromSeconds(1), 1, TimeSpan.FromSeconds(5), CaptureCadenceMode.MinimumStartInterval)],
+                    [new("weekly", epoch.DayOfWeek, new(CaptureScheduleBoundaryKind.FixedLocalTime, new TimeOnly(0, 0)),
+                        new(CaptureScheduleBoundaryKind.FixedLocalTime, new TimeOnly(2, 0)), "night")]),
+                Rig = config.Rig with
+                {
+                    ControlPolicy = new()
+                    {
+                        ExposureControl = AutomaticControlOwnership.Disabled,
+                        GainControl = AutomaticControlOwnership.Disabled
+                    }
+                }
+            };
+            var store = provider.GetRequiredService<SqliteCaptureScheduleStore>();
+            var active = (await store.InitializeAsync(config, token).ConfigureAwait(false)).ActiveRevision;
+            var beta1 = active.Profile with { DependencyPolicy = CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent };
+            var capturedProfile = active.Profile with { DependencyPolicy = capturePolicy };
+            var capturedSha256 = LocalCaptureProfileContract.ComputePersistedRevisionSha256(capturedProfile);
+            var effective = active.Profile.ApplyTo(config);
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(effective with
+            {
+                Rig = effective.Rig with { ProfileVersion = "current-rig" }
+            });
+            // Bind a usable graph while the raw manifest records the capture-time policy and admission.
+            var graph = await provider.GetRequiredService<ProcessingGraphOperationsCoordinator>()
+                .SelectLiveRevisionAsync(effective, retainedCapture: false, token).ConfigureAwait(false);
+            await StageVirtualFramesAsync(provider, capturedProfile.ApplyTo(config), epoch, frameCount: 3,
+                cycleEvidence: CreateCycleEvidence, graphBinding: new(graph, AlreadyPublished: false)).ConfigureAwait(false);
+
+            using (var connection = await OpenAsync(root).ConfigureAwait(false))
+            using (var command = connection.CreateCommand())
+            {
+                var persisted = mismatch
+                    ? beta1 with { ProcessingSteps = [beta1.ProcessingSteps[0] with { Required = false }] }
+                    : beta1;
+                command.CommandText = """
+                    UPDATE capture_schedule_revisions SET profile_json = $profile, profile_sha256 = $sha WHERE revision_id = $id;
+                    DELETE FROM capture_lane_contexts WHERE raw_capture_row_id =
+                        (SELECT raw_capture_row_id FROM raw_captures WHERE capture_sequence = 3);
+                    """;
+                command.Parameters.AddWithValue("$profile", Encoding.UTF8.GetBytes(CaptureContractJson.SerializeToElement(persisted).GetRawText()));
+                command.Parameters.AddWithValue("$sha", LocalCaptureProfileContract.ComputePersistedRevisionSha256(persisted));
+                command.Parameters.AddWithValue("$id", active.RevisionId);
+                Assert.AreEqual(2, await command.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            }
+
+            var worker = provider.GetRequiredService<TransientWorkerService>();
+            Assert.IsTrue(await worker.ProcessFrameAsync(token).ConfigureAwait(false));
+            Assert.IsTrue(await worker.ProcessFrameAsync(token).ConfigureAwait(false));
+            var runtime = provider.GetRequiredService<SqliteTransientRuntimeStore>();
+            var frame = (await runtime.LoadWindowAsync(config.AgentId!, 3, [0], token).ConfigureAwait(false))[0];
+            Assert.IsNull(frame.CaptureConfiguration);
+            Assert.AreEqual(capturedSha256, frame.Manifest.Descriptor.CycleEvidence?.ScheduleAdmission?.LocalProfileSha256);
+
+            Assert.IsTrue(await worker.ProcessFrameAsync(token).ConfigureAwait(false));
+            using var verify = await OpenAsync(root).ConfigureAwait(false);
+            if (mismatch)
+            {
+                Assert.AreEqual("transient-runtime.capture-rig-mismatch", await ScalarStringAsync(verify, """
+                    SELECT f.failure_reason FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id)
+                    WHERE r.capture_sequence = 3 AND f.state = 'quarantined';
+                    """).ConfigureAwait(false));
+            }
+            else
+            {
+                Assert.AreEqual(1L, await ScalarAsync(verify, """
+                    SELECT f.causal_succeeded FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id)
+                    WHERE r.capture_sequence = 3;
+                    """).ConfigureAwait(false));
+            }
+
+            CaptureCycleEvidence CreateCycleEvidence(CaptureLoopSubmission submission)
+            {
+                var result = submission.Result;
+                var frame = result.Frame!;
+                var readout = result.AcquisitionTiming?.ReadoutCompletedUtc ?? frame.TimestampUtc + frame.Metadata.Exposure;
+                var start = submission.Request.RequestedStartUtc;
+                return new(CaptureCadenceMode.MinimumStartInterval, CaptureStartReason.DeadlineReached,
+                    AutomaticControlOwnership.Disabled, AutomaticControlOwnership.Disabled, null, start, null, null,
+                    new(readout, readout, frame.Metadata.Exposure, frame.Metadata.Gain,
+                        frame.Metadata.Exposure, frame.Metadata.Gain, CaptureControlDecisionReason.Disabled), readout)
+                {
+                    ScheduleAdmission = new(CaptureScheduleAdmissionEvidence.CurrentSchemaVersion,
+                        active.RevisionId, active.ScheduleSha256, capturedSha256, "night",
+                        CaptureScheduleAdmissionReason.WeeklyWindow, CaptureScheduleIntervalSource.WeeklyWindow,
+                        start, epoch, epoch.AddHours(1), "weekly", "fixture-v1", new string('A', 64), new string('B', 64),
+                        location.LocationId, location.Version)
+                };
+            }
+        }
+        finally { Cleanup(root); }
     }
 
     [TestMethod]
@@ -4130,7 +4249,9 @@ public sealed partial class TransientWorkerRuntimeTests
         bool invalidLevels = false,
         Func<int, CameraModuleConfig>? configurationForFrame = null,
         Func<int, (int Count, int Offset)>? candidatesPerFrame = null,
-        byte? firstDistinctByte = null)
+        byte? firstDistinctByte = null,
+        Func<CaptureLoopSubmission, CaptureCycleEvidence>? cycleEvidence = null,
+        RawCaptureGraphBinding? graphBinding = null)
     {
         var ingress = provider.GetRequiredService<IRawCaptureIngress>();
         await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
@@ -4231,8 +4352,10 @@ public sealed partial class TransientWorkerRuntimeTests
                 request.RequestedStartUtc,
                 TimeSpan.FromSeconds(1),
                 TimeSpan.Zero);
+            if (cycleEvidence is not null)
+                submission = submission with { CycleEvidence = cycleEvidence(submission) };
             Assert.IsNotNull(await ingress.AcceptAsync(
-                captureConfiguration, submission, CancellationToken.None).ConfigureAwait(false));
+                captureConfiguration, submission, graphBinding, CancellationToken.None).ConfigureAwait(false));
             foreach (var completedLane in definitions.Where(static value => value.Name != "transient"))
             {
                 var completedLease = await laneStore.ClaimAsync(
