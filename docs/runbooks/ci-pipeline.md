@@ -4,7 +4,7 @@
 
 | Tier | When it runs | Evidence |
 | --- | --- | --- |
-| Development v1 gate | PRs, merge groups and pushes on `development/v1` | Preflight, one Release build and the Docker-disabled Unit workload with canonical per-file floors. Ready docs-only PRs can use the documented fast path. |
+| Development v1 gate | PRs, merge groups and pushes on `development/v1` | Preflight, one Release build and the Docker-disabled Unit workload with canonical per-file floors. Ready PRs can use the documented docs-only fast path or Distribution-only Unit pilot. |
 | Development v1 PR advisory | Matching paths on PRs targeting `development/v1`, including draft opens | Installer, catalog or full Unit and Integration shard evidence on clean hosted runners. |
 | Development v1 nightly advisory | `0 7 * * *` UTC on the default branch and manual dispatch on `development/v1` | Full promotion job graph, production catalog bundle and merged Coverage. Pi 5 Performance runs in parallel on its own ARM64 runner. |
 | Promotion and release qualification | `main` and `release/**` PRs and pushes, the Release fallback workflow call, and explicit full CI dispatch | The existing `ci.yml` classifier and `Required CI` gate. Whole-repository ShellCheck runs in Quality and exhaustive category discovery runs in Build. |
@@ -110,9 +110,19 @@ disagreement select `Deployment.Cli.Tests`. The coverage baseline check also
 requires it whenever an active floor belongs to `HVO.SkyMonitor.Deployment.Cli`,
 `HVO.SkyMonitor.Deployment.Contracts`, or `HVO.SkyMonitor.TerminalUi`. Settings
 generation and the evaluator reject skip mode in those cases. All 27 current
-canonical file floors apply whenever the Unit workload runs. The retained
-`hvo-development-v1-ci-v6` manifest records `deploymentCliTestsIncluded`
-and `deploymentCliTestsReason`.
+canonical file floors apply to the full Unit profile, including every merge
+group. The retained `hvo-development-v1-ci-v7` manifest records
+`deploymentCliTestsIncluded`, `deploymentCliTestsReason`, and `distributionUnitOnly`.
+
+The Distribution-only PR pilot runs the Release solution build followed by the
+Docker-disabled Unit selection for `HVO.SkyMonitor.Deployment.Distribution.Tests`.
+Only added or modified regular, non-executable C# sources directly in that test
+project's directory qualify at both the PR head and merge tree under the base
+classifier. Linked sources, the shared release fixture and all build, package,
+shared library, test support, or CI changes stay on the full Unit profile.
+The pilot retains its TRX and raw Cobertura report. The 91.8% line and 77.3%
+branch aggregate floors belong to full qualification. The full v1 Unit workload
+continues to use the existing per-file evaluator and floor values.
 
 `scripts/coverage:development-v1 --settings [--skip-deployment-cli] OUTPUT` copies
 `tests/coverage.runsettings`, derives its assembly Include filter from existing
@@ -287,10 +297,10 @@ missing branch counters, malformed reports, moved sources, missing/empty data,
 and the catalog-dependent path under both profiles. The workflow contract's mutation
 controls protect collection, enforcement, evidence, and existing PR/merge-group
 triggers. Coverage shares the existing 1080-second workload deadline and appears
-as a fourth timed stage in the `hvo-development-v1-ci-v6` evidence manifest;
+as a fourth timed stage in the `hvo-development-v1-ci-v7` evidence manifest;
 failed runs retain generated settings, raw/merged XML, report paths and timings.
 A coverage failure in the full workload fails Build and Unit on ready PRs,
-v1 pushes and `merge_group/checks_requested`. Drafts run hosted Wave 4 Contracts and Preflight only.
+v1 pushes and `merge_group/checks_requested`. Drafts run hosted planning, selected companion jobs and Preflight.
 Verified queue-generated pushes link to the coverage evidence from the successful
 merge-group run for their SHA. See [post-merge push validation](#development-v1-post-merge-pushes).
 
@@ -366,15 +376,16 @@ The generator follows committed explicit MSBuild imports regardless of suffix. I
 
 ## Development v1 post-merge pushes
 
-Preflight runs its normal checks on every `development/v1` push. For pushes
-from `github-merge-queue[bot]`, Preflight uses a read-only Actions token and a
-bounded, paginated lookup in `development-v1.yml`. It requires a completed
-`merge_group` run with `conclusion=success` for the `development/v1` queue and
-an exact match between the run's `head_sha` and the push's `github.sha`. The
-operated merge-commit queue has published identical SHAs on both events. A
-different SHA, missing result, malformed response or API error selects the
-full self-hosted workload, as does a direct push. Merge-group runs always
-execute the full workload.
+Preflight runs its own controls on every `development/v1` push. For pushes
+from `github-merge-queue[bot]`, Validation Plan uses a read-only Actions token
+and a bounded, paginated lookup in `development-v1.yml`. Reuse requires a
+completed successful `merge_group` run on the `development/v1` queue branch
+for the exact push SHA. The attempt-specific jobs response must contain one
+completed success each for Wave 4 Contracts, Secret History, Secret Scan
+Contract, Release Scripts, Preflight, and Build and Unit on that SHA and attempt.
+A missing or malformed response, failed or skipped job, read error, or direct
+push selects all four suites and the full Build and Unit workload. Merge groups
+always execute those suites and the full workload.
 
 With a match, the same Build and Unit job runs on `ubuntu-24.04` and records
 the successful queue run in its summary and `mergeGroupRunUrl` manifest
@@ -383,7 +394,33 @@ proof link. The linked queue run contains the restore, build, Unit TRX,
 coverage and timing evidence. Promotion still uses a successful push workflow
 run. The integration prerelease still requires that run and both named jobs
 to succeed. The self-hosted runner capacity report counts full workload jobs
-and excludes the hosted proof job. Refs #2060.
+and excludes the hosted proof job. Refs #2060 and #2401.
+
+### D1 timing baseline
+
+The post-Item-C `./scripts/test:release-scripts` run at
+`f5465a4998aa0e72bbaafe6dc44bf79ab863953f` completed locally in **73.07 s**
+wall time with exit 0 (GNU time, Linux x64). GitHub Actions runs created on
+December 6, 2026 UTC through that base supply the pre-D1 sample. Each value
+uses nearest-rank p90.
+
+| Metric | Measurement | Sample | Before D1 |
+| --- | --- | ---: | ---: |
+| PR run time | First Development v1 job start to successful Build and Unit completion | 11 successful ready runs | 19m 36s |
+| PR initial runner wait | Workflow creation to first job start | Same 11 runs | 14s |
+| Merge-queue wait | GitHub enqueue event to merge-group workflow creation | 9 merged entries with successful runs | 19s |
+| Merge-queue residence | GitHub enqueue event to merge | Same 9 entries | 22m 40s |
+
+The sample includes repeated attempts as separate workflow runs when GitHub
+created distinct run IDs. It excludes cancelled runs and drafts that had no
+successful Build and Unit. PR run time includes gaps between jobs after the
+first runner starts. The queue sample uses each merged entry's enqueue time
+for its successful merge-group run. Compare after D1 merges using Actions
+attempt job timestamps and GitHub PR queue events, retaining the run IDs,
+conclusions and runner labels. Report the same metrics for the first 11
+successful ready runs and nine merged entries, then track scoped, full, and
+docs-fast PRs separately when samples permit. The baseline contains no
+post-D1 measurements. [Latest sampled PR run](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/47693821104) · [Latest sampled merge-group run](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/47695647396)
 
 ## Workflow concurrency
 
@@ -511,9 +548,9 @@ fixture API responses and checks the job inventory and Release dependencies agai
 It then runs `scripts/test:install-sh`, which pipes the release's `install.sh` into bash as `curl ... | bash` does,
 with fake commands (`tests/fixtures/install-sh/`), and proves its checks, `--check`, `--from DIR`, the online
 download of the release's small files, the verification of each file, the catalog, the exit codes and the hand-over ([deployment-installer.md](deployment-installer.md#installsh), #1311). Its tests run in
-parallel. It always runs in Full Quality. **Development v1 /
-Preflight** runs it after the secret scanner contract, reading the same classifier step, when the `release_scripts`
-output selects it. On a PR that output is `true` when the change touches `scripts/release:assets`,
+parallel. It always runs in Full Quality. **Development v1 / Release Scripts**
+runs alongside the other hosted suites. The trusted PR classification omits it
+only when both endpoints successfully report `release_scripts=false`. On a PR that output is `true` when the change touches `scripts/release:assets`,
 `scripts/release:check-image-labels`, `scripts/release:push-image`, `scripts/release:prerelease-gate`,
 `scripts/release:prerelease-check`, `scripts/release:publish-prerelease`, the final-release scripts
 (`scripts/release:version`, `scripts/release:notes`, `scripts/release:changelog`,
@@ -526,7 +563,7 @@ the CameraAgent image reproducibility tests, the libraries those scripts source 
 `.github/workflows/release.yml`, `.github/workflows/ci.yml`, `scripts/ci/release-main-ci-jobs.json`,
 `tests/scripts/test_release_main_ci.py`, the product version (`Directory.Build.props`), anything under
 `tools/HVO.SkyMonitor.Deployment.ReleaseTool/`, or the wiring that runs it (`.github/workflows/development-v1.yml`,
-`scripts/ci:classify`). Deleting one of those paths selects it too. Pushes, missing commits, empty ranges, failed or
+`scripts/ci:classify`). Deleting one of those paths selects it too. Merge groups, unverified pushes, missing commits, empty ranges, failed or
 malformed diffs, missing or non-regular tree entries, missing outputs and classifier-step failures all run it: only a
 successful, explicit `false` skips it.
 
@@ -558,11 +595,10 @@ contract. Both workflows verify that the isolated, hash-pinned Python environmen
 can import `jsonschema` 4.26.0 before running any suite.
 
 Development v1 runs the suites in the hosted **Wave 4 Contracts** job with a
-five-minute budget, including on draft pull requests. Preflight requires that
-job to succeed. Full qualification runs the same suites in **Quality**. For PRs,
+five-minute budget, including on draft pull requests. Preflight checks the job result
+with the other companions. Full qualification runs the same suites in **Quality**. For PRs,
 `scripts/ci:classify` selects them for changes to Wave 4 tooling, qualification
-documents and schemas, Silo power-loss tooling, or CI wiring. Pushes, merge
-groups, and manual full qualification select the suites by default. A
+documents and schemas, Silo power-loss tooling, or CI wiring. Merge groups, unverified pushes and manual full qualification always select the suites. A
 successful classification with an explicit `wave4_contracts=false` omits them.
 
 ## Catalog Reproducibility
@@ -643,25 +679,17 @@ Catalog Contracts has a 10-minute timeout. Catalog Reproducibility has a
 
 `scripts/ci:secret-scan` scans the Git history for committed credentials with
 [gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1 and its default rules
-(#1321). It runs in **Development v1 / Preflight** and in **Quality**, so every
-`development/v1` and `main` pull request and push is scanned inside a check that
-branch protection already requires. Draft `development/v1` pull requests run it
-too, because Preflight runs on drafts.
+(#1321). It runs in **Development v1 / Secret History** and in **Quality**.
+Preflight requires the history scan on every PR, merge group and unverified
+push. A verified queue-generated push reuses the exact SHA's scan.
 
-Run the contract locally at any time with `./scripts/test:ci-secret-scan`.
-It always runs on `development/v1` pushes and in Full Quality. On a PR,
-Preflight runs it when the classifier's `secret_scan_contract` output selects
-it for changes to any of these inputs: the scanner (including its pinned
-gitleaks version/checksums), its contract test, `.gitleaks.toml`,
-any path matching `*.gitattributes` or `*.gitleaksignore` at the root or any
-depth, either scanner workflow (`development-v1.yml` or `ci.yml`), or the
-classifier itself. Pushes retain the classifier's non-PR full-mode convention.
-Missing commits, empty ranges, failed or malformed diffs, missing/non-regular
-tree entries, missing outputs, and classifier-step failures run the contract
-test too; a classifier-step failure still fails Preflight. The history scan
-remains unconditional and precedes classification. Preflight keeps the
-classifier's key=value diagnostic line in its log and suppresses its full
-job-summary block.
+Run the contract locally with `./scripts/test:ci-secret-scan`. It always runs in
+Full Quality, on merge groups and on unverified v1 pushes. A PR runs the separate
+**Development v1 / Secret Scan Contract** job unless both trusted classification
+endpoints return `secret_scan_contract=false`. Its inputs include the scanner,
+its contract test, `.gitleaks.toml`, any `*.gitattributes` or `*.gitleaksignore`,
+the scanner workflows, and the classifier. Missing or invalid classifications
+run the suite. A failed plan also fails the required Preflight check.
 
 - **Scope.** Every commit reachable from the checked-out commit, which is the
   pull request's merge commit or the pushed head. It reads the lines each commit

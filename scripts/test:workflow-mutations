@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 -B - "$repo_root" <<'PY'
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+root = pathlib.Path(sys.argv[1])
+workflow = root / ".github/workflows/development-v1.yml"
+check = [str(root / "scripts/test:development-v1-ci"), "--job-contracts-only"]
+subprocess.run([*check, workflow], check=True)
+source = workflow.read_text()
+
+
+def mutate_condition(job, original, replacement=""):
+    match = re.search(rf"^  {re.escape(job)}:\n(?:^    .*\n)*?^    if: ([^\n]+)", source, re.M)
+    if not match or match[1].count(original) != 1:
+        raise SystemExit(f"Could not construct {job} mutation for {original!r}")
+    start, end = match.span(1)
+    return source[:start] + match[1].replace(original, replacement) + source[end:]
+
+
+status_error = "a top-level !cancelled() or always() guard"
+preflight_guard = "needs.preflight.result == 'success'"
+cases = [
+    ("Build and Unit without status function", mutate_condition("build-unit", "!cancelled() && "),
+     "build-unit", status_error),
+    ("Build and Unit without Preflight result", mutate_condition("build-unit", preflight_guard + " && "),
+     "build-unit", f"a top-level {preflight_guard} guard"),
+    ("Build and Unit with a guard bypass", mutate_condition("build-unit", ") }}", ") || true }}"),
+     "build-unit", f"a top-level {preflight_guard} guard"),
+    ("Preflight without status function", mutate_condition("preflight", "always()", "true"),
+     "preflight", "always() with all plan and companion results"),
+]
+for job in ("wave4-contracts", "secret-history", "secret-scan-contract", "release-scripts"):
+    cases.append((f"{job} without status function", mutate_condition(job, "!cancelled() && "),
+                  job, "!cancelled() and explicit Validation Plan result handling"))
+
+# The leaf's direct dependency has no conditional. Its grandparent can skip.
+cases.append(("implicit success across an unconditional intermediary", source + """
+  bridge:
+    needs: [validation-plan]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+  proof:
+    needs: bridge
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
+""", "proof", status_error))
+
+mutations = [(label, mutated, f"{job}: conditional ancestor requires {reason}")
+             for label, mutated, job, reason in cases]
+for job in ("wave4-contracts", "secret-history", "secret-scan-contract", "preflight"):
+    # Removing the input restores the checkout action's default depth of one.
+    match = re.search(rf"^  {job}:\n(?:^    .*\n|^\n)*?^(          fetch-depth: 0\n)", source, re.M)
+    if not match:
+        raise SystemExit(f"Could not construct {job} mutation for missing checkout depth")
+    start, end = match.span(1)
+    mutations.append((f"{job} without full checkout history", source[:start] + source[end:],
+                      f"{job}: checkout requires fetch-depth: 0"))
+
+with tempfile.TemporaryDirectory() as scratch:
+    candidate = pathlib.Path(scratch) / workflow.name
+    for label, mutated, expected in mutations:
+        candidate.write_text(mutated)
+        result = subprocess.run([*check, candidate], capture_output=True, text=True)
+        if result.returncode != 1 or expected not in result.stderr.splitlines():
+            raise SystemExit(f"{label}: expected {expected!r}, exit={result.returncode}\n{result.stdout}{result.stderr}")
+        print(f"Rejected {label} (exit {result.returncode}).")
+print(f"Development v1 workflow: {len(mutations)} mutation controls passed.")
+PY

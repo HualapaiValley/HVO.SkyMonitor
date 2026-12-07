@@ -3114,7 +3114,7 @@ esac
 EOF
   chmod +x "$repo/fake-bin/git"
 
-  local expected_fail_closed=$'mode=full\ndeployment=true\ndeployment_catalog=true\ndeployment_installer=true\ncomplete=true\nshared=true\ncameraagent=true\ndelivery=true\nsecret_scan_contract=true\nrelease_scripts=true\nwave4_contracts=true\ncatalog_recipe=true'
+  local expected_fail_closed=$'mode=full\ndeployment=true\ndeployment_catalog=true\ndeployment_installer=true\ncomplete=true\nshared=true\ncameraagent=true\ndelivery=true\nsecret_scan_contract=true\nrelease_scripts=true\nwave4_contracts=true\ncatalog_recipe=true\ndistribution_unit_only=false'
   local fake_case fake_failure
   for fake_case in malformed unterminated empty-path failure; do
     if [[ "$fake_case" == failure ]]; then fake_failure=true; else fake_failure=false; fi
@@ -4338,6 +4338,68 @@ finally:
 PY
 }
 
+run_distribution_unit_scope() {
+  local repo="$fast_root.distribution" base head output label path expected mode
+  local project='tests/HVO.SkyMonitor.Deployment.Distribution.Tests'
+  local source="$project/DistributionVerifierTests.cs"
+  git init -q "$repo"
+  git -C "$repo" config user.email ci-classification@example.invalid
+  git -C "$repo" config user.name "CI Classification Test"
+  commit_file_in "$repo" "$source"
+  base="$(git -C "$repo" rev-parse HEAD)"
+
+  for label in source new-source directory shared test-support ci-script package-version package-lock \
+      nested-build-input project-definition shared-fixture unrelated-project executable symlink deleted linked \
+      empty missing-head merge_group push; do
+    git -C "$repo" reset --quiet --hard "$base"
+    expected=false mode=pull_request
+    case "$label" in
+      source) expected=true ;;
+      new-source) expected=true; commit_file_in "$repo" "$project/AddedTests.cs" ;;
+      directory) commit_file_in "$repo" "Directory.Build.targets" ;;
+      shared) commit_file_in "$repo" "src/HVO.SkyMonitor.AgentCore/Frame.cs" ;;
+      test-support) commit_file_in "$repo" "src/HVO.SkyMonitor.TestSupport/Fixture.cs" ;;
+      ci-script) commit_file_in "$repo" "scripts/ci:classify" ;;
+      package-version) commit_file_in "$repo" "Directory.Packages.props" ;;
+      package-lock) commit_file_in "$repo" "$project/packages.lock.json" ;;
+      nested-build-input) commit_file_in "$repo" "$project/Directory.Build.props" ;;
+      project-definition) commit_file_in "$repo" "$project/HVO.SkyMonitor.Deployment.Distribution.Tests.csproj" ;;
+      shared-fixture) commit_file_in "$repo" "$project/Fixtures/ReleaseTool/release.json" ;;
+      unrelated-project) commit_file_in "$repo" "tests/HVO.SkyMonitor.Deployment.Cli.Tests/OtherTests.cs" ;;
+      executable) chmod +x "$repo/$source" ;;
+      symlink) rm "$repo/$source"; ln -s ../../README.md "$repo/$source" ;;
+      deleted) git -C "$repo" rm -q "$source" ;;
+      linked)
+        path="tests/HVO.SkyMonitor.Deployment.Cli.Tests/HVO.SkyMonitor.Deployment.Cli.Tests.csproj"
+        mkdir -p "$repo/$(dirname "$path")"
+        printf '<Project><ItemGroup><Compile Include="../HVO.SkyMonitor.Deployment.Distribution.Tests/DistributionVerifierTests.cs" /></ItemGroup></Project>\n' > "$repo/$path"
+        git -C "$repo" add "$path"
+        git -C "$repo" commit -qm 'Project already links the Distribution source'
+        ;;
+      empty|missing-head) ;;
+      merge_group|push) mode="$label" ;;
+    esac
+    local compare_base="$base"
+    if [[ "$label" == linked ]]; then compare_base="$(git -C "$repo" rev-parse HEAD)"; fi
+    if [[ "$label" != empty && "$label" != missing-head ]]; then
+      if [[ -f "$repo/$source" && ! -L "$repo/$source" ]]; then
+        printf 'changed test input\n' >> "$repo/$source"
+      fi
+      git -C "$repo" add -A
+      git -C "$repo" commit -qm "Distribution scope: $label"
+    fi
+    head="$(git -C "$repo" rev-parse HEAD)"
+    if [[ "$label" == missing-head ]]; then head="$(printf '%040d' 0)"; fi
+    output="$(classify_in_repo "$repo" "$mode" "$compare_base" "$head")"
+    if [[ "$(grep '^distribution_unit_only=' <<< "$output")" != "distribution_unit_only=$expected" ]]; then
+      printf 'Distribution Unit scope %s expected %s, received %s\n' "$label" "$expected" "$output" >&2
+      exit 1
+    fi
+    printf 'Distribution Unit scope %s: exit=0, distribution_unit_only=%s\n' "$label" "$expected"
+  done
+  printf 'Distribution Unit classification passed: 20 allowlist and fallback cases.\n'
+}
+
 # ==============================================================================
 # Dispatch all independent groups through the bounded parallel worker pool.
 # ==============================================================================
@@ -4365,6 +4427,7 @@ half_release="$(( ${#release_scripts_paths[@]} / 2 ))"
 start_parallel_job work_release_0 run_work_release_shard 0 true "${release_scripts_paths[@]:0:$half_release}"
 start_parallel_job work_release_1 run_work_release_shard 1 false "${release_scripts_paths[@]:$half_release}"
 start_parallel_job work_wave4_contracts run_work_wave4_contracts
+start_parallel_job work_distribution_scope run_distribution_unit_scope
 start_parallel_job work_catalog_recipe run_work_catalog_recipe
 start_parallel_job work_components_pre_csproj run_work_components_pre_csproj
 

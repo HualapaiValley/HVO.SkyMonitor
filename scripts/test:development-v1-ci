@@ -12,7 +12,7 @@ if ! "$yaml_python" -c 'import yaml' >/dev/null 2>&1; then
         exit 1
     fi
 fi
-"$yaml_python" - "$repo_root" <<'PY'
+"$yaml_python" - "$repo_root" "$@" <<'PY'
 import json
 import ast
 import concurrent.futures
@@ -42,7 +42,6 @@ except ImportError:
 print(f"Workflow YAML parser: PyYAML {yaml.__version__} ({sys.executable})")
 
 root = pathlib.Path(sys.argv[1])
-subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
 
 
 def read_queue_source(path):
@@ -147,36 +146,39 @@ def normalized_name(value):
     return " ".join(value.split()).casefold() if isinstance(value, str) else None
 
 
-required_names = ("hvo/reviewed-head", "Development v1 / Preflight", "Development v1 / Build and Unit", "Required CI")
+required_names = ("hvo/reviewed-head", "Development v1 / Preflight", "Development v1 / Build and Unit", "Required CI",
+                  "Development v1 / Wave 4 Contracts")
 
 
-classifier_run_line = (
-    "        run: GITHUB_STEP_SUMMARY='' ./scripts/ci:classify "
-    '"$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"'
+queue_push = (
+    "github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && "
+    "github.actor == 'github-merge-queue[bot]'"
 )
-
-
-preflight_checkout_condition = "steps.checkout.outcome == 'success'"
-preflight_contract_prefix = "if: ${{ !cancelled() && " + preflight_checkout_condition + " && "
-contract_condition = (
-    preflight_contract_prefix + "(steps.classify.outcome != 'success' || "
-    "steps.classify.outputs.secret_scan_contract != 'false') }}"
+companion_condition = (
+    f"!cancelled() && !({queue_push} && needs.validation-plan.result == 'success' && "
+    "needs.validation-plan.outputs.merge_group_run_id != '')"
 )
+companion_jobs = {
+    "wave4-contracts": ("Wave 4 Contracts", None, None),
+    "secret-history": ("Secret History", "ci:secret-scan", None),
+    "secret-scan-contract": ("Secret Scan Contract", "test:ci-secret-scan", "secret_scan_contract"),
+    "release-scripts": ("Release Scripts", "test:release-scripts", "release_scripts"),
+}
+full_history_jobs = ("wave4-contracts", "secret-history", "secret-scan-contract", "preflight")
+aggregate_step = "Require companion validation"
+plan_step = "Classify PR validation inputs"
 
 
-release_scripts_condition = (
-    preflight_contract_prefix + "(steps.classify.outcome != 'success' || "
-    "steps.classify.outputs.release_scripts != 'false') }}"
-)
+def classified_companion(flag):
+    return ("(github.event_name != 'pull_request' || needs.validation-plan.result != 'success' || "
+            f"needs.validation-plan.outputs.{flag} != 'false')")
+
 
 wave4_title = "Test Wave 4 offline contracts"
-wave4_required_step = "Require Wave 4 contract validation"
-wave4_required_command = 'test "$WAVE4_RESULT" = success'
-wave4_required_condition = "always()"
 quality_condition = "${{ !inputs.advisory || github.event_name != 'pull_request' }}"
 wave4_conditions = {
-    "wave4-contracts": ("${{ !cancelled() && (steps.classify.outcome != 'success' || "
-                        "steps.classify.outputs.wave4_contracts != 'false') }}"),
+    "wave4-contracts": ("${{ !cancelled() && steps.checkout.outcome == 'success' && "
+                        + classified_companion("wave4_contracts") + " }}"),
     "quality": "${{ !cancelled() && needs.changes.outputs.wave4_contracts != 'false' }}",
 }
 wave4_suites = [
@@ -214,6 +216,79 @@ def job_fields(workflow, job_id):
     return unique_mapping(jobs[job_id][1], f"job {job_id}")
 
 
+def top_level_conjuncts(expression):
+    """Find guards that must hold on every path through a job condition."""
+    expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
+    depth = start = 0
+    guards = set()
+    # Match string literals as whole tokens so their operators and parentheses
+    # never affect the expression's nesting.
+    for token in re.finditer(r"'(?:[^']|'')*'|\(|\)|&&|\|\|", expression):
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            depth -= 1
+        elif depth == 0 and token[0] == "||":
+            return set()
+        elif depth == 0 and token[0] == "&&":
+            guards.add(expression[start:token.start()].strip())
+            start = token.end()
+    guards.add(expression[start:].strip())
+    return guards
+
+
+def job_graph_violations(workflow):
+    jobs = unique_mapping(parsed_document(workflow)["jobs"][1], "jobs")
+    dependencies = {}
+    conditions = {}
+    for job_id, (_, node) in jobs.items():
+        fields = unique_mapping(node, f"job {job_id}")
+        if "if" in fields:
+            conditions[job_id] = scalar(fields["if"][1], f"{job_id} condition")
+        dependencies[job_id] = set()
+        if "needs" in fields:
+            needs = fields["needs"][1]
+            nodes = needs.value if isinstance(needs, yaml.SequenceNode) else [needs]
+            dependencies[job_id] = {scalar(node, f"{job_id} dependency") for node in nodes}
+        if unknown := dependencies[job_id] - jobs.keys():
+            raise ValueError(f"{job_id} needs unknown jobs: {sorted(unknown)}")
+
+    errors = []
+    for job_id, direct in dependencies.items():
+        ancestors = set()
+        pending = set(direct)
+        while pending:
+            dependency = pending.pop()
+            ancestors.add(dependency)
+            pending.update(dependencies[dependency] - ancestors)
+        if not ancestors.intersection(conditions):
+            continue
+
+        condition = conditions.get(job_id, "")
+        prefix = f"{job_id}: conditional ancestor requires"
+        if job_id == "preflight":
+            # Its mandatory first step reads and validates every dependency
+            # result, including cancellation, even when the job must run.
+            if condition != "always()" or direct != {"validation-plan", *companion_jobs}:
+                errors.append(f"{prefix} always() with all plan and companion results")
+        elif job_id in companion_jobs:
+            # The companions run on a missing, skipped or failed plan. Only
+            # success with the expected event and output authorizes a skip.
+            flag = companion_jobs[job_id][2]
+            expected = companion_condition + (" && " + classified_companion(flag) if flag else "")
+            if direct != {"validation-plan"} or condition != "${{ " + expected + " }}":
+                errors.append(f"{prefix} !cancelled() and explicit Validation Plan result handling")
+        else:
+            guards = top_level_conjuncts(condition)
+            if not guards.intersection(("!cancelled()", "always()")):
+                errors.append(f"{prefix} a top-level !cancelled() or always() guard")
+            for dependency in sorted(direct):
+                guard = f"needs.{dependency}.result == 'success'"
+                if guard not in guards:
+                    errors.append(f"{prefix} a top-level {guard} guard")
+    return errors
+
+
 def step_settings(fields):
     return {
         key: ({name: scalar(value, name) for name, (_, value) in unique_mapping(node, key).items()}
@@ -222,12 +297,36 @@ def step_settings(fields):
     }
 
 
+def checkout_depth_violations(workflow):
+    errors = []
+    for job_id in full_history_jobs:
+        steps = [step_settings(unique_mapping(node, f"{job_id} step"))
+                 for node in job_fields(workflow, job_id)["steps"][1].value]
+        options = [step.get("with") for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+        if len(options) != 1 or not isinstance(options[0], dict) or options[0].get("fetch-depth") != "0":
+            errors.append(f"{job_id}: checkout requires fetch-depth: 0")
+    return errors
+
+
+jobs_only = len(sys.argv) == 4 and sys.argv[2] == "--job-contracts-only"
+if len(sys.argv) != 2 and not jobs_only:
+    raise SystemExit("Usage: test:development-v1-ci [--job-contracts-only WORKFLOW]")
+job_source = pathlib.Path(sys.argv[3]).read_text() if jobs_only else short
+if errors := job_graph_violations(job_source) + checkout_depth_violations(job_source):
+    raise SystemExit("\n".join(errors))
+print("Development v1 job graph and checkout contracts passed.")
+if jobs_only:
+    sys.exit(0)
+
+subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
+
+
 def wave4_run(workflow, job_id):
     # Check the executable YAML nodes so comments or a folded no-op cannot
     # stand in for a selected, failure-propagating test step.
     properties = job_fields(workflow, job_id)
     condition = scalar(properties["if"][1], "job condition") if "if" in properties else None
-    expected = quality_condition if job_id == "quality" else None
+    expected = quality_condition if job_id == "quality" else "${{ " + companion_condition + " }}"
     if condition != expected or "continue-on-error" in properties or scalar(properties["runs-on"][1], "runner") != "ubuntu-24.04":
         raise ValueError(f"{job_id} must keep the required hosted job")
     steps = [unique_mapping(node, "step") for node in properties["steps"][1].value]
@@ -239,24 +338,13 @@ def wave4_run(workflow, job_id):
     if job_id == "wave4-contracts":
         if "timeout-minutes" not in properties or scalar(properties["timeout-minutes"][1], "Wave 4 timeout") != "5":
             raise ValueError("Wave 4 must keep its five-minute job budget")
-        if "needs" in properties or index != 2:
-            raise ValueError("Wave 4 must check out and classify before running the suites")
+        if scalar(properties["needs"][1], "Wave 4 dependency") != "validation-plan" or index != 1:
+            raise ValueError("Wave 4 must depend on the plan and check out before running the suites")
         checkout = step_settings(steps[0])
-        if (checkout.keys() != {"name", "uses", "with"} or checkout["name"] != "Checkout exact commit" or
-                not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]) or
+        if (checkout.keys() != {"name", "id", "uses", "with"} or checkout["name"] != "Checkout exact commit" or
+                checkout["id"] != "checkout" or not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]) or
                 checkout["with"] != {"fetch-depth": "0", "persist-credentials": "false"}):
             raise ValueError("Wave 4 must check out the exact event commit and history")
-        if step_settings(steps[1]) != {
-            "name": "Classify Wave 4 contract inputs",
-            "id": "classify",
-            "env": {
-                "EVENT_NAME": "${{ github.event_name }}",
-                "BASE_SHA": "${{ github.event.pull_request.base.sha || github.event.before }}",
-                "HEAD_SHA": "${{ github.sha }}",
-            },
-            "run": classifier_run_line.strip().removeprefix("run: "),
-        }:
-            raise ValueError("Wave 4 classifier must publish the event's exact range")
     elif scalar(properties["needs"][1], "Quality dependency") != "changes":
         raise ValueError("Quality must read the Change Classification outputs")
     fields = steps[index]
@@ -298,10 +386,7 @@ merge_group_trigger = (
     "  merge_group:\n    types: [checks_requested]\n    branches: [development/v1]\n"
 )
 merge_group_lookup = "Find successful merge-group validation for the pushed SHA"
-queue_push_condition = (
-    "if: github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && "
-    "github.actor == 'github-merge-queue[bot]'"
-)
+queue_push_condition = "if: " + queue_push
 build_runner = (
     "    runs-on: ${{ fromJSON(github.event_name == 'push' && needs.preflight.outputs.merge_group_run_id != '' && "
     "'[\"ubuntu-24.04\"]' || '[\"self-hosted\", \"linux\", \"x64\", \"hvo-skymonitor-build\"]') }}"
@@ -382,12 +467,6 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     require("name: Development v1 / Preflight" in preflight, "required Preflight name")
     require("name: Development v1 / Build and Unit" in build, "required Build and Unit name")
     require("    name: Required CI" in job(full, "required").splitlines(), "required full qualification name")
-    require("needs: preflight" in build, "preflight dependency")
-    require(
-        "if: github.event_name == 'push' || github.event_name == 'merge_group' || "
-        "github.event.pull_request.draft == false" in build,
-        "draft exclusion",
-    )
     require(short.count("branches: [development/v1]") == 3, "v1 PR, push and merge queue triggers")
     short_triggers = short.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
     require(set(re.findall(r"^  (\w+):", short_triggers, re.M)) == {"pull_request", "push", "merge_group"},
@@ -528,7 +607,8 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     require("continue-on-error:" not in short, "required checks must fail closed")
     for command in (
         "ci:shell-syntax", "test:ci-classification", "test:coordination-guard",
-        "test:pr-review-tools", "test:development-v1-ci", "test:development-v1-unit",
+        "test:pr-review-tools", "test:development-v1-ci", "test:workflow-mutations",
+        "test:ci-guards-review-v1 MergeGroupTests", "test:development-v1-unit",
     ):
         require(f"          ./scripts/{command}\n" in preflight, f"preflight {command}")
     for profile, section, title, executable in (
@@ -573,63 +653,91 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
             "./scripts/test:changelog" in full_changelog and "        if:" not in full_changelog,
             "Full Quality validates fragments on every qualified tree")
     require(preflight_timeout in preflight.splitlines(), "Preflight allows 360 seconds for every event")
-    # Issue #1321: both required profiles scan the complete history for secrets,
-    # inside a check that branch protection already requires.
-    for profile, section in (("preflight", preflight), ("full Quality", quality)):
-        for command in ("ci:secret-scan", "test:ci-secret-scan"):
-            require(f"          ./scripts/{command}\n" in section, f"{profile} {command}")
-        require("          fetch-depth: 0\n" in section, f"{profile} full-history checkout")
-    history = step(preflight, "Scan history for secrets")
-    classification = step(preflight, "Classify secret scanner contract inputs")
-    contract = step(preflight, "Test secret scanner contract")
-    require("./scripts/ci:secret-scan" in history and "        if:" not in history,
-            "history scan is unconditional")
-    require("        id: classify\n" in classification, "contract classifier identity")
-    for wiring in (
-        "EVENT_NAME: ${{ github.event_name }}",
-        "BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}",
-        "HEAD_SHA: ${{ github.sha }}",
-    ):
-        require(wiring in classification, f"contract classification wiring: {wiring}")
-    require(classification.splitlines().count(classifier_run_line) == 1,
-            "exact contract classification command with job summary disabled")
-    require(preflight.find("Scan history for secrets") <
-            preflight.find("Classify secret scanner contract inputs"),
-            "history scan precedes fallible classification")
-    require(f"        {contract_condition}" in contract.splitlines() and "./scripts/test:ci-secret-scan" in contract,
-            "secret scanner contract requires checkout and runs after classifier failure")
-    # Issue #1309: the pre-release scripts' tests share that classification and its fail-open rule.
-    release_scripts = step(preflight, "Test release scripts")
-    require(f"        {release_scripts_condition}" in release_scripts.splitlines() and
-            "          ./scripts/test:release-scripts\n" in release_scripts,
-            "release script tests require checkout and run after classifier failure")
-    require(0 <= preflight.find("Classify secret scanner contract inputs") <
-            preflight.find("- name: Test release scripts"),
-            "release script tests follow the classification they read")
-    require("          ./scripts/test:release-scripts\n" in quality, "full Quality retains test:release-scripts")
+    for command in ("ci:secret-scan", "test:ci-secret-scan", "test:release-scripts"):
+        require(f"          ./scripts/{command}\n" in quality, f"Full Quality retains {command}")
+    require("          fetch-depth: 0\n" in quality, "Full Quality retains full history")
     try:
         changes_outputs = unique_mapping(job_fields(full, "changes")["outputs"][1], "classification outputs")
         require(scalar(changes_outputs["wave4_contracts"][1], "Wave 4 output") ==
                 "${{ steps.classify.outputs.wave4_contracts }}", "Wave 4 output comes from Change Classification")
         require(wave4_run(short, "wave4-contracts") == wave4_run(full, "quality"),
                 "Development v1 and Quality run Wave 4 with identical dependencies and commands")
+        _, _, v1_jobs = parsed_jobs(short)
+        required = {"preflight": "Preflight", "build-unit": "Build and Unit", "validation-plan": "Validation Plan"}
+        required.update({key: settings[0] for key, settings in companion_jobs.items()})
+        require({key: data["name"] for key, data in v1_jobs.items()} ==
+                {key: f"Development v1 / {name}" for key, name in required.items()},
+                "Development v1 job names and producers are fixed and unique")
+        build_fields = job_fields(short, "build-unit")
+        require(scalar(build_fields["needs"][1], "Build and Unit dependency") == "preflight" and
+                scalar(build_fields["if"][1], "Build and Unit condition") ==
+                "${{ !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'push' || "
+                "github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}",
+                "Build and Unit requires successful Preflight on ready PRs, merge groups and pushes")
         preflight_fields = job_fields(short, "preflight")
-        require(scalar(preflight_fields["needs"][1], "Preflight dependency") == "wave4-contracts" and
-                scalar(preflight_fields["if"][1], "Preflight condition") == wave4_required_condition,
-                "Preflight must report even when Wave 4 fails or is cancelled")
-        preflight_steps = preflight_fields["steps"][1].value
-        first_step = step_settings(unique_mapping(preflight_steps[0], "first Preflight step"))
-        require(first_step == {
-            "name": wave4_required_step,
-            "env": {"WAVE4_RESULT": "${{ needs.wave4-contracts.result }}"},
-            "run": wave4_required_command,
-        }, "Preflight requires a successful Wave 4 job before running its controls")
-        checkout = step_settings(unique_mapping(preflight_steps[1], "Preflight checkout"))
-        require(checkout.get("id") == "checkout" and
-                re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.get("uses", "")) is not None and
-                "if" not in checkout, "Preflight binds the checkout outcome after the Wave 4 gate")
-    except (KeyError, ValueError, yaml.YAMLError) as error:
-        require(False, f"Wave 4 workflow wiring: {error}")
+        dependencies = preflight_fields["needs"][1]
+        require(isinstance(dependencies, yaml.SequenceNode) and
+                [scalar(node, "Preflight dependency") for node in dependencies.value] ==
+                ["validation-plan", *companion_jobs] and
+                scalar(preflight_fields["if"][1], "Preflight condition") == "always()",
+                "Preflight always reports after all companion results, even on cancellation")
+        preflight_steps = [step_settings(unique_mapping(node, "Preflight step"))
+                           for node in preflight_fields["steps"][1].value[:2]]
+        gate, checkout = preflight_steps
+        require(gate.get("name") == aggregate_step and gate.get("id") == "companions" and gate.get("shell") == "bash" and
+                "if" not in gate and gate.get("env") == {
+                    "PLAN_RESULT": "${{ needs.validation-plan.result }}",
+                    "MERGE_GROUP_RUN_ID": "${{ needs.validation-plan.outputs.merge_group_run_id }}",
+                    "WAVE4_RESULT": "${{ needs.wave4-contracts.result }}",
+                    "HISTORY_RESULT": "${{ needs.secret-history.result }}",
+                    "SECRET_RESULT": "${{ needs.secret-scan-contract.result }}",
+                    "RELEASE_RESULT": "${{ needs.release-scripts.result }}",
+                    "SECRET_SCAN_CONTRACT": "${{ needs.validation-plan.outputs.secret_scan_contract }}",
+                    "RELEASE_SCRIPTS": "${{ needs.validation-plan.outputs.release_scripts }}",
+                    "DISTRIBUTION_UNIT_ONLY": "${{ needs.validation-plan.outputs.distribution_unit_only }}",
+                }, "Preflight reads every real companion outcome before its own controls")
+        require(re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.get("uses", "")) is not None and
+                checkout.get("with") == {"fetch-depth": "0", "persist-credentials": "false"} and
+                "if" not in checkout, "Preflight retains an unconditional exact checkout")
+        for job_id, (name, command, flag) in companion_jobs.items():
+            if command is None:
+                continue
+            fields = job_fields(short, job_id)
+            condition = companion_condition + (" && " + classified_companion(flag) if flag else "")
+            require(scalar(fields["needs"][1], name) == "validation-plan" and
+                    scalar(fields["if"][1], name) == "${{ " + condition + " }}" and
+                    scalar(fields["runs-on"][1], name) == "ubuntu-24.04",
+                    f"{name} runs unless the exact event authorizes a skip")
+            checkout, suite = [step_settings(unique_mapping(node, name)) for node in fields["steps"][1].value]
+            require(checkout.keys() == {"name", "uses", "with"} and
+                    re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]) is not None and
+                    checkout["with"] == ({"fetch-depth": "0", "persist-credentials": "false"}
+                                         if job_id in full_history_jobs else {"persist-credentials": "false"}) and
+                    suite.get("run") == f"./scripts/{command}" and "if" not in suite,
+                    f"{name} runs the complete suite after exact checkout")
+        plan = job_fields(short, "validation-plan")
+        require(scalar(plan["if"][1], "Validation Plan condition") ==
+                f"github.event_name == 'pull_request' || ({queue_push})",
+                "Only PRs and target queue pushes request a plan")
+        checkout, classify, _ = [step_settings(unique_mapping(node, "Validation Plan step"))
+                                 for node in plan["steps"][1].value]
+        require(checkout.keys() == {"name", "uses", "with"} and
+                re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]) is not None and
+                checkout["with"] == {
+                    "fetch-depth": "${{ github.event_name == 'pull_request' && '0' || '1' }}",
+                    "persist-credentials": "false",
+                }, "Validation Plan uses exact checkout with PR history")
+        require(classify.get("name") == plan_step and classify.get("id") == "classify" and
+                classify.get("if") == "github.event_name == 'pull_request'" and classify.get("shell") == "bash" and
+                classify.get("env") == {"PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
+                "Validation Plan binds its PR classifier to the event head")
+        outputs = {key: scalar(value, key) for key, (_, value) in unique_mapping(plan["outputs"][1], "plan outputs").items()}
+        flags = ("wave4_contracts", "secret_scan_contract", "release_scripts", "distribution_unit_only")
+        require(outputs == {"merge_group_run_id": "${{ steps.merge-group.outputs.run_id }}",
+                            **{flag: "${{ steps.classify.outputs." + flag + " }}" for flag in flags}},
+                "Validation Plan outputs use only the lookup and trusted classifier")
+    except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+        require(False, f"v1 companion workflow wiring: {error}")
     require(
         re.findall(r"^\s+dotnet (restore|build|test)\b", build, re.M)
         == ["restore", "build"],
@@ -641,14 +749,19 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     unit = step(build, "Run Docker-disabled Unit selection")
     unit_selection_block = "\n".join((
         "          coverage_args=()",
-        f"          {deployment_cli_skip_guard}",
-        "            coverage_args+=(--skip-deployment-cli)",
+        '          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$WORKLOAD_OUTCOME" == success && "$DISTRIBUTION_UNIT_ONLY" == true ]]; then',
+        "            coverage_args+=(--distribution-only)",
+        "          else",
+        f"            {deployment_cli_skip_guard}",
+        "              coverage_args+=(--skip-deployment-cli)",
+        "            fi",
+        '            ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"',
         "          fi",
-        '          ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"',
     ))
     require(
         "WORKLOAD_OUTCOME: ${{ steps.workload.outcome }}" in unit
         and "RUN_DEPLOYMENT_CLI: ${{ steps.workload.outputs.run_deployment_cli }}" in unit
+        and "DISTRIBUTION_UNIT_ONLY: ${{ steps.workload.outputs.distribution_unit_only }}" in unit
         and unit_selection_block in unit
         and unit.rstrip().endswith("\n" + unit_command)
         and unit.splitlines().count(unit_command) == 1,
@@ -659,13 +772,16 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     require((unit_driver if unit_source is None else unit_source).splitlines().count(unit_filter_assignment) == 1,
             unit_filter_error)
     coverage = step(build, "Enforce canonical per-file coverage floors")
+    require("if: ${{ steps.workload.outcome != 'success' || (steps.workload.outputs.run_full != 'false' && "
+            "(github.event_name != 'pull_request' || steps.workload.outputs.distribution_unit_only != 'true')) }}" in coverage,
+            "canonical floors skip only on a verified PR pilot or existing no-build path")
     policy = step(preflight, "Check coverage policy")
     require('        run: ./scripts/coverage:policy "$EVENT_NAME" "$BASE_REF"' in policy and
             'EVENT_NAME: ${{ github.event_name }}' in policy and
             'BASE_REF: ${{ github.base_ref }}' in policy and '        if:' not in policy and
             'continue-on-error:' not in policy, "coverage policy runs on every v1 event")
     require(unit.splitlines().count(
-        '          ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"'
+        '            ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"'
     ) == 1, "Unit coverage settings generation")
     coverage_skip_block = "\n".join((
         "              coverage_args=()",
@@ -687,16 +803,20 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
         require(coverage.splitlines().count(command) == 1, f"per-file gate wiring: {command}")
     require('        id: coverage\n' in coverage and 'bash -euo pipefail -c' in coverage,
             "coverage failures propagate and retain stage identity")
-    lookup = step(preflight, merge_group_lookup)
+    plan = job(short, "validation-plan")
+    lookup = step(plan, merge_group_lookup)
     require(queue_push_condition in lookup and 'id: merge-group' in lookup and
             'GH_TOKEN: ${{ github.token }}' in lookup and
-            'merge_group_run_id: ${{ steps.merge-group.outputs.run_id }}' in preflight and
-            '      actions: read' in preflight.splitlines(),
+            'merge_group_run_id: ${{ steps.merge-group.outputs.run_id }}' in plan and
+            'merge_group_run_id: ${{ steps.companions.outputs.run_id }}' in preflight and
+            '      actions: read' in plan.splitlines(),
             "queue evidence is read-only and limited to development/v1 merge-queue pushes")
+    require('distribution_unit_only: ${{ steps.companions.outputs.distribution_unit_only }}' in preflight,
+            "Build and Unit uses the aggregated PR pilot decision")
     require('MERGE_GROUP_RUN_ID: ${{ needs.preflight.outputs.merge_group_run_id }}' in build,
             "Build and Unit uses the Preflight queue proof")
     for name in ("Setup .NET from global.json", "Restore solution", "Build warning-clean Release solution",
-                 "Run Docker-disabled Unit selection", "Enforce canonical per-file coverage floors"):
+                 "Run Docker-disabled Unit selection"):
         body = step(build, name)
         require(body.count(workload_condition) == 1 and "continue-on-error:" not in body,
                 f"{name} skips only explicit successful workload classification")
@@ -707,6 +827,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     fast = step(build, workload_step)
     for expected in ('id: workload', 'PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}',
                      'EVENT_NAME: ${{ github.event_name }}', 'Preflight dependency: success',
+                     'DISTRIBUTION_UNIT_ONLY: ${{ needs.preflight.outputs.distribution_unit_only }}',
                      'if [[ "$EVENT_NAME" == push && -n "${MERGE_GROUP_RUN_ID:-}" ]]; then',
                      'git show "$base:scripts/ci:classify"', '"$second" == "$PR_HEAD_SHA"',
                      '"$merge_commit" == "$GITHUB_SHA"', 'docs-fast-only',
@@ -793,7 +914,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
             "if: github.event_name != 'push' || env.MERGE_GROUP_RUN_ID == ''" in checkout and
             build.find(workload_step) < build.find("Setup .NET from global.json"),
             "event-specific checkout and classification order")
-    require('docsFastPath:$docsFastPath,docsFastPathReason:$docsFastPathReason,deploymentCliTestsIncluded:$deploymentCliTestsIncluded,deploymentCliTestsReason:$deploymentCliTestsReason,preflight:"success"' in build and
+    require('docsFastPath:$docsFastPath,docsFastPathReason:$docsFastPathReason,deploymentCliTestsIncluded:$deploymentCliTestsIncluded,deploymentCliTestsReason:$deploymentCliTestsReason,distributionUnitOnly:$distributionUnitOnly,preflight:"success"' in build and
             'baseSha:$baseSha,prHeadSha:$prHeadSha,mergeSha:$headSha' in build,
             "fast decision, Deployment.Cli.Tests decision, commits and preflight in retained manifest")
     require(0 <= build.find("- name: Run Docker-disabled Unit selection") <
@@ -812,7 +933,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
             "path: ${{ runner.temp }}/development-v1/" in build and
             "if-no-files-found: error" in build, "retained evidence")
     require(build.count("if: always()") == 2, "failure evidence summary and upload")
-    require("hvo-development-v1-ci-v6" in build, "versioned short-profile evidence")
+    require("hvo-development-v1-ci-v7" in build, "versioned short-profile evidence")
     for heavy in ("./scripts/ci:shellcheck", "./scripts/test:ci-shellcheck",
                   "./scripts/test:ci-docs-restore-import",
                   "scripts/test-categories/HVO.SkyMonitor.TestCategoryAudit.csproj",
@@ -919,8 +1040,8 @@ for name, candidate, diagnostic in (
     if not any(diagnostic in error for error in violations(short, full, extra={"probe.yml": candidate})):
         raise SystemExit(f"Missed {name}")
 job_grant = probe.replace("permissions: {}\n", "").replace("    name: Probe", "    permissions: read-all\n    name: Probe")
-if violations(short, full, extra={"probe.yml": job_grant}):
-    raise SystemExit("Explicit read-only job permissions must pass")
+if errors := violations(short, full, extra={"probe.yml": job_grant}):
+    raise SystemExit(f"Explicit read-only job permissions must pass: {errors}")
 mapping_source = "def unique_mapping" + (root / "scripts/test:development-v1-ci").read_text().split("def unique_mapping", 1)[1].split("def scalar", 1)[0]
 for node_text, removed in (("{name: A, name: B}", " or key.value in result"),
                            ("{<<: {name: A}}", ' or key.value == "<<"')):
@@ -959,7 +1080,7 @@ mutations = (
     ("tip comparison omitted", short.replace('for endpoint in "$PR_HEAD_SHA" "$merge_commit"', 'for endpoint in "$merge_commit"'), full),
     ("merge parent not bound", short.replace('"$second" == "$PR_HEAD_SHA"', '"$second" == "$second"'), full),
     ("base classifier not trusted", short.replace('git show "$base:scripts/ci:classify"', 'git show "HEAD:scripts/ci:classify"'), full),
-    ("fast decision omitted from evidence", short.replace('docsFastPath:$docsFastPath,docsFastPathReason:$docsFastPathReason,deploymentCliTestsIncluded:$deploymentCliTestsIncluded,deploymentCliTestsReason:$deploymentCliTestsReason,preflight:"success"', ""), full),
+    ("fast decision omitted from evidence", short.replace('docsFastPath:$docsFastPath,docsFastPathReason:$docsFastPathReason,deploymentCliTestsIncluded:$deploymentCliTestsIncluded,deploymentCliTestsReason:$deploymentCliTestsReason,distributionUnitOnly:$distributionUnitOnly,preflight:"success"', ""), full),
     ("Deployment.Cli.Tests decision omitted from evidence", short.replace('deploymentCliTestsIncluded:$deploymentCliTestsIncluded,deploymentCliTestsReason:$deploymentCliTestsReason,', ""), full),
     ("Deployment.Cli.Tests defaults to skip", short.replace("run_deployment_cli=true", "run_deployment_cli=false", 1), full),
     ("Deployment.Cli.Tests skips on merge_group in unit step", short.replace(deployment_cli_skip_guard, 'if [[ "$WORKLOAD_OUTCOME" == success && "$RUN_DEPLOYMENT_CLI" == false ]]; then', 1), full),
@@ -1079,32 +1200,39 @@ mutations = (
     ("v1 secret scan removed", short.replace("./scripts/ci:secret-scan", ":"), full),
     ("v1 contract removed", short.replace("./scripts/test:ci-secret-scan", ":"), full),
     ("v1 history scan gated", short.replace(
-        "- name: Scan history for secrets", "- name: Scan history for secrets\n        if: false"), full),
-    ("v1 classifier removed", short.replace("./scripts/ci:classify ", ": "), full),
-    ("v1 classifier summary enabled", short.replace(
-        "run: GITHUB_STEP_SUMMARY='' ", "run: "), full),
-    ("v1 classifier masked by suffix", short.replace(
-        classifier_run_line, classifier_run_line + " || true"), full),
-    ("v1 classifier command suffix", short.replace(
-        classifier_run_line, classifier_run_line + "; true"), full),
+        "- name: Secret History", "- name: Secret History\n        if: false"), full),
+    ("v1 secret history checks a different commit", short.replace(
+        "          fetch-depth: 0\n", "          fetch-depth: 0\n          ref: development/v1\n", 2), full),
     ("v1 classifier failure skips contract", short.replace(
-        "steps.classify.outcome != 'success' || ", ""), full),
+        "needs.validation-plan.result != 'success' || needs.validation-plan.outputs.secret_scan_contract",
+        "needs.validation-plan.outputs.secret_scan_contract"), full),
     ("v1 missing output skips contract", short.replace(
         "secret_scan_contract != 'false'", "secret_scan_contract == 'true'"), full),
-    ("v1 failed-step fallback suppressed", short.replace("!cancelled() && ", ""), full),
-    ("v1 secret scanner contract runs without a checkout", short.replace(
-        contract_condition, contract_condition.replace(preflight_checkout_condition + " && ", "")), full),
+    ("v1 failed-plan fallback suppressed", short.replace("!cancelled() && ", ""), full),
+    ("v1 secret scanner contract runs without checkout", short.replace(
+        job(short, "secret-scan-contract"),
+        job(short, "secret-scan-contract").replace("actions/checkout@", "example/checkout@")), full),
     ("full secret scan removed", short, full.replace("./scripts/ci:secret-scan", ":")),
     ("v1 release script tests removed", short.replace("./scripts/test:release-scripts", ":"), full),
     ("v1 classifier failure skips release script tests", short.replace(
-        "steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts",
-        "steps.classify.outputs.release_scripts"), full),
+        "needs.validation-plan.result != 'success' || needs.validation-plan.outputs.release_scripts",
+        "needs.validation-plan.outputs.release_scripts"), full),
     ("v1 missing output skips release script tests", short.replace(
         "release_scripts != 'false'", "release_scripts == 'true'"), full),
-    ("v1 release script tests suppressed after a failed step", short.replace(
-        release_scripts_condition, release_scripts_condition.replace("!cancelled() && ", "")), full),
-    ("v1 release script tests run without a checkout", short.replace(
-        release_scripts_condition, release_scripts_condition.replace(preflight_checkout_condition + " && ", "")), full),
+    ("merge_group allows release and secret contracts to skip", short.replace(
+        "github.event_name != 'pull_request' || needs.validation-plan.result != 'success' || ", ""), full),
+    ("merge_group companion accepts push receipt", short.replace(
+        companion_condition, companion_condition.replace(queue_push + " && ", "")), full),
+    ("companion check name reused", short.replace("name: Development v1 / Secret History",
+                                                 "name: Development v1 / Wave 4 Contracts"), full),
+    ("companion check name dynamic", short.replace("name: Development v1 / Release Scripts",
+                                                  "name: ${{ github.event_name }}"), full),
+    ("scoped Unit accepts an unverified decision", short.replace(
+        '"$WORKLOAD_OUTCOME" == success && "$DISTRIBUTION_UNIT_ONLY" == true',
+        '"$DISTRIBUTION_UNIT_ONLY" == true'), full),
+    ("canonical coverage can skip on merge_group", short.replace(
+        "github.event_name != 'pull_request' || steps.workload.outputs.distribution_unit_only",
+        "steps.workload.outputs.distribution_unit_only"), full),
     ("full release script tests removed", short, full.replace("./scripts/test:release-scripts", ":")),
     ("Wave 4 classification output removed", short, full.replace(
         "      wave4_contracts: ${{ steps.classify.outputs.wave4_contracts }}\n", "")),
@@ -1115,18 +1243,16 @@ mutations = (
         wave4_conditions["wave4-contracts"], "${{ !cancelled() && steps.classify.outputs.wave4_contracts != 'false' }}"), full),
     ("Wave 4 budget removed", short.replace("    timeout-minutes: 5\n", "", 1), full),
     ("Wave 4 budget changed", short.replace("    timeout-minutes: 5\n", "    timeout-minutes: 10\n", 1), full),
-    ("Preflight is skipped when Wave 4 fails", short.replace(
-        f"    if: {wave4_required_condition}\n", "", 1), full),
-    ("Preflight is skipped when Wave 4 is cancelled", short.replace(
-        f"    if: {wave4_required_condition}\n", "    if: ${{ !cancelled() }}\n", 1), full),
-    ("Preflight drops the Wave 4 dependency", short.replace("    needs: wave4-contracts\n", ""), full),
-    ("Preflight tolerates Wave 4 failure", short.replace(wave4_required_command, "true"), full),
+    ("Preflight is skipped when a companion fails", short.replace(
+        "    if: always()\n", "", 1), full),
+    ("Preflight is skipped when a companion is cancelled", short.replace(
+        "    if: always()\n", "    if: ${{ !cancelled() }}\n", 1), full),
+    ("Preflight drops the Release Scripts dependency", short.replace(", release-scripts]", "]"), full),
     ("Preflight reads a constant Wave 4 result", short.replace("${{ needs.wave4-contracts.result }}", "success"), full),
-    ("Preflight checkout outcome unbound", short.replace("        id: checkout\n", ""), full),
-    ("Wave 4 checks a different revision", short.replace(
-        "          fetch-depth: 0\n", "          fetch-depth: 0\n          ref: development/v1\n", 1), full),
-    ("Wave 4 classifies an unrelated SHA", short.replace(
-        "          HEAD_SHA: ${{ github.sha }}", "          HEAD_SHA: ${{ github.event.before }}", 1), full),
+    ("Wave 4 checkout outcome unbound", short.replace("        id: checkout\n", ""), full),
+    ("Validation Plan uses an unrelated PR head", short.replace(
+        "          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+        "          PR_HEAD_SHA: ${{ github.event.before }}", 1), full),
     ("v1 shallow checkout", short.replace("fetch-depth: 0", "fetch-depth: 1"), full),
     ("full shallow checkout", short, full.replace("fetch-depth: 0", "fetch-depth: 1")),
     ("Quality skips all qualification", short, full.replace(
@@ -1137,7 +1263,7 @@ readiness_block = textwrap.indent(wave4_readiness, "          ")
 for job_id, source in (("wave4-contracts", short), ("quality", full)):
     condition = wave4_conditions[job_id]
     step_header = f"      - name: {wave4_title}\n"
-    classifier_outputs = "needs.changes.outputs" if job_id == "quality" else "steps.classify.outputs"
+    classifier_outputs = "needs.changes.outputs" if job_id == "quality" else "needs.validation-plan.outputs"
     cases = [
         ("missing classifier output skips Wave 4", condition, condition.replace("!= 'false'", "== 'true'")),
         ("Wave 4 condition defers to full component matrix", condition,
@@ -1441,13 +1567,54 @@ for result in mutation_results:
     if survived is not None:
         raise SystemExit(f"Mutation was not rejected: {survived}")
 
-wave4_required = step(job(short, "preflight"), wave4_required_step).split("        run: ", 1)[1].strip()
-for result in ("success", "failure", "skipped", "cancelled", ""):
-    gate = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", wave4_required],
-                          env=dict(os.environ, WAVE4_RESULT=result))
-    if (gate.returncode == 0) != (result == "success"):
-        raise SystemExit(f"Preflight accepted an unexpected Wave 4 result: {result!r}")
-print("Wave 4 Preflight dependency passed: 5 job outcomes.")
+def workflow_shell(job_id, title, fields, output, cwd=root):
+    body = step(job(short, job_id), title)
+    script = textwrap.dedent(body.split("        run: |\n", 1)[1])
+    output.write_text("")
+    result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                            env=dict(os.environ, GITHUB_OUTPUT=str(output), **fields), cwd=cwd,
+                            capture_output=True, text=True, timeout=10)
+    return result, output.read_text()
+
+
+with tempfile.TemporaryDirectory(prefix="hvo-v1-companions-") as directory:
+    output = pathlib.Path(directory) / "output"
+    base_results = dict(PLAN_RESULT="success", WAVE4_RESULT="success", HISTORY_RESULT="success",
+                        SECRET_RESULT="success", RELEASE_RESULT="success", SECRET_SCAN_CONTRACT="",
+                        RELEASE_SCRIPTS="", DISTRIBUTION_UNIT_ONLY="", MERGE_GROUP_RUN_ID="",
+                        GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/heads/development/v1",
+                        GITHUB_ACTOR="github-merge-queue[bot]")
+    all_skipped = {key: "skipped" for key in ("WAVE4_RESULT", "HISTORY_RESULT", "SECRET_RESULT", "RELEASE_RESULT")}
+    cases = [
+        ("PR full companions", {}, 0, ""),
+        ("PR explicit false allows both optional skips",
+         dict(SECRET_RESULT="skipped", RELEASE_RESULT="skipped", SECRET_SCAN_CONTRACT="false", RELEASE_SCRIPTS="false"), 0, ""),
+        ("PR missing classification cannot skip release", dict(RELEASE_RESULT="skipped"), 1, ""),
+        ("PR invalid classification cannot skip secret", dict(SECRET_RESULT="skipped", SECRET_SCAN_CONTRACT="False"), 1, ""),
+        ("PR cancelled plan cannot authorize a skip",
+         dict(PLAN_RESULT="cancelled", SECRET_RESULT="skipped", SECRET_SCAN_CONTRACT="false"), 1, ""),
+        ("PR failed plan fails required Preflight even with successful companions", dict(PLAN_RESULT="failure"), 1, ""),
+        ("PR forwards scoped decision", dict(DISTRIBUTION_UNIT_ONLY="true"), 0, "distribution_unit_only=true\n"),
+        ("verified push reuses all companions", dict(all_skipped, GITHUB_EVENT_NAME="push", MERGE_GROUP_RUN_ID="42"), 0, "run_id=42\n"),
+        ("direct push ignores forged receipt", dict(all_skipped, GITHUB_EVENT_NAME="push", MERGE_GROUP_RUN_ID="42", GITHUB_ACTOR="fixture-user"), 1, ""),
+        ("unverified queue push keeps full companions", dict(GITHUB_EVENT_NAME="push", PLAN_RESULT="skipped"), 0, ""),
+        ("unverified queue push cannot skip companions", dict(all_skipped, GITHUB_EVENT_NAME="push"), 1, ""),
+        ("merge_group ignores forged receipt and scoped output with full companions",
+         dict(GITHUB_EVENT_NAME="merge_group", MERGE_GROUP_RUN_ID="42", DISTRIBUTION_UNIT_ONLY="true"), 0, ""),
+        ("merge_group rejects forged receipt with skipped companions",
+         dict(all_skipped, GITHUB_EVENT_NAME="merge_group", MERGE_GROUP_RUN_ID="42",
+              SECRET_SCAN_CONTRACT="false", RELEASE_SCRIPTS="false"), 1, ""),
+    ]
+    for field in all_skipped:
+        for value in ("", "failure", "cancelled", "skipped"):
+            cases.append((f"PR {field} {value or 'missing'}", {field: value}, 1, ""))
+    for label, fields, code, expected in cases:
+        gate, receipt = workflow_shell("preflight", aggregate_step, dict(base_results, **fields), output)
+        if gate.returncode != code or receipt != expected or (code and "::error::" not in gate.stdout):
+            raise SystemExit(f"Companion outcome '{label}': exit={gate.returncode} receipt={receipt!r} {gate.stdout} {gate.stderr}")
+        if code or "forged" in label:
+            print(f"Companion outcome '{label}': exit={gate.returncode}, receipt={receipt.strip() or 'none'}")
+    print(f"Preflight companion aggregation passed: {len(cases)} cases.")
 
 changelog = step(job(short, "preflight"), "Validate changelog fragments")
 for label, original, replacement in (
@@ -1540,54 +1707,69 @@ with tempfile.TemporaryDirectory(prefix="hvo-inventory-reproduce-") as directory
 # classifier. This verifies literal output parsing and merge-parent binding.
 fast_step = step(job(short, "build-unit"), workload_step)
 fast_script = textwrap.dedent(fast_step.split("        run: |\n", 1)[1])
-lookup_step = step(job(short, "preflight"), merge_group_lookup)
-lookup_script = textwrap.dedent(lookup_step.split("        run: |\n", 1)[1])
 with tempfile.TemporaryDirectory(prefix="hvo-merge-group-lookup-") as directory:
     fixture = pathlib.Path(directory)
-    gh = fixture / "gh"
-    gh.write_text("""#!/usr/bin/env python3
-import json, os, pathlib, sys
-pathlib.Path(os.environ["CALLS"]).write_text(json.dumps(sys.argv[1:]))
-print(os.environ["RESPONSE"])
-sys.exit(int(os.environ["API_EXIT"]))
-""")
-    gh.chmod(0o700)
+    (fixture / "scripts").mkdir()
+    lookup = fixture / "scripts/ci:merge-group-success"
+    lookup.write_text('#!/usr/bin/env bash\n[[ "$1" == example/repo && "$2" == "$GITHUB_SHA" ]] || exit 2\n'
+                      'printf "%s" "$RESPONSE"\nexit "$LOOKUP_EXIT"\n')
+    lookup.chmod(0o700)
     output = fixture / "output"
-    calls = fixture / "calls.json"
-    sha = "a" * 40
-    expected_arguments = ["api", "--method", "GET", "--paginate", "--slurp",
-                          "repos/example/repo/actions/workflows/development-v1.yml/runs",
-                          "-f", "event=merge_group", "-f", f"head_sha={sha}", "-F", "per_page=100"]
-    exact = dict(id=42, head_sha=sha, event="merge_group", status="completed", conclusion="success",
-                 head_branch=f"gh-readonly-queue/development/v1/pr-17-{'b' * 40}",
-                 path=".github/workflows/development-v1.yml")
-    cases = [(key, [{"workflow_runs": [dict(exact, **{key: value})]}], 0, "") for key, value in (
-        ("head_sha", "c" * 40), ("event", "push"), ("status", "in_progress"), ("conclusion", "failure"),
-        ("head_branch", "gh-readonly-queue/development/v10/pr-17"), ("head_branch", None),
-        ("path", ".github/workflows/ci.yml"), ("id", "42"),
-    )]
-    good_page = {"workflow_runs": [exact]}
-    cases.extend((
-        ("exact", [good_page], 0, "run_id=42\n"),
-        ("match on later page", [{"workflow_runs": [dict(exact, head_sha="c" * 40)]}, good_page], 0, "run_id=42\n"),
-        ("missing", [{"workflow_runs": []}], 0, ""),
-        ("failed after printing match", [good_page], 1, ""),
-        ("timeout", [], 124, ""),
-        ("malformed", '{"workflow_runs":[', 0, ""),
-        ("malformed later page", [good_page, {"workflow_runs": None}], 0, ""),
-        ("extra JSON document", json.dumps([good_page]) + "\n[]", 0, ""),
-    ))
-    for label, response, api_exit, expected in cases:
-        output.write_text("")
-        calls.write_text("")
-        env = dict(os.environ, PATH=f"{fixture}:{os.environ['PATH']}", GITHUB_REPOSITORY="example/repo",
-                   GITHUB_SHA=sha, GITHUB_OUTPUT=str(output), CALLS=str(calls), API_EXIT=str(api_exit),
-                   RESPONSE=response if isinstance(response, str) else json.dumps(response))
-        result = subprocess.run(["bash", "-e", "-c", lookup_script], cwd=root, env=env,
-                                capture_output=True, text=True, timeout=10)
-        if result.returncode or output.read_text() != expected or json.loads(calls.read_text()) != expected_arguments:
-            raise SystemExit(f"Merge-group lookup case {label} failed: {output.read_text()} {result.stderr}")
-    print(f"Merge-group lookup: {len(cases)} exact binding, pagination and fallback cases passed.")
+    for label, response, status, expected in (
+        ("verified", "42\n", "0", "run_id=42\n"),
+        ("missing", "", "0", ""),
+        ("failed after receipt", "42\n", "17", ""),
+        ("cancelled after receipt", "42\n", "143", ""),
+        ("forged multiline receipt", "42\nrun_id=99\n", "0", ""),
+    ):
+        result, receipt = workflow_shell("validation-plan", merge_group_lookup, dict(
+            GITHUB_REPOSITORY="example/repo", GITHUB_SHA="a" * 40, RESPONSE=response, LOOKUP_EXIT=status,
+        ), output, fixture)
+        if result.returncode or receipt != expected:
+            raise SystemExit(f"Push receipt '{label}' was unexpected: exit={result.returncode} {receipt!r} {result.stderr}")
+        print(f"Push lookup '{label}': exit={result.returncode}, receipt={receipt.strip() or 'none'}")
+
+with tempfile.TemporaryDirectory(prefix="hvo-validation-plan-") as directory:
+    fixture = pathlib.Path(directory)
+    def git_plan(*args):
+        return subprocess.check_output(["git", *args], cwd=fixture, text=True).strip()
+
+    git_plan("init", "-q")
+    git_plan("config", "user.email", "fixture@example.invalid")
+    git_plan("config", "user.name", "fixture")
+    (fixture / "scripts").mkdir()
+    classifier = fixture / "scripts/ci:classify"
+    classifier.write_text('#!/usr/bin/env bash\n[[ "$1" == pull_request && "$2" == "$EXPECTED_BASE" ]] || exit 3\n'
+                          'if [[ "$3" == "$PR_HEAD_SHA" ]]; then printf "%s" "$HEAD_FLAGS"; '
+                          'elif [[ "$3" == "$GITHUB_SHA" ]]; then printf "%s" "$MERGE_FLAGS"; exit "$MERGE_EXIT"; '
+                          'else exit 4; fi\n')
+    git_plan("add", ".")
+    git_plan("commit", "-qm", "base classifier")
+    base = git_plan("rev-parse", "HEAD")
+    classifier.write_text("exit 9\n")
+    git_plan("commit", "-qam", "candidate classifier must not run")
+    head = git_plan("rev-parse", "HEAD")
+    merge = git_plan("commit-tree", git_plan("rev-parse", "HEAD^{tree}"), "-p", base, "-p", head, "-m", "merge")
+    git_plan("checkout", "-q", "--detach", merge)
+    flags = "wave4_contracts=false\nsecret_scan_contract=false\nrelease_scripts=false\ndistribution_unit_only=true\n"
+    for label, pr_head, chosen_flags, exit_code, expected in (
+        ("both trees agree using base classifier", head, flags, "0", flags),
+        ("merge tree disagrees", head, "wave4_contracts=false\nsecret_scan_contract=true\n"
+         "release_scripts=true\ndistribution_unit_only=false\n", "0", "wave4_contracts=false\n"),
+        ("merge output missing scope", head, flags.replace("distribution_unit_only=true\n", ""), "0",
+         flags.replace("distribution_unit_only=true\n", "")),
+        ("merge scope output repeated", head, flags + "distribution_unit_only=true\n", "0",
+         flags.replace("distribution_unit_only=true\n", "")),
+        ("classifier writes false then fails", head, flags, "17", ""),
+        ("event PR head disagrees with parent", base, flags, "0", ""),
+    ):
+        result, actual = workflow_shell("validation-plan", plan_step, dict(
+            GITHUB_SHA=merge, PR_HEAD_SHA=pr_head, RUNNER_TEMP=directory, EXPECTED_BASE=base,
+            HEAD_FLAGS=flags, MERGE_FLAGS=chosen_flags, MERGE_EXIT=exit_code,
+        ), fixture / "output", fixture)
+        if (result.returncode == 0) != (expected != "") or actual != expected:
+            raise SystemExit(f"PR plan '{label}' was unexpected: exit={result.returncode} {actual!r} {result.stderr}")
+    print("PR validation plan passed: 6 trusted-base, exact endpoint and output cases.")
 
 with tempfile.TemporaryDirectory(prefix="hvo-fast-workflow-") as directory:
     fixture = pathlib.Path(directory)
@@ -2429,14 +2611,26 @@ sys.exit(proc.returncode)
     mg_merge = git("commit-tree", mg_tree, "-p", filter_base, "-p", mg_head, "-m", "merge_group with reuse id")
     git("checkout", "-q", "--detach", mg_merge)
     output.write_text("")
-    mg_env = dict(env, GITHUB_SHA=mg_merge, EVENT_NAME="merge_group", PR_HEAD_SHA="", MERGE_GROUP_RUN_ID="42")
+    mg_env = dict(env, GITHUB_SHA=mg_merge, EVENT_NAME="merge_group", PR_HEAD_SHA="", MERGE_GROUP_RUN_ID="42", DISTRIBUTION_UNIT_ONLY="true")
     result = subprocess.run(["bash", "-euo", "pipefail", "-c", fast_script], cwd=fixture, env=mg_env,
                             capture_output=True, text=True)
     mg_lines = output.read_text().splitlines()
     if (result.returncode or "run_full=true" not in mg_lines or "run_deployment_cli=true" not in mg_lines or
+            "distribution_unit_only=false" not in mg_lines or
             "mergeGroupRunId=42" in (evidence / "classification.md").read_text().splitlines()):
         raise SystemExit(f"merge_group with nonempty MERGE_GROUP_RUN_ID skipped workload: {mg_lines} {result.stderr}")
     deploy_cases += 1
+    print("Build and Unit selection on merge_group with forged receipt and scope: exit=0, full workload selected.")
+
+    scoped_env = dict(env, GITHUB_SHA=mg_merge, EVENT_NAME="pull_request", PR_HEAD_SHA=mg_head,
+                      MERGE_GROUP_RUN_ID="", DISTRIBUTION_UNIT_ONLY="true")
+    output.write_text("")
+    result = subprocess.run(["bash", "-euo", "pipefail", "-c", fast_script], cwd=fixture, env=scoped_env,
+                            capture_output=True, text=True)
+    required_outputs = {"run_full=true", "distribution_unit_only=true", "run_deployment_cli=false"}
+    if result.returncode or not required_outputs.issubset(output.read_text().splitlines()):
+        raise SystemExit(f"Verified PR pilot skipped its build or failed to scope Unit: {output.read_text()} {result.stderr}")
+    print("Build and Unit selection on PR with verified scope: exit=0, Release build and Distribution-only Unit selected.")
 
     # The workflow passes the same verified skip decision to settings and the shard driver.
     # test:development-v1-unit checks how the driver sets the MSBuild and VSTest options.
@@ -2461,12 +2655,13 @@ with open(os.environ["UNIT_CALLS"], "a") as handle:
     fake_cov.chmod(0o700)
     (evidence / "timing").mkdir(exist_ok=True)
     (evidence / "unit").mkdir(exist_ok=True)
-    for unit_label, unit_event, unit_outcome, unit_run_deploy, expect_skip in (
-        ("merge_group forces full selection", "merge_group", "success", "false", False),
-        ("push forces full selection", "push", "success", "false", False),
-        ("pull_request full forces full selection", "pull_request", "success", "true", False),
-        ("pull_request failed workload forces full selection", "pull_request", "failure", "false", False),
-        ("pull_request verified skip reaches the driver", "pull_request", "success", "false", True),
+    for unit_label, unit_event, unit_outcome, unit_run_deploy, scope, expected_mode in (
+        ("merge_group refuses forged scope and skip", "merge_group", "success", "false", "true", ""),
+        ("push refuses forged scope and skip", "push", "success", "false", "true", ""),
+        ("pull_request full forces full selection", "pull_request", "success", "true", "false", ""),
+        ("pull_request failed workload refuses scope and skip", "pull_request", "failure", "false", "true", ""),
+        ("pull_request verified skip reaches the driver", "pull_request", "success", "false", "false", "--skip-deployment-cli"),
+        ("pull_request verified scope reaches the driver without canonical settings", "pull_request", "success", "false", "true", "--distribution-only"),
     ):
         unit_calls.write_text("")
         unit_env = dict(
@@ -2476,6 +2671,7 @@ with open(os.environ["UNIT_CALLS"], "a") as handle:
             GITHUB_EVENT_NAME=unit_event,
             WORKLOAD_OUTCOME=unit_outcome,
             RUN_DEPLOYMENT_CLI=unit_run_deploy,
+            DISTRIBUTION_UNIT_ONLY=scope,
             UNIT_CALLS=str(unit_calls),
         )
         result = subprocess.run(["bash", "-euo", "pipefail", "-c", unit_script], cwd=fixture / "unit-repo",
@@ -2483,11 +2679,11 @@ with open(os.environ["UNIT_CALLS"], "a") as handle:
         if result.returncode != 0:
             raise SystemExit(f"Unit step simulation '{unit_label}' failed: {result.stderr}")
         recorded = [json.loads(line) for line in unit_calls.read_text().splitlines()]
-        skip_args = ["--skip-deployment-cli"] if expect_skip else []
-        expected = [
-            {"cmd": "coverage", "argv": ["--settings", *skip_args, str(evidence / "coverage.runsettings")]},
-            {"cmd": "driver", "argv": [*skip_args, str(evidence)]},
-        ]
+
+        arguments = [expected_mode] if expected_mode else []
+        expected = [{"cmd": "driver", "argv": [*arguments, str(evidence)]}]
+        if expected_mode != "--distribution-only":
+            expected.insert(0, {"cmd": "coverage", "argv": ["--settings", *arguments, str(evidence / "coverage.runsettings")]})
         if recorded != expected:
             raise SystemExit(f"Unit step simulation '{unit_label}' unexpected calls: {recorded}")
         deploy_cases += 1
@@ -2539,20 +2735,22 @@ with open(os.environ["UNIT_CALLS"], "a") as handle:
     (evidence / "unit").mkdir(exist_ok=True)
     (evidence / "timing").mkdir(exist_ok=True)
     summary = fixture / "step-summary.md"
-    for decision, outcome, group_id, event_override, run_deploy_cli, expected_fast, expected_deploy in (
-        ("false", "success", "", None, "false", True, False),
-        ("", "failure", "", None, "", False, True),
-        ("false", "success", "42", None, "false", False, False),
-        ("false", "success", "42", "merge_group", "false", False, True),
-        ("true", "success", "", "pull_request", "false", False, False),
-        ("true", "success", "", "pull_request", "true", False, True),
-        ("true", "success", "", "merge_group", "false", False, True),
+    for decision, outcome, group_id, event_override, run_deploy_cli, scope, expected_fast, expected_deploy in (
+        ("false", "success", "", None, "false", "false", True, False),
+        ("", "failure", "", None, "", "true", False, True),
+        ("false", "success", "42", None, "false", "false", False, False),
+        ("false", "success", "42", "merge_group", "false", "true", False, True),
+        ("true", "success", "", "pull_request", "false", "false", False, False),
+        ("true", "success", "", "pull_request", "true", "false", False, True),
+        ("true", "success", "", "merge_group", "false", "false", False, True),
+        ("true", "success", "", "pull_request", "false", "true", False, False),
     ):
         event = event_override or ("push" if group_id else "pull_request")
         summary_base, summary_head = ("", "") if group_id or event != "pull_request" else (code_base, doc_head)
         group_url = f"https://github.com/example/repo/actions/runs/{group_id}" if (group_id and event == "push") else None
         env.update(CLASSIFY_OUTCOME=outcome, RUN_FULL=decision, WORKLOAD_REASON="",
                    RUN_DEPLOYMENT_CLI=run_deploy_cli, DEPLOYMENT_CLI_REASON="",
+                   DISTRIBUTION_UNIT_ONLY=scope,
                    MERGE_GROUP_RUN_ID=group_id,
                    CLASSIFIED_BASE=summary_base, GITHUB_EVENT_NAME=event, PR_HEAD_SHA=summary_head,
                    GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="example/repo", GITHUB_STEP_SUMMARY=str(summary),
@@ -2565,13 +2763,14 @@ with open(os.environ["UNIT_CALLS"], "a") as handle:
         manifest = json.loads((evidence / "manifest.json").read_text())
         if (manifest["docsFastPath"] is not expected_fast or not manifest["docsFastPathReason"] or
                 manifest["deploymentCliTestsIncluded"] is not expected_deploy or not manifest["deploymentCliTestsReason"] or
+                manifest["distributionUnitOnly"] is not (event == "pull_request" and outcome == "success" and scope == "true") or
                 manifest["baseSha"] != summary_base or manifest["prHeadSha"] != summary_head or
-                manifest["mergeSha"] != changed_merge or manifest["schema"] != "hvo-development-v1-ci-v6" or
+                manifest["mergeSha"] != changed_merge or manifest["schema"] != "hvo-development-v1-ci-v7" or
                 manifest["mergeGroupRunUrl"] != group_url or
                 (decision == "false" and event != "merge_group" and (manifest["sdkVersion"] is not None or manifest["unitTrxCount"] != 0)) or
                 (group_url and (group_url not in summary.read_text() or changed_merge not in summary.read_text()))):
             raise SystemExit(f"Invalid manifest evidence: {manifest}")
-    print(f"Fast workflow shell: 29 decision, binding and trusted-base cases; {deploy_cases} Deployment.Cli path-filter cases; 7 manifest cases passed.")
+    print(f"Fast workflow shell: 29 decision, binding and trusted-base cases; {deploy_cases + 1} Unit path-filter cases; 8 manifest cases passed.")
 
 # Exercise the real final promotion step with an offline gh substitute. Creating
 # a PR must be draft; refreshing one must preserve its state; API errors must fail.
@@ -2757,6 +2956,10 @@ for original, replacement in pi5_mutations:
 print(f"Pi 5 Performance workflow contract and {len(pi5_mutations)} mutation controls passed.")
 subprocess.run([sys.executable, "-B", str(root / "scripts/test:ci-advisory")], cwd=root, check=True)
 PY
+
+if (($#)); then
+    exit 0
+fi
 
 # Keep the cheap image and runtime-directory fixtures on the Preflight contract path.
 "$repo_root/scripts/test:ci-base-images"
