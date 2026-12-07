@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.Deployment;
 using HVO.SkyMonitor.Deployment.Contracts;
+using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
@@ -27,6 +28,10 @@ public sealed partial class LifecycleContractTests
     [DataRow("wrong-binding")]
     [DataRow("installation-interrupted-after-its-result")]
     [DataRow("journal-of-another-installation")]
+    [DataRow("legacy-refused-not-ready")]
+    [DataRow("legacy-refused-superseded")]
+    [DataRow("legacy-installation-interrupted-after-its-result")]
+    [DataRow("legacy-journal-of-another-installation")]
     [DataRow("bucket-corrected-after-start")]
     [DataRow("endpoint-corrected-after-start")]
     [DataRow("another-container-mounts-a-link-to-a-path-inside-the-data-root")]
@@ -37,11 +42,18 @@ public sealed partial class LifecycleContractTests
     [DataRow("another-container-mounts-a-cifs-volume-with-credentials")]
     public async Task FirstResume_OpensAdmissionOnlyOnACompletedReadyInstanceWhosePauseIsStillInForce(string state)
     {
+        ArgumentNullException.ThrowIfNull(state);
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
         using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.SiloImage = harness.Identity.ImageId;
         harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
         SafeFileSystem.CreateOwnerDirectory(fixture.Paths.OperationsRoot);
+        const string legacyPrefix = "legacy-";
+        if (state.StartsWith(legacyPrefix, StringComparison.Ordinal))
+        {
+            await WriteBeta1ReplacementResultAsync(fixture);
+            state = state[legacyPrefix.Length..];
+        }
         if (state == "refused-not-ready")
         {
             // An archive whose authority file is no longer the one installed is refused, so the runtime is not ready.
@@ -236,11 +248,107 @@ public sealed partial class LifecycleContractTests
         }
     }
 
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task FirstResume_AcceptsBeta1ReplacementResultWithoutRewritingItOrResettingTheOwner()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
+        harness.SiloImage = harness.Identity.ImageId;
+        harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
+        harness.Fence = SiloRuntimeProfile.Fence(fixture.InstanceId, SiloHarness.Access, DateTimeOffset.UtcNow, 2);
+        harness.Identity = harness.Identity with
+        {
+            WriterGeneration = 2,
+            WriterAuthoritySha256 = new string('c', 64),
+            FenceSha256 = SiloHarness.Sha(harness.Fence)
+        };
+        foreach (var (setting, value) in SiloRuntimeProfile.BindingSettings(harness.Identity))
+            SafeFileSystem.WriteTextAtomic(Path.Combine(fixture.Paths.ConfigRoot, "secrets", setting), value);
+        SafeFileSystem.CreateOwnerDirectory(fixture.Paths.OperationsRoot);
+        await WriteSiloManifestAsync(fixture, harness.Identity);
+        await WriteInstallationStateAsync(fixture, InstallationStatus.Completed);
+        await WriteBeta1ReplacementResultAsync(fixture);
+        var resultBytes = await File.ReadAllBytesAsync(fixture.Paths.ResultPath);
+        var identityPath = CameraAgentStateLayout.IdentityDatabasePath(fixture.Paths.StateRoot);
+        Directory.CreateDirectory(Path.GetDirectoryName(identityPath)!);
+        using (var identity = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = identityPath, Pooling = false }.ToString()))
+        {
+            await identity.OpenAsync();
+            using var command = identity.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE AspNetUsers (PasswordHash TEXT NOT NULL);
+                INSERT INTO AspNetUsers VALUES ('replaced-owner-password-hash');
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+        var identityBytes = await File.ReadAllBytesAsync(identityPath);
+        using var camera = new FirstBootCamera(harness.Identity.FirstBootPauseId);
+
+        var status = await CameraAgentLifecycleManager.ExecuteAsync(
+            fixture.Request(operation: null), fixture.Runner, null, null, fixture.Uid, fixture.Gid, CancellationToken.None);
+        Assert.AreEqual("status", status.Outcome);
+        var (outcome, failure, _, _) = await FirstResumeAsync(fixture, harness, camera);
+        Assert.IsNull(failure, failure?.Message);
+        Assert.AreEqual("resumed", (string?)outcome!["outcome"]);
+
+        var (repeat, repeatFailure, _, _) = await FirstResumeAsync(fixture, harness, camera);
+        Assert.IsNull(repeatFailure, repeatFailure?.Message);
+        Assert.AreEqual("already-resumed", (string?)repeat!["outcome"]);
+        Assert.AreEqual(1, camera.Requests.Count(static request => request.Method == HttpMethod.Post));
+
+        var retained = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, CancellationToken.None, allowSiloLayout: true);
+        Assert.AreEqual("owner-password-change-required", retained.OwnerBootstrapState);
+        CollectionAssert.AreEqual(resultBytes, await File.ReadAllBytesAsync(fixture.Paths.ResultPath));
+        CollectionAssert.AreEqual(identityBytes, await File.ReadAllBytesAsync(identityPath));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("unknown-owner-state", "The retained installation result is invalid or unsupported.")]
+    [DataRow("wrong-owner-state-case", "The retained installation result is invalid or unsupported.")]
+    [DataRow("malformed-identity", "The retained installation result is invalid JSON.")]
+    [DataRow("empty-identity", "The retained installation result is invalid or unsupported.")]
+    [DataRow("mismatched-identity", "The instance's retained records do not correlate")]
+    [DataRow("filesystem-template", "The retained installation result is invalid or unsupported.")]
+    [DataRow("wrong-schema", CameraAgentStateContract.FreshInstallRequired)]
+    public async Task FirstResume_RejectsTamperedBeta1ReplacementResultsBeforeContactingRuntime(string change, string message)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
+        SafeFileSystem.CreateOwnerDirectory(fixture.Paths.OperationsRoot);
+        await WriteInstallationStateAsync(fixture, InstallationStatus.Completed);
+        var result = await WriteBeta1ReplacementResultAsync(fixture);
+        switch (change)
+        {
+            case "unknown-owner-state": result["ownerBootstrapState"] = "owner-unknown"; break;
+            case "wrong-owner-state-case": result["ownerBootstrapState"] = "Owner-ready"; break;
+            case "malformed-identity": result["applicationIdentity"] = "malformed"; break;
+            case "empty-identity": result["applicationIdentity"] = Guid.Empty; break;
+            case "mismatched-identity": result["applicationIdentity"] = Guid.NewGuid(); break;
+            case "filesystem-template": result["composeTemplateVersion"] = ComposeDeployment.TemplateVersionFor(CameraAgentReplayProfile.InProcess); break;
+            case "wrong-schema": result["schemaVersion"] = 1; break;
+            default: Assert.Fail($"Unknown case {change}."); break;
+        }
+        SafeFileSystem.WriteTextAtomic(fixture.Paths.ResultPath, result.ToJsonString());
+        using var camera = new FirstBootCamera(harness.Identity.FirstBootPauseId);
+
+        var (outcome, failure, _, dockerCreated) = await FirstResumeAsync(fixture, harness, camera);
+
+        Assert.IsNull(outcome);
+        Assert.IsNotNull(failure);
+        StringAssert.Contains(failure.Message, message, StringComparison.Ordinal);
+        Assert.IsFalse(dockerCreated);
+        Assert.IsEmpty(camera.Requests);
+    }
+
     /// <summary>
     /// #1966 R6-03 through the operator-visible path: the CLI's own error output, as JSON and as text, refuses a first
     /// resume beside another container's CIFS volume without showing its mount options, which hold credentials.
     /// </summary>
     [TestMethod]
+    [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow(true)]
     [DataRow(false)]
@@ -258,37 +366,12 @@ public sealed partial class LifecycleContractTests
         harness.AddOtherContainer(harness.LocalVolume("share", ("type", "cifs"),
             ("o", "username=alice,password=TEST_CIFS_SECRET_VALUE,pass=TEST_SHORT_PASS_VALUE"), ("device", "//archive.example/share")));
         using var camera = new FirstBootCamera(harness.Identity.FirstBootPauseId);
-        var originalDocker = SiloCommands.DockerFactory;
-        var originalClient = SiloCommands.ClientFactory;
-        var originalTestRoot = Environment.GetEnvironmentVariable("HVO_INSTALLER_ALLOW_TEST_ROOT");
-        var originalOutput = Console.Out;
-        var originalError = Console.Error;
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-        SiloCommands.DockerFactory = () => new DockerClient(new ScriptedDocker((arguments, input) =>
+        var docker = new DockerClient(new ScriptedDocker((arguments, input) =>
             arguments is ["info", ..] and not ["info", "--format", "{{.DockerRootDir}}"] or ["compose", "version", ..]
                 ? fixture.Runner.RunAsync("docker", arguments, CancellationToken.None).GetAwaiter().GetResult()
                 : harness.Answer(arguments, input)));
-        SiloCommands.ClientFactory = uri => new SiloFirstBootClient(uri, camera);
-        Environment.SetEnvironmentVariable("HVO_INSTALLER_ALLOW_TEST_ROOT", "1");
-        Console.SetOut(output);
-        Console.SetError(error);
-        int exitCode;
-        try
-        {
-            string[] arguments = ["cameraagent", "first-resume", "--instance-id", fixture.InstanceId.ToString("D"), "--product-root", fixture.Paths.ProductRoot];
-            exitCode = await Program.RunAsync(json ? [.. arguments, "--json"] : arguments, ProgramServices.Production, CancellationToken.None);
-        }
-        finally
-        {
-            Console.SetOut(originalOutput);
-            Console.SetError(originalError);
-            Environment.SetEnvironmentVariable("HVO_INSTALLER_ALLOW_TEST_ROOT", originalTestRoot);
-            SiloCommands.DockerFactory = originalDocker;
-            SiloCommands.ClientFactory = originalClient;
-        }
-
-        var shown = output.ToString() + error.ToString();
+        var (exitCode, output, error) = await FirstResumeCliAsync(fixture, docker, camera, json);
+        var shown = output + error;
         Assert.AreEqual((int)InstallerExitCode.Refused, exitCode, shown);
         StringAssert.Contains(shown, "Another container references the Silo data root", StringComparison.Ordinal);
         StringAssert.Contains(shown, "a local volume of type cifs that is not a bind", StringComparison.Ordinal);
@@ -381,6 +464,35 @@ public sealed partial class LifecycleContractTests
         StringAssert.Contains(failure.Message, message, StringComparison.Ordinal);
     }
 
+    private static async Task<(int ExitCode, string Output, string Error)> FirstResumeCliAsync(
+        LifecycleFixture fixture, DockerClient docker, FirstBootCamera camera, bool json = true)
+    {
+        var originalDocker = SiloCommands.DockerFactory;
+        var originalClient = SiloCommands.ClientFactory;
+        var originalOutput = Console.Out;
+        var originalError = Console.Error;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        SiloCommands.DockerFactory = () => docker;
+        SiloCommands.ClientFactory = uri => new SiloFirstBootClient(uri, camera);
+        Console.SetOut(output);
+        Console.SetError(error);
+        try
+        {
+            string[] arguments = ["cameraagent", "first-resume", "--instance-id", fixture.InstanceId.ToString("D"), "--product-root", fixture.Paths.ProductRoot];
+            var services = ProgramServices.Production with { Parse = args => CommandLine.ParseCommand(args, allowTestProductRoot: true) };
+            var exitCode = await Program.RunAsync(json ? [.. arguments, "--json"] : arguments, services, CancellationToken.None);
+            return (exitCode, output.ToString(), error.ToString());
+        }
+        finally
+        {
+            Console.SetOut(originalOutput);
+            Console.SetError(originalError);
+            SiloCommands.DockerFactory = originalDocker;
+            SiloCommands.ClientFactory = originalClient;
+        }
+    }
+
     private static async Task<(JsonObject? Outcome, InstallerException? Failure, ScriptedDocker? Runner, bool DockerCreated)> FirstResumeAsync(
         LifecycleFixture fixture, SiloHarness harness, FirstBootCamera camera)
     {
@@ -424,6 +536,14 @@ public sealed partial class LifecycleContractTests
             DeploymentJsonContext.Default.InstanceManifest, CancellationToken.None);
     }
 
+    private static async Task<JsonObject> WriteBeta1ReplacementResultAsync(LifecycleFixture fixture)
+    {
+        var result = JsonNode.Parse(await File.ReadAllTextAsync(fixture.Paths.ResultPath))!.AsObject();
+        result["ownerBootstrapState"] = "owner-ready";
+        SafeFileSystem.WriteTextAtomic(fixture.Paths.ResultPath, result.ToJsonString());
+        return result;
+    }
+
     /// <summary>
     /// The installation state as the installer records it: completed, or still running in its verification phase, where an
     /// interrupted install leaves it after writing its result and before settling its records.
@@ -442,8 +562,10 @@ public sealed partial class LifecycleContractTests
     }
 
     /// <summary>CameraAgent's first-boot routes as it answers them: the pause status, and the atomic first resume.</summary>
-    private sealed class FirstBootCamera(Guid pauseId) : HttpMessageHandler
+    private sealed class FirstBootCamera(Func<Guid> pauseId) : HttpMessageHandler
     {
+        public FirstBootCamera(Guid pauseId) : this(() => pauseId) { }
+
         public bool InForce { get; set; } = true;
         public bool Resumed { get; set; }
         public string State { get; set; } = "paused";
@@ -459,7 +581,7 @@ public sealed partial class LifecycleContractTests
             if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/internal/deployment/lifecycle/first-boot")
                 return Json(HttpStatusCode.OK, new JsonObject
                 {
-                    ["id"] = pauseId.ToString("D"),
+                    ["id"] = pauseId().ToString("D"),
                     ["seeded"] = true,
                     ["inForce"] = InForce,
                     ["resumed"] = Resumed,
@@ -470,7 +592,7 @@ public sealed partial class LifecycleContractTests
             {
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
                 OnResume?.Invoke();
-                if (body.RootElement.GetProperty("firstBootId").GetGuid() != pauseId || !InForce ||
+                if (body.RootElement.GetProperty("firstBootId").GetGuid() != pauseId() || !InForce ||
                     body.RootElement.GetProperty("expectedVersion").GetInt64() != Version)
                     return Json(HttpStatusCode.Conflict, new JsonObject { ["reason"] = "superseded" });
                 ResumedFromVersion = Version;

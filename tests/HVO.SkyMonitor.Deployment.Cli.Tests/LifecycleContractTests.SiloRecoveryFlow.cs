@@ -11,8 +11,21 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed partial class LifecycleContractTests
 {
     [TestMethod]
+    [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public async Task SiloRetirementAndActivationRetryReplaceTheExactMultiversionFence()
+    [DataRow("owner-password-change-required", false)]
+    [DataRow("owner-ready", false)]
+    [DataRow("owner-ready", true)]
+    [DataRow("owner-password-change-required", true)]
+    public Task SiloReplacementRetriesTheFenceAndResumesAfterTheRestoredCutoff(string liveOwnerState, bool beta1Result)
+        => VerifySiloReplacementAsync(liveOwnerState, beta1Result);
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public Task SiloActivationRejectsUnsupportedArchivedOwnerStateBeforeMutation()
+        => VerifySiloReplacementAsync("owner-ready", beta1Result: false, unsupportedArchivedOwnerState: true);
+
+    private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false)
     {
         using var original = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
         using var harness = new SiloHarness(original.Paths, original.InstanceId, architecture: original.Manifest.DockerDaemon.Architecture).Defaults();
@@ -43,7 +56,27 @@ public sealed partial class LifecycleContractTests
         var volume = Directory.CreateDirectory(Path.Combine(harness.DataRoot, ".minio.sys"));
         await File.WriteAllTextAsync(Path.Combine(volume.FullName, "format.json"), """{"format":"xl"}""", token);
         var vault = new OwnerBackupVault(new BackupVaultFiles(Path.Combine(fixture.Root, BackupVault.FolderName)));
+        var ownerVerifications = 0;
+        var owner = new FakeOwnerClient(fixture.ApplicationIdentity)
+        {
+            CurrentOwnerBootstrapState = liveOwnerState,
+            InspectVerification = expectation =>
+            {
+                ownerVerifications++;
+                Assert.AreEqual(result.OwnerEmail, expectation.OwnerEmail);
+                Assert.AreEqual(result.OwnerBootstrapState, expectation.OwnerBootstrapState);
+                Assert.IsTrue(expectation.AllowCompletedPasswordReplacement);
+            }
+        };
+        if (beta1Result)
+            await WriteBeta1ReplacementResultAsync(fixture);
+        if (unsupportedArchivedOwnerState)
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result with { OwnerBootstrapState = "owner-unsupported" },
+                DeploymentJsonContext.Default.InstallationResult, token);
         var backup = await SealSiloFixtureAsync(fixture, vault, 50, token, rotated: true);
+        // Keep the unsupported state confined to the archive so retirement can verify the live installation.
+        if (unsupportedArchivedOwnerState)
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result, DeploymentJsonContext.Default.InstallationResult, token);
         using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot),
@@ -71,8 +104,8 @@ public sealed partial class LifecycleContractTests
         var openings = 0;
         var stage = Path.Combine(fixture.Paths.OperationsRoot, "recovery", backup.OperationId.ToString("D"));
         var lifecycle = new FakeLifecycleClient();
-        var owner = new FakeOwnerClient(fixture.ApplicationIdentity);
         Guid pauseId = default;
+        using var camera = new FirstBootCamera(() => pauseId);
         const string newWriter = "NEWWRITERKEY00000001";
         const string newSecret = "replacementWriterSecret0000000000000";
         harness.CameraAgentImageId = manifest.Image.ImageId;
@@ -100,10 +133,28 @@ public sealed partial class LifecycleContractTests
                 RetirementDirectory = retirement,
                 RetirementSha256 = (string?)retired["retirementSha256"]
             };
+            if (unsupportedArchivedOwnerState)
+            {
+                var before = FileSystemActivity.Snapshot(fixture.Root);
+                var dockerCalls = runner.Calls.Count;
+                var invalidOwnerState = await Assert.ThrowsExactlyAsync<InvalidOperationException>(ActivateAsync);
+                Assert.AreEqual("The retained installation result has an unsupported owner bootstrap state.", invalidOwnerState.Message);
+                Assert.AreEqual(dockerCalls, runner.Calls.Count);
+                Assert.AreEqual(0, openings);
+                Assert.AreEqual(0, fencesWritten);
+                FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(fixture.Root),
+                    "An unsupported archived owner state must leave the staged replacement untouched");
+                return;
+            }
             await Assert.ThrowsExactlyAsync<OperationCanceledException>(ActivateAsync);
             Assert.AreEqual(1, openings);
             Assert.AreEqual(1, fencesWritten);
             Assert.IsFalse(sourceExists);
+            owner.RejectNextVerification = true;
+            var failure = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
+            StringAssert.Contains(failure.Message, "simulated candidate verification failure", StringComparison.Ordinal);
+            Assert.IsFalse(File.Exists(Path.Combine(stage, "activation-result.json")));
+            Assert.AreEqual(InstallationStatus.Running, (await CameraAgentInstaller.ReadStateAsync(fixture.Paths.StatePath, token))!.Status);
             var report = await ActivateAsync();
             Assert.AreEqual("resume-ready", (string?)report["state"]);
             Assert.IsTrue((bool)report["admissionPaused"]!);
@@ -115,13 +166,58 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual("new-fence", completed.Silo.FenceVersionId);
             StringAssert.Contains(await File.ReadAllTextAsync(env, token), "HVO_SILO_IMAGE=" + harness.Platform.ManifestDigest, StringComparison.Ordinal);
             Assert.AreEqual((string?)report["state"], (string?)(await ActivateAsync())["state"]);
+            Assert.AreEqual(2, ownerVerifications, "Activation must verify the restored owner again before recording completion.");
+
+            var restoredResult = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, token, allowSiloLayout: true);
+            CameraAgentLifecycleManager.EnsureCorrelated(fixture.Paths, fixture.InstanceId, completed, restoredResult, allowTransactionalDrift: false);
+            Assert.AreEqual(result.OwnerBootstrapState, restoredResult.OwnerBootstrapState);
+            using var retainedJson = JsonDocument.Parse(await File.ReadAllBytesAsync(fixture.Paths.ResultPath, token));
+            Assert.AreEqual(result.OwnerBootstrapState, retainedJson.RootElement.GetProperty("ownerBootstrapState").GetString());
+            var journal = await CameraAgentInstaller.ReadStateAsync(fixture.Paths.StatePath, token);
+            Assert.IsNotNull(journal);
+            Assert.AreEqual(restoredResult.InstallationId, journal.InstallationId);
+            Assert.AreEqual(restoredResult.InstanceId, journal.InstanceId);
+            Assert.AreEqual(InstallationStatus.Completed, journal.Status);
+            Assert.AreEqual(InstallationPhase.Completed, journal.Phase);
+
+            var cutoff = backup.Silo!;
+            using var raw = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot),
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = false
+            }.ToString());
+            await raw.OpenAsync(token);
+            using var read = raw.CreateCommand();
+            read.CommandText = "SELECT MAX(capture_sequence) FROM raw_captures";
+            Assert.AreEqual(cutoff.HighestCaptureSequence, (long?)await read.ExecuteScalarAsync(token));
+            const long replacementCaptureSequence = 2L << 40;
+            Assert.IsFalse(await TryAdmitFromScriptedCameraAsync(), "Replacement activation must leave capture held.");
+
+            var (exitCode, output, error) = await FirstResumeCliAsync(fixture, docker, camera);
+            Assert.AreEqual((int)InstallerExitCode.Done, exitCode, error);
+            Assert.AreEqual("resumed", (string?)JsonNode.Parse(output)!["outcome"]);
+            Assert.IsTrue(await TryAdmitFromScriptedCameraAsync());
+            Assert.IsTrue((long?)await read.ExecuteScalarAsync(token) > cutoff.HighestCaptureSequence);
+            read.CommandText = "SELECT durable_ingress_unix_ms FROM raw_captures ORDER BY capture_sequence DESC LIMIT 1";
+            Assert.IsTrue((long?)await read.ExecuteScalarAsync(token) > cutoff.CutoffUtc.ToUnixTimeMilliseconds());
 
             Task<JsonObject> ActivateAsync() => CameraAgentLifecycleManager.ActivateSiloRecoveryAsync(activation, docker, token,
-                _ => owner, url => new SiloFirstBootClient(url, new FirstBootCamera(pauseId)), (paths, catalog) =>
+                _ => owner, url => new SiloFirstBootClient(url, camera), (paths, catalog) =>
                 {
                     Assert.AreEqual(fixture.Paths.CatalogRoot, paths.CatalogRoot);
                     Assert.AreEqual(manifest.Catalog, catalog);
                 });
+
+            async Task<bool> TryAdmitFromScriptedCameraAsync()
+            {
+                if (camera.State != "running") return false;
+                using var admit = raw.CreateCommand();
+                admit.CommandText = "INSERT INTO raw_captures VALUES ($admitted, $sequence)";
+                admit.Parameters.AddWithValue("$admitted", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                admit.Parameters.AddWithValue("$sequence", replacementCaptureSequence);
+                return await admit.ExecuteNonQueryAsync(token) == 1;
+            }
         }
         finally
         {
