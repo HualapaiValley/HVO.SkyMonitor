@@ -322,7 +322,7 @@ internal sealed partial class CameraAgentLifecycleManager
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
                 ["up", "--detach", "--no-deps", "cameraagent"], cancellationToken).ConfigureAwait(false);
         var owner = ownerClientFactory?.Invoke(result.Url) ?? new OwnerBootstrapClient(result.Url);
-        var ownerState = await VerifyCandidateAsync(owner, docker, compose, paths, manifest, result,
+        await VerifyCandidateAsync(owner, docker, compose, paths, manifest, result,
             manifest.Image, verificationToken, receipt.RuntimeUid, receipt.RuntimeGid, cancellationToken).ConfigureAwait(false);
         var pauseClient = pauseClientFactory?.Invoke(result.Url) ?? new SiloFirstBootClient(result.Url);
         var status = await pauseClient.ReadAsync(lifecycleToken, cancellationToken).ConfigureAwait(false);
@@ -338,7 +338,7 @@ internal sealed partial class CameraAgentLifecycleManager
         await SafeFileSystem.WriteJsonAtomicAsync(paths.ManifestPath,
             manifest with { LastLifecycleOperationId = receipt.OperationId, UpdatedUtc = completed },
             DeploymentJsonContext.Default.InstanceManifest, cancellationToken).ConfigureAwait(false);
-        await SafeFileSystem.WriteJsonAtomicAsync(paths.ResultPath, result with { OwnerBootstrapState = ownerState, CompletedUtc = completed },
+        await SafeFileSystem.WriteJsonAtomicAsync(paths.ResultPath, NormalizeSiloOwnerBootstrapState(result) with { CompletedUtc = completed },
             DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false);
         await InstallRecordStore.SettleInstanceAsync(InstallRecordLocation.For(paths.ProductRoot, request.ProductionProductRoot),
             paths, manifest, InstallRecordEvent.Install, cancellationToken).ConfigureAwait(false);

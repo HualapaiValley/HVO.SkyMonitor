@@ -10,6 +10,7 @@ namespace HVO.SkyMonitor.Deployment;
 
 internal sealed partial class CameraAgentLifecycleManager
 {
+    private const string InstallTimeOwnerBootstrapState = "owner-password-change-required";
     private static readonly TimeSpan ImageChangeReadinessTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan ImageRecoveryPreparationTimeout = TimeSpan.FromMinutes(4);
     private static readonly TimeSpan ImageRecoverySettlementTimeout = TimeSpan.FromMinutes(11);
@@ -2162,6 +2163,7 @@ internal sealed partial class CameraAgentLifecycleManager
             !CameraAgentStateContract.IsCurrent(result.Image?.StateContract))
             throw InstallerException.Refused(CameraAgentStateContract.FreshInstallRequired);
 
+        result = NormalizeSiloOwnerBootstrapState(result);
         if (result.Outcome != InstallationOutcome.Installed || result.InstallationId == Guid.Empty ||
             result.InstanceId == Guid.Empty || result.ApplicationIdentity == Guid.Empty ||
             !HasValue(result.FriendlyName) || result.Url is not { IsAbsoluteUri: true } || !HasValue(result.OwnerEmail) ||
@@ -2186,12 +2188,23 @@ internal sealed partial class CameraAgentLifecycleManager
                 result.DockerDaemon?.Architecture,
                 result.ReplayProfile == HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner) ||
             !IsValidDaemon(result.DockerDaemon) || !result.Alive || !result.Healthy ||
-            result.OwnerBootstrapState != "owner-password-change-required" || result.CompletedUtc == default)
+            result.OwnerBootstrapState != InstallTimeOwnerBootstrapState || result.CompletedUtc == default)
         {
             throw new InstallerException("The retained installation result is invalid or unsupported.");
         }
         return result;
     }
+
+    // Beta.1 replacement activation recorded the live owner state in the install-time result.
+    private static InstallationResult NormalizeSiloOwnerBootstrapState(InstallationResult result)
+        => result is
+        {
+            SchemaVersion: DeploymentSchemaVersions.InstallationResult,
+            ComposeTemplateVersion: SiloRuntimeProfile.ComposeTemplateVersion,
+            OwnerBootstrapState: "owner-ready"
+        }
+            ? result with { OwnerBootstrapState = InstallTimeOwnerBootstrapState }
+            : result;
 
     internal static async Task<(InstanceManifest Manifest, InstallationResult Result)> ReadRecoverySnapshotAsync(
         InstallationPaths paths,
