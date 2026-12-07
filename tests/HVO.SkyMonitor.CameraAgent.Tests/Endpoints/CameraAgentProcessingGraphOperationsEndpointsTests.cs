@@ -48,12 +48,13 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             .Where(static endpoint => endpoint.RoutePattern.RawText?.StartsWith(
                 "/api/v1/operations/processing-graphs", StringComparison.Ordinal) == true)
             .ToArray();
-            Assert.HasCount(14, routes);
+            Assert.HasCount(17, routes);
             foreach (var route in routes)
             {
                 var methods = route.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods;
                 Assert.IsNotNull(methods);
-                var readOnly = methods.All(static method =>
+                var readOnly = route.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName ==
+                    "PreviewCameraAgentProcessingGraphRevision" || methods.All(static method =>
                     string.Equals(method, "GET", StringComparison.Ordinal) ||
                     string.Equals(method, "HEAD", StringComparison.Ordinal));
                 var authorization = route.Metadata.GetMetadata<IAuthorizeData>();

@@ -13,7 +13,7 @@ using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Endpoints;
 
-internal static class CameraAgentProcessingGraphOperationsEndpoints
+internal static partial class CameraAgentProcessingGraphOperationsEndpoints
 {
     internal static IEndpointRouteBuilder MapCameraAgentProcessingGraphOperationsEndpoints(
         this IEndpointRouteBuilder endpoints)
@@ -23,6 +23,22 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         graphs.MapGet("/", GetRegistryAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithName("GetCameraAgentProcessingGraphRegistry");
+        graphs.MapGet("/revisions/{revisionId}", ReadRevisionAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("GetCameraAgentProcessingGraphRevision")
+            .Produces<ProcessingGraphRevisionDefinition>()
+            .ProducesProblem(StatusCodes.Status404NotFound);
+        graphs.MapGet("/catalog", ReadCatalogAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("GetCameraAgentProcessingGraphCatalog")
+            .Produces<ProcessingGraphCatalogResponse>();
+        graphs.MapPost("/preview", PreviewRevisionAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("PreviewCameraAgentProcessingGraphRevision")
+            .Produces<ProcessingGraphPreviewResponse>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
         graphs.MapPost("/revisions", CreateRevisionAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
@@ -133,7 +149,7 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         => ExecuteMutationAsync(
             context,
             (key, actor, token) => operations.CreateRevisionAsync(
-                request.Name, request.Revision, request.Pipeline, key, actor, request.Reason, token),
+                request.Name, request.Revision, ProcessingGraphAuthoring.Normalize(request.Pipeline), key, actor, request.Reason, token),
             cancellationToken);
 
     private static Task<IResult> CreateReferenceAstrometryRevisionAsync(
@@ -394,6 +410,10 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         catch (CaptureProcessingDisabledDependencyException exception)
         {
             return CameraAgentPipelineOperationsEndpoints.DisabledDependencyProblem(exception);
+        }
+        catch (ProcessingGraphRoutingException exception)
+        {
+            return Problem(StatusCodes.Status422UnprocessableEntity, exception.Message);
         }
         catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException)
         {
