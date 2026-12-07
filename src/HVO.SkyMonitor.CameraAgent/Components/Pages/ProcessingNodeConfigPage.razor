@@ -154,17 +154,6 @@
                     }
                 </fieldset>
 
-                @if ((FrameFactsDraftConversion.IsLegacy(_node.Type) && _model.CanConvertAll(FrameFactsDraftConversion.IsLegacy)) ||
-                     (SceneStyleDraftUpgrade.IsLegacy(_node.Type) && _model.CanConvertAll(SceneStyleDraftUpgrade.IsLegacy)))
-                {
-                    <section class="config-card" aria-label="Explicit whole-draft upgrades">
-                        <h2>Versioned upgrades</h2>
-                        <p class="node-config-note">
-                            Whole-draft conversions (such as Frame Facts templates or versioned scene styling) update producers and consumers together in the <a href="@FullEditorHref">full graph editor</a>.
-                        </p>
-                    </section>
-                }
-
                 <div class="config-actions">
                     <button type="submit" class="btn btn-outline-light" disabled="@_busy">Preview plan</button>
                     <button type="button" class="btn btn-primary" disabled="@(_busy || _preview is null || !_preview.GraphChanged || _savedRevisionId is not null)" @onclick="SaveDraftAsync">Save immutable draft</button>

@@ -31,7 +31,7 @@ public sealed class InfrastructureCaptureProcessingStepTests
             Pipeline = new CapturePipelineConfig(
                 [
                     new CaptureProcessingStepConfig(
-                        "Annotation",
+                        "Preview",
                         "annotation",
                         DependsOn: ["$raw"],
                         Publication: new CaptureProcessingPublicationPolicy(

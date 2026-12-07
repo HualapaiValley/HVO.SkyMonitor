@@ -313,11 +313,9 @@ public sealed partial class VirtualSkyCameraModuleTests
         using var provider = services.BuildServiceProvider();
 
         var topology = provider.GetRequiredService<IConstellationTopology>();
-        var optionalAnnotationProvider = provider.GetRequiredService<IAnnotationSceneProvider>();
 
         StringAssert.Contains(topology.Metadata.Name, "D3-Celestial", StringComparison.Ordinal);
         Assert.IsNotEmpty(topology.GetSegments("ORI"));
-        Assert.IsNotNull(optionalAnnotationProvider);
     }
 
     [TestMethod]
@@ -421,7 +419,7 @@ public sealed partial class VirtualSkyCameraModuleTests
         using var provider = services.BuildServiceProvider();
         var graph = provider.GetRequiredService<ICaptureProcessingPipelineFactory>().CreateGraph(config);
         CollectionAssert.AreEqual(
-            ExpectedStandaloneGraph,
+            ExpectedStandaloneExecutionGraph,
             graph.Nodes.Select(static node => node.Id).ToArray());
         graph.DisposeSteps();
     }
@@ -973,12 +971,12 @@ public sealed partial class VirtualSkyCameraModuleTests
                 result.Frame.Metadata.Scene!.RigProfileVersion);
             Assert.IsNotNull(context.Artifacts);
             Assert.AreEqual(CameraPixelFormat.Rgb24, context.Artifacts[FrameArtifactRole.Preview].Frame.PixelFormat);
-            Assert.AreEqual(CameraPixelFormat.Rgb24, context.Artifacts[FrameArtifactRole.AnnotatedPreview].Frame.PixelFormat);
-            Assert.AreEqual("rgb24-canonical-annotation-v2",
-                context.Artifacts[FrameArtifactRole.AnnotatedPreview].RecipeVersion);
+            var sceneLayer = context.ProcessingProducts.Single(static product => product.Variant == "scene-annotation-layer-v1");
+            Assert.AreEqual(SceneStylePresentation.ProducerVersion, sceneLayer.Recipe.Descriptor.ImplementationVersion);
+            Assert.AreEqual(PresentationLayerPayloadV1.SceneStyleSchemaVersion, sceneLayer.SchemaVersion);
+            var layer = PresentationLayerPayloadJson.Parse(sceneLayer.Payload).Payload!;
+            Assert.IsNotEmpty(layer.Markers);
             CollectionAssert.AreEqual(rawBytes, context.Artifacts.Raw.Frame.PixelData.ToArray());
-            CollectionAssert.AreNotEqual(rawBytes,
-                context.Artifacts[FrameArtifactRole.AnnotatedPreview].Frame.PixelData.ToArray());
         }
         finally
         {
@@ -987,9 +985,11 @@ public sealed partial class VirtualSkyCameraModuleTests
     }
     private static readonly DateTimeOffset FixtureUtc = DateTimeOffset.Parse(
         "2025-01-15T08:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
-    private static readonly string[] ExpectedRgbGraph = ["ProjectedScene", "Preview", "Annotation"];
+    private static readonly string[] ExpectedRgbGraph = ["ProjectedScene", "Preview", "ScenePresentation"];
     private static readonly string[] ExpectedStandaloneGraph =
-        ["Calibration", "ProjectedScene", "RollingCombination", "CalibratedPreview", "Preview", "Annotation", "LocalStorage", "Telemetry"];
+        ["Calibration", "ProjectedScene", "RollingCombination", "CalibratedPreview", "Preview", "ScenePresentation", "FrameFacts", "OverlayManifest", "PresentationMaterializer", "LocalStorage", "Telemetry"];
+    private static readonly string[] ExpectedStandaloneExecutionGraph =
+        ["Calibration", "ProjectedScene", "RollingCombination", "CalibratedPreview", "ScenePresentation", "Preview", "FrameFacts", "OverlayManifest", "PresentationMaterializer", "LocalStorage", "Telemetry"];
     private static readonly string[] ExpectedTestConstellationIds = ["TST"];
     private static readonly CanonicalAsi174Expectation[] CanonicalAsi174Expectations =
         LoadCanonicalAsi174Expectations();

@@ -24,19 +24,103 @@ public sealed partial class InstallerFlowTests
     private const string CloudChange = "pipeline: 11 → 13 steps (adds CloudAssessment, CloudPresentation)";
 
     /// <summary>The cloud change as a refusal or failure message prints it: its fields are escaped as JSON text.</summary>
-    private const string PlainDefaultsChange = "pipeline: 11 to 13 steps (adds CloudAssessment, CloudPresentation); " + GraphPolicyChange;
+    private const string PlainCloudChange = "pipeline: 11 to 13 steps (adds CloudAssessment, CloudPresentation)";
+    private const string CloudDefaults = "installer-defaults-2";
+    private const string PresentationDefaults = "installer-defaults-3";
+    private const string PresentationChange = "presentation: replaces the scene and environment layers with Scene Style and Frame Facts";
+    private const string GraphPolicyDefaults = "installer-defaults-4";
     private const string GraphPolicyChange = "processing graph: optional inputs can be disabled independently";
-    private const string GraphPolicyDefaults = "installer-defaults-3";
     private const string NothingToChangeSummary = "Nothing to change: the instance is installed as the answers describe.";
     private static readonly string[] CloudSteps = ["CloudAssessment", "CloudPresentation"];
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(1, 3)]
+    [DataRow(2, 3)]
+    [DataRow(1, 4)]
+    [DataRow(2, 4)]
+    [DataRow(3, 4)]
+    public async Task InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade(int installedGeneration, int targetGeneration)
+    {
+        var (installed, root) = ResourceRequest(RequireProductionCatalogBundle(), Guid.NewGuid());
+        installed = installed with { Port = 5130 };
+        var previous = DefaultsDaemon(installed, root, targetGeneration == 4 ? PresentationDefaults : CloudDefaults);
+        var owner = new InstallerOwnerClient();
+        try
+        {
+            InstalledFiles files;
+            using (CameraConfigurationDefaults.Use(CameraConfigurationDefaults.Shipped.Take(installedGeneration).ToArray()))
+                files = InstalledFiles.Of(await InstallResourceRequestAsync(installed, previous, owner), root);
+
+            var original = await files.ManifestAsync();
+            var installedJson = await File.ReadAllTextAsync(files.Configuration);
+            if (installedGeneration <= 2)
+                AssertFrozenGeneration(installedJson, original.ApplicationIdentity, installedGeneration);
+            else
+                Assert.AreEqual(CameraConfigurationDefaults.Shipped[2].Generate(installed, original.ApplicationIdentity).Json,
+                    installedJson);
+
+            using var target = CameraConfigurationDefaults.Use(CameraConfigurationDefaults.Shipped.Take(targetGeneration).ToArray());
+            var requiredImage = targetGeneration == 4 ? GraphPolicyDefaults : PresentationDefaults;
+            var refused = await RunInstallProgramAsync(installed, previous, owner);
+            Assert.AreEqual((int)InstallerExitCode.Refused, refused.ExitCode, refused.Output);
+            StringAssert.Contains(refused.Error, $"{requiredImage} or later", StringComparison.Ordinal);
+            refused.AssertChangedNothing("the previously installed image cannot run the target defaults");
+
+            var candidate = await LifecycleContractTests.UpgradeInstalledRootAsync(root, installed.InstanceId!.Value, requiredImage);
+            var retained = await files.ManifestAsync();
+            Assert.AreEqual(original.ConfigurationSha256, retained.ConfigurationSha256);
+            var retainedResult = await files.ResultAsync();
+            var request = installed with { ImageReference = candidate.Reference };
+            var upgraded = new InstallerProcessRunner(candidate.ImageId, root, installed.InstanceId.Value)
+            {
+                RenderComposeFile = true,
+                Labels = candidate.Labels,
+                RepoDigests = [candidate.Reference]
+            };
+
+            var plan = await RunInstallProgramAsync(request with { DryRun = true }, upgraded, owner);
+            Assert.AreEqual((int)InstallerExitCode.Done, plan.ExitCode, plan.Error);
+            Assert.AreEqual(installedGeneration < 3,
+                plan.PlanLines.Any(line => line.Contains(PresentationChange, StringComparison.Ordinal)), plan.Output);
+            Assert.AreEqual(targetGeneration == 4,
+                plan.PlanLines.Any(line => line.Contains(GraphPolicyChange, StringComparison.Ordinal)), plan.Output);
+            plan.AssertChangedNothing("a plan must leave the installed configuration in place");
+
+            var adopted = await RunInstallProgramAsync(request, upgraded, owner);
+            Assert.AreEqual((int)InstallerExitCode.Done, adopted.ExitCode, adopted.Error);
+            Assert.AreEqual(1, adopted.ComposeUps);
+            CollectionAssert.Contains(upgraded.ComposeUps[^1].ToArray(), "--force-recreate");
+            CollectionAssert.AreEqual(plan.PlanLines.ToArray(), adopted.PlanLines.ToArray());
+            var generated = CameraConfiguration.Generate(request, original.ApplicationIdentity);
+            Assert.AreEqual(generated.Json, await File.ReadAllTextAsync(files.Configuration));
+            Assert.AreEqual(generated.Json, upgraded.LastComposeUpConfiguration);
+            var manifest = await files.ManifestAsync();
+            var result = await files.ResultAsync();
+            Assert.AreEqual(generated.Sha256, manifest.ConfigurationSha256);
+            Assert.AreEqual(generated.Sha256, result.ConfigurationSha256);
+            Assert.AreEqual(candidate.ImageId, manifest.Image.ImageId);
+            AssertUnchangedIdentities(retained, retainedResult, manifest, result);
+
+            var again = await RunInstallProgramAsync(request, upgraded, owner);
+            Assert.AreEqual((int)InstallerExitCode.Done, again.ExitCode, again.Error);
+            Assert.AreEqual(NothingToChangeSummary, again.PlanLines[^1]);
+            again.AssertChangedNothing("a completed adoption must be idempotent");
+        }
+        finally
+        {
+            DeleteResourceRoot(root);
+        }
+    }
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task F3_B_Pre1722Install_BaselineReRunWithNewLimits_AdoptsTheCloudStepsAndNamesThemInEveryPlan()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.Parse("1779b001-0000-4000-8000-000000000001"));
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var verified = new List<string>();
         var owner = new InstallerOwnerClient { InspectVerification = expectation => verified.Add(expectation.ConfigurationSha256) };
         try
@@ -136,8 +220,9 @@ public sealed partial class InstallerFlowTests
     public async Task F3_B_Pre1722Install_RepairReRunWithTheInstalledAnswers_AdoptsAndASecondReRunChangesNothing()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.Parse("1779b001-0000-4000-8000-000000000002"));
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -183,6 +268,7 @@ public sealed partial class InstallerFlowTests
     public async Task F3_B_UpgradedInstall_ReRunWithNewLimits_AdoptsOnlyWhenTheUpgradedImageIncludesTheCloudFix(bool fixedImage)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (installed, root) = ResourceRequest(bundle, Guid.Parse(fixedImage ? "1779b001-0000-4000-8000-000000000003" : "1779b001-0000-4000-8000-000000000004"));
         // The lifecycle test double reports the published port 5130; no port is bound.
         installed = installed with { Port = 5130 };
@@ -190,7 +276,7 @@ public sealed partial class InstallerFlowTests
         {
             // The baseline instance, on an image from before the cloud fix.
             var files = InstalledFiles.Of(await InstallBefore1722Async(installed, DefaultsDaemon(installed, root, null), new InstallerOwnerClient()), root);
-            var candidate = await LifecycleContractTests.UpgradeInstalledRootAsync(root, installed.InstanceId!.Value, fixedImage ? GraphPolicyDefaults : null);
+            var candidate = await LifecycleContractTests.UpgradeInstalledRootAsync(root, installed.InstanceId!.Value, fixedImage ? CloudDefaults : null);
             var retained = await files.ManifestAsync();
             var retainedResult = await files.ResultAsync();
             Assert.AreEqual(candidate.ImageId, retained.Image.ImageId);
@@ -241,7 +327,7 @@ public sealed partial class InstallerFlowTests
     }
 
     /// <summary>
-    /// The running-image prerequisite: an instance whose running image does not declare the current defaults is refused,
+    /// The running-image prerequisite: an instance whose running image does not declare the cloud defaults is refused,
     /// by the plan and the run alike, human and JSON, with nothing rewritten, no compose-up, and no image imported, so the
     /// re-run never becomes an image upgrade. An image that declares an older generation, or a value that is not a
     /// generation, is the same as one that declares none.
@@ -250,11 +336,11 @@ public sealed partial class InstallerFlowTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow((string?)null)]
     [DataRow("installer-defaults-1")]
-    [DataRow("installer-defaults-2")]
     [DataRow("cloud")]
-    public async Task F3_B_Pre1722Install_OnARunningImageWithoutCurrentDefaults_IsRefusedAndNothingChanges(string? declared)
+    public async Task F3_B_Pre1722Install_OnARunningImageWithoutTheCloudFix_IsRefusedAndNothingChanges(string? declared)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, declared);
         var owner = new InstallerOwnerClient();
@@ -278,8 +364,8 @@ public sealed partial class InstallerFlowTests
             {
                 Assert.AreEqual((int)InstallerExitCode.Refused, attempt.ExitCode, attempt.Output);
                 StringAssert.StartsWith(attempt.Error, "Installation refused: ", StringComparison.Ordinal);
-                StringAssert.Contains(attempt.Error, $"({PlainDefaultsChange})", StringComparison.Ordinal);
-                StringAssert.Contains(attempt.Error, $"{CameraConfigurationDefaults.ImageLabel} {GraphPolicyDefaults} or later", StringComparison.Ordinal);
+                StringAssert.Contains(attempt.Error, $"({PlainCloudChange})", StringComparison.Ordinal);
+                StringAssert.Contains(attempt.Error, $"{CameraConfigurationDefaults.ImageLabel} {CloudDefaults} or later", StringComparison.Ordinal);
                 StringAssert.Contains(attempt.Error, "A re-run keeps the image", StringComparison.Ordinal);
                 StringAssert.EndsWith(attempt.Error, "Nothing was changed.", StringComparison.Ordinal);
                 attempt.AssertChangedNothing("a refused re-run changed something");
@@ -311,8 +397,9 @@ public sealed partial class InstallerFlowTests
     public async Task F3_B_Pre1722Install_WithOnlyTheRecordedConfigurationHashMoved_IsRefusedAsUnexplained()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -352,6 +439,7 @@ public sealed partial class InstallerFlowTests
     public async Task F3_Control_ReRunWithNewLimits_SucceedsWithThisInstaller()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, null);
         var owner = new InstallerOwnerClient();
@@ -385,6 +473,7 @@ public sealed partial class InstallerFlowTests
     public async Task F3_Control_EachInstallerReRunsItsOwnInstallWithNothingToChange(bool before1722)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, null);
         var owner = new InstallerOwnerClient();
@@ -414,8 +503,9 @@ public sealed partial class InstallerFlowTests
     public async Task AnOlderInstaller_ReRunningAnInstanceANewerInstallerAdopted_RefusesAndChangesNothing()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -448,6 +538,7 @@ public sealed partial class InstallerFlowTests
     public async Task SyntheticDefaultChange_OnTopOfTheCurrentGeneration_IsAdoptedAndNamed()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, null);
         var owner = new InstallerOwnerClient();
@@ -456,7 +547,7 @@ public sealed partial class InstallerFlowTests
             var files = InstalledFiles.Of(await InstallResourceRequestAsync(request, runner, owner), root);
             var retained = await files.ManifestAsync();
             var retainedResult = await files.ResultAsync();
-            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Shipped, SyntheticGeneration(requiresImage: false)]);
+            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Known, SyntheticGeneration(requiresImage: false)]);
             var synthetic = CameraConfiguration.Generate(request, retained.ApplicationIdentity);
 
             var plan = await RunInstallProgramAsync(request with { DryRun = true }, runner, owner);
@@ -485,20 +576,21 @@ public sealed partial class InstallerFlowTests
     /// <summary>A default change that needs the image's support is adopted only on an image that declares it.</summary>
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow("installer-defaults-3", false)]
+    [DataRow("installer-defaults-2", false)]
+    [DataRow("installer-defaults-3", true)]
     [DataRow("installer-defaults-4", true)]
-    [DataRow("installer-defaults-5", true)]
     public async Task SyntheticDefaultChangeNeedingTheImage_IsAdoptedOnlyOnAnImageThatDeclaresIt(string declared, bool adopted)
     {
         ArgumentNullException.ThrowIfNull(declared);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, declared);
         var owner = new InstallerOwnerClient();
         try
         {
             var files = InstalledFiles.Of(await InstallResourceRequestAsync(request, runner, owner), root);
-            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Shipped, SyntheticGeneration(requiresImage: true)]);
+            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Known, SyntheticGeneration(requiresImage: true)]);
 
             var run = await RunInstallProgramAsync(request, runner, owner);
 
@@ -511,7 +603,7 @@ public sealed partial class InstallerFlowTests
             else
             {
                 Assert.AreEqual((int)InstallerExitCode.Refused, run.ExitCode, run.Output);
-                StringAssert.Contains(run.Error, "installer-defaults-4 or later", StringComparison.Ordinal);
+                StringAssert.Contains(run.Error, "installer-defaults-3 or later", StringComparison.Ordinal);
                 StringAssert.Contains(run.Error, SyntheticChange.Replace("→", "to", StringComparison.Ordinal), StringComparison.Ordinal);
                 run.AssertChangedNothing("a refused adoption changed something");
             }
@@ -534,9 +626,10 @@ public sealed partial class InstallerFlowTests
     public async Task AMultiGenerationJump_AdoptsEveryGenerationInOrderAndKeepsTheInstalledLighting(string? lighting)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         request = request with { IlluminationMode = lighting };
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -547,14 +640,14 @@ public sealed partial class InstallerFlowTests
             {
                 AssertFrozenGeneration(await File.ReadAllTextAsync(files.Configuration), retained.ApplicationIdentity, 1);
             }
-            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Shipped, SyntheticGeneration(requiresImage: false)]);
+            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Known, SyntheticGeneration(requiresImage: false)]);
             var target = CameraConfiguration.Generate(request, retained.ApplicationIdentity);
 
             var run = await RunInstallProgramAsync(request, runner, owner);
 
             Assert.AreEqual((int)InstallerExitCode.Done, run.ExitCode, run.Error);
             Assert.IsTrue(run.PlanLines.Any(line => line.EndsWith(
-                $"adopts the installer's new defaults: {CloudChange}; {GraphPolicyChange}; {SyntheticChange})", StringComparison.Ordinal)), run.Output);
+                $"adopts the installer's new defaults: {CloudChange}; {SyntheticChange})", StringComparison.Ordinal)), run.Output);
             var configuration = await File.ReadAllTextAsync(files.Configuration);
             Assert.AreEqual(target.Json, configuration);
             using var document = JsonDocument.Parse(configuration);
@@ -588,9 +681,10 @@ public sealed partial class InstallerFlowTests
     public async Task IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns(string? installed, string? requested, bool before1722)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         request = request with { IlluminationMode = installed };
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -635,8 +729,9 @@ public sealed partial class InstallerFlowTests
     public async Task ChangedAnswers_AreRefusedBeforeAnyDefaultIsAdopted()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -678,8 +773,9 @@ public sealed partial class InstallerFlowTests
     {
         ArgumentNullException.ThrowIfNull(fault);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -759,8 +855,9 @@ public sealed partial class InstallerFlowTests
     public async Task HandEditedConfigurationMovedAside_IsWrittenAgainByTheReRun(bool before1722)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -797,6 +894,7 @@ public sealed partial class InstallerFlowTests
     public async Task ReformattedConfiguration_IsWrittenBackAsRecordedNotRefused()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, null);
         var owner = new InstallerOwnerClient();
@@ -830,11 +928,13 @@ public sealed partial class InstallerFlowTests
 
     private const string SyntheticChange = "LocalStorage retention: 7 → 14 days (test only)";
 
-    /// <summary>A test-only generation on top of the shipped ones: local storage keeps frames for 14 days, not 7.</summary>
+    /// <summary>A test-only generation that raises local storage retention from 7 to 14 days.</summary>
     private static CameraConfigurationGeneration SyntheticGeneration(bool requiresImage)
-        => new(CameraConfigurationDefaults.Shipped.Count + 1, SyntheticChange, requiresImage, static (request, identity) =>
+    {
+        var previous = CameraConfigurationDefaults.Current;
+        return new(previous.Number + 1, SyntheticChange, requiresImage, (request, identity) =>
         {
-            var basis = CameraConfigurationDefaults.Shipped[^1].Generate(request, identity);
+            var basis = previous.Generate(request, identity);
             var document = JsonNode.Parse(basis.Json)!.AsObject();
             var storage = document["pipeline"]!["steps"]!.AsArray().Single(static step => (string?)step!["id"] == "LocalStorage")!;
             Assert.AreEqual(7, (int)storage["options"]!["retentionDays"]!);
@@ -842,6 +942,7 @@ public sealed partial class InstallerFlowTests
             var json = document.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
             return basis with { Json = json, Sha256 = CameraConfigurationDefaultsTests.CanonicalSha256(json) };
         });
+    }
 
     /// <summary>The files a re-run reads and may change.</summary>
     private sealed record InstalledFiles(
@@ -883,6 +984,10 @@ public sealed partial class InstallerFlowTests
             RenderComposeFile = true,
             Labels = DefaultsImageLabels(configurationDefaults)
         };
+
+    // The historical cloud adoption and fault tests keep their original installer and image contract.
+    private static IDisposable UseCloudDefaults()
+        => CameraConfigurationDefaults.Use(CameraConfigurationDefaults.Shipped.Take(2).ToArray());
 
     /// <summary>
     /// A completed install made as every installer before the cloud steps (Refs #1722) made it: under configuration-default generation 1 alone.

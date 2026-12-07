@@ -314,12 +314,12 @@ internal static class CenteredViewLayerBindings
                 ? [MeasuredAssociations.Style.Kind, ExpectedNotDetected.Style.Kind]
                 : [];
         }
-        else if (node.Alias is "ScenePresentationLayer" or SceneStylePresentation.StepAlias &&
+        else if (node.Alias is SceneStylePresentation.StepAlias &&
             string.Equals(implementationVersion, MeasuredAssociationPresentation.ExpectedNotDetectedVersion, StringComparison.Ordinal))
         {
             layerKinds = [ExpectedNotDetected.Style.Kind];
         }
-        else if (node.Alias is "ScenePresentationLayer" or SceneStylePresentation.StepAlias &&
+        else if (node.Alias is SceneStylePresentation.StepAlias &&
             string.Equals(implementationVersion, PresentationDeepSkyLayerProducer.ProducerVersion, StringComparison.Ordinal))
         {
             layerKinds = [DeepSky.Style.Kind];
@@ -633,7 +633,7 @@ internal static class CenteredViewLayerBindings
                 if (output.SchemaVersion is not { } schema || !SupportsSchema(schema))
                     continue;
                 IReadOnlyList<CenteredViewLayerBinding> candidates;
-                if (node.Alias is "ScenePresentationLayer" or SceneStylePresentation.StepAlias &&
+                if (node.Alias is SceneStylePresentation.StepAlias &&
                     output.SharedRecipe?.ImplementationVersion == MeasuredAssociationPresentation.ExpectedNotDetectedVersion)
                 {
                     candidates = hasAuthoritativeAssociations ? [] : [ExpectedNotDetected];
@@ -673,7 +673,7 @@ internal static class CenteredViewLayerBindings
                 if (output.SchemaVersion is not { } schema || !SupportsSchema(schema))
                     continue;
                 IReadOnlyList<CenteredViewLayerBinding> candidates;
-                if (node.StepAlias is "ScenePresentationLayer" or SceneStylePresentation.StepAlias &&
+                if (node.StepAlias is SceneStylePresentation.StepAlias &&
                     output.Recipe?.ImplementationVersion == MeasuredAssociationPresentation.ExpectedNotDetectedVersion)
                 {
                     candidates = hasAuthoritativeAssociations ? [] : [ExpectedNotDetected];
@@ -701,10 +701,10 @@ internal static class CenteredViewLayerBindings
         ExposureMeasurementProducts.StepAlias => [[Markers]],
         ExposureAssociationProducts.StepAlias => [[MeasuredAssociations, ExpectedNotDetected]],
         MeasuredAstrometryCaptureProcessingStep.Alias or ExposureAstrometryCaptureProcessingStep.CenteredAlias => [[Residuals]],
-        "ScenePresentationLayer" or SceneStylePresentation.StepAlias => [[Annotation], [Cardinals], [ImageCircle], [Constellations], [DeepSky]],
+        SceneStylePresentation.StepAlias => [[Annotation], [Cardinals], [ImageCircle], [Constellations], [DeepSky]],
         "CloudPresentationLayer" => [[CloudMask], [CloudLabel]],
         RegionalStellarVisibilityProducts.StepAlias => [[RegionalVisibility]],
-        "EnvironmentPresentationLayer" or FrameFactsPresentation.StepAlias => [[], [Environment]],
+        FrameFactsPresentation.StepAlias => [[], [Environment]],
         CaptureSatelliteLayerProcessingStep.Alias => [[Satellites]],
         _ => []
     };

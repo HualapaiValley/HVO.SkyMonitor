@@ -156,10 +156,10 @@ internal static class MeasuredTrailBrowserFixture
                 Step("ProjectedScene", "scene", 5, ["$raw"], new { }),
                 Step("RollingCombination", "rolling", 10, ["calibration"], new { windowSize = 1, outputVariant = "rolling-mean" }),
                 Step("CombinedPreview", "combined-preview", 20, ["rolling"], new { outputVariant = "combined-preview" }),
-                Step("ScenePresentationLayer", "scene-layers", 30, ["scene"], new { markerRadius = 1, labelScale = 1 }),
-                Step("EnvironmentPresentationLayer", "facts", 40, ["scene", "combined-preview"],
+                Step("SceneStylePresentationLayerV1", "scene-layers", 30, ["scene"], new { markerRadius = 1, labelScale = 1 }),
+                Step("FrameFactsPresentationLayerV1", "facts", 40, ["scene", "combined-preview"],
                     new { widthPixels = width, heightPixels = height, environmentalKinds = Array.Empty<string>() }),
-                Step("OverlayManifest", "manifest", 50, ["combined-preview", "scene-layers", "facts"], new { }),
+                Step("OverlayManifest", "manifest", 50, ["combined-preview", "scene-layers", "facts"], new { useSceneStyle = true, useRichFrameFacts = true, environmentFactsVariant = "presentation-metadata-facts-v3", environmentVariant = "environment-layer-v2" }),
                 new CaptureProcessingStepConfig("Storage", "storage", 100,
                     JsonSerializer.SerializeToElement(new { updateLatestFrame = false }), DependsOn: ["$raw", "manifest"])
 

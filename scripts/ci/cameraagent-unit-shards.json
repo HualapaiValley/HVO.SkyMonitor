@@ -53,7 +53,6 @@
     "shard": "cameraagent-shard-2",
     "class": "HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing.ProcessingGraphOperationsTests",
     "methods": [
-      "AnnotationScalarActivationChangesPixelsAndRollbackReconstructsOldRevision",
       "FailedRetryHistoryDownloadsOnlyWhileItsOriginalOutputsAreProvenRetained",
       "LegacyVirtualSkyFitUsesPredictionAndPreservesExistingConsumers",
       "RequiredTelemetryReportsUnavailableAstrometryAndKeepsSiloProducts",

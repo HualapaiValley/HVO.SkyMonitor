@@ -32,8 +32,9 @@ public sealed partial class InstallerFlowTests
     {
         ArgumentNullException.ThrowIfNull(fault);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
         var original = CameraAgentInstaller.StepCompleted;
         try
@@ -90,8 +91,8 @@ public sealed partial class InstallerFlowTests
                 var installerFailure = Assert.IsInstanceOfType<InstallerException>(failure);
                 Assert.IsFalse(installerFailure.IsRefusal, "a step that failed part way is a failure, which re-running continues");
                 StringAssert.Contains(failure.Message, withLimits
-                    ? $"and adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, so the recorded limits and configuration were restored"
-                    : $"Adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, so the recorded configuration was restored",
+                    ? $"and adopting the installer's new configuration defaults ({PlainCloudChange}) failed, so the recorded limits and configuration were restored"
+                    : $"Adopting the installer's new configuration defaults ({PlainCloudChange}) failed, so the recorded configuration was restored",
                     StringComparison.Ordinal);
             }
             // Every record, the configuration file included, is as it was; the container was put back on the recorded
@@ -137,8 +138,9 @@ public sealed partial class InstallerFlowTests
     public async Task AdoptionInterruptedAfterItsManifestCommit_IsSettledByTheNextRun(bool withLimits)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
         var original = CameraAgentInstaller.StepCompleted;
         try
@@ -212,8 +214,9 @@ public sealed partial class InstallerFlowTests
     public async Task AdoptionCancelledAtRecordSettlement_IsCommittedAndTheNextRunSettlesTheRecord(bool withLimits)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
         var original = CameraAgentInstaller.StepCompleted;
         try
@@ -267,8 +270,9 @@ public sealed partial class InstallerFlowTests
     public async Task PowerLossAfterTheAdoptedConfigurationWasPublished_IsCarriedOnByTheNextRun()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {
@@ -310,8 +314,9 @@ public sealed partial class InstallerFlowTests
     public async Task PowerLossDuringARestoreAfterTheManifestWasReplaced_IsCarriedForwardByTheNextRun()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {
@@ -350,8 +355,9 @@ public sealed partial class InstallerFlowTests
     public async Task AdoptionWhoseRestoreAlsoFails_IsCarriedOnByTheNextRun()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {
@@ -393,8 +399,9 @@ public sealed partial class InstallerFlowTests
     public async Task EachClassOfConfigurationDifference_HasItsExitCode_AndOnlyAFailedStepExitsOne()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
+        var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {

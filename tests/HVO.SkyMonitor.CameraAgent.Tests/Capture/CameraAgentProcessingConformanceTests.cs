@@ -334,9 +334,7 @@ public sealed class CameraAgentProcessingConformanceTests
 
     [TestMethod]
     [TestCategory("Unit")]
-    [DataRow(BuiltInProcessingRecipes.EncodedPreview)]
-    [DataRow(BuiltInProcessingRecipes.Annotation)]
-    public async Task CaptureAndDescriptorIdentityDoNotEnterCentralIdentities(string recipeName)
+    public async Task CaptureAndDescriptorIdentityDoNotEnterCentralIdentities()
     {
         var descriptor = ProcessingConformanceFixture.CreateDescriptor();
         var frame = new CameraFrame(
@@ -352,20 +350,7 @@ public sealed class CameraAgentProcessingConformanceTests
         Assert.AreEqual(descriptor.Capture.CaptureId, input.CaptureId);
         Assert.AreEqual(CaptureContractJson.ComputeDescriptorSha256(descriptor), input.DescriptorIdentitySha256);
 
-        var preview = ProcessingConformanceFixture.CreateRequest(input);
-        var request = recipeName == BuiltInProcessingRecipes.Annotation
-            ? preview with
-            {
-                RecipeName = recipeName,
-                Options = JsonSerializer.SerializeToElement(new AnnotationRecipeOptions(OutputEncoding: "Packed")),
-                Annotation = new ProcessingAnnotationInput(
-                    [new ProjectedAnnotationObject("fixture", "Fixture", new PixelPoint(1, 1), true, true)],
-                    [],
-                    new PreviewTransform(1, 1),
-                    null,
-                    new string('A', 64))
-            }
-            : preview;
+        var request = ProcessingConformanceFixture.CreateRequest(input);
         var cleared = request with
         {
             Inputs = [input with { CaptureId = null, DescriptorIdentitySha256 = null }]
@@ -380,7 +365,7 @@ public sealed class CameraAgentProcessingConformanceTests
         var actual = Assert.ContainsSingle(withFields.Products);
         var expected = Assert.ContainsSingle(withoutFields.Products);
         var identity = BuiltInProcessingRecipes.CreateExecutionIdentity(
-            recipeName, request.Options, request.Input, request.Annotation);
+            request.RecipeName, request.Options, request.Input, request.Annotation);
         Assert.AreEqual(identity.IdentitySha256, actual.Recipe.IdentitySha256);
         Assert.AreEqual(expected.Recipe.IdentitySha256, actual.Recipe.IdentitySha256);
         Assert.AreEqual(expected.Recipe.Descriptor.OptionsSha256, actual.Recipe.Descriptor.OptionsSha256);

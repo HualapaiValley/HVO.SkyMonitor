@@ -30,6 +30,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     internal static string LocalPolicyNodeDescription => string.Join(
         " and ",
         LocalPolicyStepAliases.Order(StringComparer.OrdinalIgnoreCase));
+    private const string RetiredPresentationGraphName = "retired-presentation-projection";
     private readonly ICaptureProcessingPipelineFactory _pipelineFactory;
     private readonly SqliteCaptureProcessingStore _store;
     private readonly ProcessingGraphExecutionOptions _options;
@@ -181,11 +182,13 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         EnsureLiveEligible(revision);
         if (revisionId is null)
             EnsureMeasurementProfile(revision.Pipeline, configuration);
-        if (!retainedCapture && revisionId is null && configuration.CenteredExposure is null)
+        if (!retainedCapture && revisionId is null)
         {
-            // A successor applies only to new exposures. Recovery and replay use the original bound revision.
-            var legacyScene = LegacyVirtualSkySceneGraph.FindLegacyScene(configuration, revision.Pipeline);
-            if (legacyScene is not null || revision.HasHistoricalAstrometryConsumerEdge())
+            // New exposures can use the current projection of the graph. Recovery keeps the plan bound at admission.
+            var ordinaryCapture = configuration.CenteredExposure is null;
+            var legacyScene = ordinaryCapture ? LegacyVirtualSkySceneGraph.FindLegacyScene(configuration, revision.Pipeline) : null;
+            if (CaptureProcessingPipelineFactory.HasRetiredPresentationKinds(revision.Pipeline) ||
+                legacyScene is not null || ordinaryCapture && revision.HasHistoricalAstrometryConsumerEdge())
             {
                 return await ResolveLiveCompatibilityRevisionAsync(configuration, revision, legacyScene, cancellationToken)
                     .ConfigureAwait(false);
@@ -206,14 +209,16 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         var cached = Volatile.Read(ref _sceneCompatibilityCandidate);
         if (cached is null || cached.Search.SourceId != sourceId || !ReferenceEquals(cached.Configuration, configuration))
         {
+            var retiredPresentation = CaptureProcessingPipelineFactory.HasRetiredPresentationKinds(source.Pipeline);
             var (graphName, pipeline) = legacyScene is null
                 ? (AstrometryConsumerCompatibilityGraphName, source.Pipeline)
                 : DeriveSceneCompatibilityPipeline(source, legacyScene);
+            if (retiredPresentation) graphName = RetiredPresentationGraphName;
             var migrated = configuration with { Pipeline = pipeline };
             var compilation = legacyScene is null
                 ? CaptureProcessingGraphCompilation.RetainedCapture
                 : CaptureProcessingGraphCompilation.ActiveProfile;
-            if (legacyScene is null && !CanUpgradeAstrometryConsumerPlan(migrated, source))
+            if (legacyScene is null && !retiredPresentation && !CanUpgradeAstrometryConsumerPlan(migrated, source))
                 return ValueTask.FromResult(source);
 
             var expectations = new ConcurrentDictionary<string, ProcessingGraphRevisionSnapshot>(StringComparer.Ordinal);
@@ -353,7 +358,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         using (var graph = new DisposableProcessingGraph(
             _pipelineFactory.CreateRetainedGraph(baseConfiguration with { Pipeline = revision.Pipeline })))
         {
-            foreach (var node in graph.Value.Nodes)
+            foreach (var node in graph.Value.LoadedPipeline is null ? graph.Value.Nodes : [])
             {
                 if (stored.TryGetValue(node.Id, out var storedNode) &&
                     !string.Equals(storedNode.PlanSha256, node.PlanSha256, StringComparison.Ordinal))
@@ -674,10 +679,17 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     {
         var snapshot = await FindRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false);
         if (snapshot is null) return null;
+        var pipeline = snapshot.Pipeline;
+        if (CaptureProcessingPipelineFactory.HasRetiredPresentationKinds(pipeline) &&
+            await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false) is { } profile)
+        {
+            using var graph = new DisposableProcessingGraph(_pipelineFactory.CreateRetainedGraph(profile with { Pipeline = pipeline }));
+            pipeline = graph.Value.LoadedPipeline ?? pipeline;
+        }
         var versions = snapshot.ReadNodeVersions();
-        if (snapshot.Pipeline.Steps.Any(step => versions.Find(step) is null))
+        if (pipeline.Steps.Any(step => versions.Find(step) is null))
             throw new InvalidDataException("A stored pipeline node has no corresponding producer in its canonical definition.");
-        return new(snapshot.State, snapshot.Pipeline, versions);
+        return new(snapshot.State, pipeline, versions);
     }
 
     /// <summary>
@@ -767,7 +779,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         EnsureMeasurementProfile(revision.Pipeline, current);
         if (referenceAstrometryPreset)
             EnsureReferenceAstrometryReadout(current.Rig);
-        EnsureCompatibleRevisionPlans(revision, current);
+        EnsureCompatibleRevisionPlans(revision, current, allowRetiredPresentationProjection: true);
         if (referenceAstrometryPreset)
             await ReferenceAstrometryPreset.VerifySelectionAsync(
                 revision.Pipeline, _astrometricCatalog?.Invoke(), cancellationToken).ConfigureAwait(false);
@@ -798,7 +810,8 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             ExposureMeasurementGraphPlan.EnsureMatchesProfile(pipeline, configuration.CenteredExposure);
     }
 
-    private void EnsureCompatibleRevisionPlans(ProcessingGraphRevisionSnapshot revision, CameraModuleConfig configuration)
+    private void EnsureCompatibleRevisionPlans(ProcessingGraphRevisionSnapshot revision, CameraModuleConfig configuration,
+        bool allowRetiredPresentationProjection = false)
     {
         CaptureProcessingGraph compiled;
         try
@@ -810,7 +823,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             throw new ProcessingGraphRevisionSupersededException(ProcessingGraphRevisionSupersededException.SafeMessage, exception);
         }
         using var graph = new DisposableProcessingGraph(compiled);
-        if (!revision.IsCompiledBy(graph.Value))
+        if (!(allowRetiredPresentationProjection && graph.Value.LoadedPipeline is not null) && !revision.IsCompiledBy(graph.Value))
         {
             throw new ProcessingGraphRevisionSupersededException();
         }
@@ -890,10 +903,11 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             lifecycle == ProcessingGraphRevisionLifecycle.Validated ? createdUtc : null,
             null,
             null);
+        var pipeline = graph.Value.LoadedPipeline ?? configuration.Pipeline;
         return new(
             state,
-            configuration.Pipeline,
-            CanonicalBytes(configuration.Pipeline),
+            pipeline,
+            CanonicalBytes(pipeline),
             Encoding.UTF8.GetBytes(sharedPlan.CanonicalDefinition.GetRawText()),
             frozenPlan,
             nodes);

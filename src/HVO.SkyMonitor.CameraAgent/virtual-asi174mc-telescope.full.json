@@ -49,17 +49,15 @@
       }
     },
     {
-      "id": "Annotation",
-      "type": "Annotation",
+      "id": "ScenePresentation",
+      "type": "SceneStylePresentationLayerV1",
       "order": 75,
-      "dependsOn": ["Preview", "ProjectedScene"],
+      "dependsOn": ["ProjectedScene"],
       "options": {
-          "requireProjectedSceneDependency": true,
         "drawLabels": true,
         "drawConstellationLines": false,
         "drawImageCircle": false,
-        "drawCardinalDirections": false,
-        "recipeVersion": "rgb24-telescope-annotation-v2"
+        "drawCardinalDirections": false
       }
     }]
   },

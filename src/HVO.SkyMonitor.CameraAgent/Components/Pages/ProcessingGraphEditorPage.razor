@@ -148,36 +148,6 @@
                 </div>
             </fieldset>
 
-            @if (HasLegacyFrameFactsConversionNode)
-            {
-                <section id="@(HasRichFrameFactsNode ? "frame-facts-conversion" : "frame-facts")" class="editor-group" aria-label="Frame Facts conversion">
-                    <h2>Frame Facts corner presets</h2>
-                    <p>The legacy presets remain in this draft. Converting selects the rich version for every legacy preset node and opts manifest/materializer consumers in together. Token templates, pinned fonts and dark panels replace automatic legacy typography. Existing variants, dependencies and unknown options are retained.</p>
-                    <button type="button" class="btn btn-outline-light" disabled="@_busy" @ref="_conversionTrigger" @onclick="ReviewConversionAsync">Review whole-draft Frame Facts conversion</button>
-                </section>
-            }
-            @if (_model.CanConvertAll(SceneStyleDraftUpgrade.IsLegacy))
-            {
-                <section class="editor-group" aria-label="Scene style upgrade">
-                    <h2>Versioned scene style</h2>
-                    <p>Upgrade every legacy scene producer and its manifest/materializer consumers together. The new draft adds RGB colours, packaged label/cardinal fonts and circle/crosshair points. Retained products keep their original style.</p>
-                    <button type="button" class="btn btn-outline-light" disabled="@_busy" @ref="_sceneUpgradeTrigger" @onclick="ReviewSceneStyleUpgradeAsync">Review whole-draft scene style upgrade</button>
-                </section>
-            }
-            @if (_conversion is not null)
-            {
-                <section class="conversion-review" tabindex="-1" @ref="_conversionReview" aria-label="Review whole-draft conversion">
-                    <h2>Before and after</h2>
-                    <p>This is a preview of the entire draft. Confirming changes only this form. Saving, validation and activation remain separate. Retained revisions and products keep their former output.</p>
-                    <div class="conversion-columns">
-                        <div><h3>Before: current draft</h3><pre>@_conversionBefore</pre></div>
-                        <div><h3>After: explicit upgrade</h3><pre>@System.Text.Json.JsonSerializer.Serialize(_conversion, DisplayJson)</pre></div>
-                    </div>
-                    <button type="button" class="btn btn-primary" @onclick="AcceptConversion">Apply conversion to draft</button>
-                    <button type="button" class="btn btn-outline-light" @onclick="CancelConversionAsync">Cancel conversion</button>
-                </section>
-            }
-
             <div class="editor-actions">
                 <button type="submit" class="btn btn-outline-light" disabled="@_busy">Preview plan</button>
                 <button type="button" class="btn btn-primary" disabled="@(_busy || _plan is null || !_graphChanged || _savedRevisionId is not null)" @onclick="SaveDraftAsync">Save immutable draft</button>

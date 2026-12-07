@@ -9,7 +9,6 @@ public sealed partial class CaptureScalarOptionsEditorTests
 {
     [TestMethod]
     [DataRow("cLoUdPresentationLayer", "cloud-layer", "Cloud layer", "lineThickness", "4")]
-    [DataRow("eNvIrOnMeNtPresentationLayer", "environment-layer", "Environment layer", "inset", "16")]
     public void RetainedLayerPanelPreservesSourceAndDisabledGraphWithAccessibleControls(string alias, string section, string title, string field, string value)
     {
         using var context = new BunitContext();
@@ -58,11 +57,6 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     [DataRow("CloudPresentationLayer", "lineThickness", "0")]
     [DataRow("CloudPresentationLayer", "lineThickness", "9")]
-    [DataRow("EnvironmentPresentationLayer", "scale", "0")]
-    [DataRow("EnvironmentPresentationLayer", "scale", "5")]
-    [DataRow("EnvironmentPresentationLayer", "inset", "65")]
-    [DataRow("EnvironmentPresentationLayer", "lineSpacing", "17")]
-    [DataRow("EnvironmentPresentationLayer", "lineSpacing", "1.5")]
     public void RetainedLayerInvalidEditInvalidatesPreview(string alias, string field, string value)
     {
         using var context = new BunitContext();
@@ -80,7 +74,6 @@ public sealed partial class CaptureScalarOptionsEditorTests
 
     [TestMethod]
     [DataRow("cloud-layer", "CloudPresentationLayerV6")]
-    [DataRow("environment-layer", "EnvironmentPresentationLayerV7")]
     public void RetainedLayerMissingAndUnsupportedNodesStayUnchanged(string section, string unsupported)
     {
         foreach (var alias in new[] { "Telemetry", unsupported })

@@ -121,27 +121,18 @@
         }
       },
       {
-        "id": "annotation",
-        "type": "Annotation",
-        "order": 20,
-        "dependsOn": ["preview", "ProjectedScene"],
-        "options": {
-            "requireProjectedSceneDependency": true,
-          "drawLabels": true,
-          "maximumLabelMagnitude": 2.5,
-          "drawConstellationLines": false,
-          "drawImageCircle": true,
-          "drawCardinalDirections": true,
-          "drawMetadataCorners": true,
-          "recipeVersion": "projected-scene-annotation-v3",
-          "outputVariant": "mono8-annotated"
-        }
+        "id": "scene-presentation",
+        "type": "SceneStylePresentationLayerV1",
+        "order": 70,
+        "dependsOn": ["ProjectedScene"],
+        "publication": { "persistence": "durable-local" },
+        "options": { "expectedPositionDiagnostics": false }
       },
       {
         "id": "storage",
         "type": "Storage",
         "order": 30,
-        "dependsOn": ["$raw", "preview", "annotation", "ProjectedScene"],
+        "dependsOn": ["$raw", "preview", "ProjectedScene", "scene-presentation"],
         "options": {
           "updateLatestFrame": true
         }
@@ -150,7 +141,7 @@
         "id": "telemetry",
         "type": "Telemetry",
         "order": 40,
-        "dependsOn": [ "preview", "annotation", "storage" ]
+        "dependsOn": [ "preview", "scene-presentation", "storage" ]
       }
     ]
   },

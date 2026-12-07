@@ -151,9 +151,9 @@ public sealed partial class ProcessingGraphOperationsTests
                     }), Publication: durable),
                 new("Preview", previewId, Options: JsonSerializer.SerializeToElement(new { outputEncoding = "Packed" }),
                     DependsOn: ["$raw"], Publication: durable),
-                new("Annotation", "annotation",
-                    Options: JsonSerializer.SerializeToElement(new { requireProjectedSceneDependency = true, constellationIds = LegacySceneConstellations }),
-                    DependsOn: sharedAssociations ? [previewId, "projected-scene", measurementId] : [previewId, "projected-scene"],
+                new(SceneStylePresentation.StepAlias, "annotation",
+                    Options: JsonSerializer.SerializeToElement(new { constellationIds = LegacySceneConstellations }),
+                    DependsOn: sharedAssociations ? ["projected-scene", measurementId] : ["projected-scene"],
                     Publication: sharedFit ? null : durable),
                 storage with { DependsOn = sharedFit ? ["projected-scene", "annotation", "fit"] : ["projected-scene", "annotation"] }
             ]
@@ -364,7 +364,9 @@ public sealed partial class ProcessingGraphOperationsTests
                     var node = await store.ReadNodeAsync(captureId, nodeId, token).ConfigureAwait(false);
                     Assert.IsNotNull(node);
                     Assert.AreEqual(DurableProcessingNodeStatus.Completed, node.Status, $"Node {nodeId}: {node.Reason}");
-                    return recipe is null ? node.Outputs.Single() : node.Outputs.Single(output => output.Artifact.Recipe.Name == recipe);
+                    return nodeId == "annotation"
+                        ? node.Outputs.Single(output => output.Artifact.Variant == "scene-annotation-layer-v1")
+                        : recipe is null ? node.Outputs.Single() : node.Outputs.Single(output => output.Artifact.Recipe.Name == recipe);
                 }
 
                 async Task<byte[]> ReadPayloadAsync(string nodeId, string? recipe = null)
@@ -625,7 +627,8 @@ public sealed partial class ProcessingGraphOperationsTests
             if (expectedFit == DurableProcessingNodeStatus.TerminalFailure)
                 Assert.AreEqual("processing.optional-degraded", fit.Reason);
             var scene = (await ReadCadenceNodeAsync("projected-scene", DurableProcessingNodeStatus.Completed).ConfigureAwait(false)).Outputs.Single();
-            var annotated = (await ReadCadenceNodeAsync("annotation", DurableProcessingNodeStatus.Completed).ConfigureAwait(false)).Outputs.Single();
+            var sceneLayers = (await ReadCadenceNodeAsync("annotation", DurableProcessingNodeStatus.Completed).ConfigureAwait(false)).Outputs;
+            var annotated = sceneLayers.Single(output => output.Artifact.Variant == "scene-annotation-layer-v1");
             var prediction = (await ReadCadenceNodeAsync(predictionId, DurableProcessingNodeStatus.Completed)
                 .ConfigureAwait(false)).Outputs.Single();
             var measured = (await ReadCadenceNodeAsync(fitMeasurementId, DurableProcessingNodeStatus.Completed).ConfigureAwait(false)).Outputs.Single();
@@ -659,8 +662,8 @@ public sealed partial class ProcessingGraphOperationsTests
 
             if (sharedFit)
             {
-                var selected = fit.Outputs.Select(output => (Guid?)output.ArtifactId)
-                    .Append(scene.ArtifactId).Append(annotated.ArtifactId).ToArray();
+                var selected = fit.Outputs.Concat(sceneLayers).Select(output => (Guid?)output.ArtifactId)
+                    .Append(scene.ArtifactId).ToArray();
                 Assert.IsNotNull(archive.Inputs);
                 CollectionAssert.AreEquivalent(selected, archive.Inputs.Select(input => input.ArtifactId).ToArray());
                 Assert.AreEqual(annotated.Artifact.ChecksumSha256,

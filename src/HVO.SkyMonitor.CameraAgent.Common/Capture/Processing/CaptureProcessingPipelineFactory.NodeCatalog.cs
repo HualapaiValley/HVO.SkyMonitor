@@ -36,7 +36,7 @@ internal sealed partial class CaptureProcessingPipelineFactory
 
         string CanonicalId(string id)
             => IsRawDependency(id) ? "$raw" : enabledById.GetValueOrDefault(id).Step?.Name ??
-                (steps.TryGetValue(id, out var config) ? StepId(config) : id);
+                (steps.TryGetValue(id, out var config) ? ConfiguredId(config) : id);
 
         HashSet<string> ResolveOptionalInputs(string id, CaptureProcessingStepConfig config, string[] producerIds)
         {
@@ -92,9 +92,6 @@ internal sealed partial class CaptureProcessingPipelineFactory
             return described;
         }
     }
-
-    private static string StepId(CaptureProcessingStepConfig config)
-        => string.IsNullOrWhiteSpace(config.Id) ? config.Type : config.Id.Trim();
 
     private static void ApplyDependencyPolicy(
         IReadOnlyList<CaptureProcessingCatalogNode> catalog,

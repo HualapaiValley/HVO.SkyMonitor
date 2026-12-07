@@ -136,7 +136,7 @@ COPY --from=build /app/replay-runner /app/replay-runner
 # label is the release's created time, which only a release build passes (scripts/release:assets).
 # The configuration-defaults label is the newest installer configuration-default generation this
 # image runs (Refs #1779). A re-run of an existing install adopts a generation that needs the image's
-# support, such as installer-defaults-3's dependency policy, only on an image that
+# support, such as installer-defaults-4's dependency policy, only on an image that
 # declares it; CameraConfigurationDefaultsTests keeps it in step with the installer's registry.
 ARG HVO_VERSION
 ARG HVO_SOURCE_REVISION
@@ -147,7 +147,7 @@ LABEL io.hvo.skymonitor.component="CameraAgent" \
       io.hvo.skymonitor.raw-ingress-schema="1" \
       io.hvo.skymonitor.catalog-manifest-version="4" \
       io.hvo.skymonitor.configuration-contract="cameraagent-install-v1" \
-      io.hvo.skymonitor.configuration-defaults="installer-defaults-3" \
+      io.hvo.skymonitor.configuration-defaults="installer-defaults-4" \
       io.hvo.skymonitor.catalog-contract="hvo-approved-catalogs-v4" \
       io.hvo.skymonitor.replay-runner-contract="local-replay-runner-v1" \
       io.hvo.skymonitor.first-boot-contract="cameraagent-first-boot-pause-v1" \

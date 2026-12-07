@@ -76,7 +76,7 @@ internal static class CameraAgentPipelineOperationsEndpoints
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(request.Profile, basis.Profile);
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
             var plan = CameraAgentPipelineOperatorProjection.Preview(
-                profile, current.Configuration, pipelineFactory, graphs);
+                profile, basis.Profile, current.Configuration, pipelineFactory, graphs);
             outcome = "valid";
             return Results.Ok(plan);
         }

@@ -177,9 +177,9 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
                 new("RollingCombination", "frame-mean", DependsOn: ["$raw"], Publication: durable,
                     Options: JsonSerializer.SerializeToElement(new { windowSize = 1 })),
                 new("Preview", "preview", DependsOn: ["frame-mean"], Publication: durable),
-                new("ScenePresentationLayer", "scene-layers", DependsOn: ["scene"], Publication: durable),
-                new("EnvironmentPresentationLayer", "environment-layer", DependsOn: ["scene", "preview"], Publication: durable,
-                    Options: JsonSerializer.SerializeToElement(new EnvironmentPresentationLayerProcessingStepOptions
+                new("SceneStylePresentationLayerV1", "scene-layers", DependsOn: ["scene"], Publication: durable),
+                new("FrameFactsPresentationLayerV1", "environment-layer", DependsOn: ["scene", "preview"], Publication: durable,
+                    Options: JsonSerializer.SerializeToElement(new FrameFactsPresentationProcessingStepOptions
                     {
                         WidthPixels = rig.Sensor.WidthPixels,
                         HeightPixels = rig.Sensor.HeightPixels,
@@ -211,6 +211,10 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
                 Options: JsonSerializer.SerializeToElement(new OverlayManifestProcessingStepOptions
                 {
                     BasePreviewVariant = "default",
+                    UseSceneStyle = true,
+                    UseRichFrameFacts = true,
+                    EnvironmentFactsVariant = "presentation-metadata-facts-v3",
+                    EnvironmentVariant = "environment-layer-v2",
                     SatelliteVariant = satellites ? "capture-satellites-v1-layer" : null,
                     SatelliteStatusVariant = satellites ? "capture-satellites-v1-status" : null
                 })));

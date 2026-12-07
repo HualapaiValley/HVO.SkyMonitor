@@ -130,33 +130,6 @@ public sealed class ResolvedSceneMeasuredLabelTests
         var absent = PresentationLayerProducers.FromProjectedSceneGroupsV2(scene, includeConstellations: false,
             includeImageCircle: false, includeCardinalDirections: false).StarAnnotations;
         Assert.IsFalse(absent.TextBlocks.Any(static item => item.Lines[0] == "Vega"));
-        var mapped = ProjectedSceneAnnotation.CreateObjects(scene, 2.5);
-        var annotation = new ProcessingAnnotationInput(mapped, [], new PreviewTransform(1, 1), null,
-            scene.SceneIdentitySha256);
-        var measuredArtifact = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, product);
-        var auxiliary = new ProcessingAuxiliaryInput(BuiltInProcessingRecipes.MeasuredStellarAssociationsInputName,
-            ProcessingAuxiliaryInputKind.Artifact,
-            ProcessingInputSelector.RecipeResult(product.Role, product.Variant, product.Recipe.IdentitySha256),
-            ArtifactId: measuredArtifact.ArtifactId);
-        byte[]? withoutMeasured = null;
-        foreach (var bindMeasured in new[] { false, true })
-        {
-            var options = JsonSerializer.SerializeToElement(new AnnotationRecipeOptions(OutputEncoding: "Packed"));
-            var edgeAnnotation = await edge.ExecuteAsync(new ProcessingExecutionRequest(BuiltInProcessingRecipes.Annotation,
-                options, ProcessingInputSelector.Raw(source.Variant), bindMeasured ? [source, measuredArtifact] : [source],
-                "annotated", annotation, bindMeasured ? [auxiliary] : [], source.ArtifactId), CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(ProcessingOutcomeStatus.Produced, edgeAnnotation.Status, edgeAnnotation.ReasonCode);
-            var rendered = Assert.ContainsSingle(edgeAnnotation.Products);
-            if (!bindMeasured)
-            {
-                withoutMeasured = rendered.Payload.ToArray();
-            }
-            else
-            {
-                Assert.IsFalse(rendered.Payload.Span.SequenceEqual(withoutMeasured), "The eligible star produces a final raster label.");
-                Assert.Contains(measuredArtifact.ArtifactId, rendered.SourceArtifactIds);
-            }
-        }
     }
 
     // Declared deterministic counter-hash noise, rather than a periodic ramp with constant adjacent differences.

@@ -13,9 +13,9 @@ public sealed partial class CaptureScalarOptionsEditorTests
     public void MaterializerPanelAnchorsAreDistinctFromSceneAndSuffixRepeatedNodes()
     {
         using var context = new BunitContext();
-        var service = Configure(context, "ScenePresentationLayer", null);
+        var service = Configure(context, "SceneStylePresentationLayerV1", null);
         var source = service.RevisionDetail!.Pipeline.Steps[0];
-        service.StepAliases = ["ScenePresentationLayer", "PresentationMaterializer"];
+        service.StepAliases = ["SceneStylePresentationLayerV1", "PresentationMaterializer"];
         service.RevisionDetail = service.RevisionDetail with
         {
             Pipeline = service.RevisionDetail.Pipeline with

@@ -35,103 +35,6 @@ public sealed class ProcessingGraphEditorPageTests
     private static readonly string[] ReorderedIds = ["telemetry", "preview"];
 
     [TestMethod]
-    public void RenamingAHistoricalNodeDoesNotApplyEditsFromItsPreviousDescriptor()
-    {
-        var historical = ProcessingNodeOptionsDescriptors.ScenePresentationLayerV13;
-        var options = JsonSerializer.Deserialize<JsonElement>("""{"maximumLabelMagnitude":6.5,"future":[1e+02]}""");
-        var pipeline = new CapturePipelineConfig([new(historical.StepAlias, "layer", Options: options, DependsOn: RawOnly)]);
-        var pins = new ProcessingGraphNodeVersions(JsonSerializer.SerializeToElement(new
-        {
-            nodes = new[] { new { id = "layer", stepAlias = historical.StepAlias, stepVersion = historical.StepVersion } }
-        }));
-        var draft = ProcessingGraphDraftModel.FromPipeline(pipeline, "source", "renamed", "2", pins);
-        var node = draft.Nodes.Single();
-        var form = node.OptionsForm!;
-        Assert.AreSame(historical, form.Descriptor);
-        form.Set("maximumLabelMagnitude", "4.25");
-        Assert.IsTrue(node.HasOptionEdits);
-
-        node.Id = "replacement-layer";
-
-        Assert.IsNull(node.StoredStepVersion);
-        Assert.AreSame(ProcessingNodeOptionsDescriptors.ScenePresentationLayer, node.OptionsDescriptor);
-        Assert.IsFalse(node.HasOptionEdits);
-        Assert.IsTrue(draft.TryBuild(out var candidate, out var errors), string.Join(' ', errors));
-        Assert.AreEqual(node.Id, candidate.Steps.Single().Id);
-        Assert.AreEqual(options.GetRawText(), candidate.Steps.Single().Options!.Value.GetRawText());
-        Assert.IsFalse(node.OptionsForm!.HasEdits);
-    }
-
-    [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public async Task StoredScenePinSelectsTheSameDescriptorInDetailAndBothEditors(bool knownVersion)
-    {
-        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-stored-scene-pages");
-        try
-        {
-            var historical = ProcessingNodeOptionsDescriptors.ScenePresentationLayerV13;
-            var version = knownVersion ? historical.StepVersion : "unrecognized-scene-version";
-            var config = ProcessingGraphOperationsTests.CreateProjectedSceneConfiguration() with
-            {
-                Pipeline = new([
-                    new("ProjectedScene", "scene", DependsOn: ["$raw"]),
-                    new("ScenePresentationLayer", "layer", Options: JsonSerializer.Deserialize<JsonElement>("""{"future":[1e+02]}"""), DependsOn: ["scene"])
-                ])
-            };
-            var stored = await ProcessingGraphOperationsTests.SeedSceneVersionAsync(root, config, version).ConfigureAwait(false);
-
-            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
-            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(config);
-            var service = Services.CameraAgentProcessingGraphUiServiceTests.CreateService(
-                provider.GetRequiredService<IProcessingGraphOperations>(), true, provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), configuration: config);
-            using var context = new BunitContext();
-            context.JSInterop.Mode = JSRuntimeMode.Loose;
-            context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(service);
-            var revisionId = stored.State.RevisionId;
-            var detail = context.Render<ProcessingGraphDetailPage>(parameters => parameters.Add(page => page.RevisionId, revisionId));
-            var summary = detail.WaitForElement(".definition-list li:last-child");
-            Assert.AreEqual($"Pinned version {version}", summary.QuerySelector("small:last-child")?.TextContent);
-            Assert.AreEqual(knownVersion ? "Configure" : "Inspect", summary.QuerySelector("a")!.TextContent);
-            var descriptorLabel = summary.QuerySelector("small span")!;
-            Assert.AreEqual(knownVersion ? historical.DescriptorId : null, descriptorLabel.GetAttribute("title"));
-            Assert.AreEqual(knownVersion ? historical.Title : "preserved opaque options", descriptorLabel.TextContent);
-
-            context.Services.GetRequiredService<NavigationManager>().NavigateTo($"/operations/pipeline/graphs/new?from={revisionId}");
-            var editor = context.Render<ProcessingGraphEditorPage>();
-            var row = editor.WaitForElement("[data-node-alias='ScenePresentationLayer']");
-            Assert.AreEqual(version, row.QuerySelector(".editor-note code")!.TextContent);
-            var node = context.Render<ProcessingNodeConfigPage>(parameters => parameters
-                .Add(page => page.RevisionId, revisionId).Add(page => page.NodeId, "layer"));
-            var pin = node.WaitForElement(".fact-grid").QuerySelectorAll("div").Single(item => item.QuerySelector("dt")?.TextContent == "Pinned version");
-            Assert.AreEqual(version, pin.QuerySelector("code")!.TextContent);
-            if (knownVersion)
-            {
-                // The v13 and v15 descriptors share a title and ID, but document different label behavior.
-                var oldHelp = historical.Find("expectedPositionDiagnostics")!.Help;
-                StringAssert.Contains(row.QuerySelector("[id$='-expectedPositionDiagnostics-help']")!.TextContent, oldHelp, StringComparison.Ordinal);
-                StringAssert.Contains(node.Find("[id$='-expectedPositionDiagnostics-help']").TextContent, oldHelp, StringComparison.Ordinal);
-                StringAssert.Contains(node.Markup, historical.DescriptorId, StringComparison.Ordinal);
-            }
-            else
-            {
-                Assert.IsNull(row.QuerySelector(".node-options"));
-                Assert.IsEmpty(editor.FindAll("[aria-label='Scene style upgrade']"));
-                Assert.IsNotNull(node.Find("#opaque-stage-heading"));
-                Assert.IsEmpty(node.FindAll("form"));
-                var preview = await service.PreviewAsync(stored.Pipeline, revisionId, CancellationToken.None).ConfigureAwait(false);
-                var save = await service.CreateRevisionAsync("opaque", "1", stored.Pipeline, "opaque", null, revisionId, CancellationToken.None).ConfigureAwait(false);
-                Assert.AreEqual(OperatorUiResultKind.Invalid, preview.Kind);
-                Assert.AreEqual(OperatorUiResultKind.Invalid, save.Kind);
-                StringAssert.Contains(preview.Message!, version, StringComparison.Ordinal);
-                Assert.AreEqual(preview.Message, save.Message);
-            }
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
-    [TestMethod]
     public void EmptyDraft_AddsNodesPreviewsAndSavesWithARetainedKey()
     {
         using var context = new BunitContext();
@@ -354,7 +257,7 @@ public sealed class ProcessingGraphEditorPageTests
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-editor-quoted-zorder");
         try
         {
-            const string manifestJson = """{ "outputVariant": "overlay-manifest-v1", "basePreviewVariant": "combined-preview", "layers": [ { "kind": "scene-constellations", "enabled": false, "zOrder": "12", "future": 1e+02 } ] }""";
+            const string manifestJson = """{ "useSceneStyle":true,"useRichFrameFacts":true,"environmentFactsVariant":"presentation-metadata-facts-v3","environmentVariant":"environment-layer-v2", "outputVariant": "overlay-manifest-v1", "basePreviewVariant": "combined-preview", "layers": [ { "kind": "scene-constellations", "enabled": false, "zOrder": "12", "future": 1e+02 } ] }""";
             using var provider = ProcessingGraphOperationsTests.CreateRemainingOptionsProvider(root);
             var pipeline = new CapturePipelineConfig(
             [
@@ -362,13 +265,13 @@ public sealed class ProcessingGraphEditorPageTests
                 new("RollingCombination", "rolling", 20, null, ["calibration"], Enabled: true),
                 new("CombinedPreview", "preview", 30, null, ["rolling"], Enabled: true),
                 new("ProjectedScene", "scene", 40, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 50, null, ["scene"], Enabled: true),
-                new("EnvironmentPresentationLayer", "env-layer", 60,
+                new("SceneStylePresentationLayerV1", "scene-layer", 50, null, ["scene"], Enabled: true),
+                new("FrameFactsPresentationLayerV1", "env-layer", 60,
                     JsonDocument.Parse("""{ "widthPixels": 1936, "heightPixels": 1216 }""").RootElement.Clone(), ["scene", "preview"], Enabled: true),
                 new("OverlayManifest", "manifest", 70,
                     JsonDocument.Parse(manifestJson).RootElement.Clone(), ["preview", "scene-layer", "env-layer"], Enabled: true),
                 new("PresentationMaterializer", "materializer", 75,
-                    null, ["preview", "manifest", "scene-layer", "env-layer"], Enabled: true),
+                    JsonSerializer.SerializeToElement(new { useSceneStyle = true, useRichFrameFacts = true, environmentFactsVariant = "presentation-metadata-facts-v3", environmentVariant = "environment-layer-v2" }), ["preview", "manifest", "scene-layer", "env-layer"], Enabled: true),
                 new("JpegEncoding", "jpeg", 80,
                     JsonDocument.Parse("""{ "jpegQuality": 85 }""").RootElement.Clone(), ["materializer"], Enabled: true)
             ]);
@@ -619,103 +522,6 @@ public sealed class ProcessingGraphEditorPageTests
                 var reopenedRegionalRow = reopened.Find($"li.node-row[data-node-alias='{RegionalStellarVisibilityProducts.StepAlias}']");
                 Assert.AreEqual("6", reopenedRegionalRow.QuerySelector("input[id$='-gridColumns']")!.GetAttribute("value"));
             }
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
-        }
-    }
-
-    [TestMethod]
-    [DataRow("+6")]
-    [DataRow("+2.5")]
-    public async Task GraphEditorE2E_UntouchedSceneLayerWithLeadingPlusQuotedDecimalSurvivesUnrelatedJpegEditThroughPreviewAndSave(string quotedMagnitude)
-    {
-        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-editor-plus-decimal");
-        try
-        {
-            var sceneLayerJson = $$"""{ "maximumLabelMagnitude": "{{quotedMagnitude}}", "future": 1e+02 }""";
-            using var provider = ProcessingGraphOperationsTests.CreateRemainingOptionsProvider(root);
-            var pipeline = new CapturePipelineConfig(
-            [
-                new("Calibration", "calibration", 10, null, ["$raw"], Enabled: true),
-                new("RollingCombination", "rolling", 20, null, ["calibration"], Enabled: true),
-                new("CombinedPreview", "preview", 30, null, ["rolling"], Enabled: true),
-                new("ProjectedScene", "scene", 40, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 50,
-                    JsonDocument.Parse(sceneLayerJson).RootElement.Clone(), ["scene"], Enabled: true),
-                new("EnvironmentPresentationLayer", "env-layer", 60,
-                    JsonDocument.Parse("""{ "widthPixels": 1936, "heightPixels": 1216 }""").RootElement.Clone(), ["scene", "preview"], Enabled: true),
-                new("OverlayManifest", "manifest", 70,
-                    null, ["preview", "scene-layer", "env-layer"], Enabled: true),
-                new("PresentationMaterializer", "materializer", 75,
-                    null, ["preview", "manifest", "scene-layer", "env-layer"], Enabled: true),
-                new("JpegEncoding", "jpeg", 80,
-                    JsonDocument.Parse("""{ "jpegQuality": 85 }""").RootElement.Clone(), ["materializer"], Enabled: true)
-            ]);
-            var profile = SchedulePageTests.Profile();
-            var config = new CameraModuleConfig(
-                new ObservatoryLocation(35.0, -114.0, 1000, "UTC"),
-                profile.Module,
-                profile.Rig,
-                pipeline,
-                AgentId: "editor-plus-decimal-e2e")
-            {
-                Schedule = profile.Schedule
-            };
-            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
-            var initial = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
-            var storedInitialPipeline = await operations.ReadRevisionPipelineAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
-            var storedInitialSceneOptions = storedInitialPipeline!.Steps.Single(static step => step.Id == "scene-layer").Options!.Value;
-            var storedInitialSceneRaw = storedInitialSceneOptions.GetRawText();
-            var storedMagnitude = storedInitialSceneOptions.GetProperty("maximumLabelMagnitude");
-            Assert.AreEqual(JsonValueKind.String, storedMagnitude.ValueKind);
-            Assert.AreEqual(quotedMagnitude, storedMagnitude.GetString());
-            StringAssert.Contains(storedInitialSceneRaw, "\"future\":1e+02", StringComparison.Ordinal);
-
-            using var context = new BunitContext();
-            context.JSInterop.Mode = JSRuntimeMode.Loose;
-            var auth = context.AddAuthorization();
-            auth.SetAuthorized("owner");
-            auth.SetPolicies(CameraAgentAuthorizationPolicyNames.OperationsReadV1, CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
-            var owner = new ClaimsPrincipal(new ClaimsIdentity(
-                [new Claim(ClaimTypes.NameIdentifier, "editor-owner"),
-                 new Claim(CanonicalCredentialClaims.AccountTypeClaim, CanonicalCredentialClaims.UserAccountType)],
-                Microsoft.AspNetCore.Identity.IdentityConstants.ApplicationScheme));
-            context.Services.AddSingleton<AuthenticationStateProvider>(new StubAuthProvider(owner));
-            var accessor = new CameraAgentConfigurationAccessor();
-            accessor.SetConfiguration(config);
-            context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(services => new CameraAgentProcessingGraphUiService(
-                services.GetRequiredService<AuthenticationStateProvider>(),
-                services.GetRequiredService<IAuthorizationService>(),
-                operations,
-                provider.GetRequiredService<ICaptureProcessingPipelineFactory>(),
-                accessor,
-                null,
-                TimeProvider.System,
-                NullLogger<CameraAgentProcessingGraphUiService>.Instance));
-
-            var navigation = context.Services.GetRequiredService<NavigationManager>();
-            navigation.NavigateTo($"/operations/pipeline/graphs/new?from={Uri.EscapeDataString(initial.ActiveRevisionId)}");
-            var cut = context.Render<ProcessingGraphEditorPage>();
-
-            var quality = cut.WaitForElement(".node-row[data-node-alias='JpegEncoding'] input[id$='-jpegQuality']");
-            Assert.AreEqual("85", quality.GetAttribute("value"));
-            await quality.ChangeAsync(new ChangeEventArgs { Value = "92" }).ConfigureAwait(false);
-            await cut.Find("form").SubmitAsync().ConfigureAwait(false);
-            cut.WaitForElement(".editor-preview .plan-view");
-            cut.WaitForAssertion(() => Assert.IsFalse(cut.Find(".editor-actions .btn-primary").HasAttribute("disabled")));
-            await cut.Find(".editor-actions .btn-primary").ClickAsync(new()).ConfigureAwait(false);
-            cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "saved as an immutable revision", StringComparison.Ordinal));
-
-            var registry = await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false);
-            var draft = registry.Revisions.Single(revision => revision.RevisionId != initial.ActiveRevisionId);
-            var savedPipeline = await operations.ReadRevisionPipelineAsync(draft.RevisionId, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsNotNull(savedPipeline);
-            Assert.AreEqual(92, savedPipeline.Steps.Single(static step => step.Id == "jpeg").Options!.Value.GetProperty("jpegQuality").GetInt32());
-            Assert.AreEqual(storedInitialSceneRaw, savedPipeline.Steps.Single(static step => step.Id == "scene-layer").Options!.Value.GetRawText(),
-                "Graph editor preview and save must preserve an untouched ScenePresentationLayer step with leading-'+' quoted decimal options byte-for-byte.");
         }
         finally
         {

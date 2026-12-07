@@ -184,40 +184,15 @@
         "asinhStrength": 4.0
       }
     },
-    {
-      "id": "Annotation",
-      "type": "Annotation",
-      "order": 75,
-      "dependsOn": ["Preview", "ProjectedScene"],
-      "options": {
-          "requireProjectedSceneDependency": true,
-        "markRadius": 6,
-        "markerValue": 144,
-        "drawLabels": true,
-        "maximumLabelMagnitude": 2.5,
-        "labelScale": 2,
-        "drawConstellationLines": true,
-        "constellationIds": [ "ORI", "UMA", "UMI", "CAS", "CYG", "LYR" ],
-        "constellationLineValue": 160,
-        "constellationLineRed": 96,
-        "constellationLineGreen": 160,
-        "constellationLineBlue": 255,
-        "constellationLineThickness": 2,
-        "constellationLineOpacity": 0.8,
-        "drawImageCircle": true,
-        "drawCardinalDirections": true,
-        "imageCircleValue": 96,
-        "cardinalValue": 255,
-        "cardinalScale": 2,
-        "recipeVersion": "named-object-compass-annotation-v3",
-        "outputVariant": "standalone-annotated"
-      }
-    },
+    {"id": "ScenePresentation", "type": "SceneStylePresentationLayerV1", "order": 70, "dependsOn": ["ProjectedScene"], "options": {"constellationIds": ["ORI", "UMA", "UMI", "CAS", "CYG", "LYR"]}},
+    {"id": "FrameFacts", "type": "FrameFactsPresentationLayerV1", "order": 72, "dependsOn": ["ProjectedScene", "Preview"], "options": {"widthPixels": 1936, "heightPixels": 1216, "stackPreviewVariant": "rolling-display"}},
+    {"id": "OverlayManifest", "type": "OverlayManifest", "order": 80, "dependsOn": ["Preview", "ScenePresentation", "FrameFacts"], "options": {"useSceneStyle": true, "useRichFrameFacts": true, "basePreviewVariant": "rolling-display", "environmentFactsVariant": "presentation-metadata-facts-v3", "environmentVariant": "environment-layer-v2"}},
+    {"id": "PresentationMaterializer", "type": "PresentationMaterializer", "order": 81, "dependsOn": ["Preview", "ScenePresentation", "FrameFacts", "OverlayManifest"], "options": {"useSceneStyle": true, "useRichFrameFacts": true, "basePreviewVariant": "rolling-display", "environmentFactsVariant": "presentation-metadata-facts-v3", "environmentVariant": "environment-layer-v2"}},
     {
       "id": "LocalStorage",
       "type": "Storage",
       "order": 100,
-      "dependsOn": ["$raw", "RollingCombination", "Annotation", "CalibratedPreview", "ProjectedScene"],
+      "dependsOn": ["$raw", "RollingCombination", "CalibratedPreview", "ProjectedScene", "Preview", "PresentationMaterializer"],
       "options": {
         "updateLatestFrame": true
       }
@@ -226,7 +201,7 @@
       "id": "Telemetry",
       "type": "Telemetry",
       "order": 1000,
-      "dependsOn": [ "Calibration", "RollingCombination", "CalibratedPreview", "Preview", "Annotation", "LocalStorage" ],
+      "dependsOn": [ "Calibration", "RollingCombination", "CalibratedPreview", "Preview", "LocalStorage" ],
       "options": {}
     }
   ]

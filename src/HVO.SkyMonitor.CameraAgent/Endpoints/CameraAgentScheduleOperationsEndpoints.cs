@@ -89,7 +89,7 @@ internal static class CameraAgentScheduleOperationsEndpoints
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(
                 request.Profile,
                 basis.Profile);
-            return Results.Ok(runtime.Preview(profile, request.DayCount));
+            return Results.Ok(runtime.Preview(profile, request.DayCount, basis.Profile));
         }
         catch (CaptureProfileCompatibilityException exception)
             when (exception.InnerException is CaptureProcessingDisabledDependencyException dependency)

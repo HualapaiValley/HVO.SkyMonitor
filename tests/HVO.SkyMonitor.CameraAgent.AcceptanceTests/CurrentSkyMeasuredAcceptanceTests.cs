@@ -10,6 +10,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.Catalog.Sqlite;
 using HVO.SkyMonitor.Processing;
+using HVO.SkyMonitor.TestSupport;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Playwright;
 
@@ -46,8 +47,8 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
         {
             var path = Path.Combine(root, "cameraagent.browser.json");
             var document = JsonNode.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false))!;
-            var installer = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
-                "Fixtures", "installer-defaults-3.camera-module.json")).ConfigureAwait(false))!;
+            var installer = JsonNode.Parse(await File.ReadAllTextAsync(
+                InstallerCameraModuleFixture.GetPath(4)).ConfigureAwait(false))!;
             var sensor = document["rig"]!["sensor"]!;
             sensor["widthPixels"] = 1024; sensor["heightPixels"] = 1024; sensor["strideBytes"] = 2048;
             document["rig"]!["readout"] = JsonNode.Parse("""
@@ -84,12 +85,10 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
             document["rig"]!["orientation"]!["boresightAltitudeDegrees"] = 82;
             document["rig"]!["orientation"]!["boresightAzimuthDegrees"] = 137;
             document["rig"]!["orientation"]!["rollAdjustmentDegrees"] = 13;
-            // Preserve the installer topology and rich scene options. Only fixture resolution and roots differ.
+            // Preserve the installer topology and rich scene options at the test sensor resolution.
             document["pipeline"] = installer["pipeline"]!.DeepClone();
             var steps = document["pipeline"]!["steps"]!.AsArray();
             JsonNode Find(string id) => steps.Single(step => step!["id"]!.GetValue<string>() == id)!;
-            Find("LocalStorage")["options"]!["storageRoot"] = root;
-            Find("ArchiveStorage")["options"]!["storageRoot"] = Path.Combine(root, "archive");
             foreach (var id in (string[])["CloudPresentation", "EnvironmentPresentation"])
             {
                 Find(id)["options"]!["widthPixels"] = 1024;

@@ -116,14 +116,11 @@ public sealed class ProcessingNodeOptionsForm
             "CAPTURESATELLITETRACKS" => CaptureSatelliteOptionDescriptors.Tracks.StepVersion,
             "CAPTURESATELLITELAYER" => CaptureSatelliteOptionDescriptors.Layer.StepVersion,
             "STORAGE" => StorageOptionDescriptors.Descriptor.StepVersion,
-            "ANNOTATION" => AnnotationOptionDescriptors.Descriptor.StepVersion,
             "OVERLAYMANIFEST" => OverlayManifestOptionDescriptors.Descriptor.StepVersion,
             "PRESENTATIONMATERIALIZER" => PresentationMaterializerOptionDescriptors.Descriptor.StepVersion,
             "CLOUDPRESENTATIONLAYER" => PresentationLayerProducers.CloudProducerVersion,
-            "ENVIRONMENTPRESENTATIONLAYER" => PresentationLayerProducers.MetadataProducerVersion,
             "JPEGENCODING" => "packed-jpeg-v1",
-            _ => string.Equals(alias, FrameFactsPresentation.StepAlias, StringComparison.OrdinalIgnoreCase)
-                ? FrameFactsPresentation.ProducerVersion : PresentationLayerProducers.SceneProducerVersion
+            _ => FrameFactsPresentation.ProducerVersion
         };
         return ProcessingNodeOptionsCatalog.BuiltIn.Resolve(alias, version).Descriptor;
     }

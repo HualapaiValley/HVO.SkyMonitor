@@ -28,7 +28,7 @@ public sealed class HorizonPresentationTests
         foreach (var current in new[] { config, config with { Rig = config.Rig with { HorizonObstruction = next } } })
         {
             var context = Context(current, scene, replay: true);
-            await new ScenePresentationLayerCaptureProcessingStep(new("layer", "ScenePresentationLayer", 1), new())
+            await new SceneStylePresentationCaptureProcessingStep(new("layer", "SceneStylePresentationLayerV1", 1), new())
                 .ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
             products.Add(context.ProcessingOutcomes.Single().Products[0]);
         }
@@ -39,15 +39,11 @@ public sealed class HorizonPresentationTests
     }
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer", "blocked")]
-    [DataRow("ScenePresentationLayer", "unknown")]
-    [DataRow("ScenePresentationLayer", "incompatible")]
-    [DataRow("ScenePresentationLayer", "clear")]
     [DataRow("SceneStylePresentationLayerV1", "blocked")]
     [DataRow("SceneStylePresentationLayerV1", "unknown")]
     [DataRow("SceneStylePresentationLayerV1", "incompatible")]
     [DataRow("SceneStylePresentationLayerV1", "clear")]
-    public async Task BothLayerAliasesFilterStarsAndConstellationsInLiveAndArchivedExecution(string alias, string mode)
+    public async Task SceneStyleFiltersStarsAndConstellationsInLiveAndArchivedExecution(string alias, string mode)
     {
         var (config, scene) = await FixtureAsync("effective", ProjectedSceneKind.Predicted, mode).ConfigureAwait(false);
         var retained = ProjectedSceneJson.Serialize(scene).ToArray();
@@ -55,8 +51,8 @@ public sealed class HorizonPresentationTests
         foreach (var replay in new[] { false, true })
         {
             var context = Context(config, scene, replay);
-            ScenePresentationLayerCaptureProcessingStep step = alias == "ScenePresentationLayer"
-                ? new ScenePresentationLayerCaptureProcessingStep(new("layer", alias, 1), new() { DrawMarkers = true, DrawConstellationLines = true, DrawLabels = false })
+            SceneStylePresentationCaptureProcessingStep step = alias == "SceneStylePresentationLayerV1"
+                ? new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new() { DrawMarkers = true, DrawConstellationLines = true, DrawLabels = false })
                 : new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new() { DrawMarkers = true, DrawConstellationLines = true, DrawLabels = false });
             await step.ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
             var products = context.ProcessingOutcomes.Single().Products;
@@ -69,73 +65,6 @@ public sealed class HorizonPresentationTests
             firstIdentity = products[0].OutputIdentitySha256;
             CollectionAssert.AreEqual(retained, ProjectedSceneJson.Serialize(scene).ToArray());
         }
-    }
-
-    [TestMethod]
-    [DataRow("effective", ProjectedSceneKind.ImageRegistered)]
-    [DataRow("native", ProjectedSceneKind.ImageRegistered)]
-    [DataRow("native-roi", ProjectedSceneKind.ImageRegistered)]
-    [DataRow("native", ProjectedSceneKind.Predicted)]
-    [DataRow("native-refracted", ProjectedSceneKind.ImageRegistered)]
-    public async Task CompatibleRegisteredAndNativeTransformedScenesRetainClearAnnotations(string coordinates, ProjectedSceneKind kind)
-    {
-        foreach (var rotation in Enum.GetValues<ProjectedSceneQuarterRotation>())
-            foreach (var mirror in new[] { false, true })
-            {
-                var (config, scene) = await FixtureAsync(coordinates, kind, "partial", rotation, mirror).ConfigureAwait(false);
-                var bytes = ProjectedSceneJson.Serialize(scene).ToArray();
-                var eligibility = new HorizonObstructionSceneEligibility(new(config.Rig.HorizonObstruction!, config.Rig, Observer), config.Rig, scene);
-                Assert.IsTrue(eligibility.IsAligned);
-                var filtered = HorizonObstructionAnnotation.Filter(eligibility, ProjectedSceneAnnotation.CreateObjects(scene, 6),
-                    scene.Segments.Select(s => new ProjectedAnnotationSegment(s.ConstellationId, s.FromPixel, s.ToPixel)).ToArray());
-                Assert.HasCount(1, filtered.Objects);
-                Assert.AreEqual("clear", filtered.Objects[0].Id);
-                Assert.IsLessThan(scene.Segments.Count, filtered.Segments.Count);
-                Assert.IsTrue(filtered.Segments.All(s => eligibility.IsSegmentClear(s.FromPixel, s.ToPixel)));
-                // Exercise the flattened step itself in archived execution, not only the shared helper.
-                var context = Context(config, scene, replay: true);
-                var executor = new RecordingExecutor();
-                await new AnnotationCaptureProcessingStep(new("annotation", "Annotation", 2), new()
-                {
-                    RequireProjectedSceneDependency = true,
-                    DrawMetadataCorners = false,
-                    DrawImageCircle = false,
-                    DrawCardinalDirections = false,
-                    DrawConstellationLines = true,
-                    DrawLabels = false
-                }, new ProjectedSceneStore(), new UnusedSceneProvider(), new(executor))
-                    .ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
-                Assert.IsNotNull(executor.Request?.Annotation);
-                Assert.HasCount(1, executor.Request.Annotation.Objects);
-                Assert.AreEqual("clear", executor.Request.Annotation.Objects[0].Id);
-                Assert.AreEqual(filtered.Segments.Count, executor.Request.Annotation.Segments.Count);
-                CollectionAssert.AreEqual(bytes, ProjectedSceneJson.Serialize(scene).ToArray());
-            }
-    }
-
-    [TestMethod]
-    [DataRow("calibration")]
-    [DataRow("pose")]
-    [DataRow("parity")]
-    [DataRow("readout")]
-    [DataRow("site")]
-    public async Task IncompatibleRetainedAlignmentRejectsAnnotations(string mismatch)
-    {
-        var (config, scene) = await FixtureAsync("native", ProjectedSceneKind.ImageRegistered, "partial").ConfigureAwait(false);
-        var rig = config.Rig;
-        var changed = mismatch switch
-        {
-            "calibration" => rig with { Optics = rig.Optics with { CalibrationVersion = "other" } },
-            "pose" => rig with { Orientation = rig.Orientation with { BoresightAzimuthDegrees = 5 } },
-            "parity" => rig with { Optics = rig.Optics with { HorizontalFlip = !rig.Optics.HorizontalFlip } },
-            "readout" => rig with { Readout = rig.Readout! with { Roi = new(14, 16, 96, 96) } },
-            _ => rig
-        };
-        var observer = mismatch == "site" ? Observer with { ElevationMeters = 1300 } : Observer;
-        var eligibility = new HorizonObstructionSceneEligibility(new(rig.HorizonObstruction!, changed, observer), changed, scene);
-        Assert.IsFalse(eligibility.IsAligned);
-        Assert.IsFalse(eligibility.IsClear(scene.Objects[0].Pixel));
-        Assert.IsEmpty(HorizonObstructionAnnotation.Filter(eligibility, ProjectedSceneAnnotation.CreateObjects(scene, 6), []).Objects);
     }
 
     private static async Task<(CameraModuleConfig Config, ProjectedSceneV1 Scene)> FixtureAsync(string coordinates,
@@ -207,20 +136,5 @@ public sealed class HorizonPresentationTests
         return context;
     }
 
-    private sealed class RecordingExecutor : IProcessingRecipeExecutor
-    {
-        public ProcessingExecutionRequest? Request { get; private set; }
-        public ValueTask<ProcessingOutcome> ExecuteAsync(ProcessingExecutionRequest request, CancellationToken cancellationToken = default)
-        {
-            Request = request;
-            return ValueTask.FromResult(ProcessingOutcome.TerminalFailure("recorded"));
-        }
-    }
 
-    private sealed class UnusedSceneProvider : IAnnotationSceneProvider
-    {
-        public ValueTask<AnnotationSceneResult> BuildAsync(CameraModuleConfig config, ReconstructionDescriptor? descriptor,
-            CameraFrame rawFrame, IReadOnlyList<string> constellationIds, CancellationToken cancellationToken = default)
-            => throw new AssertFailedException("Archived execution must use its retained scene.");
-    }
 }

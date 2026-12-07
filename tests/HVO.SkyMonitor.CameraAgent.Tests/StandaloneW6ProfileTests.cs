@@ -52,7 +52,7 @@ public sealed class StandaloneW6ProfileTests
         Assert.AreEqual($"rig-{rigSha256[..16]}", sensorTemperature.RigId);
         var processingSha256 = RawCaptureDescriptorFactory.CreateProcessingProfile(configuration).Sha256;
         Assert.AreEqual(
-            "288CDC84FAC3A8AF0AC6AE345FF90E9905C2627DD1FC038A1EEDAB1BB58C1DCF",
+            "3BE9BAE3B4908C2D43D9F9C078FB962D1696E8222DFD30E133966A60A97932AD",
             processingSha256,
             processingSha256);
         Assert.AreEqual(
@@ -61,7 +61,7 @@ public sealed class StandaloneW6ProfileTests
         var localProfileSha256 = LocalCaptureProfileContract.ComputeSha256(
             LocalCaptureProfileDefinition.CreateForConfiguration(configuration, configuration.Schedule!));
         Assert.AreEqual(
-            "2DC1D43DEAC4B5DBAE26928EE17577BE917F979D77847444DB59B9C8DB8FD0F1",
+            "F6D72C045825BCE45CD60EC13E5001A40D800C8A13DAB6B2F35CE434FCC73B3A",
             localProfileSha256,
             localProfileSha256);
         Assert.AreEqual(32768, configuration.Module.Options!.Value.GetProperty("maximumResults").GetInt32());
@@ -69,11 +69,11 @@ public sealed class StandaloneW6ProfileTests
         Assert.AreEqual("Exhaustive", configuration.Module.Options.Value.GetProperty("stellarCandidateSelection").GetString());
         Assert.AreNotEqual(localProfileSha256, LimitedCatalogProfileSha256(configuration));
         Assert.AreEqual(
-            "20C7B4BA3F532C62CE90EC327CE815FE99BE40A6A538AB7D2F59904F41758852",
+            "C3DB53CC5FDC5856A42A9A9DF91F49163F9EDD4A1528A739F935E4F31B6BAEA5",
             preview.DesiredSha256,
             preview.DesiredSha256);
         Assert.AreEqual(
-            "5720216AAB7F3FCFC0A6D92FD1200EA1E35A624E7CDFF519C6E9AE87A0B81B05",
+            "E4DE63E4B864B49E78DB44C72D8CF659C6DFEAE9FC912AF5760DBB5061165229",
             preview.EffectiveSha256,
             preview.EffectiveSha256);
         Assert.HasCount(14, preview.EffectiveNodes);
@@ -103,17 +103,17 @@ public sealed class StandaloneW6ProfileTests
         var graph = factory.CreateGraph(configuration);
         try
         {
-            AssertMeasuredAssociationSceneContract(preview, graph, "scene-presentation", 2);
+            AssertMeasuredAssociationSceneContract(preview, graph, "scene-presentation", expectedPositionDiagnostics: true);
             var shared = graph.SharedPlan!;
             AssertExpandedSceneCapabilitiesExplainEffectiveIdentity(configuration, graph, preview);
             var scene = shared.Nodes.Single(static node => node.Definition.Id == "scene-presentation").Definition;
-            Assert.AreEqual(PresentationLayerProducers.SceneProducerVersion, scene.StepVersion);
+            Assert.AreEqual(SceneStylePresentation.ProducerVersion, scene.StepVersion);
             Assert.IsTrue(scene.Outputs.All(static output =>
                 output.Recipe is
                 {
                     Name: PresentationProcessingProducts.LayerRecipeName,
                     SemanticVersion: "1.0.0",
-                    ImplementationVersion: PresentationLayerProducers.SceneProducerVersion
+                    ImplementationVersion: SceneStylePresentation.ProducerVersion
                 }));
             var manifest = shared.Nodes.Single(static node => node.Definition.Id == "overlay-manifest").Definition;
             Assert.AreEqual("overlay-manifest-v1", manifest.Outputs[0].Recipe!.ImplementationVersion);
@@ -152,7 +152,7 @@ public sealed class StandaloneW6ProfileTests
             CameraRigProfileIdentity.ComputeSha256(configuration.Rig));
         var processingSha256 = RawCaptureDescriptorFactory.CreateProcessingProfile(configuration).Sha256;
         Assert.AreEqual(
-            "94753FBA746EB489C259127CEC2BABFB97B0FC2E745FD29A64856BE4BBD55BE6",
+            "BCBD70A52AE26CA91684E127F3F7940E0D6FFDDE364AA1F9EFD10FEF2B53CBC3",
             processingSha256,
             processingSha256);
         Assert.AreEqual(
@@ -160,16 +160,16 @@ public sealed class StandaloneW6ProfileTests
             CaptureScheduleContract.ComputeSha256(configuration.Schedule!));
         var localProfileSha256 = LocalCaptureProfileContract.ComputeSha256(
             LocalCaptureProfileDefinition.CreateForConfiguration(configuration, configuration.Schedule!));
-        Assert.AreEqual("7C3DC46EE8F46B548671ECF048E16FF72024EBE8541BC1C8D1F7736C35CDC2D0", localProfileSha256);
+        Assert.AreEqual("A5CE1A13C885CC704F283F178DBC7DD18A32553E25B47E99510C23E0B4DA73A8", localProfileSha256);
         Assert.AreEqual(32768, configuration.Module.Options!.Value.GetProperty("maximumResults").GetInt32());
         // The mono8 W6 control keeps full catalog depth instead of the operator's scene object limit.
         Assert.AreEqual("Exhaustive", configuration.Module.Options.Value.GetProperty("stellarCandidateSelection").GetString());
         Assert.AreNotEqual(localProfileSha256, LimitedCatalogProfileSha256(configuration));
         Assert.AreEqual(
-            "507B5720D3D0004592D37E95851AB7531FF9AE57968F73BD66C89FBF5B77CF58",
+            "B10255108CEF507D6F8635899A9EC119973AC09481AD4F5BF10C2BB58B2D54D8",
             preview.DesiredSha256);
         Assert.AreEqual(
-            "DE8F2718EBFDFC8F8BCC114805EAA664C1C4E765895EE96EF907A8EA5D67AEBD",
+            "434088A6457A60CB7BE4380370CA5421BE3FDCDE4C2596BCB9CA1F603559032F",
             preview.EffectiveSha256,
             preview.EffectiveSha256);
         Assert.HasCount(5, preview.EffectiveNodes);
@@ -186,7 +186,7 @@ public sealed class StandaloneW6ProfileTests
         var graph = factory.CreateGraph(configuration);
         try
         {
-            AssertMeasuredAssociationSceneContract(preview, graph, "annotation", 3);
+            AssertMeasuredAssociationSceneContract(preview, graph, "scene-presentation", expectedPositionDiagnostics: false);
         }
         finally
         {
@@ -195,17 +195,14 @@ public sealed class StandaloneW6ProfileTests
     }
 
     private static void AssertMeasuredAssociationSceneContract(
-        CaptureProcessingPlanPreview preview, CaptureProcessingGraph graph, string consumerId, int requirementCount)
+        CaptureProcessingPlanPreview preview, CaptureProcessingGraph graph, string consumerId, bool expectedPositionDiagnostics)
     {
-        // The diagnostic default and typed dependency requirements enter ComputeNodePlanSha256. ScenePresentation
-        // adds an optional association requirement; Annotation replaces its old role groups with typed requirements.
-        // These effective contracts change even when the unchanged profile wires no association producer.
         var scene = preview.EffectiveNodes.Single(node => node.Id == consumerId);
-        Assert.AreEqual(consumerId == "scene-presentation",
+        Assert.AreEqual(expectedPositionDiagnostics,
             scene.Options!.Value.GetProperty("expectedPositionDiagnostics").GetBoolean(),
             "Expected sky context keeps catalog names; measured annotation remains strict.");
         var step = (IRequiredCaptureProcessingDependencies)graph.Nodes.Single(node => node.Id == consumerId).Step;
-        Assert.HasCount(requirementCount, step.DependencyRequirements);
+        Assert.HasCount(2, step.DependencyRequirements);
         Assert.IsTrue(step.DependencyRequirements.Single(static requirement =>
             requirement.RecipeNames?.Contains(BuiltInProcessingRecipes.ProjectedScene) == true).Required);
         var associations = step.DependencyRequirements.Single(static requirement =>
@@ -412,7 +409,7 @@ public sealed class StandaloneW6ProfileTests
                 ? ReconstructSceneConsumerHash(node, removeV3: true) : node.PlanSha256).ToArray()
         }));
         Assert.AreEqual(preview.EffectiveSha256, Aggregate(removeV3: false));
-        Assert.AreEqual("85358B80ACCAAB4AB5F8E143B066AA1590CFB2945459CA864BC7B9EAE61DAE26", Aggregate(removeV3: true),
+        Assert.AreEqual("E6F15366062317E120FF68CDBF79EE7408378F88E5FF93461A80F7BDCCB1FB24", Aggregate(removeV3: true),
             "The versioned effective graph without v3 requirements is pinned independently of the current graph.");
     }
 

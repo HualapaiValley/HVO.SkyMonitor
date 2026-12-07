@@ -9,6 +9,9 @@ public interface ICaptureProcessingPipelineFactory
 
     CaptureProcessingGraph CreateGraph(CameraModuleConfig config);
 
+    /// <summary>Loads the startup file profile with authored validation and retired-node omission.</summary>
+    CaptureProcessingGraph CreateBootstrapGraph(CameraModuleConfig config) => CreateGraph(config);
+
     /// <summary>Restores an already committed active profile under the current acquisition policy.</summary>
     CaptureProcessingGraph CreateActiveProfileGraph(CameraModuleConfig config) => CreateGraph(config);
 
@@ -23,6 +26,10 @@ public interface ICaptureProcessingPipelineFactory
 
     CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config);
 
+    /// <summary>Previews a schedule draft with retired-node omission for steps carried forward from its basis.</summary>
+    CaptureProcessingPlanPreview PreviewConfiguredPlan(CameraModuleConfig config, IReadOnlyList<CaptureProcessingStepConfig> basisSteps)
+        => PreviewPlan(config);
+
     /// <summary>Compiles a saved graph revision preview under retained-capture compatibility without relaxing proposal validation.</summary>
     CaptureProcessingPlanPreview PreviewRetainedPlan(CameraModuleConfig config) => PreviewPlan(config);
 }
@@ -30,6 +37,7 @@ public interface ICaptureProcessingPipelineFactory
 internal enum CaptureProcessingGraphCompilation
 {
     Proposal,
+    ConfiguredBootstrap,
     ActiveProfile,
     RetainedCapture
 }

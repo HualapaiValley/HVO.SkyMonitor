@@ -210,6 +210,8 @@ public sealed class CaptureProcessingGraph
 
     internal IReadOnlyList<CaptureProcessingCatalogNode> NodeCatalog { get; }
 
+    internal CapturePipelineConfig? LoadedPipeline { get; init; }
+
     public void DisposeSteps()
     {
         foreach (var disposable in Nodes.Select(static node => node.Step).OfType<IDisposable>())

@@ -282,7 +282,7 @@ internal static class CameraAgentLifecycleEndpoints
         OperationsSection<OperationsQueueState> CaptureProcessing,
         OperationsSection<OperationsArchivedReplayState> ArchivedReplay,
         long CaptureSequence,
-        // Declares that archived replay never builds a scene from the mounted catalog (the replay guard in
-        // AnnotationCaptureProcessingStep). The lifecycle CLI refuses catalog transitions on an image that omits it.
+        // Declares that archived replay never builds a scene from the mounted catalog.
+        // The lifecycle CLI requires this capability for catalog transitions.
         bool ArchivedReplayCatalogIndependent);
 }

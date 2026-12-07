@@ -41,11 +41,13 @@ internal static class CameraAgentPipelineOperatorProjection
 
     internal static CaptureProcessingPlanPreview Preview(
         LocalCaptureProfileDefinition profile,
+        LocalCaptureProfileDefinition basis,
         CameraModuleConfig currentConfiguration,
         ICaptureProcessingPipelineFactory pipelineFactory,
         IProcessingGraphOperations graphs)
     {
         ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(basis);
         ArgumentNullException.ThrowIfNull(currentConfiguration);
         ArgumentNullException.ThrowIfNull(pipelineFactory);
         ArgumentNullException.ThrowIfNull(graphs);
@@ -56,7 +58,8 @@ internal static class CameraAgentPipelineOperatorProjection
                 $"The local capture profile is invalid ({validation.FieldPath}).",
                 nameof(profile));
         }
-        return PreviewConfiguredProfile(profile, currentConfiguration, pipelineFactory, graphs);
+        var configuration = graphs.ExpandConfiguredProfile(profile.ApplyTo(currentConfiguration));
+        return pipelineFactory.PreviewConfiguredPlan(configuration, basis.ProcessingSteps);
     }
 
     internal static LocalCaptureProfileDefinition Toggle(
@@ -138,13 +141,8 @@ internal static class CameraAgentPipelineOperatorProjection
             revision.RevisionNumber,
             revision.ProfileSha256,
             LocalCaptureProfileContract.Validate(revision.Profile).IsValid,
-            PreviewConfiguredProfile(revision.Profile, currentConfiguration, pipelineFactory, graphs))
+            pipelineFactory.PreviewRetainedPlan(graphs.ExpandConfiguredProfile(revision.Profile.ApplyTo(currentConfiguration))))
         {
             CenteredExecutionVersion = revision.Profile.CenteredExposure?.ExecutionVersion
         };
-
-    private static CaptureProcessingPlanPreview PreviewConfiguredProfile(
-        LocalCaptureProfileDefinition profile, CameraModuleConfig currentConfiguration,
-        ICaptureProcessingPipelineFactory pipelineFactory, IProcessingGraphOperations graphs)
-        => pipelineFactory.PreviewPlan(graphs.ExpandConfiguredProfile(profile.ApplyTo(currentConfiguration)));
 }

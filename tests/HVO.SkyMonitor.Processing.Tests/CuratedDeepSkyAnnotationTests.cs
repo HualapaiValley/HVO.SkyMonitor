@@ -11,10 +11,6 @@ public sealed partial class ProjectedSceneAnnotationTests
 {
     private static readonly DateTimeOffset CuratedUtc = new(2000, 1, 1, 12, 0, 0, TimeSpan.Zero);
     private static readonly Guid CaptureId = Guid.Parse("11111111-1111-1111-1111-111111111111");
-    private static readonly ProcessingCompatibilityIdentity Compatibility = new(
-        "rig-v1", "north-up", "none-v1", "full-v1", "sensor-v1", "night-v1", "pipeline-v1");
-    public TestContext TestContext { get; set; } = null!;
-
     [TestMethod]
     public async Task LayerShowsExpectedLegendAndBasicGeometryWithBoundedLabels()
     {
@@ -69,86 +65,6 @@ public sealed partial class ProjectedSceneAnnotationTests
     }
 
     [TestMethod]
-    [DataRow("Packed")]
-    [DataRow("Jpeg")]
-    public async Task ActualAnnotationRecipeDrawsLayerAndKeepsBorrowedRawPreviewBytes(string encoding)
-    {
-        var scene = await SceneAsync().ConfigureAwait(false);
-        var (primary, sceneArtifact) = Artifacts(scene);
-        var original = primary.Payload.ToArray();
-        var request = Request(primary, sceneArtifact, encoding);
-        var executor = new ProcessingRecipeExecutor();
-        var result = await executor.ExecuteAsync(request).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, result.Status);
-        var product = result.Products.Single();
-        Assert.IsFalse(product.Payload.Span.SequenceEqual(original));
-        CollectionAssert.AreEqual(original, primary.Payload.ToArray());
-        Assert.IsTrue(product.Algorithms.Any(static item => item.Name == "curated-dso-overlay"));
-        Assert.AreEqual(2, product.SourceArtifactIds.Count);
-        ProcessingRecipeTests.AssertProductMatchesContract(request, product);
-        if (encoding == "Jpeg")
-        {
-            Assert.AreEqual("image/jpeg", product.MediaType);
-            using var bitmap = SKBitmap.Decode(product.Payload.ToArray());
-            Assert.IsNotNull(bitmap);
-            Assert.AreEqual(484, bitmap.Width);
-            Assert.AreEqual(304, bitmap.Height);
-            var directory = string.IsNullOrEmpty(TestContext.TestRunResultsDirectory)
-                ? Path.GetTempPath() : TestContext.TestRunResultsDirectory;
-            var path = Path.Combine(directory, $"curated-annotated-fixture-{Guid.NewGuid():N}.jpg");
-            var image = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            await using var imageLifetime = image.ConfigureAwait(false);
-            await image.WriteAsync(product.Payload).ConfigureAwait(false);
-            TestContext.AddResultFile(path);
-        }
-    }
-
-    [TestMethod]
-    public async Task WrongCaptureSceneFailsClosedInActualRecipe()
-    {
-        var scene = await SceneAsync().ConfigureAwait(false);
-        var (primary, artifact) = Artifacts(scene);
-        var result = await new ProcessingRecipeExecutor().ExecuteAsync(
-            Request(primary with { CaptureId = Guid.NewGuid() }, artifact)).ConfigureAwait(false);
-        Assert.AreNotEqual(ProcessingOutcomeStatus.Produced, result.Status);
-        Assert.IsEmpty(result.Products);
-    }
-
-    [TestMethod]
-    public async Task ActualCaptionPreservesExistingCornerMetadataAndLabelsHonorReservations()
-    {
-        var scene = await SceneAsync().ConfigureAwait(false);
-        var (primary, artifact) = Artifacts(scene);
-        var request = Request(primary, artifact);
-        request = request with
-        {
-            Annotation = request.Annotation! with
-            { MetadataOverlay = new MetadataCornerOverlay(["CAPTURE SAME", "EXPOSURE 1S"], [], [], []) }
-        };
-        var executor = new ProcessingRecipeExecutor();
-        var before = await executor.ExecuteAsync(request with { Inputs = [primary], AuxiliaryInputs = [] }).ConfigureAwait(false);
-        var after = await executor.ExecuteAsync(request).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, before.Status);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, after.Status);
-        // The legacy two-line corner occupies rows 4..19. Its bytes remain intact under the new caption.
-        CollectionAssert.AreEqual(before.Products.Single().Payload.Span[..(24 * 484)].ToArray(),
-            after.Products.Single().Payload.Span[..(24 * 484)].ToArray());
-        var reserved = PresentationDeepSkyLayerProducer.Create(scene,
-            reservedLabelBounds: [new(0, 0, 484, 304)]);
-        Assert.IsTrue(reserved.Objects.All(static item => item.Label is null));
-        Assert.IsTrue(reserved.Objects.Any(static item => item.Drawing != PresentationDeepSkyDrawing.Omitted));
-    }
-
-    private static ProcessingExecutionRequest Request(ProcessingArtifact primary, ProcessingArtifact scene, string encoding = "Packed") => new(
-        BuiltInProcessingRecipes.Annotation, JsonSerializer.SerializeToElement(new AnnotationRecipeOptions(OutputEncoding: encoding)),
-        ProcessingInputSelector.RecipeResult(primary.Role, primary.Variant, primary.RecipeIdentitySha256),
-        [primary, scene], "curated-annotated",
-        new ProcessingAnnotationInput([], [], new PreviewTransform(1, 1), null, new string('A', 64)),
-        AuxiliaryInputs: [new("projected-scene", ProcessingAuxiliaryInputKind.Artifact,
-            ProcessingInputSelector.RecipeResult(scene.Role, scene.Variant, scene.RecipeIdentitySha256), ArtifactId: scene.ArtifactId)],
-        InputArtifactId: primary.ArtifactId);
-
-    [TestMethod]
     public async Task CrowdedCombinedGroupRetainsCaptionWithoutExceedingSharedTextBudget()
     {
         var scene = await SceneAsync(crowded: true).ConfigureAwait(false);
@@ -162,28 +78,6 @@ public sealed partial class ProjectedSceneAnnotationTests
         Assert.IsTrue(grouped.TextBlocks.SelectMany(static block => block.Lines)
             .Contains(PresentationDeepSkyLayerProducer.Legend, StringComparer.Ordinal));
         Assert.IsTrue(PresentationLayerPayloadJson.Parse(PresentationLayerPayloadJson.Serialize(grouped)).IsValid);
-    }
-
-    private static (ProcessingArtifact Primary, ProcessingArtifact Scene) Artifacts(ProjectedSceneV1 scene)
-    {
-        var primary = new ProcessingArtifact(Guid.NewGuid(), FrameArtifactRole.Preview, "preview", new string('A', 64),
-            "application/x-hvo-packed-image", new(484, 304, 484, CameraPixelFormat.Mono8, FrameByteOrder.NotApplicable,
-                8, 8, FrameSamplePacking.ByteAligned, ColorFilterArrayPattern.None, null, 255, 484 * 304),
-            new byte[484 * 304], CuratedUtc, TimeSpan.FromSeconds(1), Compatibility)
-        { CaptureId = CaptureId };
-        var artifact = primary with
-        {
-            ArtifactId = Guid.NewGuid(),
-            Role = FrameArtifactRole.Metadata,
-            Variant = "projected-scene-v1",
-            RecipeIdentitySha256 = new string('B', 64),
-            MediaType = StructuredProcessingProductContracts.ProjectedSceneMediaType,
-            Layout = null,
-            Payload = ProjectedSceneJson.Serialize(scene),
-            SchemaVersion = scene.SchemaVersion,
-            ContentIdentitySha256 = scene.SceneIdentitySha256
-        };
-        return (primary, artifact);
     }
 
     private static async Task<ProjectedSceneV1> SceneAsync(bool crowded = false)

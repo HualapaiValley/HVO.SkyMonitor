@@ -18,10 +18,10 @@ namespace HVO.SkyMonitor.Processing.Tests;
 [SuppressMessage("Performance", "CA1861:Avoid constant arrays as arguments", Justification = "Single-use expected test values are clearer inline.")]
 public sealed partial class ProcessingNodeOptionsTests
 {
-    private const string SceneVersion = "projected-scene-presentation-v15-plain-circle-bounded-point-source-labels";
+    private const string SceneVersion = "projected-scene-presentation-v15-explicit-style";
     private const string Color = "constellationLineColor";
     private const string Thickness = "constellationLineThickness";
-    private static readonly ProcessingNodeOptionsDescriptor Scene = ProcessingNodeOptionsDescriptors.ScenePresentationLayer;
+    private static readonly ProcessingNodeOptionsDescriptor Scene = SceneStylePresentation.Descriptor;
     private static readonly ProcessingGraphProductContract Raw = new(
         FrameArtifactRole.Raw, "source", ProcessingProductKind.PixelData);
     private static readonly ProcessingNodeOptionsDescriptor AllKinds = new(
@@ -40,71 +40,6 @@ public sealed partial class ProcessingNodeOptionsTests
             ProcessingOptionDescriptor.Glyph("marker", "marker", "Marker", "Marker.", "circle", ["circle", "cross"]),
             ProcessingOptionDescriptor.Color("tint", "tintRed", "tintGreen", "tintBlue", "Tint", "Tint.", new(1, 2, 3))
         ]);
-
-    [TestMethod]
-    public void SceneDescriptorBindsTheShippedSceneVersionWithTodaysConstellationDefaults()
-    {
-        Assert.AreEqual("scene-presentation-layer-options-v2", Scene.DescriptorId);
-        Assert.AreEqual("ScenePresentationLayer", Scene.StepAlias);
-        // Pinned literally: a scene producer version change must decide its descriptor and upgrade explicitly.
-        Assert.AreEqual(PresentationLayerProducers.SceneProducerVersion, Scene.StepVersion);
-        var color = Scene.Find(Color)!;
-        Assert.AreEqual(ProcessingOptionKind.Color, color.Kind);
-        CollectionAssert.AreEqual(
-            new[] { "constellationLineRed", "constellationLineGreen", "constellationLineBlue" }, color.Members.ToArray());
-        Assert.AreEqual(new PresentationColor(96, 160, 255), color.DefaultValue.AsColor());
-        var thickness = Scene.Find(Thickness)!;
-        Assert.AreEqual(ProcessingOptionKind.WholeNumber, thickness.Kind);
-        Assert.AreEqual(2, thickness.DefaultValue.AsWholeNumber());
-        Assert.AreEqual(1, thickness.MinimumWholeNumber);
-        Assert.AreEqual(8, thickness.MaximumWholeNumber);
-        Assert.AreEqual("px", thickness.Unit);
-        var sceneVersions = ProcessingNodeOptionsCatalog.BuiltIn.Descriptors.Where(descriptor => descriptor.StepAlias == Scene.StepAlias)
-            .Select(static descriptor => descriptor.StepVersion).ToArray();
-        CollectionAssert.AreEquivalent(
-            new[]
-            {
-                "projected-scene-presentation-v12-plain-circle-markers",
-                "projected-scene-presentation-v13-plain-circle-bounded-expected-labels",
-                SceneVersion
-            },
-            sceneVersions);
-        Assert.AreSame(CaptureAnalysisOptionDescriptors.Prediction,
-            ProcessingNodeOptionsCatalog.BuiltIn.Resolve("AstrometryPrediction", "canonical-projected-scene-v1").Descriptor);
-        Assert.HasCount(3, ProcessingNodeOptionsCatalog.BuiltIn.Upgrades);
-    }
-
-    [TestMethod]
-    public void BothSceneVersionsRoundTripWithoutChangingSavedDrafts()
-    {
-        const string previousVersion = "projected-scene-presentation-v12-plain-circle-markers";
-        var catalog = ProcessingNodeOptionsCatalog.BuiltIn;
-        Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.Described,
-            catalog.Resolve("ScenePresentationLayer", previousVersion).Status);
-        Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.Described,
-            catalog.Resolve("ScenePresentationLayer", SceneVersion).Status);
-        Assert.AreEqual("scene-presentation-layer-options-v1",
-            catalog.Resolve("ScenePresentationLayer", previousVersion).Descriptor!.DescriptorId);
-        var saved = Graph(
-            Node("previous", "ScenePresentationLayer", previousVersion,
-                """{"constellationLineThickness":2,"future":{"value":1e+02}}"""),
-            Node("current", "ScenePresentationLayer", SceneVersion,
-                """{"constellationLineThickness":3,"expectedPositionDiagnostics":true}"""));
-
-        Assert.IsEmpty(catalog.Validate(saved));
-        var roundTripped = RoundTrip(catalog, saved);
-
-        CollectionAssert.AreEqual(ProcessingGraphJson.SerializeCanonical(saved),
-            ProcessingGraphJson.SerializeCanonical(roundTripped));
-        Assert.AreEqual(saved.Revision, roundTripped.Revision);
-        for (var index = 0; index < saved.Nodes.Length; index++)
-        {
-            Assert.AreEqual(saved.Nodes[index].StepVersion, roundTripped.Nodes[index].StepVersion);
-            Assert.AreEqual(saved.Nodes[index].EffectiveOptions.GetRawText(),
-                roundTripped.Nodes[index].EffectiveOptions.GetRawText());
-        }
-        Assert.HasCount(3, catalog.Upgrades, "Upgrades are offered but never applied by reading or validation.");
-    }
 
     [TestMethod]
     public void DescriptorsRejectInvalidShapes()
@@ -134,7 +69,7 @@ public sealed partial class ProcessingNodeOptionsTests
             "example-options-v1", "Example", "example-v1", "Example", "Example.",
             [width, ProcessingOptionDescriptor.Toggle("wide", "Width", "Wide", "Wide.", false)]));
         Assert.ThrowsExactly<ArgumentException>(() => new ProcessingNodeOptionsCatalog(
-            [Scene, new ProcessingNodeOptionsDescriptor("other-options-v2", "scenepresentationlayer", SceneVersion,
+            [Scene, new ProcessingNodeOptionsDescriptor("other-options-v2", "scenestylepresentationlayerv1", SceneVersion,
                 "Other", "Other.", [width])]));
     }
 
@@ -365,12 +300,12 @@ public sealed partial class ProcessingNodeOptionsTests
     public void ResolveSeparatesDescribedOpaqueUnsupportedAndUpgradeableSteps()
     {
         var builtIn = ProcessingNodeOptionsCatalog.BuiltIn;
-        Assert.AreSame(Scene, builtIn.Resolve("ScenePresentationLayer", SceneVersion).Descriptor);
-        Assert.AreSame(Scene, builtIn.Resolve("scenepresentationlayer", SceneVersion).Descriptor);
+        Assert.AreSame(Scene, builtIn.Resolve("SceneStylePresentationLayerV1", SceneVersion).Descriptor);
+        Assert.AreSame(Scene, builtIn.Resolve("scenestylepresentationlayerv1", SceneVersion).Descriptor);
         Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.Described,
-            builtIn.Resolve("ScenePresentationLayer", SceneVersion).Status);
+            builtIn.Resolve("SceneStylePresentationLayerV1", SceneVersion).Status);
         Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.UnsupportedVersion,
-            builtIn.Resolve("ScenePresentationLayer", SceneVersion.ToUpperInvariant()).Status);
+            builtIn.Resolve("SceneStylePresentationLayerV1", SceneVersion.ToUpperInvariant()).Status);
         Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.Opaque, builtIn.Resolve("opaque-example", SceneVersion).Status);
 
         var catalog = UpgradeCatalog(new WidthToThicknessUpgrade());
@@ -387,9 +322,9 @@ public sealed partial class ProcessingNodeOptionsTests
     public void ValidateChecksDescribedNodesOnlyAndReportsGraphPaths()
     {
         var graph = Graph(
-            Node("opaque", "annotation", "annotation-v1", """{"constellationLineThickness":"anything"}"""),
-            Node("scene", "ScenePresentationLayer", SceneVersion, """{"constellationLineThickness":9}""", enabled: false),
-            Node("older-scene", "ScenePresentationLayer", "projected-scene-presentation-v11", """{"constellationLineRed":-4}"""));
+            Node("opaque", "test-extension", "extension-v1", """{"constellationLineThickness":"anything"}"""),
+            Node("scene", "SceneStylePresentationLayerV1", SceneVersion, """{"constellationLineThickness":9}""", enabled: false),
+            Node("older-scene", "SceneStylePresentationLayerV1", "projected-scene-presentation-v11", """{"constellationLineRed":-4}"""));
 
         var diagnostic = ProcessingNodeOptionsCatalog.BuiltIn.Validate(graph).Single();
 

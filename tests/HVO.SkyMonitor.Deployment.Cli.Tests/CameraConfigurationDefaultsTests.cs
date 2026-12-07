@@ -36,7 +36,8 @@ public sealed class CameraConfigurationDefaultsTests
         // The value IlluminationModeTests froze before the cloud steps (Refs #1722) re-froze it, i.e. what every earlier installer wrote.
         ("installer-defaults-1", "0912c3133d740f00f91232d8fbed24a280b5e345f525268d560e00d36997dabd"),
         ("installer-defaults-2", "4b668bf691defcf0a5ce57f9e68adb9851d82110dae42e2e3b9812b9acd661a1"),
-        ("installer-defaults-3", "db972ee4f3e93030a4f70be10b4d8d3d40ffddf24e35c23581d30cdc65be3474")
+        ("installer-defaults-3", "eb284750a4ba6368eaef87bf8e2dfdb5f71aa25ba776cb1d2b3a9b519f601f2e"),
+        ("installer-defaults-4", "c2ffaf2cfce3046430ccfb9c3f8b82cd34fab37d4442722b0046bf8f84aa6b92")
     ];
 
     /// <summary>The canonical identity of the newest frozen filesystem generation.</summary>
@@ -86,10 +87,15 @@ public sealed class CameraConfigurationDefaultsTests
         foreach (var generation in CameraConfigurationDefaults.Shipped)
         {
             var fixture = File.ReadAllText(Path.Combine(folder, $"{generation.Id}.camera-module.json"));
-            var written = generation.Generate(FrozenRequest, FixtureIdentity);
+            var request = generation.Number >= 3
+                ? FrozenRequest with { StorageLayout = CameraAgentStorageLayout.Silo }
+                : FrozenRequest;
+            var written = generation.Generate(request, FixtureIdentity);
 
             Assert.AreEqual(fixture, written.Json + "\n", $"{generation.Id}: {AddAGeneration}");
             Assert.AreEqual(written.Sha256, CanonicalSha256(fixture));
+            Assert.AreSame(generation, CameraConfigurationDefaults.Recognize(
+                request, FixtureIdentity, CanonicalSha256(fixture), written.RigProfileSha256, written.ScheduleSha256)?.Generation);
         }
     }
 
@@ -105,17 +111,37 @@ public sealed class CameraConfigurationDefaultsTests
     }
 
     [TestMethod]
-    public void TheDependencyPolicyGeneration_UsesTheNewPolicyAndRequiresImageSupport()
+    public void ThePresentationGeneration_ShipsOnlyTheCurrentPresentationKinds()
     {
-        var generation = CameraConfigurationDefaults.Shipped[2];
-        var written = generation.Generate(FrozenRequest, FixtureIdentity);
-        using var document = JsonDocument.Parse(written.Json);
+        var presentation = CameraConfigurationDefaults.Shipped[2];
+        Assert.AreEqual("installer-defaults-3", presentation.Id);
+        Assert.IsTrue(presentation.RequiresImageSupport);
+        Assert.AreEqual("presentation: replaces the scene and environment layers with Scene Style and Frame Facts", presentation.Change);
 
-        Assert.AreEqual("installer-defaults-3", generation.Id);
-        Assert.AreEqual("reject-enabled-hard-dependent-v1",
-            document.RootElement.GetProperty("pipeline").GetProperty("dependencyPolicy").GetString());
-        Assert.IsTrue(generation.RequiresImageSupport);
-        Assert.AreEqual("processing graph: optional inputs can be disabled independently", generation.Change);
+        using var configuration = JsonDocument.Parse(presentation.Generate(IlluminationModeTests.Request(null), FixtureIdentity).Json);
+        var kinds = configuration.RootElement.GetProperty("pipeline").GetProperty("steps").EnumerateArray()
+            .Select(static step => step.GetProperty("type").GetString()).ToArray();
+        CollectionAssert.Contains(kinds, "SceneStylePresentationLayerV1");
+        CollectionAssert.Contains(kinds, "FrameFactsPresentationLayerV1");
+        foreach (var retired in new[] { "ScenePresentationLayer", "EnvironmentPresentationLayer", "Annotation", "projected-annotation-v5" })
+            CollectionAssert.DoesNotContain(kinds, retired);
+    }
+
+    [TestMethod]
+    public void TheDependencyPolicyGeneration_ChangesOnlyThePolicyAndRequiresImageSupport()
+    {
+        var presentation = CameraConfigurationDefaults.Shipped[2];
+        var current = CameraConfigurationDefaults.Current;
+        var historical = JsonNode.Parse(presentation.Generate(FrozenRequest, FixtureIdentity).Json)!;
+        var configuration = JsonNode.Parse(current.Generate(FrozenRequest, FixtureIdentity).Json)!;
+
+        Assert.AreEqual("installer-defaults-4", current.Id);
+        Assert.IsTrue(current.RequiresImageSupport);
+        Assert.AreEqual("processing graph: optional inputs can be disabled independently", current.Change);
+        Assert.AreEqual("reject-enabled-dependent-v1", historical["pipeline"]!["dependencyPolicy"]!.GetValue<string>());
+        Assert.AreEqual("reject-enabled-hard-dependent-v1", configuration["pipeline"]!["dependencyPolicy"]!.GetValue<string>());
+        historical["pipeline"]!["dependencyPolicy"] = "reject-enabled-hard-dependent-v1";
+        Assert.IsTrue(JsonNode.DeepEquals(historical, configuration));
     }
 
     /// <summary>A generation that describes a pipeline change describes the one its output makes.</summary>
@@ -257,6 +283,7 @@ public sealed class CameraConfigurationDefaultsTests
     }
 
     [TestMethod]
+    [DataRow("installer-defaults-4", 4)]
     [DataRow("installer-defaults-3", 3)]
     [DataRow("installer-defaults-2", 2)]
     [DataRow("installer-defaults-1", 1)]
@@ -278,18 +305,22 @@ public sealed class CameraConfigurationDefaultsTests
     public void RequiredImageGeneration_IsTheNewestAdoptedGenerationThatNeedsTheImage()
     {
         var shipped = CameraConfigurationDefaults.Shipped;
-        var later = new CameraConfigurationGeneration(4, "test-only change", false, shipped[2].Generate);
+        var later = new CameraConfigurationGeneration(5, "test-only change", false, shipped[3].Generate);
 
         Assert.AreEqual(0, CameraConfigurationDefaults.RequiredImageGeneration([]));
         Assert.AreEqual(2, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1]]));
-        Assert.AreEqual(3, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], shipped[2], later]));
+        Assert.AreEqual(2, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], later]));
         Assert.AreEqual(0, CameraConfigurationDefaults.RequiredImageGeneration([later]));
-        Assert.AreEqual(4, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], later with { RequiresImageSupport = true }]));
+        Assert.AreEqual(3, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], shipped[2], later]));
+        Assert.AreEqual(4, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], shipped[2], shipped[3], later]));
+        Assert.AreEqual(5, CameraConfigurationDefaults.RequiredImageGeneration([shipped[3], later with { RequiresImageSupport = true }]));
         Assert.AreEqual(
             "pipeline: 11 → 13 steps (adds CloudAssessment, CloudPresentation); test-only change",
             CameraConfigurationDefaults.Describe([shipped[1], later]));
         CollectionAssert.AreEqual(shipped.Skip(1).ToArray(), CameraConfigurationDefaults.AdoptedAfter(shipped[0]).ToArray());
-        Assert.IsEmpty(CameraConfigurationDefaults.AdoptedAfter(shipped[2]));
+        CollectionAssert.AreEqual(shipped.Skip(2).ToArray(), CameraConfigurationDefaults.AdoptedAfter(shipped[1]).ToArray());
+        CollectionAssert.AreEqual(new[] { shipped[3] }, CameraConfigurationDefaults.AdoptedAfter(shipped[2]).ToArray());
+        Assert.IsEmpty(CameraConfigurationDefaults.AdoptedAfter(shipped[3]));
     }
 
     /// <summary>
