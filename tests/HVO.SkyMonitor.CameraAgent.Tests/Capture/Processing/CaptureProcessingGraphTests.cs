@@ -23,20 +23,18 @@ public sealed class CaptureProcessingGraphTests
     private static readonly string[] LegacyPreviewAliases =
     [
         "Calibration", "CalibratedPreview", "RollingCombination", "CombinedPreview", "ImageQuality",
-        "CloudAssessment", "Annotation", "WeatherCloudOverlay", "Storage", "Telemetry"
+        "CloudAssessment", "WeatherCloudOverlay", "Storage", "Telemetry"
     ];
 
-    private static readonly string[] AutomaticAliases = ["Preview", "RollingCombination", "Annotation"];
+    private static readonly string[] AutomaticAliases = ["Preview", "RollingCombination"];
 
     [TestMethod]
     [DataRow("missing")]
     [DataRow("disabled")]
     [DataRow("duplicate")]
-    [DataRow("implicit-annotation")]
-    [DataRow("optional-annotation")]
     [DataRow("implicit-scene-source")]
     [DataRow("memory-only-scene")]
-    public void SceneBearingAcquisitionRequiresOneExplicitSceneAndAnnotationDependency(string invalidCase)
+    public void SceneBearingAcquisitionRequiresOneExplicitScene(string invalidCase)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -46,10 +44,7 @@ public sealed class CaptureProcessingGraphTests
         var factory = provider.GetRequiredService<ICaptureProcessingPipelineFactory>();
         var scene = new CaptureProcessingStepConfig("ProjectedScene", "scene", DependsOn: ["$raw"]);
         var preview = new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"]);
-        var annotation = new CaptureProcessingStepConfig("Annotation", "annotation",
-            Options: JsonSerializer.SerializeToElement(new { requireProjectedSceneDependency = true }),
-            DependsOn: ["preview", "scene"]);
-        var baseline = CreateConfig(scene, preview, annotation) with { Module = new CameraModuleDescriptor("VirtualSky") };
+        var baseline = CreateConfig(scene, preview) with { Module = new CameraModuleDescriptor("VirtualSky") };
         var valid = factory.CreateGraph(baseline);
         valid.DisposeSteps();
         CaptureProcessingStepConfig[] invalidSteps = invalidCase switch
@@ -57,11 +52,9 @@ public sealed class CaptureProcessingGraphTests
             "missing" => [preview],
             "disabled" => [scene with { Enabled = false }, preview],
             "duplicate" => [scene, scene with { Id = "other-scene" }, preview],
-            "implicit-annotation" => [scene, preview, annotation with { DependsOn = ["preview"] }],
             "implicit-scene-source" => [scene with { DependsOn = null }, preview],
             "memory-only-scene" => [scene with
                 { Publication = new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.MemoryOnly) }, preview],
-            "optional-annotation" => [scene, preview, annotation with { Options = JsonSerializer.SerializeToElement(new { }) }],
             _ => throw new ArgumentOutOfRangeException(nameof(invalidCase))
         };
         Assert.ThrowsExactly<InvalidOperationException>(() => factory.CreateGraph(
@@ -836,8 +829,7 @@ public sealed class CaptureProcessingGraphTests
             new CaptureProcessingStepConfig("CombinedPreview", "combined-preview", DependsOn: ["rolling"]),
             new CaptureProcessingStepConfig("ImageQuality", "quality", DependsOn: ["calibration"]),
             new CaptureProcessingStepConfig("CloudAssessment", "cloud", DependsOn: ["calibration"]),
-            new CaptureProcessingStepConfig("Annotation", "sky-annotation", DependsOn: ["combined-preview"]),
-            new CaptureProcessingStepConfig("WeatherCloudOverlay", "weather-overlay", DependsOn: ["sky-annotation", "cloud"]),
+            new CaptureProcessingStepConfig("WeatherCloudOverlay", "weather-overlay", DependsOn: ["combined-preview", "cloud"]),
             new CaptureProcessingStepConfig(
                 "Storage",
                 "storage",
@@ -845,12 +837,12 @@ public sealed class CaptureProcessingGraphTests
                 DependsOn:
             [
                 "calibration", "calibrated-preview", "rolling", "combined-preview", "quality", "cloud",
-                "sky-annotation", "weather-overlay"
+                "weather-overlay"
             ]),
             new CaptureProcessingStepConfig("Telemetry", "telemetry", DependsOn:
             [
                 "calibration", "calibrated-preview", "rolling", "combined-preview", "quality", "cloud",
-                "sky-annotation", "weather-overlay", "storage"
+                "weather-overlay", "storage"
             ])) with
         {
             Rig = baseline.Rig with
@@ -940,8 +932,7 @@ public sealed class CaptureProcessingGraphTests
             new CaptureProcessingStepConfig("RollingCombination", "rolling", DependsOn: ["calibration"]),
             new CaptureProcessingStepConfig("CombinedPreview", "combined-preview", DependsOn: ["rolling"]),
             new CaptureProcessingStepConfig("ImageQuality", "quality", DependsOn: ["calibration"]),
-            new CaptureProcessingStepConfig("Annotation", "sky-annotation", DependsOn: ["combined-preview"]),
-            new CaptureProcessingStepConfig("WeatherCloudOverlay", "weather-overlay", DependsOn: ["sky-annotation", "quality"])) with
+            new CaptureProcessingStepConfig("WeatherCloudOverlay", "weather-overlay", DependsOn: ["combined-preview", "quality"])) with
         {
             Rig = config.Rig
         };

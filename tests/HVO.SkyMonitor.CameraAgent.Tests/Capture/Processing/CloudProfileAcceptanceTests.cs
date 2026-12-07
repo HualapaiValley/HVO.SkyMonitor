@@ -1,7 +1,10 @@
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.Imaging;
+using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -14,6 +17,46 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 public sealed class CloudProfileAcceptanceTests
 {
     private static readonly string[] CloudInput = ["$raw"];
+    private static readonly JsonSerializerOptions OptionsJson = new(JsonSerializerDefaults.Web);
+
+    [TestMethod]
+    public async Task ShippedSampleFrameFactsLeavesRoomInEachQuadrant()
+    {
+        var config = await LoadAsync().ConfigureAwait(false);
+        var options = config.Pipeline.Steps.Single(step => step.Type == FrameFactsPresentation.StepAlias)
+            .Options!.Value.Deserialize<FrameFactsPresentationOptions>(OptionsJson)!;
+        var provenance = new FrameFactsFactProvenance("sample-layout-test", "sample", "representative retained lineage");
+        var facts = FrameFactsRetainedCatalog.Entries.Select(entry => entry.Definition.Key).Order(StringComparer.Ordinal)
+            .Select(key =>
+            {
+                var text = key switch
+                {
+                    "lineage.catalog.name" => "HYG production celestial catalogue",
+                    "lineage.catalog.version" => "hyg-v4.4-p4-s3-r1",
+                    "lineage.calibration.version" => "virtual-sensor-calibration-fixture-v1",
+                    "lineage.processing.version" => "cameraagent-processing-local-plan-v1",
+                    "lineage.calibration.shortHash" or "lineage.processing.shortHash" => "0123456789AB",
+                    _ => null
+                };
+                return text is null
+                    ? new FrameFactsScalarV1(key, FrameFactsAvailability.Missing, FrameFactsValueKind.None, null, null, null, null, provenance)
+                    : new FrameFactsScalarV1(key, FrameFactsAvailability.Available, FrameFactsValueKind.Text, text, null, null, null, provenance);
+            }).ToArray();
+        var snapshot = new FrameFactsSnapshotV1(FrameFactsSnapshotV1.CurrentVersion, string.Empty, facts);
+        snapshot = snapshot with { IdentitySha256 = snapshot.ComputeIdentity() };
+        var payload = FrameFactsPresentation.Create(new string('A', 64), snapshot, options);
+
+        Assert.AreEqual(484, payload.WidthPixels);
+        Assert.AreEqual(304, payload.HeightPixels);
+        foreach (var corner in payload.RichText!.Corners)
+        {
+            using var layout = PresentationRichText.Layout(corner, payload.WidthPixels, payload.HeightPixels);
+            Assert.IsFalse(layout.Path.IsEmpty, corner.Anchor.ToString());
+            Assert.IsLessThanOrEqualTo(payload.WidthPixels / 2f - 12, layout.Panel.Width + corner.Inset, corner.Anchor.ToString());
+            Assert.IsLessThanOrEqualTo(payload.HeightPixels / 2f - 12, layout.Panel.Height + corner.Inset, corner.Anchor.ToString());
+        }
+    }
+
     [TestMethod]
     public async Task ShippedVirtualSkyProfileEnablesOptionalCloudEvidenceAndRetainedLayers()
     {

@@ -13,7 +13,7 @@ public sealed partial class ProcessingNodeOptionsTests
     [TestMethod]
     public void SelectionDescriptorsMatchEachConsumersBoundsAndKeepDuplicateUnknownIds()
     {
-        foreach (var descriptor in new[] { ProjectedSceneOptionDescriptors.Descriptor, Scene, ProcessingNodeOptionsDescriptors.ScenePresentationLayerV12 })
+        foreach (var descriptor in new[] { ProjectedSceneOptionDescriptors.Descriptor, Scene, SceneStylePresentation.DescriptorV14 })
         {
             var option = descriptor.Find("constellationIds")!;
             var limit = descriptor.StepAlias == "ProjectedScene" ? 128 : 256;
@@ -45,7 +45,7 @@ public sealed partial class ProcessingNodeOptionsTests
     [DataRow("[\"12345678901234567\"]")]
     public void SelectionIdsRejectInvalidShapesAndItemsAcrossBothConsumers(string token)
     {
-        foreach (var descriptor in new[] { ProjectedSceneOptionDescriptors.Descriptor, Scene, ProcessingNodeOptionsDescriptors.ScenePresentationLayerV12 })
+        foreach (var descriptor in new[] { ProjectedSceneOptionDescriptors.Descriptor, Scene, SceneStylePresentation.DescriptorV14 })
         {
             var source = Json("{\"constellationIds\":" + token + "}");
             Assert.IsFalse(ProcessingNodeOptionsCodec.Decode(descriptor, source).IsValid);

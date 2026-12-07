@@ -195,7 +195,7 @@ internal sealed class CenteredExposureProductReader(
         {
             var output = declared[index];
             var bound = index < ports.Count && ports[index].Count > 0 ||
-                node.Alias is "ScenePresentationLayer" or SceneStylePresentation.StepAlias &&
+                node.Alias is SceneStylePresentation.StepAlias &&
                 output.SharedRecipe?.ImplementationVersion == MeasuredAssociationPresentation.ExpectedNotDetectedVersion;
             if (!bound || output.SchemaVersion is not { } schema ||
                 !CenteredViewLayerBindings.SupportsSchema(schema) || settlements.Any(product => product.Variant == output.Variant))

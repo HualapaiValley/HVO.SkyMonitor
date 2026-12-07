@@ -418,7 +418,7 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
         var pipeline = sample["pipeline"]!.DeepClone().AsObject();
         foreach (var step in pipeline["steps"]!.AsArray().Select(static step => step!.AsObject()))
         {
-            if (step["type"]!.GetValue<string>() is "CloudPresentationLayer" or "EnvironmentPresentationLayer")
+            if (step["type"]!.GetValue<string>() is "CloudPresentationLayer" or "FrameFactsPresentationLayerV1")
             {
                 step["options"]!["widthPixels"] = source["rig"]!["sensor"]!["widthPixels"]!.DeepClone();
                 step["options"]!["heightPixels"] = source["rig"]!["sensor"]!["heightPixels"]!.DeepClone();

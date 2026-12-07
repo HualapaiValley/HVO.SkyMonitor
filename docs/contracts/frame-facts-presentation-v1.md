@@ -1,11 +1,9 @@
-# Opt-in Frame Facts presentation v1
+# Frame Facts presentation v1
 
-Issue #1552 integrates the [template](frame-facts-template-v1.md) and
-[retained-context](frame-facts-retained-v1.md) contracts. Select the new
-`FrameFactsPresentationLayerV1` graph alias explicitly. It is never auto-included;
-the `EnvironmentPresentationLayer` alias, its producer version, default graph,
-saved options and historical products remain unchanged. The four-corner editor and explicit before/after whole-draft conversion are
-delivered in #1553; see [the operator workflow](../runbooks/frame-facts-corner-templates.md).
+`FrameFactsPresentationLayerV1` implements the [template](frame-facts-template-v1.md)
+and [retained-context](frame-facts-retained-v1.md) contracts. The installer default
+graph selects this node explicitly. See the
+[operator workflow](../runbooks/frame-facts-corner-templates.md).
 
 ## Versions and retained evidence
 
@@ -78,11 +76,7 @@ The new default output variants are `presentation-metadata-facts-v3` and
 `environment-layer-v2`. An explicitly authored graph must select those variants
 in its manifest/materializer's `environmentFactsVariant` and `environmentVariant`
 and declare the new node as a dependency. Both consumer nodes must explicitly set
-`useRichFrameFacts: true` to accept the new schemas. False is omitted from effective
-options, preserving the exact legacy graph contracts and identities, as well as
-their default variants. The
-required scene/combined-preview dependencies and normal durable publication
-policy still apply. No upgrade is registered or executed implicitly.
+`useRichFrameFacts: true` to accept the new schemas. The producer requires scene and combined-preview inputs and uses the graph's durable publication policy.
 
 ## Shared rendering and bounds
 

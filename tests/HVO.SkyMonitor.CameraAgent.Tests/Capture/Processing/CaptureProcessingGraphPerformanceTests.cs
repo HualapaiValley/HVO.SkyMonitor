@@ -483,20 +483,7 @@ public sealed class CaptureProcessingGraphPerformanceTests
             ProcessingInputSelector.Combined("rolling-5"),
             [combinedArtifact],
             "display")).ConfigureAwait(false));
-        var previewArtifact = ToArtifact(preview, GuidFrom(iteration, 4), raw.CreatedUtc.AddMilliseconds(iteration));
-        var annotation = await executor.ExecuteAsync(new ProcessingExecutionRequest(
-            BuiltInProcessingRecipes.Annotation,
-            JsonSerializer.SerializeToElement(new AnnotationRecipeOptions(
-                DrawLabels: false,
-                OutputEncoding: "Packed")),
-            ProcessingInputSelector.RecipeResult(
-                FrameArtifactRole.Preview, preview.Variant, preview.Recipe.IdentitySha256),
-            [previewArtifact],
-            "annotated",
-            new ProcessingAnnotationInput(
-                [], [], new HVO.SkyMonitor.Imaging.PreviewTransform(1, 1), null, new string('C', 64))))
-            .ConfigureAwait(false);
-        return Single(annotation);
+        return preview;
     }
 
     private static async Task<MetadataMeasurement> MeasureMetadataRecoveryAsync()

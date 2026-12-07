@@ -128,7 +128,7 @@ profiles refuse before reuse. RGGB samples detector cell centres rather than the
 former union of four full-resolution centre samples; masks are eligibility samples,
 not a proof of complete angular coverage inside the cell.
 
-Mask generation, the legacy annotation fallback and sky-map projections consume
+Mask generation and sky-map projections consume
 geometric, unrefracted directions. Agent-produced sky maps and fallback scenes
 are unrefracted; retained scenes with explicit refraction use the shared source-bound
 view that removes it. Callers must not pass apparent angles to geometric-only paths.

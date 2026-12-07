@@ -72,9 +72,9 @@ public sealed class SatelliteCadencePerformanceTests
         var variant = workload switch
         {
             "W1" => new Variant("W1-Mono16-5s-v1", "virtual-asi174.full.json", CameraPixelFormat.Mono16, 1936, 1216,
-                "970A1BAFACD4F5CB1C1C554E38B2B2D1BEF6ACC512397EBDAB3A7AB079DFFA24"),
+                "363C11F7AD10BE434413D744E2663D01F656A3FBEDB6405E844529187FABC5CD"),
             "W2" => new Variant("W2-RGGB16-5s-v1", "virtual-asi178mc.full.json", CameraPixelFormat.BayerRggb16, 3096, 2080,
-                "5D53322E1A1CC56210E3C9B2D23CEFEE63F12BA81D8AC46D1A3F770FC63975BD"),
+                "A956E5A2E2072BBA2DB80E2E7E5BCE47B6213A7CFF92ABC0232F0F7750AA2BD8"),
             _ => throw new ArgumentOutOfRangeException(nameof(workload))
         };
         var mode = $"{(association ? "on" : "off")}-{(contention ? "contended" : "isolated")}";

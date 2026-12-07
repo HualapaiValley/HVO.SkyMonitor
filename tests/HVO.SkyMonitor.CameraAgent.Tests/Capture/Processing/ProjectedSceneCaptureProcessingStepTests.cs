@@ -560,7 +560,7 @@ public sealed class ProjectedSceneCaptureProcessingStepTests
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(false, true)]
-    public async Task PhysicalStageProjectedProductAndAnnotationCalculateSceneExactlyOnceWithExactLineage(bool curated, bool independent)
+    public async Task PhysicalStageProjectedProductAndSceneStyleCalculateSceneExactlyOnceWithExactLineage(bool curated, bool independent)
     {
         var root = CreateRoot();
         try
@@ -637,66 +637,21 @@ public sealed class ProjectedSceneCaptureProcessingStepTests
             }
             fixture.Context.RegisterProcessingProduct(sceneProduct);
             fixture.Context.BeginNode("preview", ["$raw"]);
-            var previewFrame = new CameraFrame(
-                startedUtc, 2, 2, CameraPixelFormat.Mono8, new byte[4],
-                new FrameMetadata(TimeSpan.FromSeconds(2), 1, 0), 2);
-            var previewSources = new[] { fixture.Descriptor.Artifact.ArtifactId };
-            var previewRecipe = ProcessingIdentity.CreateRecipeIdentity(RecipeIdentityDescriptor.Create(
-                "encoded-preview", "1.0.0", "encoded-preview-v1", JsonSerializer.SerializeToElement(new { })));
-            var previewIdentity = ProcessingIdentity.CreateOutputIdentity(
-                FrameArtifactRole.Preview, "preview-v1", previewRecipe.IdentitySha256, previewSources);
-            var previewArtifact = fixture.Context.AddDerivative(
-                FrameArtifactRole.Preview, previewFrame, "preview-v1",
-                previewSources, CaptureProcessingContext.CreateArtifactId(previewIdentity));
-            fixture.Context.AssociateProcessingProduct(previewArtifact, new ProcessingProduct(
-                FrameArtifactRole.Preview,
-                "preview-v1",
-                previewIdentity,
-                "application/x-hvo-packed-frame",
-                new FrameLayoutDescriptor(
-                    2, 2, 2, CameraPixelFormat.Mono8, FrameByteOrder.NotApplicable, 8, 8,
-                    FrameSamplePacking.ByteAligned, ColorFilterArrayPattern.None, 0, byte.MaxValue, 4),
-                previewFrame.PixelData,
-                PayloadChecksum.ComputeSha256(previewFrame.PixelData.Span),
-                previewRecipe,
-                [new("encoded-preview", "encoded-preview-v1")],
-                previewSources,
-                previewFrame.Metadata.Exposure,
-                sceneProduct.Compatibility));
-            fixture.Context.BeginNode("annotation", ["preview", "projected-scene"]);
-            var annotation = new AnnotationCaptureProcessingStep(
-                new CaptureProcessingStepMetadata("annotation", "Annotation", 70),
-                new AnnotationProcessingStepOptions
-                {
-                    RequireProjectedSceneDependency = true,
-                    DrawLabels = false,
-                    DrawConstellationLines = false,
-                    MarkRadius = 0
-                },
-                new ProjectedSceneStore(), new FailingAnnotationSceneProvider(),
-                new CameraAgentRecipeExecutionAdapter(new ProcessingRecipeExecutor()));
-
-            await annotation.ProcessAsync(fixture.Context, CancellationToken.None).ConfigureAwait(false);
+            fixture.Context.BeginNode("scene-layer", ["projected-scene"]);
+            var layer = new SceneStylePresentationCaptureProcessingStep(new("scene-layer", SceneStylePresentation.StepAlias, 70), new());
+            await layer.ProcessAsync(fixture.Context, CancellationToken.None).ConfigureAwait(false);
 
             Assert.AreEqual(1, catalog.QueryCount);
-            var annotationProduct = fixture.Context.ProcessingProducts.Single(
-                product => product.Role == FrameArtifactRole.AnnotatedPreview);
-            CollectionAssert.AreEqual(
-                new[]
-                {
-                    previewArtifact.ArtifactId,
-                    CaptureProcessingContext.CreateArtifactId(sceneProduct.OutputIdentitySha256)
-                },
-                annotationProduct.SourceArtifactIds.ToArray());
+            var layerProduct = fixture.Context.ProcessingProducts.Single(product => product.Variant == "scene-annotation-layer-v1");
+            CollectionAssert.AreEqual(new[] { CaptureProcessingContext.CreateArtifactId(sceneProduct.OutputIdentitySha256) },
+                layerProduct.SourceArtifactIds.ToArray());
             if (curated || independent)
             {
-                Assert.AreEqual(ProjectedSceneV1.DeepSkySchemaVersion, sceneProduct.SchemaVersion);
                 var retained = ProjectedSceneJson.Parse(sceneProduct.Payload).Scene!;
+                Assert.AreEqual(ProjectedSceneV1.DeepSkySchemaVersion, sceneProduct.SchemaVersion);
                 Assert.HasCount(1, retained.DeepSky!.Objects);
                 Assert.AreEqual(midpoint, retained.EffectiveUtc);
-                Assert.IsTrue(annotationProduct.Algorithms.Any(static value => value.Name == "curated-dso-overlay"));
             }
-            else Assert.IsTrue(annotationProduct.Payload.Span.Contains((byte)144));
         }
         finally
         {
@@ -839,52 +794,6 @@ public sealed class ProjectedSceneCaptureProcessingStepTests
         finally
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
-        }
-    }
-
-    [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task RetainedAnnotationWithoutProjectedSceneNeverBuildsFromTheMountedCatalogInReplay(bool replay)
-    {
-        var root = CreateRoot();
-        try
-        {
-            // A retained node that draws constellation lines without a projected-scene dependency, over a capture with
-            // no scene provenance: live processing builds the scene from the mounted catalog, replay must not.
-            var fixture = CreateContext(root, provenance: null, replay ? CreateReplayExecution() : null);
-            fixture.Context.BeginNode("preview", ["$raw"]);
-            var previewFrame = new CameraFrame(
-                fixture.Descriptor.Timing.ExposureStartedUtc, 2, 2, CameraPixelFormat.Mono8, new byte[4],
-                new FrameMetadata(TimeSpan.FromSeconds(1), 1, 0), 2);
-            fixture.Context.AddDerivative(FrameArtifactRole.Preview, previewFrame, "preview-v1");
-            fixture.Context.BeginNode("annotation", ["preview"]);
-            var provider = new CountingAnnotationSceneProvider();
-            var annotation = new AnnotationCaptureProcessingStep(
-                new CaptureProcessingStepMetadata("annotation", "Annotation", 70),
-                new AnnotationProcessingStepOptions { DrawConstellationLines = true, ConstellationIds = ["Ori"] },
-                new ProjectedSceneStore(), provider,
-                new CameraAgentRecipeExecutionAdapter(new ProcessingRecipeExecutor()));
-
-            if (!replay)
-            {
-                await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                    () => annotation.ProcessAsync(fixture.Context, CancellationToken.None).AsTask()).ConfigureAwait(false);
-                Assert.AreEqual(1, provider.Calls);
-                return;
-            }
-            await annotation.ProcessAsync(fixture.Context, CancellationToken.None).ConfigureAwait(false);
-
-            Assert.AreEqual(0, provider.Calls);
-            var outcome = fixture.Context.ProcessingOutcomes.Single();
-            Assert.AreEqual(ProcessingOutcomeStatus.TerminalFailure, outcome.Status);
-            Assert.AreEqual(ProcessingReasonCodes.MissingProjectedScene, outcome.ReasonCode);
-            Assert.IsFalse(fixture.Context.ProcessingProducts.Any(
-                static product => product.Role == FrameArtifactRole.AnnotatedPreview));
-        }
-        finally
-        {
-            Directory.Delete(root, recursive: true);
         }
     }
 
@@ -1102,32 +1011,5 @@ public sealed class ProjectedSceneCaptureProcessingStepTests
             => ValueTask.FromException(new IOException("delete-completed-failure"));
     }
 
-    private sealed class CountingAnnotationSceneProvider : IAnnotationSceneProvider
-    {
-        public int Calls { get; private set; }
 
-        public ValueTask<AnnotationSceneResult> BuildAsync(
-            CameraModuleConfig config,
-            ReconstructionDescriptor? descriptor,
-            CameraFrame rawFrame,
-            IReadOnlyList<string> constellationIds,
-            CancellationToken cancellationToken = default)
-        {
-            Calls++;
-            return ValueTask.FromException<AnnotationSceneResult>(
-                new InvalidOperationException("The scene was built from the mounted catalog."));
-        }
-    }
-
-    private sealed class FailingAnnotationSceneProvider : IAnnotationSceneProvider
-    {
-        public ValueTask<AnnotationSceneResult> BuildAsync(
-            CameraModuleConfig config,
-            ReconstructionDescriptor? descriptor,
-            CameraFrame rawFrame,
-            IReadOnlyList<string> constellationIds,
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromException<AnnotationSceneResult>(new AssertFailedException(
-                "Annotation must not recalculate a declared projected-scene dependency."));
-    }
 }

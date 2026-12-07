@@ -61,7 +61,6 @@ public sealed record ReplayRunnerCapabilities(
         BuiltInProcessingRecipes.LinearNormalization,
         BuiltInProcessingRecipes.EncodedPreview,
         BuiltInProcessingRecipes.JpegEncoding,
-        BuiltInProcessingRecipes.Annotation,
         BuiltInProcessingRecipes.RollingMean,
         BuiltInProcessingRecipes.ImageQuality,
         BuiltInProcessingRecipes.NoOpAnalyzer,

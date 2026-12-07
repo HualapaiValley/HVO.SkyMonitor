@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using Microsoft.Data.Sqlite;
@@ -308,14 +309,18 @@ public sealed class SqliteCaptureScheduleStore(
                         $"The local capture profile is invalid ({validation.FieldPath}).",
                         nameof(profile));
                 }
+                var basis = snapshot.ActiveRevision;
+                if (basisRevisionId is not null && !string.Equals(basis.RevisionId, basisRevisionId, StringComparison.Ordinal))
+                {
+                    basis = snapshot.PendingRevision is { } pendingBasis &&
+                        string.Equals(pendingBasis.RevisionId, basisRevisionId, StringComparison.Ordinal)
+                        ? pendingBasis
+                        : throw new CaptureScheduleStoreConflictException("The profile basis revision is stale.");
+                }
+                CaptureProcessingPipelineFactory.EnsureRetiredStepsAreCarriedForward(
+                    profile.ProcessingSteps, basis.Profile.ProcessingSteps);
                 validateNewProfile?.Invoke();
                 await VerifyNamedRigAsync(connection, transaction, profile, token).ConfigureAwait(false);
-                if (basisRevisionId is not null &&
-                    !string.Equals(snapshot.ActiveRevision.RevisionId, basisRevisionId, StringComparison.Ordinal) &&
-                    !string.Equals(snapshot.PendingRevision?.RevisionId, basisRevisionId, StringComparison.Ordinal))
-                {
-                    throw new CaptureScheduleStoreConflictException("The profile basis revision is stale.");
-                }
                 var sha256 = LocalCaptureProfileContract.ComputeSha256(profile);
                 var pending = string.Equals(
                         sha256, snapshot.ActiveRevision.ProfileSha256, StringComparison.OrdinalIgnoreCase)

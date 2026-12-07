@@ -14,135 +14,8 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 // failing every capture with the association-policy error. Refs #1784
 public sealed partial class PresentationMetadataFactsBuilderTests
 {
-    private static readonly EnvironmentalObservationKind[] DefaultAnnotationKinds =
-        [.. new AnnotationProcessingStepOptions().EnvironmentalKinds];
-
-    private static readonly string[] DefaultKindsMissing =
-    [
-        "AIRTEMPERATURE MISSING",
-        "RELATIVEHUMIDITY MISSING",
-        "ATMOSPHERICPRESSURE MISSING",
-        "WINDSPEED MISSING",
-        "RAINSTATE MISSING",
-        "CLOUDCOVER MISSING"
-    ];
-
     private static readonly string[] UnconfiguredSelectionFactKinds = ["AirTemperature", "RainState"];
 
-    private const string FreshTemperatureLine = "AIRTEMPERATURE 21.5 C FRESH AGE 5 S";
-
-    [TestMethod]
-    public async Task AnnotationEnvironmentLinesReadOnlyConfiguredKindsAndKeepTheRestMissing()
-    {
-        // NWS-only shape: AirTemperature is the one configured kind among the six default selected kinds.
-        using var store = new SqliteEnvironmentalObservationStore(new FixedTimeProvider(Epoch.AddMinutes(1)));
-        await CommitAsync(store, Fact(Guid.Parse("17840000-0000-0000-0000-000000000001"),
-            EnvironmentalObservationKind.AirTemperature, 21.5)).ConfigureAwait(false);
-        var acquisition = EnvironmentSelectionAcquisition([EnvironmentalObservationKind.AirTemperature]);
-        var fixture = await CreateFixtureAsync(store, acquisition).ConfigureAwait(false);
-        await AssociateAirTemperatureAsync(fixture).ConfigureAwait(false);
-        var reads = new CountingAssociationStore(store);
-        using var annotation = CreateAnnotationStep(store, reads, acquisition, DefaultAnnotationKinds);
-
-        var lines = await annotation.Step.CreateEnvironmentLinesAsync(fixture.Descriptor, CancellationToken.None)
-            .ConfigureAwait(false);
-
-        Assert.IsNotNull(lines);
-        CollectionAssert.AreEqual(new[] { FreshTemperatureLine }.Concat(DefaultKindsMissing.Skip(1)).ToArray(), lines.ToArray());
-        Assert.AreEqual(1, reads.ReadCount, "The configured kind is still read from its durable capture association.");
-    }
-
-    [TestMethod]
-    public async Task AnnotationEnvironmentLinesWithNoSelectedKindConfiguredDoNotReadAssociations()
-    {
-        // SQM-only shape: none of the six default selected kinds has a configured source.
-        using var store = new SqliteEnvironmentalObservationStore(new FixedTimeProvider(Epoch.AddMinutes(1)));
-        var acquisition = EnvironmentSelectionAcquisition([EnvironmentalObservationKind.SkyQuality]);
-        var fixture = await CreateFixtureAsync(store, acquisition).ConfigureAwait(false);
-        _ = await fixture.Associations.AssociateAsync(
-            fixture.Descriptor.Capture.CaptureId, fixture.Descriptor.Capture.CaptureSequence,
-            fixture.Descriptor.Timing.ExposureStartedUtc, fixture.Descriptor.Timing.ExposureEndedUtc,
-            fixture.Descriptor.Capture.RigId, [EnvironmentalObservationKind.SkyQuality], CancellationToken.None)
-            .ConfigureAwait(false);
-        var reads = new CountingAssociationStore(store);
-        using var annotation = CreateAnnotationStep(store, reads, acquisition, DefaultAnnotationKinds);
-
-        var lines = await annotation.Step.CreateEnvironmentLinesAsync(fixture.Descriptor, CancellationToken.None)
-            .ConfigureAwait(false);
-
-        Assert.IsNotNull(lines);
-        CollectionAssert.AreEqual(DefaultKindsMissing, lines.ToArray());
-        Assert.AreEqual(0, reads.ReadCount);
-    }
-
-    [TestMethod]
-    public async Task AnnotationEnvironmentLinesInsideTheConfiguredPolicyAreUnchanged()
-    {
-        // Control: every selected kind is configured, so the full selection is requested as before.
-        using var store = new SqliteEnvironmentalObservationStore(new FixedTimeProvider(Epoch.AddMinutes(1)));
-        await CommitAsync(store, Fact(Guid.Parse("17840000-0000-0000-0000-000000000002"),
-            EnvironmentalObservationKind.AirTemperature, 21.5)).ConfigureAwait(false);
-        var acquisition = EnvironmentSelectionAcquisition(DefaultAnnotationKinds);
-        var fixture = await CreateFixtureAsync(store, acquisition).ConfigureAwait(false);
-        _ = await fixture.Associations.AssociateAsync(
-            fixture.Descriptor.Capture.CaptureId, fixture.Descriptor.Capture.CaptureSequence,
-            fixture.Descriptor.Timing.ExposureStartedUtc, fixture.Descriptor.Timing.ExposureEndedUtc,
-            fixture.Descriptor.Capture.RigId, DefaultAnnotationKinds, CancellationToken.None).ConfigureAwait(false);
-        var reads = new CountingAssociationStore(store);
-        using var annotation = CreateAnnotationStep(store, reads, acquisition, DefaultAnnotationKinds);
-
-        var lines = await annotation.Step.CreateEnvironmentLinesAsync(fixture.Descriptor, CancellationToken.None)
-            .ConfigureAwait(false);
-
-        Assert.IsNotNull(lines);
-        CollectionAssert.AreEqual(new[] { FreshTemperatureLine }.Concat(DefaultKindsMissing.Skip(1)).ToArray(), lines.ToArray());
-        Assert.AreEqual(1, reads.ReadCount);
-    }
-
-    [TestMethod]
-    public async Task AnnotationEnvironmentLinesStillWaitForAPendingConfiguredAssociation()
-    {
-        using var store = new SqliteEnvironmentalObservationStore(new FixedTimeProvider(Epoch.AddMinutes(1)));
-        var acquisition = EnvironmentSelectionAcquisition([EnvironmentalObservationKind.AirTemperature]);
-        var fixture = await CreateFixtureAsync(store, acquisition).ConfigureAwait(false);
-        var reads = new CountingAssociationStore(store);
-        using var annotation = CreateAnnotationStep(store, reads, acquisition, DefaultAnnotationKinds);
-
-        // The association lane has not completed for this capture yet.
-        var pending = await annotation.Step.CreateEnvironmentLinesAsync(fixture.Descriptor, CancellationToken.None)
-            .ConfigureAwait(false);
-        Assert.IsNull(pending);
-        Assert.AreEqual(1, reads.ReadCount);
-
-        // Recovery: once the lane completes, the same capture renders.
-        await AssociateAirTemperatureAsync(fixture).ConfigureAwait(false);
-        var recovered = await annotation.Step.CreateEnvironmentLinesAsync(fixture.Descriptor, CancellationToken.None)
-            .ConfigureAwait(false);
-        Assert.IsNotNull(recovered);
-        CollectionAssert.AreEqual(DefaultKindsMissing, recovered.ToArray());
-    }
-
-    [TestMethod]
-    public async Task AnnotationEnvironmentLinesStillRejectConflictingDurablePolicies()
-    {
-        using var store = new SqliteEnvironmentalObservationStore(new FixedTimeProvider(Epoch.AddMinutes(1)));
-        var acquisition = EnvironmentSelectionAcquisition([EnvironmentalObservationKind.AirTemperature]);
-        var fixture = await CreateFixtureAsync(store, acquisition).ConfigureAwait(false);
-        await AssociateAirTemperatureAsync(fixture).ConfigureAwait(false);
-        var original = (await store.ReadAssociationsAsync(_root!, fixture.Descriptor.Capture.CaptureId, CancellationToken.None)
-            .ConfigureAwait(false)).Single();
-        await store.SaveAssociationAsync(_root!, original with
-        {
-            PolicyIdentitySha256 = new string('B', 64),
-            AssociationIdentitySha256 = new string('C', 64)
-        }, CancellationToken.None).ConfigureAwait(false);
-        using var annotation = CreateAnnotationStep(store, store, acquisition, DefaultAnnotationKinds);
-
-        var exception = await Assert.ThrowsExactlyAsync<EnvironmentalObservationIdentityConflictException>(async () =>
-            await annotation.Step.CreateEnvironmentLinesAsync(fixture.Descriptor, CancellationToken.None).ConfigureAwait(false))
-            .ConfigureAwait(false);
-        Assert.AreEqual("Multiple durable environmental association policies satisfy the requested subset.", exception.Message);
-    }
 
     [TestMethod]
     public async Task FrameFactsSelectionOutsideThePolicyRetainsMissingFactsLikeDisabledAcquisition()
@@ -254,47 +127,7 @@ public sealed partial class PresentationMetadataFactsBuilderTests
             options);
     }
 
-    private AnnotationHarness CreateAnnotationStep(
-        SqliteEnvironmentalObservationStore store,
-        ILocalEnvironmentalAssociationStore associations,
-        EnvironmentalAcquisitionOptions acquisition,
-        IReadOnlyList<EnvironmentalObservationKind> kinds)
-    {
-        var options = Options.Create(new CameraAgentHostOptions { RawIngressRoot = _root!, EnvironmentalAcquisition = acquisition });
-        var provider = new ServiceCollection()
-            .AddSingleton(options)
-            .AddSingleton<ILocalEnvironmentalObservationStore>(store)
-            .AddSingleton(new EnvironmentalAssociationService(
-                store, associations, options, new FixedTimeProvider(Epoch.AddMinutes(1))))
-            .BuildServiceProvider();
-        var step = new AnnotationCaptureProcessingStep(
-            new CaptureProcessingStepMetadata("annotation", "Annotation", 75),
-            new AnnotationProcessingStepOptions { DrawMetadataCorners = true, EnvironmentalKinds = kinds },
-            new ProjectedSceneStore(),
-            new UnexpectedSceneProvider(),
-            new CameraAgentRecipeExecutionAdapter(new ProcessingRecipeExecutor()),
-            provider);
-        return new AnnotationHarness(step, provider);
-    }
 
-    private sealed class AnnotationHarness(AnnotationCaptureProcessingStep step, ServiceProvider provider) : IDisposable
-    {
-        internal AnnotationCaptureProcessingStep Step { get; } = step;
-
-        public void Dispose() => provider.Dispose();
-    }
-
-    private sealed class UnexpectedSceneProvider : IAnnotationSceneProvider
-    {
-        public ValueTask<AnnotationSceneResult> BuildAsync(
-            CameraModuleConfig config,
-            ReconstructionDescriptor? descriptor,
-            CameraFrame rawFrame,
-            IReadOnlyList<string> constellationIds,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<AnnotationSceneResult>(
-                new InvalidOperationException("Environment lines never build an annotation scene."));
-    }
 
     /// <summary>Delegates to the durable store and counts association reads.</summary>
     private sealed class CountingAssociationStore(ILocalEnvironmentalAssociationStore inner) : ILocalEnvironmentalAssociationStore
@@ -321,5 +154,36 @@ public sealed partial class PresentationMetadataFactsBuilderTests
             Interlocked.Increment(ref _reads);
             return inner.ReadAssociationsAsync(root, captureId, cancellationToken);
         }
+    }
+
+    internal static EnvironmentalAcquisitionOptions EnvironmentSelectionAcquisition(IEnumerable<EnvironmentalObservationKind> kinds) => new()
+    {
+        Enabled = true,
+        Sources = kinds.Select(kind => new EnvironmentalSourceConfiguration
+        {
+            Id = kind.ToString(),
+            Type = "VirtualEnvironment",
+            Kind = kind,
+            Triggers = [EnvironmentalAcquisitionTrigger.Periodic]
+        }).ToArray()
+    };
+
+    private static void RegisterEnvironmentDependencies(Fixture fixture)
+    {
+        var sceneBytes = HVO.SkyMonitor.Astronomy.ProjectedSceneJson.Serialize(fixture.Scene);
+        fixture.Context.BeginNode("scene", []);
+        fixture.Context.RegisterProcessingProduct(fixture.Stack with
+        {
+            Role = FrameArtifactRole.Metadata,
+            Variant = "scene",
+            Payload = sceneBytes,
+            OutputIdentitySha256 = new string('E', 64),
+            Kind = ProcessingProductKind.Metadata,
+            ChecksumSha256 = ProcessingIdentity.ComputePayloadSha256(sceneBytes),
+            SchemaVersion = fixture.Scene.SchemaVersion,
+            ContentIdentitySha256 = fixture.Scene.SceneIdentitySha256
+        });
+        fixture.Context.BeginNode("preview", []);
+        fixture.Context.RegisterProcessingProduct(fixture.Stack with { Role = FrameArtifactRole.Preview });
     }
 }

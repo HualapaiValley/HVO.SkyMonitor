@@ -48,8 +48,12 @@ public sealed partial class ProcessingGraphOperationsTests
             .Single(item => item.GetProperty("producerId").GetString() == "fit").GetProperty("required").GetBoolean());
         var fitVariants = fit.OutputContracts.Select(output => output.Variant).ToHashSet(StringComparer.Ordinal);
         Assert.HasCount(2, fitVariants);
+        var sceneVariants = detail.Nodes.Where(node => node.NodeId is "projected-scene" or "annotation")
+            .SelectMany(node => node.OutputContracts.Select(output => output.Variant)).ToArray();
+        Assert.HasCount(5, sceneVariants);
         var selectors = node.GetProperty("inputs").EnumerateArray().ToArray();
-        Assert.HasCount(4, selectors);
+        CollectionAssert.AreEquivalent(fitVariants.Concat(sceneVariants).ToArray(),
+            selectors.Select(selector => selector.GetProperty("variants")[0].GetString()).ToArray());
         foreach (var selector in selectors)
         {
             var variant = selector.GetProperty("variants")[0].GetString()!;

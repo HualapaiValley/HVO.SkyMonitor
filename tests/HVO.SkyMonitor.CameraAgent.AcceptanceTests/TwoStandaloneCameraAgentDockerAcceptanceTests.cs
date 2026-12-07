@@ -39,7 +39,7 @@ public sealed class TwoStandaloneCameraAgentDockerAcceptanceTests
     ];
     private static readonly string[] ExpectedProcessingNodes =
     [
-        "Calibration", "RollingCombination", "CalibratedPreview", "Preview", "Annotation", "LocalStorage", "Telemetry"
+        "Calibration", "RollingCombination", "CalibratedPreview", "Preview", "LocalStorage", "Telemetry"
     ];
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 

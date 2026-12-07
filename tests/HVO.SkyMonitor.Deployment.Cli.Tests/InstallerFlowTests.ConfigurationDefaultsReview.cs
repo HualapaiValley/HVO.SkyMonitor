@@ -31,6 +31,7 @@ public sealed partial class InstallerFlowTests
     {
         ArgumentNullException.ThrowIfNull(written);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
@@ -49,7 +50,7 @@ public sealed partial class InstallerFlowTests
                 _ => CameraConfigurationDefaults.Shipped[1].Generate(request with { IlluminationMode = "ControlledNight" }, retained.ApplicationIdentity)
             };
             await File.WriteAllTextAsync(files.Configuration, interrupted.Json);
-            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Shipped, SyntheticGeneration(requiresImage: false)]);
+            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Known, SyntheticGeneration(requiresImage: false)]);
             var newest = CameraConfiguration.Generate(request, retained.ApplicationIdentity);
 
             var plan = await RunInstallProgramAsync(request with { DryRun = true }, runner, owner);
@@ -99,6 +100,7 @@ public sealed partial class InstallerFlowTests
     public async Task ChangedAnswers_AreAllNamedWithBothValues_HoweverLongTheList()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
@@ -173,6 +175,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(record);
         ArgumentNullException.ThrowIfNull(field);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
@@ -221,16 +224,18 @@ public sealed partial class InstallerFlowTests
     public async Task AGenerationThatWouldMoveTheRigProfile_IsRefusedByName()
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
             var files = InstalledFiles.Of(await InstallResourceRequestAsync(request, runner, owner), root);
-            var moving = new CameraConfigurationGeneration(CameraConfigurationDefaults.Shipped.Count + 1, "rig profile: v4 → v5 (test only)", false,
-                static (installed, identity) =>
+            var previous = CameraConfigurationDefaults.Current;
+            var moving = new CameraConfigurationGeneration(previous.Number + 1, "rig profile: v4 → v5 (test only)", false,
+                (installed, identity) =>
                 {
-                    var basis = CameraConfigurationDefaults.Shipped[^1].Generate(installed, identity);
+                    var basis = previous.Generate(installed, identity);
                     var document = JsonNode.Parse(basis.Json)!.AsObject();
                     document["rig"]!["profileVersion"] = "installer-virtualsky-v5";
                     var json = document.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
@@ -241,14 +246,14 @@ public sealed partial class InstallerFlowTests
                         RigProfileVersion = "installer-virtualsky-v5"
                     };
                 });
-            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Shipped, moving]);
+            using var registry = CameraConfigurationDefaults.Use([.. CameraConfigurationDefaults.Known, moving]);
 
             var run = await RunInstallProgramAsync(request, runner, owner);
 
             Assert.AreEqual((int)InstallerExitCode.Refused, run.ExitCode, run.Output);
             StringAssert.Contains(run.Message, "adopting the installer's configuration defaults installer-defaults-3 would change its rig profile or schedule identity", StringComparison.Ordinal);
             run.AssertChangedNothing("a refused rig move changed something");
-            Assert.AreEqual(CameraConfigurationDefaults.Shipped[^1].Id,
+            Assert.AreEqual(previous.Id,
                 CameraConfigurationDefaults.Recognize(request, (await files.ManifestAsync()).ApplicationIdentity,
                     (await files.ManifestAsync()).ConfigurationSha256, (await files.ManifestAsync()).RigProfileSha256,
                     (await files.ManifestAsync()).ScheduleSha256)!.Generation.Id);
@@ -281,6 +286,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(field);
         ArgumentNullException.ThrowIfNull(edit);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
@@ -344,6 +350,7 @@ public sealed partial class InstallerFlowTests
     public async Task AdoptionWithNewLimitsThatFails_NamesTheCauseAndTheRemedyWhole(bool restoreAlsoFails, bool json)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new AdoptionOwnerClient();
@@ -419,6 +426,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(record);
         ArgumentNullException.ThrowIfNull(mode);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();
@@ -478,6 +486,7 @@ public sealed partial class InstallerFlowTests
     public async Task AdoptionFailureOfAnInstanceRecordedWithoutLimits_NamesTheRealCause(bool restoreAlsoFails)
     {
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         // One fixed rendered model, so the manifest edited to look like an earlier installer's still validates, as the
         // existing control for instances recorded without limits does.
@@ -569,6 +578,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(duplicate);
         ArgumentNullException.ThrowIfNull(mode);
         var bundle = RequireProductionCatalogBundle();
+        using var cloudDefaults = UseCloudDefaults();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         var runner = DefaultsDaemon(request, root, CloudDefaults);
         var owner = new InstallerOwnerClient();

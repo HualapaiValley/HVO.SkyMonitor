@@ -132,7 +132,9 @@ public sealed partial class ProcessingGraphOperationsTests
             var node = await store.ReadNodeAsync(captureId, nodeId, token).ConfigureAwait(false);
             Assert.IsNotNull(node);
             Assert.AreEqual(DurableProcessingNodeStatus.Completed, node.Status, node.Reason);
-            return recipe is null ? node.Outputs.Single() : node.Outputs.Single(output => output.Artifact.Recipe.Name == recipe);
+            return nodeId == "annotation"
+                ? node.Outputs.Single(output => output.Artifact.Variant == "scene-annotation-layer-v1")
+                : recipe is null ? node.Outputs.Single() : node.Outputs.Single(output => output.Artifact.Recipe.Name == recipe);
         }
 
         Task<byte[]> ReadPayloadAsync(DurableProcessingOutput output)

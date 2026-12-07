@@ -2938,9 +2938,9 @@ public sealed partial class DurableCaptureProcessingTests
         var preview = new FixedArtifactProducingStep(CreatePackedProduct(
             fixture.Item, FrameArtifactRole.Preview, "combined-preview", "combined-preview", [0, 64, 128, 255],
             [CaptureProcessingContext.CreateArtifactId(rollingProduct.OutputIdentitySha256)]));
-        var sceneLayer = new ScenePresentationLayerCaptureProcessingStep(
-            new CaptureProcessingStepMetadata("scene-presentation", "ScenePresentationLayer", 70),
-            new ScenePresentationLayerProcessingStepOptions
+        var sceneLayer = new SceneStylePresentationCaptureProcessingStep(
+            new CaptureProcessingStepMetadata("scene-presentation", "SceneStylePresentationLayerV1", 70),
+            new SceneStylePresentationStepOptions
             {
                 AnnotationOutputVariant = "scene-layer",
                 CardinalOutputVariant = "cardinal-layer",
@@ -2961,9 +2961,9 @@ public sealed partial class DurableCaptureProcessingTests
         var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root });
         var associationService = new EnvironmentalAssociationService(
             environmentStore, environmentStore, hostOptions, TimeProvider.System);
-        var environment = new EnvironmentPresentationLayerCaptureProcessingStep(
-            new CaptureProcessingStepMetadata("environment-presentation", "EnvironmentPresentationLayer", 72),
-            new EnvironmentPresentationLayerProcessingStepOptions
+        var environment = new FrameFactsPresentationCaptureProcessingStep(
+            new CaptureProcessingStepMetadata("environment-presentation", "FrameFactsPresentationLayerV1", 72),
+            new FrameFactsPresentationProcessingStepOptions
             {
                 FactsOutputVariant = "environment-facts",
                 OutputVariant = "environment-layer",

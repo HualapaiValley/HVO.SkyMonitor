@@ -179,8 +179,8 @@ public sealed class DeploymentAsi676ProfileTests
         var colorPlan = factory.PreviewPlan(color);
         var monoPlan = factory.PreviewPlan(mono);
 
-        Assert.HasCount(12, colorPlan.EffectiveNodes);
-        Assert.HasCount(12, monoPlan.EffectiveNodes);
+        Assert.HasCount(15, colorPlan.EffectiveNodes);
+        Assert.HasCount(15, monoPlan.EffectiveNodes);
         Assert.AreEqual(BuiltInProcessingRecipes.LinearNormalization,
             colorPlan.EffectiveNodes.Single(node => node.Id == "calibration").RecipeName);
         Assert.AreEqual(BuiltInProcessingRecipes.LinearNormalization,

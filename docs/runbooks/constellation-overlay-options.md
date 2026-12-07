@@ -7,11 +7,7 @@ opens a draft of the active processing graph at its **Scene overlay** section
 You can also open **Operations → Pipeline → Named graphs**, select a revision,
 and choose **Draft a new revision from this one**.
 
-Graphs using the separate legacy `Annotation` step have an
-[existing Annotation styling panel](legacy-annotation-options.md), with its own
-exact-version effectiveness limits. Opening either panel does not convert a graph.
-
-1. In the `ScenePresentationLayer` node, adjust the existing visibility and scalar
+1. In the `SceneStylePresentationLayerV1` node, adjust the existing visibility and scalar
    controls below. The constellation colour picker also accepts `#RRGGBB`.
 2. Give the draft a new revision label, then select **Preview plan**. Errors show
    stable `processing.options.*` codes and the affected option. Correct them and
@@ -32,12 +28,10 @@ revision. A successful save also disables that button until you edit again.
 Only the edited JSON members change. Unknown option fields, original member
 spelling and step aliases are retained. Defaults are never written merely by
 opening the editor. This panel covers the currently shipped scene producer;
-unsupported options stay opaque. It does not upgrade a graph, step alias or
-rendering version. Future version changes require an explicit whole-draft
-upgrade; retained graphs are never silently converted.
+unsupported options stay opaque.
 
 If the active graph has no supported scene overlay node, the deep link explains
-that absence. Add `ScenePresentationLayer` with its `ProjectedScene` input in the
+that absence. Add `SceneStylePresentationLayerV1` with its `ProjectedScene` input in the
 ordered graph, then preview the full dependency graph before saving. An
 unavailable registry or revision is reported without changing live capture.
 
@@ -45,18 +39,11 @@ These are capture presentation settings. Current Sky's layer visibility controls
 remain viewing choices, and previously retained captures do not acquire a new
 style when you activate a graph.
 
-## Existing scalar contract
+## Scene and constellation controls
 
-The shared descriptors in `HVO.SkyMonitor.Processing` resolve the registered alias
-`ScenePresentationLayer` (case insensitive) at these exact versions:
-
-- `projected-scene-presentation-v12-plain-circle-markers` (retained contract)
-- `projected-scene-presentation-v13-plain-circle-bounded-expected-labels` (retained contract)
-- `projected-scene-presentation-v15-plain-circle-bounded-point-source-labels` (current runtime)
-
-All three describe the same scalar fields and constellation selection list. Resolving a retained descriptor never makes
-the current runtime execute an older producer under its old identity. Both hosts
-use the same shared contract; no new producer or recipe version is introduced.
+The scene layer also supports RGB colours for markers, labels and projection
+guides, as well as packaged fonts and point glyphs. See the
+[scene style options](scene-style-options.md).
 
 | Option member | Default | Existing bound / effect |
 | --- | --- | --- |
@@ -97,8 +84,3 @@ explicit empty lists retain their source forms; explicit null is invalid and
 requires an explicit repair (add then remove an item, or edit pipeline JSON).
 Restoring the original values/order leaves saving disabled and source bytes
 unchanged. No display-choice list can discard an existing ID.
-
-The existing nullable intensity controls restore their palettes when cleared.
-Output variants remain preserved JSON without editors. New fonts/glyphs,
-producer upgrades, general NGC/M/IC configuration and satellite styles remain
-separate work. This is a bounded partial delivery of #1386; Frame Facts has its own panel.

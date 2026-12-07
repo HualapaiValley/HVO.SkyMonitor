@@ -37,29 +37,13 @@ settings. CameraAgent publication and replay preserve these facts. Scene payload
 checksum and scene content identity are distinct. Replay rejects a mismatched
 checksum or identity.
 
-## Saved scene-overlay drafts
+## Scene-overlay labels
 
-The saved `ScenePresentationLayer` v12 and v13 descriptors preserve their declared
-versions and option bytes for inspection/editing. They do **not install a historical
-producer**. The current implementation is
-`projected-scene-presentation-v15-plain-circle-bounded-point-source-labels`;
-its label policy suppresses unmeasured star and point-source planet (Mercury–Neptune)
-labels while leaving resolved Sun/Moon discs untouched. Retained artifact recipes
-and algorithm stamps identify the actual implementation.
-
-A portable v12 or v13 draft compiles to its declared plan identity. To execute
-its options with the current producer, explicitly rebuild them as a **new**
-local draft, then validate and activate the v15 revision. Superseded frozen
-named revisions also need operator selection of a compatible revision.
-Configured-basic recompiles at startup.
-
-`SavedV12Draft_RetainsDeclaredVersionAndExecutesExplicitlyRecompiledRevision`
-checks the saved draft's declared plan identity, the new plan identity, and
-durable execution of the rebuilt draft. It verifies the saved options take
-effect, retained outputs carry the current v15 producer stamp, and unmeasured
-stars remain unlabelled. `BothSceneVersionsRoundTripWithoutChangingSavedDrafts`
-separately pins byte preservation. This migration treatment addresses
-[PR1549 F1](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1541#issuecomment-6352713879).
+The current scene layer is `SceneStylePresentationLayerV1`. Its label policy
+suppresses unmeasured stars and point-source planets when expected-position
+diagnostics are off. Resolved Sun and Moon discs keep their labels according
+to their own presentation rules. Retained products record their producer
+and algorithm identities.
 
 ## Acceptance source map
 
@@ -69,7 +53,7 @@ recorded in its results.
 | Boundary | Current owners and executable acceptance |
 | --- | --- |
 | Compact schema/identity/recipe, linear producer | Processing contracts/recipe; `MeasuredStellarAssociationRecipeTests`, identity tests |
-| Policy, labels and expected markers | Processing associator/policy and Imaging formatter; `StellarLabelPolicyTests`, `AnnotationMeasuredAssociationBindingTests`, `ExpectedPositionLabelOutputTests`, `PresentationResolvedFootprintTests` |
+| Policy, labels and expected markers | Processing associator/policy and Imaging formatter; `StellarLabelPolicyTests`, `ExpectedPositionLabelOutputTests`, `PresentationResolvedFootprintTests` |
 | Actual final pixels and durable edge publication/replay | CameraAgent.Common step/adapter/store; `MeasuredAssociationDurabilityTests`, `MeasuredStellarAssociationAcceptanceTests` |
 | v1/v2 scene, measured star outside resolved disk | CameraAgent adapter and pixel output, `ResolvedSceneMeasuredLabelTests` |
 

@@ -51,7 +51,6 @@ public sealed partial class CaptureScalarOptionsEditorTests
     }
 
     [TestMethod]
-    [DataRow("Annotation")]
     [DataRow("ImageQuality")]
     [DataRow("Telemetry")]
     [DataRow("VirtualSkyCloudObservation")]
@@ -84,7 +83,6 @@ public sealed partial class CaptureScalarOptionsEditorTests
     }
 
     [TestMethod]
-    [DataRow("Annotation")]
     [DataRow("ImageQuality")]
     [DataRow("Telemetry")]
     [DataRow("VirtualSkyCloudObservation")]
@@ -135,7 +133,6 @@ public sealed partial class CaptureScalarOptionsEditorTests
     }
 
     [TestMethod]
-    [DataRow("Annotation")]
     [DataRow("ImageQuality")]
     [DataRow("Telemetry")]
     [DataRow("VirtualSkyCloudObservation")]
@@ -148,8 +145,6 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("JpegEncoding")]
     [DataRow("ProjectedScene")]
     [DataRow("CloudPresentationLayer")]
-    [DataRow("EnvironmentPresentationLayer")]
-    [DataRow("ScenePresentationLayer")]
     [DataRow("SceneStylePresentationLayerV1")]
     public void DeniedRevisionShowsNoOptionsOrSave(string alias)
     {
