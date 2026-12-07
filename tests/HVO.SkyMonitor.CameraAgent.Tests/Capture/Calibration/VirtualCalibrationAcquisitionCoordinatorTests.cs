@@ -893,16 +893,26 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
     }
 
     [TestMethod]
-    [DataRow(typeof(OperationCanceledException))]
-    [DataRow(typeof(SiloStoreUnavailableException))]
-    [DataRow(typeof(SiloSpoolFullException))]
-    public async Task ResumePendingAsync_RepeatedInterruptionDoesNotConsumeFailureBudget(Type faultType)
+    [DataRow("cancelled")]
+    [DataRow("silo-unavailable")]
+    [DataRow("spool-full")]
+    public async Task ResumePendingAsync_RepeatedInterruptionDoesNotConsumeFailureBudget(string faultKind)
     {
+        (Type ExceptionType, Func<Exception> CreateFault) fault = faultKind switch
+        {
+            "cancelled" => (typeof(OperationCanceledException),
+                static () => new OperationCanceledException("Injected persistent acquisition interruption.")),
+            "silo-unavailable" => (typeof(SiloStoreUnavailableException),
+                static () => new SiloStoreUnavailableException("test", "publish calibration", writeMayHaveLanded: false)),
+            "spool-full" => (typeof(SiloSpoolFullException), static () => new SiloSpoolFullException()),
+            _ => throw new ArgumentOutOfRangeException(nameof(faultKind), faultKind, "Unknown interruption kind.")
+        };
+
         var root = CreateRoot();
         try
         {
             using (var interrupted = await Fixture.CreateAsync(
-                       root, new PersistentInterruptionFaultInjector(CalibrationPublicationFaultPoint.BeforePayloadWrite, CreateFault))
+                       root, new PersistentInterruptionFaultInjector(CalibrationPublicationFaultPoint.BeforePayloadWrite, fault.CreateFault))
                    .ConfigureAwait(false))
             {
                 var request = Request("repeated-interruption");
@@ -910,9 +920,9 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
                 {
                     var error = await Assert.ThrowsAsync<Exception>(() =>
                         interrupted.Coordinator.AcquireAsync(request, CancellationToken.None)).ConfigureAwait(false);
-                    Assert.AreEqual(faultType, error.GetType());
+                    Assert.AreEqual(fault.ExceptionType, error.GetType());
                 }
-                if (faultType != typeof(OperationCanceledException))
+                if (fault.ExceptionType != typeof(OperationCanceledException))
                 {
                     using var recovery = new VirtualCalibrationAcquisitionRecoveryService(interrupted.Coordinator);
                     await recovery.StartAsync(CancellationToken.None).ConfigureAwait(false);
@@ -931,12 +941,6 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
         {
             DeleteRoot(root);
         }
-
-        Exception CreateFault() => faultType == typeof(SiloStoreUnavailableException)
-            ? new SiloStoreUnavailableException("test", "publish calibration", writeMayHaveLanded: false)
-            : faultType == typeof(SiloSpoolFullException)
-                ? new SiloSpoolFullException()
-                : new OperationCanceledException("Injected persistent acquisition interruption.");
     }
 
     [TestMethod]
