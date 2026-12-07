@@ -145,7 +145,7 @@ internal sealed class SpaceTrackGpClient(
     {
         foreach (Cookie cookie in cookies)
         {
-            if (cookie.Value.Length > 0 && Contains(raw, cookie.Value))
+            if (cookie.Value.Length >= 8 && Contains(raw, cookie.Value))
             {
                 return true;
             }

@@ -1,5 +1,6 @@
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Extensions.Logging;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Orbital;
@@ -10,6 +11,7 @@ internal sealed class SpaceTrackOrbitalCatalog : IDisposable
     public SpaceTrackOrbitalCatalog(CameraAgentHostOptions options, TimeProvider timeProvider, ILoggerFactory loggers)
     {
         var orbital = options.OrbitalElements;
+        StaleAfter = TimeSpan.FromHours(orbital.StaleAfterHours);
         var configuration = orbital.SpaceTrack;
         if (!configuration.Enabled ||
             configuration.PrivateStoreDirectory is not { Length: > 0 } directory ||
@@ -18,22 +20,24 @@ internal sealed class SpaceTrackOrbitalCatalog : IDisposable
             return;
         }
 
-        string root, captureRoot;
+        PhysicalRoot root;
         try
         {
-            root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-            captureRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.RawIngressRoot));
+            var captureRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.RawIngressRoot));
+            root = SqliteOrbitalElementsStore.OpenPrivateRoot(directory);
+            var remainingLinks = 40;
+            var physicalCaptureRoot = ResolveCaptureRoot(new DirectoryInfo(captureRoot), ref remainingLinks);
+            if (Overlaps(root.Path, captureRoot) || Overlaps(root.Path, physicalCaptureRoot))
+            {
+                return;
+            }
         }
-        catch (ArgumentException)
-        {
-            return;
-        }
-        if (Overlaps(root, captureRoot))
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException)
         {
             return;
         }
 
-        Store = new SqliteOrbitalElementsStore(new OrbitalElementsStoreSettings(root, SpaceTrackGpSource.MinimumAttemptInterval,
+        Store = new SqliteOrbitalElementsStore(new OrbitalElementsStoreSettings(root.Path, SpaceTrackGpSource.MinimumAttemptInterval,
             orbital.MaximumRetainedSnapshots, TimeSpan.FromHours(orbital.MinimumRetentionHours), MaximumQuarantinedPayloads: 0)
         {
             SpaceTrack = true
@@ -43,8 +47,27 @@ internal sealed class SpaceTrackOrbitalCatalog : IDisposable
 
     internal SqliteOrbitalElementsStore? Store { get; }
     internal OrbitalSnapshotReader? Reader { get; }
+    internal TimeSpan StaleAfter { get; }
 
     public void Dispose() => Store?.Dispose();
+
+    private static string ResolveCaptureRoot(DirectoryInfo directory, ref int remainingLinks)
+    {
+        if (directory.Parent is { } parent)
+        {
+            // Resolve ancestors first so a relative link target is interpreted from its physical parent.
+            directory = new DirectoryInfo(Path.Combine(ResolveCaptureRoot(parent, ref remainingLinks), directory.Name));
+        }
+        if (directory.LinkTarget is null)
+        {
+            return directory.FullName;
+        }
+        if (remainingLinks-- == 0 || directory.ResolveLinkTarget(returnFinalTarget: false) is not DirectoryInfo target)
+        {
+            throw new IOException("The raw-ingress directory link could not be resolved.");
+        }
+        return ResolveCaptureRoot(target, ref remainingLinks);
+    }
 
     private static bool Overlaps(string first, string second) => Within(first, second) || Within(second, first);
 
@@ -62,20 +85,34 @@ internal sealed class SpaceTrackPlanningSnapshotReader(
     IOrbitalSnapshotReader publicReader,
     TimeProvider timeProvider) : IOrbitalSnapshotReader
 {
-    private static readonly TimeSpan StaleAfter = TimeSpan.FromHours(OrbitalSelectionPolicy.DefaultStaleAbsoluteAgeHours);
+    private static readonly TimeSpan MaximumElementAge = TimeSpan.FromHours(OrbitalSelectionPolicy.DefaultStaleAbsoluteAgeHours);
 
     public async ValueTask<OrbitalSnapshotReadResult> ReadCurrentAsync(CancellationToken cancellationToken)
     {
-        if (catalog.Reader is { } reader)
+        if (catalog.Reader is not { } reader)
         {
-            var result = await reader.ReadCurrentAsync(cancellationToken).ConfigureAwait(false);
-            if (result.Snapshot?.Manifest.MaximumEpochUtc is { } newest &&
-                timeProvider.GetUtcNow() - newest <= StaleAfter)
-            {
-                return result;
-            }
+            return await publicReader.ReadCurrentAsync(cancellationToken).ConfigureAwait(false);
         }
-        return await publicReader.ReadCurrentAsync(cancellationToken).ConfigureAwait(false);
+
+        var privateResult = await reader.ReadCurrentAsync(cancellationToken).ConfigureAwait(false);
+        var publicResult = await publicReader.ReadCurrentAsync(cancellationToken).ConfigureAwait(false);
+        if (privateResult.Snapshot?.Manifest is not { MaximumEpochUtc: { } privateEpoch } privateManifest)
+        {
+            return publicResult;
+        }
+
+        // The store verifies that each active manifest has exactly one source for its provider.
+        var retrieved = privateManifest.Sources[0].RetrievedUtc;
+        var now = timeProvider.GetUtcNow();
+        if (retrieved > now || now - retrieved > catalog.StaleAfter || now - privateEpoch > MaximumElementAge)
+        {
+            return publicResult;
+        }
+
+        var publicManifest = publicResult.Snapshot?.Manifest;
+        return publicManifest is null ||
+            (retrieved >= publicManifest.Sources[0].RetrievedUtc && privateEpoch >= publicManifest.MaximumEpochUtc)
+            ? privateResult : publicResult;
     }
 
     public async ValueTask<OrbitalSnapshotReadResult> ReadExactAsync(string snapshotSha256, CancellationToken cancellationToken)

@@ -38,6 +38,7 @@ internal sealed partial class SpaceTrackOrbitalRefreshService(
         var job = new OrbitalElementsRefreshJob(store, client, options, timeProvider, telemetry: null,
             loggers.CreateLogger<OrbitalElementsRefreshJob>(), catalog.Reader, spaceTrack: true);
         var pendingResume = settings.ResumeHaltSinceUtc;
+        DateTimeOffset? nextSlotFloor = null;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -58,17 +59,24 @@ internal sealed partial class SpaceTrackOrbitalRefreshService(
                 }
 
                 var now = timeProvider.GetUtcNow();
-                var slot = NextPollUtc(now, state.NextPermittedAttemptUtc, store.PhaseOffset);
-                var wait = slot - now;
+                var floor = state.NextPermittedAttemptUtc;
+                if (floor is null || nextSlotFloor > floor)
+                {
+                    floor = nextSlotFloor;
+                }
+                var (due, end) = NextPollWindow(now, floor, store.PhaseOffset);
+                var wait = due - now;
                 await Task.Delay(wait > TimeSpan.FromHours(2) ? TimeSpan.FromHours(2) : wait, timeProvider, stoppingToken)
                     .ConfigureAwait(false);
                 var observed = timeProvider.GetUtcNow();
-                if (observed < slot || observed >= slot + SlotTolerance)
+                if (observed < due || observed >= end)
                 {
                     continue;
                 }
-                var execution = await job.ExecuteAsync("space-track-" + slot.UtcTicks.ToString(CultureInfo.InvariantCulture),
-                    OrbitalAttemptTrigger.Scheduled, slot, stoppingToken).ConfigureAwait(false);
+                // Admission can fail without writing a durable floor. Consume the slot even in that case.
+                nextSlotFloor = end;
+                var execution = await job.ExecuteAsync("space-track-" + due.UtcTicks.ToString(CultureInfo.InvariantCulture),
+                    OrbitalAttemptTrigger.Scheduled, due, stoppingToken).ConfigureAwait(false);
                 PollCompleted(logger, execution.Outcome.ToString());
             }
             catch (Exception exception) when (exception is OrbitalStorageException or InvalidDataException)
@@ -79,16 +87,18 @@ internal sealed partial class SpaceTrackOrbitalRefreshService(
         }
     }
 
-    internal static DateTimeOffset NextPollUtc(DateTimeOffset now, DateTimeOffset? floor, TimeSpan phase)
+    internal static (DateTimeOffset Due, DateTimeOffset End) NextPollWindow(DateTimeOffset now, DateTimeOffset? floor, TimeSpan phase)
     {
         var eligible = floor is { } next && next > now ? next : now;
-        var minute = 5 + (int)phase.TotalSeconds % 50;
+        var bucket = (int)phase.TotalSeconds % 40;
+        var minute = bucket < 20 ? 5 + bucket : 15 + bucket;
         var slot = new DateTimeOffset(eligible.Year, eligible.Month, eligible.Day, eligible.Hour, minute, 0, TimeSpan.Zero);
-        if (eligible >= slot + SlotTolerance)
+        var duration = minute is 24 or 54 ? TimeSpan.FromMinutes(1) : SlotTolerance;
+        if (eligible >= slot + duration)
         {
-            return slot.AddHours(1);
+            slot = slot.AddHours(1);
         }
-        return eligible > slot ? eligible : slot;
+        return (eligible > slot ? eligible : slot, slot + duration);
     }
 
     [LoggerMessage(7780, LogLevel.Warning, "Space-Track refresh is unavailable ({ReasonCode}).")]

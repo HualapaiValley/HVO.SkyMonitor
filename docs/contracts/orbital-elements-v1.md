@@ -249,11 +249,14 @@ and the exact downloaded CSV hash. Login and session facts stay out of those
 descriptors.
 
 The private ledger retains the last-known-good snapshot across provider refusal,
-transport failure, and restart. Authorized local planning uses the private
-snapshot when a verified snapshot is available with a newest epoch within 48
-hours, and falls back to CelesTrak otherwise. Each selected record still must
-pass the same epoch and validity policy. The two ledgers and their manifests
-remain independent. Capture, replay, public orbital status and standard backups
+transport failure, and restart. Authorized local planning can use a verified
+private snapshot within `StaleAfterHours` of retrieval and with a newest epoch
+at most 48 hours old. When a verified public snapshot is available, the private
+snapshot must be at least as recent by both measures. Otherwise planning falls
+back to CelesTrak. Exact historical lookups still use the requested manifest
+identity. Each selected record must pass the same epoch and validity policy.
+The two ledgers and their manifests remain independent. Capture, replay,
+public orbital status and standard backups
 use only the public store. Keep direct Space-Track downloads, normalized data,
 derived planning outputs and private backups at the account holder's site.
 [Optional Space-Track policy](../planning/orbital-data-decision-527.md#optional-space-track)

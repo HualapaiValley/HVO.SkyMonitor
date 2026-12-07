@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Orbital;
@@ -346,11 +347,8 @@ public sealed partial class SqliteOrbitalElementsStore
         return definition.ToString();
     }
 
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities",
-        Justification = "Only internal constant PRAGMA statements with a constant numeric bound are executed.")]
-    private async ValueTask<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
+    private static string VerifyDatabasePaths(PhysicalRoot root)
     {
-        var root = _root ?? throw new InvalidOperationException("The orbital elements store root is not owned.");
         var path = root.Resolve(DatabaseFileName);
         // Re-checked on every open: a sidecar can be replaced with a link between opens, and the WAL and
         // shared-memory files carry committed data just as the database does.
@@ -358,9 +356,21 @@ public sealed partial class SqliteOrbitalElementsStore
         {
             root.Verify(candidate, "orbital-database-open");
         }
+        return path;
+    }
+
+    private void CheckDatabaseSchema(string path) =>
+        Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Orbital elements", CurrentSchemaVersion, StoreApplicationId, BusyTimeoutSeconds);
+
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "Only internal constant PRAGMA statements with a constant numeric bound are executed.")]
+    private async ValueTask<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
+    {
+        var root = _root ?? throw new InvalidOperationException("The orbital elements store root is not owned.");
+        var path = VerifyDatabasePaths(root);
         cancellationToken.ThrowIfCancellationRequested();
         if (!_initialized)
-            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Orbital elements", CurrentSchemaVersion, StoreApplicationId, BusyTimeoutSeconds);
+            CheckDatabaseSchema(path);
         _connectionString ??= new SqliteConnectionStringBuilder
         {
             DataSource = path,

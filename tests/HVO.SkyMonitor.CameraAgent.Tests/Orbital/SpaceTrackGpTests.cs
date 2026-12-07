@@ -146,6 +146,45 @@ public sealed class SpaceTrackGpTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task OnlyTokenLengthCookieValuesCanTriggerSensitiveResponseHalt(bool echoedSession)
+    {
+        var raw = SpaceTrackGpTestData.WideCsv();
+        if (echoedSession)
+        {
+            raw = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(raw)
+                .Replace("ISS", SpaceTrackGpTestData.SessionMarker, StringComparison.Ordinal));
+        }
+        using var handler = new SpaceTrackGpTestData.Handler((_, index, _) =>
+        {
+            if (index == 2)
+            {
+                return Task.FromResult(SpaceTrackGpTestData.Csv(raw));
+            }
+            var login = SpaceTrackGpTestData.Session();
+            login.Headers.Add("Set-Cookie", "aux=1; Path=/; Secure");
+            return Task.FromResult(login);
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await SpaceTrackGpTestData.Client(http).FetchAsync(Token).ConfigureAwait(false);
+
+        Assert.AreEqual(2, handler.Requests);
+        if (echoedSession)
+        {
+            Assert.AreEqual(OrbitalFetchDisposition.AuthenticationHalt, result.Disposition);
+            Assert.AreEqual("orbital.space-track-sensitive-response", result.ReasonCode);
+            Assert.IsNull(result.RawBytes);
+        }
+        else
+        {
+            Assert.AreEqual(OrbitalFetchDisposition.Retrieved, result.Disposition);
+            Assert.AreEqual(CelesTrakGpTestData.Sha256(raw), result.RawSha256);
+        }
+    }
+
+    [TestMethod]
     public async Task LoginFailureInHttp200DoesNotUseAnAnonymousCookie()
     {
         using var handler = new SpaceTrackGpTestData.Handler((_, _, _) =>
@@ -163,13 +202,31 @@ public sealed class SpaceTrackGpTests
     public void SchedulerUsesStableOffBoundarySlotsAndRespectsDurableFloor()
     {
         var now = new DateTimeOffset(2026, 10, 19, 12, 2, 0, TimeSpan.Zero);
-        var phase = TimeSpan.FromSeconds(49);
-        var slot = SpaceTrackOrbitalRefreshService.NextPollUtc(now, null, phase);
+        var phase = TimeSpan.FromSeconds(39);
+        var (slot, end) = SpaceTrackOrbitalRefreshService.NextPollWindow(now, null, phase);
         Assert.AreEqual(54, slot.Minute);
         Assert.AreEqual(12, slot.Hour);
         var floor = slot.AddHours(1).AddSeconds(37);
-        Assert.AreEqual(floor, SpaceTrackOrbitalRefreshService.NextPollUtc(slot.AddSeconds(2), floor, phase));
-        Assert.AreEqual(14, SpaceTrackOrbitalRefreshService.NextPollUtc(floor.AddMinutes(3), floor, phase).Hour);
+        Assert.AreEqual(floor, SpaceTrackOrbitalRefreshService.NextPollWindow(slot.AddSeconds(2), floor, phase).Due);
+        Assert.AreEqual(55, end.Minute);
+        Assert.AreEqual(slot.AddHours(1), SpaceTrackOrbitalRefreshService.NextPollWindow(end, null, phase).Due);
+    }
+
+    [TestMethod]
+    public void EverySeededPhaseKeepsTheWholePollWindowAwayFromProviderBoundaries()
+    {
+        var hour = new DateTimeOffset(2026, 10, 19, 12, 0, 0, TimeSpan.Zero);
+        var minutes = new HashSet<int>();
+        for (var seconds = 0; seconds < TimeSpan.FromMinutes(30).TotalSeconds; seconds++)
+        {
+            var phase = TimeSpan.FromSeconds(seconds);
+            var (slot, end) = SpaceTrackOrbitalRefreshService.NextPollWindow(hour, null, phase);
+            Assert.IsTrue(slot.Minute is >= 5 and <= 24 or >= 35 and <= 54, $"Phase {seconds}: {slot:HH:mm}.");
+            Assert.IsLessThanOrEqualTo(slot.Minute <= 24 ? hour.AddMinutes(25) : hour.AddMinutes(55), end);
+            Assert.AreEqual(slot.AddHours(1), SpaceTrackOrbitalRefreshService.NextPollWindow(hour, end, phase).Due);
+            minutes.Add(slot.Minute);
+        }
+        Assert.HasCount(40, minutes);
     }
 
     private sealed class UnreadableContent : HttpContent

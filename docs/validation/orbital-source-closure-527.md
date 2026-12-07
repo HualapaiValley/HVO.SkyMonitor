@@ -161,6 +161,19 @@ replay, SQLite crash and retention cases still exercise the public path.
 No existing test was removed. The new fixture scenarios use in-process HTTP
 handlers.
 
+### Delta1 regression coverage
+
+Delta1 passed 1,197 CameraAgent Unit cases, 32 CameraAgent Integration cases
+including the host tests, and 252 Astronomy orbital cases on SDK 10.0.402.
+The 43 focused Space-Track cases are included in the CameraAgent totals.
+
+| Criterion | Deterministic verification |
+| --- | --- |
+| AC2/AC3 current planning and offline recovery | `PrivatePublicationAndHaltSurviveRestartWithoutChangingPublicReads` checks that a halted catalog can still serve a fresh snapshot, then falls back to a more recent CelesTrak retrieval before the private element epoch is stale. The private manifest remains available by exact identity. `PlanningComparesRetrievalAgeAndElementEpochSeparately` checks the configured retrieval threshold and compares both timestamps against the public snapshot. |
+| AC3 private storage and provider isolation | `RefusedPrivateDirectoryStopsTheHostedWorkerWithoutWritingOrHidingPublicData` checks disallowed paths, symlinks, physical capture overlap and permissive mode with a fixture client. `PrivateStoreRefusesCopiedPublicDatabaseBeforeCreatingItsLayout` checks the application ID refusal and compares the original database bytes and directory contents. `PublicStoreRejectsPrivateManifestBeforeCreatingAnyFiles` checks source binding before publication. |
+| AC3 poll cadence and admission failure | `EverySeededPhaseKeepsTheWholePollWindowAwayFromProviderBoundaries` checks all 1,800 phase offsets. `HostedAdmissionFailureConsumesTheSlotAndRecoversAtTheNextOne` injects a SQLite admission failure, checks that no request or durable attempt was recorded, and advances the clock to the next slot. |
+| AC3 session response handling | `OnlyTokenLengthCookieValuesCanTriggerSensitiveResponseHalt` checks a short auxiliary cookie and an echoed fixture session token. |
+
 ## Live Space-Track verification
 
 An operator must provision the process environment with their own

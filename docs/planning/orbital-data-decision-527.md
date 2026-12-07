@@ -44,6 +44,7 @@ unresolved qualification has no approver or approval date.
 | Live CSV change rate and volume | Measured | — | 2026-12-07 | Two consecutive HTTP 200 responses contained 2,558,977 and 2,531,874 wire bytes and the same 16,930 identifiers. Canonical record sets changed for 7,453 (44.0224%). [Live observation](../validation/orbital-source-closure-527.md#live-celestrak-observation) |
 | Multi-update measurement | Approved | Roy | 2026-12-06 | Compare consecutive observations within one shared-egress budget. Publish aggregate measurements and hashes. [Measurement and closure](#remaining-research-and-qualification) |
 | Supplemental integration | Approved | Roy | 2026-12-06 | Optional per-operator Space-Track acquisition for local planning. Live account and dataset access verification requires operator credentials. SupGP retains separate decisions. [Source and access evidence](#optional-space-track) |
+| Current planning snapshot precedence | Implemented; separate approval unrecorded | — | — | CelesTrak remains primary. The private supplement can serve a current planning request only when it passes both freshness checks and a verified public snapshot is no newer by either measure. [Selection and fallback](#optional-space-track) |
 | Physical and integrated qualification | Unresolved | — | — | Record age and maneuvers, solar/shadow, real images and target-machine cadence and resources retain their issue-specific evidence gates. [Qualification owners](#remaining-research-and-qualification) |
 
 ## Source, terms and coverage evidence
@@ -148,12 +149,17 @@ Use the documented GP class with `decay_date/null-val/epoch/%3Enow-10` and
 CSV format. One opted-in site process makes at most one login POST and
 one bulk GP GET per poll, with its own durable halt and recovery.
 The next admission is at least an hour after the last attempt settled.
-The seeded minute avoids the boundaries of the hour.
+The seeded UTC minute falls in `:05`–`:24` or `:35`–`:54`. A slot permits
+at most one execution attempt, including a failed admission.
 
-The private store may serve local satellite planning when its newest
-epoch is within 48 hours. The planner falls back to the public store when
-the private snapshot is absent, unreadable or older. Individual records
-retain the same epoch/validity checks. Keep private raw files, records and
+The current planning reader may use a verified private snapshot whose
+retrieval is within `StaleAfterHours` (12 hours by default) and whose newest
+element epoch is at most 48 hours old. If a verified public snapshot exists,
+the private one must also be at least as recent in both retrieval time and
+newest element epoch. Otherwise planning uses CelesTrak. A halted catalog can
+serve its last verified snapshot within these limits. Explicit historical
+lookups still use the requested manifest identity. Individual records retain
+the same epoch and validity checks. Keep private raw files, records and
 derived results within the account holder's site. Public refresh, capture,
 replay and standard backups retain the CelesTrak store. Live authenticated
 dataset and CSV shape verification are pending operator-provided credentials.

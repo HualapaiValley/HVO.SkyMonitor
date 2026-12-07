@@ -42,12 +42,14 @@ any distributed archive. Supply the absolute path as
 `CameraAgent__OrbitalElements__SpaceTrack__Enabled=true`, then restart
 CameraAgent. The switch defaults off. A missing credential or unusable
 directory keeps the private refresh idle and produces a bounded status
-message. The public automation and credentials-free CelesTrak policy
-operate independently.
+message. CameraAgent refuses links in the private path and checks for overlap
+with the raw-ingress tree after resolving the capture path. The public
+automation and credentials-free CelesTrak policy operate independently.
 
-The private refresh starts at its next seeded UTC minute, from :05 through
-:54. Coordinate every script and CameraAgent using that account so there
-is only one GP polling authority. Each attempt makes one TLS login POST
+The private refresh starts at its next seeded UTC minute in `:05`–`:24` or
+`:35`–`:54`. A failed admission consumes that slot. Coordinate every script
+and CameraAgent using that account so there is only one GP polling authority.
+Each attempt makes one TLS login POST
 and, after obtaining an in-memory session cookie, at most one fixed GP GET.
 The whole exchange has one deadline of at most 30 seconds. The next admission
 is at least one hour after the previous attempt settled. The client follows no
@@ -67,7 +69,11 @@ survive resume. Public **Refresh now** and **Resume** apply to CelesTrak.
 Private refresh uses the same wire, decoded, record and normalized-size
 limits and retention defaults as public refresh. A rejected private
 response records a bounded reason and never writes a quarantine body.
-Both ledgers retain previous verified snapshots across failed polls.
+Both ledgers retain previous verified snapshots across failed polls. Local
+planning falls back to CelesTrak when the private retrieval exceeds
+`StaleAfterHours` (12 hours by default), the private newest element epoch is
+more than 48 hours old, or a verified public snapshot has a later retrieval
+or newest epoch.
 The private directory carries its own database, immutable CSV, normalized
 payloads and manifests. Keep any private backup at the account holder's
 site. Do not attach Space-Track data or derived planning results to public

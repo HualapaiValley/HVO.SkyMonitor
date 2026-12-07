@@ -769,19 +769,11 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
         {
             Directory.CreateDirectory(_rootPath);
         }
-        else
-        {
-            PhysicalRoot.VerifyPath(Path.GetPathRoot(_rootPath)!, _rootPath, "open-private-orbital-store");
-        }
-        var root = PhysicalRoot.Open(_rootPath);
+        var root = _settings.SpaceTrack ? OpenPrivateRoot(_rootPath) : PhysicalRoot.Open(_rootPath);
         if (_settings.SpaceTrack)
         {
-            const UnixFileMode nonOwnerAccess = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
-            if (!OperatingSystem.IsLinux() || (File.GetUnixFileMode(root.Path) & nonOwnerAccess) != 0)
-            {
-                throw new UnauthorizedAccessException("The Space-Track store requires an owner-only Linux directory.");
-            }
+            // Refuse a copied public database before creating the lock or the private store layout.
+            CheckDatabaseSchema(VerifyDatabasePaths(root));
         }
         var lockPath = root.Resolve(LockFileName);
         try
@@ -798,6 +790,19 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
             AtomicPublisher.EnsureDirectory(root, root.Resolve(directory));
         }
         _root = root;
+    }
+
+    internal static PhysicalRoot OpenPrivateRoot(string path)
+    {
+        const UnixFileMode nonOwnerAccess = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        var root = PhysicalRoot.Open(path);
+        PhysicalRoot.VerifyPath(Path.GetPathRoot(root.Path)!, root.Path, "open-private-orbital-store");
+        if (!OperatingSystem.IsLinux() || (File.GetUnixFileMode(root.Path) & nonOwnerAccess) != 0)
+        {
+            throw new UnauthorizedAccessException("The Space-Track store requires an owner-only Linux directory.");
+        }
+        return root;
     }
 
     private void ReleaseLock()
