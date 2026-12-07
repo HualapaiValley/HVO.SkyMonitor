@@ -410,6 +410,20 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
             : null;
     }
 
+    internal async ValueTask<long> CountSegmentsBetweenAsync(SiloJournalPosition after, SiloJournalPosition through,
+        CancellationToken cancellationToken)
+    {
+        if (after.Generation == through.Generation || after == default && through.Generation == 1)
+            return through.Sequence - after.Sequence;
+
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await ScalarLongAsync(connection, null, """
+            SELECT COUNT(*) FROM journal_operations
+            WHERE (generation, sequence) > ($after_g, $after_s) AND (generation, sequence) <= ($through_g, $through_s);
+            """, cancellationToken, ("$after_g", after.Generation), ("$after_s", after.Sequence),
+            ("$through_g", through.Generation), ("$through_s", through.Sequence)).ConfigureAwait(false);
+    }
+
     /// <summary>Whether this writer made the publication visible: its own proof that the first P4 happened.</summary>
     public async ValueTask<bool> ReachedFirstP4Async(string groupId, string revisionId, CancellationToken cancellationToken)
     {

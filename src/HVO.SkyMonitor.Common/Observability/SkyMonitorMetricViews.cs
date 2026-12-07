@@ -57,6 +57,8 @@ internal sealed class SkyMonitorMetricViews
         Camera + "CaptureLanes" => ["lane", "required", "outcome", "result"],
         // A stored step, recipe, variant, failure reason or lock caller can carry arbitrary text.
         Camera + "ProcessingGraph" when name == "camera_agent.processing.replay.dispositions" => ["outcome"],
+        Camera + "ProcessingGraph" when name is "camera_agent.silo.archive.exact_version.misses" or
+            "camera_agent.silo.archive.read.duration" => ["kind"],
         Camera + "ProcessingGraph" => ["role", "required", "outcome", "state", "execution.class"],
         Camera + "Calibration" => ["kind", "outcome", "state", "source", "boundary", "reason"],
         Camera + "Automation" => ["trigger", "outcome"],

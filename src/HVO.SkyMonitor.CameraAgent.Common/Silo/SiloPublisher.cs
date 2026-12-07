@@ -808,11 +808,14 @@ internal sealed class SiloPublisher(
     }
 
     // Retention controls and read pins serialize with the check that installs a new delete fence.
-    internal async ValueTask<T> WithPublicationLockAsync<T>(Func<ValueTask<T>> action, CancellationToken cancellationToken)
+    internal async ValueTask<T> WithPublicationLockAsync<T>(Func<ValueTask<T>> action, CancellationToken cancellationToken,
+        bool measureArchiveWait = false)
     {
+        var started = measureArchiveWait ? SiloOperationsTelemetry.StartPublicationLockWait(clock) : null;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            SiloOperationsTelemetry.RecordPublicationLockWait(clock, started);
             return await action().ConfigureAwait(false);
         }
         finally
