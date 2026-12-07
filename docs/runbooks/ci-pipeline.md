@@ -906,37 +906,22 @@ cover:
 
 ## Base-Image Updates
 
-Dependabot covers every repository Dockerfile through the `docker` directories
-in `.github/dependabot.yml`: the devcontainer, Stellarium, CameraAgent,
-and TimeLapseBenchmark images. Updates are weekly and grouped
-per dependency across all directories (`group-by: dependency-name`), so identical
-image tags keep the same digest wherever they occur.
-
-Dependabot updates `FROM` lines. CameraAgent pins its external images on the
-`dotnet-sdk` and `dotnet-aspnet` alias stages; its build/runtime stages select
-those aliases through `DOTNET_SDK_IMAGE` and `DOTNET_ASPNET_IMAGE`. The ARM64
+Update base image pins through reviewed pull requests. Apply a digest refresh
+to every occurrence of the same image tag. CameraAgent pins its external images
+on the `dotnet-sdk` and `dotnet-aspnet` alias stages. Its build and runtime
+stages select those aliases through `DOTNET_SDK_IMAGE` and `DOTNET_ASPNET_IMAGE`. The ARM64
 advisory build passes resolved native references through the same arguments.
 
-- `dotnet/aspnet` receives patch releases and digest refreshes. A new major
-  version is ignored, because it is a target-framework migration.
+- Apply patch releases and digest refreshes to `dotnet/aspnet`. A new major
+  version requires a target-framework migration.
 - `dotnet/sdk` receives digest refreshes of the pinned tag only. `global.json`
   requires that SDK exactly (`rollForward: disable`), so a new SDK is a manual
   change to `global.json`, every SDK-bearing Dockerfile, and the other SDK pins
   together.
-- The `ignore` entries block Dependabot proposals for .NET 11 versions of
-  `Microsoft.*`, `System.*`, and `Serilog.AspNetCore` NuGet packages
-  (`>= 11.0.0, < 12.0.0`) and for `dotnet/*` image tags at .NET 11 and later
-  (`>= 11`). Dependabot compares the numeric part of tags such as `11.0-noble`.
-  During the .NET 11 upgrade, raise the ranges to the next major or remove the
-  holds and update the regression test so 11.0.x servicing is eligible.
-  `scripts/test:ci-base-images` requires the holds to start one major above the
-  SDK in `global.json` and the NuGet range to span one major. If the repository
-  stays on .NET 10 when .NET 12 ships, extend the NuGet range and update the
-  regression test in the same change.
 - `devcontainers/base` receives reviewed stable patch/minor tag updates within
-  major `3` and digest refreshes, staying on Ubuntu `24.04`. Dependabot ignores
-  major updates; `ci:base-images` also checks the complete `3.x.y-ubuntu24.04`
-  tag, since a distribution suffix can change without a semver-major bump.
+  major `3` and digest refreshes, staying on Ubuntu `24.04`.
+  `ci:base-images` checks the complete `3.x.y-ubuntu24.04` tag, including the
+  distribution suffix.
   Major-version or Ubuntu-release upgrades require a deliberate, reviewed
   change to this policy and its regression tests. This policy does not upgrade
   the currently pinned image or authorize deployment.
@@ -944,9 +929,8 @@ advisory build passes resolved native references through the same arguments.
 Every Development v1 Preflight, including drafts, runs
 `./scripts/ci:base-images`. This offline check enumerates tracked and non-ignored
 new files named `dockerfile` or `containerfile`, case-insensitively, including
-`X.*` and `*.X` variants, while excluding `*.dockerignore`. The Dependabot
-coverage contract uses the same discovery. The check requires SDK FROM tags
-to equal `global.json`, requires identical image tags to share one digest, and
+`X.*` and `*.X` variants, while excluding `*.dockerignore`. The check requires
+SDK FROM tags to equal `global.json`, requires identical image tags to share one digest, and
 requires every external FROM to carry a full `sha256` digest. Earlier stage
 aliases inherit their checked base; global ARG defaults are resolved before
 checking FROMs. UTF-8 BOMs are decoded before checking parser directives and
@@ -957,8 +941,7 @@ unquoted default or a literal pinned FROM instead. Equivalent numeric HTTPS
 default-port spellings are normalized before image identity/policy checks.
 There are no pinning exceptions. Build-time argument overrides are outside this
 source check; the ARM64 harness separately resolves its native references.
-`./scripts/test:development-v1-ci` includes offline mismatch/alignment fixtures
-and verifies that every checked-in Dockerfile directory is listed in Dependabot.
+`./scripts/test:development-v1-ci` includes offline discovery and mismatch/alignment fixtures.
 No Docker daemon, image pull, SDK invocation, or registry access is needed.
 
 #### Base-image heredoc grammar

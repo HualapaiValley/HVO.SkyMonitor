@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Offline controls for the base-image guard and Dependabot inventory."""
+"""Offline controls for the base-image guard."""
 import json
 import pathlib
-import re
 import runpy
 import subprocess
 import tempfile
@@ -249,10 +248,6 @@ FROM build AS final
                               for number, line in parse(self.root / "Dockerfile")]
                     self.assertEqual(actual, case["instructions"])
 
-    def test_runtime_deps_major_upgrade_is_ignored(self):
-        config = (ROOT / ".github/dependabot.yml").read_text()
-        self.assertRegex(config, r'dependency-name: "dotnet/runtime-deps"\n        update-types:\n          - "version-update:semver-major"')
-
     def test_devcontainer_patch_minor_and_digest_updates_are_allowed(self):
         for tag in ("3.0.10-ubuntu24.04", "3.0.11-ubuntu24.04", "3.1.0-ubuntu24.04"):
             for digest in (A, B):
@@ -311,48 +306,10 @@ FROM build AS final
                         f"FROM registry:443/image:1@sha256:{B}\n")
         self.check("conflicting digests")
 
-    def test_devcontainer_dependabot_ignores_major_but_keeps_minor_patch(self):
-        config = (ROOT / ".github/dependabot.yml").read_text()
-        rule = re.search(r'      - dependency-name: "devcontainers/base"\n((?:        [^\n]*\n)+)', config)
-        self.assertIsNotNone(rule, "devcontainer major upgrades must be ignored")
-        self.assertIn('"version-update:semver-major"', rule[1])
-        self.assertNotIn('"version-update:semver-minor"', rule[1])
-        self.assertNotIn('"version-update:semver-patch"', rule[1])
-
-    def test_dependabot_dotnet_holds_track_the_sdk_major(self):
-        sdk_version = json.loads((ROOT / "global.json").read_text())["sdk"]["version"]
-        next_major = int(sdk_version.split(".")[0]) + 1
-        config = (ROOT / ".github/dependabot.yml").read_text()
-        entries = re.split(r'^  - package-ecosystem: ', config, flags=re.M)[1:]
-        holds = (
-            (
-                "nuget",
-                ("Microsoft.*", "System.*", "Serilog.AspNetCore"),
-                f">= {next_major}.0.0, < {next_major + 1}.0.0",
-            ),
-            ("docker", ("dotnet/*",), f">= {next_major}"),
-        )
-        for ecosystem, names, version_range in holds:
-            updates = [entry for entry in entries if entry.startswith(f'"{ecosystem}"\n')]
-            self.assertTrue(updates, f"Missing Dependabot {ecosystem} entry")
-            for entry in updates:
-                for name in names:
-                    rule = rf'^      - dependency-name: "{re.escape(name)}"\n((?:        [^\n]*\n)+)'
-                    self.assertEqual(re.findall(rule, entry, re.M),
-                                     [f'        versions:\n          - "{version_range}"\n'],
-                                     f"{ecosystem} hold for {name} must track SDK {sdk_version}")
-
-    def test_real_repository_and_dependabot_coverage(self):
+    def test_base_image_guard_accepts_the_repository(self):
         result = subprocess.run([CHECK], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         dockerfiles = runpy.run_path(str(CHECK))["discover_dockerfiles"](ROOT)
-        config = (ROOT / ".github/dependabot.yml").read_text()
-        docker = config.split('  - package-ecosystem: "docker"\n', 1)[1].split('  - package-ecosystem:', 1)[0]
-        directories = set(re.findall(r'^      - "(/[^"*]*)"$', docker, re.M))
-        for path in dockerfiles:
-            parent = str(pathlib.PurePosixPath(path).parent)
-            directory = "/" if parent == "." else "/" + parent
-            self.assertIn(directory, directories, f"Dependabot does not cover {path}")
         self.assertTrue(dockerfiles)
 
 
