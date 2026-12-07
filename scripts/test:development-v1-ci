@@ -164,6 +164,7 @@ companion_jobs = {
     "secret-scan-contract": ("Secret Scan Contract", "test:ci-secret-scan", "secret_scan_contract"),
     "release-scripts": ("Release Scripts", "test:release-scripts", "release_scripts"),
 }
+full_history_jobs = ("wave4-contracts", "secret-history", "secret-scan-contract", "preflight")
 aggregate_step = "Require companion validation"
 plan_step = "Classify PR validation inputs"
 
@@ -288,25 +289,36 @@ def job_graph_violations(workflow):
     return errors
 
 
-graph_only = len(sys.argv) == 4 and sys.argv[2] == "--job-graph-only"
-if len(sys.argv) != 2 and not graph_only:
-    raise SystemExit("Usage: test:development-v1-ci [--job-graph-only WORKFLOW]")
-graph_source = pathlib.Path(sys.argv[3]).read_text() if graph_only else short
-if errors := job_graph_violations(graph_source):
-    raise SystemExit("\n".join(errors))
-print("Development v1 job graph contract passed.")
-if graph_only:
-    sys.exit(0)
-
-subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
-
-
 def step_settings(fields):
     return {
         key: ({name: scalar(value, name) for name, (_, value) in unique_mapping(node, key).items()}
               if isinstance(node, yaml.MappingNode) else scalar(node, key))
         for key, (_, node) in fields.items()
     }
+
+
+def checkout_depth_violations(workflow):
+    errors = []
+    for job_id in full_history_jobs:
+        steps = [step_settings(unique_mapping(node, f"{job_id} step"))
+                 for node in job_fields(workflow, job_id)["steps"][1].value]
+        options = [step.get("with") for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+        if len(options) != 1 or not isinstance(options[0], dict) or options[0].get("fetch-depth") != "0":
+            errors.append(f"{job_id}: checkout requires fetch-depth: 0")
+    return errors
+
+
+jobs_only = len(sys.argv) == 4 and sys.argv[2] == "--job-contracts-only"
+if len(sys.argv) != 2 and not jobs_only:
+    raise SystemExit("Usage: test:development-v1-ci [--job-contracts-only WORKFLOW]")
+job_source = pathlib.Path(sys.argv[3]).read_text() if jobs_only else short
+if errors := job_graph_violations(job_source) + checkout_depth_violations(job_source):
+    raise SystemExit("\n".join(errors))
+print("Development v1 job graph and checkout contracts passed.")
+if jobs_only:
+    sys.exit(0)
+
+subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
 
 
 def wave4_run(workflow, job_id):
@@ -700,7 +712,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
             require(checkout.keys() == {"name", "uses", "with"} and
                     re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]) is not None and
                     checkout["with"] == ({"fetch-depth": "0", "persist-credentials": "false"}
-                                         if job_id == "secret-history" else {"persist-credentials": "false"}) and
+                                         if job_id in full_history_jobs else {"persist-credentials": "false"}) and
                     suite.get("run") == f"./scripts/{command}" and "if" not in suite,
                     f"{name} runs the complete suite after exact checkout")
         plan = job_fields(short, "validation-plan")

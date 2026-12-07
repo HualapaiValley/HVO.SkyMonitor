@@ -11,7 +11,7 @@ import tempfile
 
 root = pathlib.Path(sys.argv[1])
 workflow = root / ".github/workflows/development-v1.yml"
-check = [str(root / "scripts/test:development-v1-ci"), "--job-graph-only"]
+check = [str(root / "scripts/test:development-v1-ci"), "--job-contracts-only"]
 subprocess.run([*check, workflow], check=True)
 source = workflow.read_text()
 
@@ -54,14 +54,24 @@ cases.append(("implicit success across an unconditional intermediary", source + 
       - run: 'true'
 """, "proof", status_error))
 
+mutations = [(label, mutated, f"{job}: conditional ancestor requires {reason}")
+             for label, mutated, job, reason in cases]
+for job in ("wave4-contracts", "secret-history", "secret-scan-contract", "preflight"):
+    # Removing the input restores the checkout action's default depth of one.
+    match = re.search(rf"^  {job}:\n(?:^    .*\n|^\n)*?^(          fetch-depth: 0\n)", source, re.M)
+    if not match:
+        raise SystemExit(f"Could not construct {job} mutation for missing checkout depth")
+    start, end = match.span(1)
+    mutations.append((f"{job} without full checkout history", source[:start] + source[end:],
+                      f"{job}: checkout requires fetch-depth: 0"))
+
 with tempfile.TemporaryDirectory() as scratch:
     candidate = pathlib.Path(scratch) / workflow.name
-    for label, mutated, job, reason in cases:
+    for label, mutated, expected in mutations:
         candidate.write_text(mutated)
         result = subprocess.run([*check, candidate], capture_output=True, text=True)
-        expected = f"{job}: conditional ancestor requires {reason}"
         if result.returncode != 1 or expected not in result.stderr.splitlines():
             raise SystemExit(f"{label}: expected {expected!r}, exit={result.returncode}\n{result.stdout}{result.stderr}")
         print(f"Rejected {label} (exit {result.returncode}).")
-print(f"Development v1 workflow graph: {len(cases)} mutation controls passed.")
+print(f"Development v1 workflow: {len(mutations)} mutation controls passed.")
 PY
