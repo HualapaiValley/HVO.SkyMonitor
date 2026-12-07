@@ -16,22 +16,71 @@ the `orbital-elements` health entry and the metrics remain available.
 
 ## Credentials
 
-None are needed, and none are accepted. CelesTrak GP is a public HTTPS source.
+CelesTrak GP is a public HTTPS source and needs no credentials.
 
 - The request carries only the fixed User-Agent, `Accept: text/csv, text/plain; q=0.9`
   and `Accept-Encoding: gzip`. It never sends a cookie, an `Authorization` header or a
   conditional header.
 - The named HttpClient disables cookies, pre-authentication and handler credentials.
   It refuses to start with any default request header configured.
-- `CameraAgent:OrbitalElements` has only the seven keys listed below. No key takes a
-  URL, token, account or password. An unrecognized key in the section is ignored, not
-  used.
+- The orbital configuration accepts no URL, token, account or password.
 - Outbound proxy selection follows the host's standard proxy environment. The orbital
   configuration has no proxy or credential setting of its own.
 
-The installed refresh supports public CelesTrak GP only. The
-[#527 optional Space-Track policy](../planning/orbital-data-decision-527.md#optional-space-track)
-sets the conditions for a future per-site supplement.
+### Optional Space-Track credentials and private storage
+
+Set both `HVO_SPACE_TRACK_IDENTITY` and `HVO_SPACE_TRACK_PASSWORD` in the
+CameraAgent process environment through the operator's approved secret
+injection mechanism. Use the account holder's own credentials. Keep them
+out of configuration files, shell history, Docker Compose environment
+files, command arguments, logs, backups and capture artifacts.
+
+On Linux, provision a dedicated physical directory with mode `0700`, owned
+by the CameraAgent service account and outside the raw-ingress tree and
+any distributed archive. Supply the absolute path as
+`CameraAgent__OrbitalElements__SpaceTrack__PrivateStoreDirectory` and set
+`CameraAgent__OrbitalElements__SpaceTrack__Enabled=true`, then restart
+CameraAgent. The switch defaults off. A missing credential or unusable
+directory keeps the private refresh idle and produces a bounded status
+message. CameraAgent refuses links in the private path and checks for overlap
+with the raw-ingress tree after resolving the capture path. The public
+automation and credentials-free CelesTrak policy operate independently.
+
+The private refresh starts at its next seeded UTC minute in `:05`–`:24` or
+`:35`–`:54`. A failed admission consumes that slot. Coordinate every script
+and CameraAgent using that account so there is only one GP polling authority.
+Each attempt makes one TLS login POST
+and, after obtaining an in-memory session cookie, at most one fixed GP GET.
+The whole exchange has one deadline of at most 30 seconds. The next admission
+is at least one hour after the previous attempt settled. The client follows no
+redirects, retries or conditional requests. It checks a bounded login
+response in memory and discards it, HTTP validators and the session after
+the exchange.
+
+A non-200 response or unusable authentication session halts the private
+ledger. Inspect the Space-Track refresh log for the UTC halt timestamp and
+HTTP status, then investigate the refusal before resuming. With a verified
+credential and access, set
+`CameraAgent__OrbitalElements__SpaceTrack__ResumeHaltSinceUtc` to that exact
+UTC timestamp and restart. Only the matching halt is resumed, once. Remove
+the setting after applying it. The original attempt floor and 5xx cooldown
+survive resume. Public **Refresh now** and **Resume** apply to CelesTrak.
+
+Private refresh uses the same wire, decoded, record and normalized-size
+limits and retention defaults as public refresh. A rejected private
+response records a bounded reason and never writes a quarantine body.
+Both ledgers retain previous verified snapshots across failed polls. Local
+planning falls back to CelesTrak when the private retrieval exceeds
+`StaleAfterHours` (12 hours by default), the private newest element epoch is
+more than 48 hours old, or a verified public snapshot has a later retrieval
+or newest epoch.
+The private directory carries its own database, immutable CSV, normalized
+payloads and manifests. Keep any private backup at the account holder's
+site. Do not attach Space-Track data or derived planning results to public
+issues, releases or remote exports. See the approved source policy and
+the verification procedure for authenticated access.
+[#527 policy](../planning/orbital-data-decision-527.md#optional-space-track)
+· [Qualification](../validation/orbital-source-closure-527.md)
 
 ## Provider Policy
 

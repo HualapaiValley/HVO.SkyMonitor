@@ -43,4 +43,19 @@ public sealed class OrbitalElementsOptions
     /// </summary>
     [Range(3, 168)]
     public int StaleAfterHours { get; init; } = 12;
+
+    /// <summary>Independent opt-in for the operator's private Space-Track catalog.</summary>
+    public SpaceTrackOrbitalElementsOptions SpaceTrack { get; init; } = new();
+}
+
+/// <summary>Non-secret settings. Account credentials are supplied only through the process environment.</summary>
+public sealed class SpaceTrackOrbitalElementsOptions
+{
+    public bool Enabled { get; init; }
+
+    /// <summary>An existing owner-only directory outside the capture tree and any distributed backup.</summary>
+    public string? PrivateStoreDirectory { get; init; }
+
+    /// <summary>Optional one-time resume of the exact observed provider halt, applied on restart.</summary>
+    public DateTimeOffset? ResumeHaltSinceUtc { get; init; }
 }

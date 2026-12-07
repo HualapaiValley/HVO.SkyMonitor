@@ -114,7 +114,9 @@ public sealed class CameraAgentSatellitePlanner(
         if (matchingObjects == 0)
             throw new PlanningUnavailable(CameraAgentSatellitePlanningOutcome.NoMatches,
                 "No matching objects in this snapshot (matching 0; selected 0). This does not establish global absence.");
-        var policy = new OrbitalSelectionPolicy([new(CelesTrakGpSource.DatasetKey, 0)], settings.AllowStaleDiagnostics);
+        var dataset = snapshot.Manifest.ProfileVersion == OrbitalContract.SpaceTrackGpCsvProfile
+            ? SpaceTrackGpSource.DatasetKey : CelesTrakGpSource.DatasetKey;
+        var policy = new OrbitalSelectionPolicy([new(dataset, 0)], settings.AllowStaleDiagnostics);
         ValidateSelectedEpochs(time, interval, snapshot, selected, policy, cancellationToken);
         var query = new OrbitalPassQuery(new(OrbitalPredictionUse.Diagnostic, snapshot, policy, interval, selected,
             new(context.Observer.LatitudeDegrees, context.Observer.LongitudeDegrees, context.Observer.ElevationMeters),

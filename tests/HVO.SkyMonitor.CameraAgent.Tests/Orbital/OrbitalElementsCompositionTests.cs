@@ -37,6 +37,10 @@ public sealed class OrbitalElementsCompositionTests : OrbitalStoreTestBase
         Assert.AreSame(provider.GetRequiredService<SqliteOrbitalElementsStore>(), provider.GetRequiredService<IOrbitalSnapshotManifestReader>(),
             "Manifest reads come from the store that owns the root.");
         Assert.IsInstanceOfType<CelesTrakGpClient>(provider.GetRequiredService<IOrbitalElementsProviderClient>());
+        Assert.IsNull(provider.GetRequiredService<SpaceTrackOrbitalCatalog>().Reader,
+            "Default configuration cannot introduce a private source into planning.");
+        Assert.IsNotNull(provider.GetRequiredService<SpaceTrackPlanningSnapshotReader>(),
+            "Planning has a dedicated reader boundary for the optional provider.");
         var adapter = provider.GetRequiredService<OrbitalElementsAutomationAdapter>();
         Assert.AreSame(adapter, provider.GetServices<ILocalAutomationPeriodicTaskAdapter>()
             .Single(static item => item.TaskKind == LocalAutomationTaskKind.OrbitalElementsRefresh));

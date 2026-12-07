@@ -16,6 +16,15 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RuntimeIdentifiers>linux-x64;linux-arm64</RuntimeIdentifiers>
   </PropertyGroup>
+  <!-- Ordinary restore prefetches the publish packs for both RIDs. The default runtime minimum stays SDK-owned. -->
+  <ItemGroup>
+    <KnownFrameworkReference Update="Microsoft.NETCore.App;Microsoft.AspNetCore.App">
+      <LatestRuntimeFrameworkVersion Condition="'%(TargetFramework)' == 'net10.0'">$(HvoCliRuntimePackVersion)</LatestRuntimeFrameworkVersion>
+    </KnownFrameworkReference>
+    <KnownAppHostPack Update="Microsoft.NETCore.App">
+      <AppHostPackVersion Condition="'%(TargetFramework)' == 'net10.0'">$(HvoCliRuntimePackVersion)</AppHostPackVersion>
+    </KnownAppHostPack>
+  </ItemGroup>
   <!--
     The installer's build identity (install contract section 1, #1312): its informational version is
     <version>+<40-character commit>, which the installer's version option prints. The version is the product version

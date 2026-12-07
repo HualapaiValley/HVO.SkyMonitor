@@ -60,6 +60,41 @@ class UnitContractTests(unittest.TestCase):
         self.areas = [["Capture.Processing"], ["Modules.VirtualSky"], ["Silo"], ["Gallery"]]
         self.manifest = {"areaGroups": self.areas}
 
+    def test_distribution_pilot_runs_only_its_project_and_requires_fresh_evidence(self):
+        for case in ("passed with attachment copy", "no passing tests", "missing coverage", "stale results"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                evidence = Path(directory)
+                results = evidence / "unit"
+                project = driver["DISTRIBUTION"]
+                if case == "stale results":
+                    results.mkdir()
+                    (results / "old.trx").touch()
+
+                def test_command(command, *, cwd, check):
+                    self.assertEqual(command[:3], ["dotnet", "test", str(REPO_ROOT / "tests" / project / f"{project}.csproj")])
+                    self.assertIn(driver["UNIT_FILTER"], command)
+                    self.assertIn("--collect:XPlat Code Coverage", command)
+                    self.assertEqual(cwd, REPO_ROOT)
+                    self.assertTrue(check)
+                    (results / "distribution-unit.trx").write_text(
+                        f'<TestRun xmlns="{driver["TRX"]["trx"]}"><ResultSummary>'
+                        f'<Counters passed="{int(case != "no passing tests")}" failed="0"/>'
+                        "</ResultSummary></TestRun>"
+                    )
+                    if case != "missing coverage":
+                        for parent in ("collector", "trx-stage/In/attachments"):
+                            (results / parent).mkdir(parents=True)
+                            (results / parent / "coverage.cobertura.xml").write_text("<coverage/>")
+
+                with patch.dict(os.environ, DOCKER_HOST=driver["DOCKER_DISABLED"]), \
+                        patch("subprocess.run", side_effect=test_command) as invoke, contextlib.redirect_stdout(io.StringIO()):
+                    if case == "passed with attachment copy":
+                        main(["--distribution-only", str(evidence)])
+                    else:
+                        with self.assertRaises(ValueError):
+                            main(["--distribution-only", str(evidence)])
+                    self.assertEqual(invoke.call_count, int(case != "stale results"))
+
     def test_partition_accounts_by_case_identity(self):
         plan, _ = partition(self.manifest, self.cases)
         unit_cases = (self.cases[:2], self.cases[2:3], self.cases[5:6], self.cases[6:])

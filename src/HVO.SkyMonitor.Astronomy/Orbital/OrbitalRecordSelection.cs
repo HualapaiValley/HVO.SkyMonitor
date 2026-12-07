@@ -16,7 +16,8 @@ public sealed class OrbitalSelectionPolicy
     public const string CurrentVersion = "hvo-gp-selection-v1";
     public string Version { get; } = CurrentVersion;
     public double MinimumEpochOffsetHours { get; } = -24;
-    public double StaleAbsoluteAgeHours { get; } = 48;
+    public const double DefaultStaleAbsoluteAgeHours = 48;
+    public double StaleAbsoluteAgeHours { get; } = DefaultStaleAbsoluteAgeHours;
     public double MaximumEpochOffsetHours { get; } = 168;
     public IReadOnlyList<OrbitalSourcePriority> Sources { get; }
     public bool AllowStaleDiagnostics { get; }

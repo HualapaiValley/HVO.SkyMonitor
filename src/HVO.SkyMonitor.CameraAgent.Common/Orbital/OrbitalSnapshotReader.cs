@@ -242,6 +242,7 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
         }
         var parsed = OrbitalSnapshot.Parse(manifestBytes, payloadBytes);
         return parsed.Snapshot is { } snapshot &&
+            _store.AcceptsSource(snapshot.Manifest) &&
             string.Equals(snapshot.Manifest.ManifestSha256, row.ManifestSha256, StringComparison.Ordinal) &&
             string.Equals(snapshot.Manifest.NormalizedPayloadSha256, row.PayloadSha256, StringComparison.Ordinal)
                 ? snapshot

@@ -29,6 +29,10 @@ public static class OrbitalContract
     public const string SchemaVersion = "hvo-orbital-elements-v1";
     public const string CelesTrakGpProfile = "celestrak-gp-json-v1";
     public const string CelesTrakGpCsvProfile = "celestrak-gp-csv-v1";
+    public const string SpaceTrackGpCsvProfile = "space-track-gp-csv-v1";
+    public const string SpaceTrackGpProvider = "space-track";
+    public const string SpaceTrackGpDataset = "space-track:gp:on-orbit";
+    public const string SpaceTrackGpCsvSource = "https://www.space-track.org/basicspacedata/query/class/gp/decay_date/null-val/epoch/%3Enow-10/orderby/norad_cat_id/format/csv";
     public const string GpDerivativeConvention = "gp-tle-field-values-rev-per-day-powers-v1";
     public const int MaximumRecords = 100_000;
     public const int MaximumSources = 32;
@@ -129,7 +133,7 @@ public static class OrbitalContract
     internal static bool Utc(DateTimeOffset value) => value.Offset == TimeSpan.Zero;
     internal static bool Software(OrbitalSoftwareIdentity? value) => value is not null &&
         Text(value.Name, 128) && Text(value.Version, 128) && IsSha256(value.ImplementationSha256);
-    internal static bool IsSupportedGpProfile(string profile) => profile is CelesTrakGpProfile or CelesTrakGpCsvProfile;
+    internal static bool IsSupportedGpProfile(string profile) => profile is CelesTrakGpProfile or CelesTrakGpCsvProfile or SpaceTrackGpCsvProfile;
     private static double Zero(double value) => value == 0 ? 0 : value;
     private static double Angle(double value) => Zero(value is >= 0 and < 360 ? value : (value % 360 + 360) % 360);
 

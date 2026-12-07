@@ -49,8 +49,9 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalSnapshotManifes
             _faults.Inject(OrbitalStorageFaultPoint.BeforeManifestRead);
             var bytes = await ReadVerifiedFileAsync(ManifestPath(manifestSha256), row.ManifestLengthBytes,
                 OrbitalContract.MaximumManifestBytes, row.ManifestFileSha256, cancellationToken).ConfigureAwait(false);
-            return (bytes is null ? null : DeserializeManifest(bytes, manifestSha256))
-                ?? throw new OrbitalStorageException(OrbitalElementsAvailability.IntegrityFailureReasonCode,
+            var manifest = bytes is null ? null : DeserializeManifest(bytes, manifestSha256);
+            return manifest is not null && AcceptsSource(manifest) ? manifest
+                : throw new OrbitalStorageException(OrbitalElementsAvailability.IntegrityFailureReasonCode,
                     "A stored orbital manifest failed integrity verification.", null);
         }
         catch (OrbitalStorageException exception)

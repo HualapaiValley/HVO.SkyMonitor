@@ -67,6 +67,21 @@ internal static class OrbitalElementsServiceCollectionExtensions
 
         services.AddSingleton<IOrbitalSnapshotReader>(static provider => provider.GetRequiredService<OrbitalSnapshotReader>());
         services.AddHostedService<OrbitalElementsInitializationService>();
+
+        services.AddHttpClient(SpaceTrackGpSource.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(CelesTrakGpSource.CreatePrimaryHandler)
+            .ConfigureHttpClient(static client => client.Timeout = Timeout.InfiniteTimeSpan)
+            .RemoveAllLoggers();
+        services.AddSingleton(static provider => new SpaceTrackGpClient(
+            provider.GetRequiredService<IHttpClientFactory>().CreateClient(SpaceTrackGpSource.HttpClientName),
+            provider.GetRequiredService<TimeProvider>(),
+            CreateClientSettings(provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value.OrbitalElements),
+            Environment.GetEnvironmentVariable));
+        services.AddSingleton(static provider => new SpaceTrackOrbitalCatalog(
+            provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value,
+            provider.GetRequiredService<TimeProvider>(), provider.GetRequiredService<ILoggerFactory>()));
+        services.AddSingleton<SpaceTrackPlanningSnapshotReader>();
+        services.AddHostedService<SpaceTrackOrbitalRefreshService>();
         return services;
     }
 
