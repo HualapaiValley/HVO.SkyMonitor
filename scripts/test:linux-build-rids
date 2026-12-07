@@ -33,6 +33,7 @@ def evaluate(project, arguments):
 
 def lane_calls(phase, directory):
     (directory / "results").mkdir(exist_ok=True)
+    (directory / "upload").mkdir(exist_ok=True)
     calls = directory / "calls.jsonl"
     calls.write_text("")
     fake = directory / "dotnet"
@@ -45,13 +46,15 @@ CAMERA_PROJECT=camera.csproj REPLAY_RUNNER_PROJECT=replay.csproj
 CAMERA_TESTS=camera-tests.csproj ACCEPTANCE_TESTS=acceptance.csproj
 CATALOG_TESTS=catalog-tests.csproj CLI_TESTS=cli-tests.csproj
 BUNDLE=fixture UNIT_FILTER=TestCategory=Unit DOCKER_SERVER_ID=fixture
-phase_started=$SECONDS
+UPLOAD_RESULTS="$TEMP_ROOT/upload"
+PHASE_DURATIONS="$UPLOAD_RESULTS/phase-durations.csv"
 docker() { printf '%s\\n' fixture; }
 trx_assert_executed_and_passed() { :; }
 """
     subprocess.run(["bash", "-c", setup + phase], check=True, cwd=ROOT,
                    env={**os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
                         "RID_CALLS": str(calls), "RESULTS": str(directory / "results"),
+                        "SCRIPT_DIR": str(ROOT / "scripts"),
                         "TEMP_ROOT": str(directory)}, capture_output=True, text=True)
     return [json.loads(line) for line in calls.read_text().splitlines()]
 
@@ -164,12 +167,14 @@ def main():
 
         harness = (ROOT / "scripts/test:cameraagent-arm64-ci").read_text()
         assert not (ROOT / ".github/workflows/m5-mac-validation.yml").exists(), "Obsolete Mac advisory workflow must stay retired"
-        phase = harness[harness.index('for project in "$CAMERA_PROJECT"'):]
-        phase = phase[:phase.index("printf 'unit-tests,")]
+        functions = harness[harness.index("start_phase() {"):harness.index("stop_process() {")]
+        loop_start = harness.index('for project in "$CAMERA_PROJECT"')
+        phase = functions + "start_phase build\n" + harness[loop_start:harness.index("\nstart_phase publish", loop_start)]
         calls = lane_calls(phase, directory)
         assert_lane(calls)
         for verb in ("restore", "build", "test"):
-            mutated, count = re.subn(r"(?m)(^\s*dotnet " + verb + r" [^\n]*) --runtime linux-arm64", r"\1", phase, count=1)
+            invocation = r"(?m)(^\s*(?:run_workload )?dotnet " + verb + r" [^\n]*) --runtime linux-arm64"
+            mutated, count = re.subn(invocation, r"\1", phase, count=1)
             assert count == 1, verb
             try:
                 assert_lane(lane_calls(mutated, directory))

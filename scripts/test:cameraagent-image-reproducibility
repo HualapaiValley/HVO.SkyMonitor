@@ -123,12 +123,14 @@ class ImageReproducibility(unittest.TestCase):
 
     def test_arm64_advisory_uses_loaded_image_id_for_inspect_smoke_and_history(self):
         script = (ROOT / 'scripts/test:cameraagent-arm64-ci').read_text()
-        build = script[script.index('docker build --pull --platform linux/arm64'):script.index('readonly IMAGE_ID')]
+        workload = script[script.index('run_workload() {'):script.index('publish_trx() {')]
+        build = script[script.index('run_workload docker build --pull --platform linux/arm64'):script.index('readonly IMAGE_ID')]
         self.assertRegex(build, r'--output [^\n]*type=docker,dest=')
         self.assertIn('rewrite-timestamp=true', build)
         self.assertNotIn('--iidfile', build)
         inspect = next(line for line in script.splitlines() if line.startswith('docker image inspect "$IMAGE_ID"'))
-        smoke = script[script.index('docker run --rm --network none'):script.index("printf 'image-build,")]
+        smoke_start = script.index('docker run --rm --network none')
+        smoke = script[smoke_start:script.index('\nfinish_phase', smoke_start)]
         for store in ('classic', 'containerd'):
             with self.subTest(store=store), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
@@ -137,7 +139,7 @@ class ImageReproducibility(unittest.TestCase):
                 env = dict(fake_image_store(directory), FAKE_STORE=store, RESULTS=temporary, TEMP_ROOT=temporary,
                            REPO_ROOT=str(ROOT), SDK_IMAGE_DIGEST='sdk@sha256:fake', ASPNET_IMAGE_DIGEST='aspnet@sha256:fake',
                            OWNERSHIP_LABEL='hvo1299r2-fake=true', IMAGE_TAG='hvo1299r2-fake:advisory')
-                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', build + inspect + '\n' + smoke],
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', workload + build + inspect + '\n' + smoke],
                                         env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 image = json.loads((directory / 'calls.store').read_text())

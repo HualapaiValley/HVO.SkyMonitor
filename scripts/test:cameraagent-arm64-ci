@@ -21,7 +21,9 @@ readonly TEMP_BASE="${RUNNER_TEMP:-/tmp}"
 readonly TEMP_ROOT="$TEMP_BASE/hvo-arm64-$RUN_KEY"
 readonly RESULTS="$TEMP_ROOT/evidence"
 readonly UPLOAD_RESULTS="${HVO_ARM64_RESULTS_ROOT:-$REPO_ROOT/TestResults/issue-381/$RUN_KEY}"
-readonly UPLOAD_STAGING="${UPLOAD_RESULTS}.staging-$$"
+readonly UPLOAD_STAGING="$TEMP_ROOT/upload-staging"
+readonly HOST_SAMPLES="$UPLOAD_RESULTS/host-samples.csv"
+readonly PHASE_DURATIONS="$UPLOAD_RESULTS/phase-durations.csv"
 readonly STATE_ROOT="$TEMP_ROOT/state"
 readonly AGENT_ROOT="$STATE_ROOT/agent"
 readonly CATALOG_ROOT="$STATE_ROOT/catalogs/hyg-v44-production"
@@ -45,6 +47,8 @@ readonly EXPECTED_DEPLOYMENT_LOCATION_SHA256="804A0DBBD7E53FE2D1845BE9BE0D677C5D
 SAMPLER_PID=""
 CONTAINER_SAMPLER_PID=""
 PUBLISH_PID=""
+WORKLOAD_PID=""
+ACTIVE_PHASE=""
 DOCKER_RESOURCES_ACTIVE=false
 
 fail() {
@@ -54,6 +58,74 @@ fail() {
 
 require_command() {
     command -v "$1" >/dev/null 2>&1 || fail "required command is unavailable: $1"
+}
+
+start_phase() {
+    ACTIVE_PHASE="$1"
+    phase_started=$SECONDS
+}
+
+finish_phase() {
+    printf '%s,%s\n' "$ACTIVE_PHASE" "$((SECONDS - phase_started))" >> "$PHASE_DURATIONS"
+    ACTIVE_PHASE=""
+}
+
+interrupt() {
+    local signal="$1" status="$2"
+    if [[ -n "$ACTIVE_PHASE" ]]; then
+        printf '%s-interrupted-%s,%s\n' "$ACTIVE_PHASE" "$signal" "$((SECONDS - phase_started))" >> "$PHASE_DURATIONS" || true
+    fi
+    exit "$status"
+}
+
+# Bash runs its traps while waiting for a background command. Give long-running
+# workloads their own process group so cleanup can signal their descendants.
+run_workload() {
+    local status=0
+    setsid -- "$@" &
+    WORKLOAD_PID=$!
+    wait "$WORKLOAD_PID" || status=$?
+    WORKLOAD_PID=""
+    return "$status"
+}
+
+publish_trx() {
+    local source="$1" destination="$2" temporary
+    temporary="$(mktemp -- "${destination%/*}/.${destination##*/}.XXXXXX")" || return 1
+    if ! cp -- "$source" "$temporary" || ! mv -T -- "$temporary" "$destination"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+}
+
+run_unit_project() {
+    local project="$1" name="$2" test_status=0 trx
+    local private_tests="$TEMP_ROOT/unit-$name" uploaded_tests="$UPLOAD_RESULTS/unit-$name" traces="$TEMP_ROOT/vstest-$name"
+    start_phase "unit-$name"
+    mkdir -p -- "$private_tests" "$uploaded_tests" "$traces"
+    printf 'Running %s Unit tests. Live progress: %s\n' "$name" "$uploaded_tests/progress.log"
+    # These run before the smoke credentials exist. Keep the console logger's
+    # completed case names and durations even if VSTest never writes a TRX.
+    HVO_PRODUCTION_CATALOG_BUNDLE="$BUNDLE" \
+    DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
+        run_workload python3 -B "$SCRIPT_DIR/lib/cameraagent_arm64_test_activity.py" "$traces" "$uploaded_tests/case-activity.log" \
+        dotnet test "$project" --no-build --configuration Release --runtime linux-arm64 --filter "$UNIT_FILTER" \
+        --results-directory "$private_tests" --logger "trx;LogFileName=unit-$name-arm64.trx" \
+        --logger 'console;verbosity=normal' --diag "$traces/vstest.log" > "$uploaded_tests/progress.log" 2>&1 || test_status=$?
+    trx="$private_tests/unit-$name-arm64.trx"
+    if [[ -f "$trx" ]]; then
+        publish_trx "$trx" "$uploaded_tests/${trx##*/}" || fail "could not publish $name Unit TRX"
+    fi
+    finish_phase
+    # Keep any attachments from the exited test run in the scanned evidence.
+    mv -T -- "$private_tests" "$RESULTS/unit-$name"
+    if (( test_status != 0 )); then
+        printf '%s Unit test process exited %s. See %s\n' "$name" "$test_status" "$uploaded_tests/progress.log" >&2
+        return "$test_status"
+    fi
+    # Shared with scripts/test:cameraagent-ui; anchored to the result element rather than to the
+    # line, because a collapsed TRX defeats a line-oriented check in both directions (#769).
+    trx_assert_executed_and_passed "$RESULTS/unit-$name/${trx##*/}" "$name Unit" || fail "$name Unit evidence did not record an executed, passing run"
 }
 
 stop_process() {
@@ -97,6 +169,22 @@ read_temperature_millic() {
         fi
     done
     printf '%s' "${maximum:-unavailable}"
+}
+
+sample_host() {
+    while true; do
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+            "$(read_temperature_millic)" \
+            "$(read_throttle)" \
+            "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" \
+            "$(awk '{ print $1 }' /proc/loadavg)" \
+            "$(df -Pk "$TEMP_BASE" | awk 'NR == 2 { print $4 }')" \
+            "$(df -Pk "$DOCKER_ROOT" | awk 'NR == 2 { print $4 }')" \
+            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $6 } END { print total + 0 }' /proc/diskstats)" \
+            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $10 } END { print total + 0 }' /proc/diskstats)"
+        sleep 5
+    done
 }
 
 capture_docker_logs() {
@@ -178,8 +266,11 @@ cleanup() {
     local -a secrets=("${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}")
     trap - EXIT INT TERM
     set +e
-    rm -rf -- "$UPLOAD_STAGING" || cleanup_failed=1
-    mkdir -p "$UPLOAD_STAGING" || cleanup_failed=1
+    mkdir -m 700 -- "$UPLOAD_STAGING" || { cleanup_failed=1; evidence_safe=0; }
+    if [[ -n "$WORKLOAD_PID" ]]; then
+        kill -TERM -- "-$WORKLOAD_PID" 2>/dev/null || kill -TERM "$WORKLOAD_PID" 2>/dev/null || true
+        stop_process "$WORKLOAD_PID" >/dev/null 2>&1 || true
+    fi
     if [[ -n "$SAMPLER_PID" ]]; then
         kill "$SAMPLER_PID" >/dev/null 2>&1 || true
         wait "$SAMPLER_PID" >/dev/null 2>&1 || true
@@ -206,8 +297,8 @@ cleanup() {
         cleanup_failed=1
     fi
     if [[ -n "$SAMPLER_PID" ]]; then
-        sample_count="$(awk -F, 'NR > 1 && NF == 9 { count++ } END { print count + 0 }' "$RESULTS/host-samples.csv" 2>/dev/null)"
-        if (( sample_count < 1 )) || ! awk -F, 'NR == 1 { next } NF != 9 { exit 1 }' "$RESULTS/host-samples.csv"; then
+        sample_count="$(awk -F, 'NR > 1 && NF == 9 { count++ } END { print count + 0 }' "$HOST_SAMPLES" 2>/dev/null)"
+        if (( sample_count < 1 )) || ! awk -F, 'NR == 1 { next } NF != 9 { exit 1 }' "$HOST_SAMPLES"; then
             printf 'host-sample-validation-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
             cleanup_failed=1
         fi
@@ -225,7 +316,7 @@ cleanup() {
         remaining_images="$(record_remaining_docker_resources image)" || cleanup_failed=1
         remaining_networks="$(record_remaining_docker_resources network)" || cleanup_failed=1
     fi
-    cp -a "$RESULTS/." "$UPLOAD_STAGING/" || cleanup_failed=1
+    cp -a "$RESULTS/." "$UPLOAD_STAGING/" || { cleanup_failed=1; evidence_safe=0; }
     for credential in "$SILO_ROOT"/store-secrets/root-{user,password} \
         {"$PUBLISH_SILO_SETTINGS","$CONTAINER_SILO_SETTINGS"}/CameraAgent__Silo__{AccessKey,SecretKey}; do
         [[ -f "$credential" ]] || continue
@@ -254,33 +345,27 @@ cleanup() {
             evidence_safe=0
         fi
     fi
+    # The upload directory may already hold workflow metadata and live evidence.
+    # Publish only the scanned snapshot and leave every existing file in place.
+    if (( evidence_safe != 0 )); then
+        cp -Rn -- "$UPLOAD_STAGING/." "$UPLOAD_RESULTS/" || cleanup_failed=1
+    fi
     chmod -R u+w "$TEMP_ROOT" >/dev/null 2>&1 || {
-        printf 'temp-root-permission-reset-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf 'temp-root-permission-reset-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
         cleanup_failed=1
     }
     python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$TEMP_ROOT" || {
-        printf 'temp-root-removal-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf 'temp-root-removal-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
         cleanup_failed=1
     }
     if [[ -e "$TEMP_ROOT" || -L "$TEMP_ROOT" ]]; then
-        printf 'temp-root-remains\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf 'temp-root-remains\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
         cleanup_failed=1
-    fi
-    rm -rf -- "$UPLOAD_RESULTS" || {
-        printf 'prior-upload-destination-removal-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
-    }
-    if (( evidence_safe != 0 )); then
-        if ! mv "$UPLOAD_STAGING" "$UPLOAD_RESULTS"; then
-            cleanup_failed=1
-        fi
-    else
-        rm -rf -- "$UPLOAD_STAGING" || cleanup_failed=1
     fi
     if (( status == 0 && cleanup_failed != 0 )); then
         status=1
     fi
-    if (( evidence_safe != 0 )) && [[ -d "$UPLOAD_RESULTS" ]]; then
+    if [[ -d "$UPLOAD_RESULTS" ]]; then
         jq -n \
             --argjson exitCode "$status" \
             --argjson cleanupFailed "$cleanup_failed" \
@@ -301,20 +386,28 @@ if [[ ! -d "${HVO_OPENNGC_CATALOG_BUNDLE:-}" || -L "${HVO_OPENNGC_CATALOG_BUNDLE
     fail "HVO_OPENNGC_CATALOG_BUNDLE must name the verified standalone OpenNGC bundle directory"
 fi
 
-for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk nproc python3 readelf readlink sha256sum sqlite3 stat tar tee timeout wc; do
+for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk mktemp nproc python3 readelf readlink setsid sha256sum sqlite3 stat tar tee timeout wc; do
     require_command "$command"
 done
 
 # Fail before invoking dotnet or creating any ARM64 workload resources.
 dotnet_runtime_home_check || fail "runner runtime directory is unusable"
 
+upload_path="$(readlink -m -- "$UPLOAD_RESULTS")"
+private_path="$(readlink -m -- "$TEMP_ROOT")"
+[[ "${upload_path%/}/" != "${private_path%/}/"* && "${private_path%/}/" != "${upload_path%/}/"* ]] || \
+    fail "upload evidence and private runtime state must use separate directory trees"
+
 mkdir -m 700 "$TEMP_ROOT"
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-mkdir -p "$RESULTS" "$AGENT_ROOT/home" "$AGENT_ROOT/identity" "$AGENT_ROOT/provisioning" \
+mkdir -p "$UPLOAD_RESULTS" "$RESULTS" "$AGENT_ROOT/home" "$AGENT_ROOT/identity" "$AGENT_ROOT/provisioning" \
     "$DATA_PROTECTION_ROOT" "$TEMP_ROOT/publish" "$PUBLISH_SMOKE_ROOT/home" \
     "$PUBLISH_SMOKE_ROOT/identity" "$PUBLISH_SMOKE_ROOT/provisioning" "$PUBLISH_SMOKE_ROOT/data-protection"
+trap 'interrupt INT 130' INT
+trap 'interrupt TERM 143' TERM
+printf 'phase,elapsed_seconds\n' > "$PHASE_DURATIONS"
+printf 'timestamp_utc,temperature_millic,throttle,mem_available_kib,load_1m,temp_available_kib,docker_available_kib,disk_read_sectors,disk_write_sectors\n' > "$HOST_SAMPLES"
+start_phase preflight
 chmod 700 "$TEMP_ROOT" "$STATE_ROOT" "$AGENT_ROOT" "$DATA_PROTECTION_ROOT" "$PUBLISH_SMOKE_ROOT"
 
 HOST_ARCH="$(uname -m)"
@@ -367,6 +460,8 @@ readonly NETWORK_TRANSPORT
 DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}')"
 readonly DOCKER_ROOT
 [[ -n "$DOCKER_ROOT" && -d "$DOCKER_ROOT" ]] || fail "Docker root is unavailable"
+sample_host >> "$HOST_SAMPLES" &
+SAMPLER_PID=$!
 DOCKER_SOURCE="$(findmnt -no SOURCE --target "$DOCKER_ROOT")"
 TEMP_SOURCE="$(findmnt -no SOURCE --target "$TEMP_BASE")"
 WORKSPACE_SOURCE="$(findmnt -no SOURCE --target "$REPO_ROOT")"
@@ -428,24 +523,6 @@ jq -n \
     '{schemaVersion:"hvo-arm64-runner-preflight-v1",architecture:$architecture,docker:{os:$os,architecture:$dockerArchitecture,version:$dockerVersion,storageSource:$dockerStorageSource},kernel:$kernel,dotnetSdk:$sdk,sqliteVersion:$sqliteVersion,processorCount:$processorCount,memoryBytes:$memoryBytes,runnerStorageSource:$runnerStorageSource,workspaceStorageSource:$workspaceStorageSource,networkInterface:$networkInterface,networkTransport:$networkTransport,wiredCarrierAvailable:$wiredCarrierAvailable,piModel:$piModel,initialThrottle:$initialThrottle}' \
     > "$RESULTS/preflight.json"
 
-printf 'timestamp_utc,temperature_millic,throttle,mem_available_kib,load_1m,temp_available_kib,docker_available_kib,disk_read_sectors,disk_write_sectors\n' > "$RESULTS/host-samples.csv"
-(
-    while true; do
-        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-            "$(read_temperature_millic)" \
-            "$(read_throttle)" \
-            "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" \
-            "$(awk '{ print $1 }' /proc/loadavg)" \
-            "$(df -Pk "$TEMP_BASE" | awk 'NR == 2 { print $4 }')" \
-            "$(df -Pk "$DOCKER_ROOT" | awk 'NR == 2 { print $4 }')" \
-            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $6 } END { print total + 0 }' /proc/diskstats)" \
-            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $10 } END { print total + 0 }' /proc/diskstats)"
-        sleep 5
-    done
-) >> "$RESULTS/host-samples.csv" &
-SAMPLER_PID=$!
-
 readonly CAMERA_PROJECT="$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj"
 readonly REPLAY_RUNNER_PROJECT="$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj"
 readonly CAMERA_TESTS="$REPO_ROOT/tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj"
@@ -465,49 +542,39 @@ readonly DOCKER_SERVER_ID
 
 [[ -z "$(git -C "$REPO_ROOT" status --porcelain=v1)" ]] || fail "source tree is dirty"
 
-printf 'phase,elapsed_seconds\n' > "$RESULTS/phase-durations.csv"
-phase_started=$SECONDS
+finish_phase
+start_phase build
 
-dotnet tool restore
+run_workload dotnet tool restore
 "$SCRIPT_DIR/test:linux-build-rids" --output "$RESULTS/build-rid-contract.json"
 for project in "$CAMERA_PROJECT" "$REPLAY_RUNNER_PROJECT" "$CAMERA_TESTS" "$ACCEPTANCE_TESTS" "$CATALOG_TESTS" "$CLI_TESTS"; do
-    dotnet restore "$project" --runtime linux-arm64
-    dotnet build "$project" --no-restore --configuration Release --runtime linux-arm64 -warnaserror
+    run_workload dotnet restore "$project" --runtime linux-arm64
+    run_workload dotnet build "$project" --no-restore --configuration Release --runtime linux-arm64 -warnaserror
 done
-printf 'build,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
+unit_tests_started=$SECONDS
 # Record the exact selection so the evidence shows any by-name exclusion that applied to this run.
-printf '%s\n' "$UNIT_FILTER" > "$RESULTS/unit-filter.txt"
+printf '%s\n' "$UNIT_FILTER" > "$UPLOAD_RESULTS/unit-filter.txt"
 [[ ! -e /tmp/hvo-no-docker.sock && ! -L /tmp/hvo-no-docker.sock ]] || fail "the disabled Unit Docker endpoint exists"
 for entry in \
     "$CAMERA_TESTS:cameraagent" \
     "$ACCEPTANCE_TESTS:cameraagent-acceptance" \
     "$CATALOG_TESTS:catalog-sqlite" \
     "$CLI_TESTS:deployment-cli"; do
-    project="${entry%%:*}"
-    name="${entry##*:}"
-    mkdir -p "$RESULTS/unit-$name"
     # The deployment CLI's installer-flow cases are Inconclusive without the production catalog bundle, and this
     # lane refuses any result that is not Passed, so the bundle the script was given is passed through.
-    HVO_PRODUCTION_CATALOG_BUNDLE="$BUNDLE" \
-    DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
-        dotnet test "$project" --no-build --configuration Release --runtime linux-arm64 --filter "$UNIT_FILTER" \
-        --results-directory "$RESULTS/unit-$name" --logger "trx;LogFileName=unit-$name-arm64.trx"
-    trx="$RESULTS/unit-$name/unit-$name-arm64.trx"
-    # Shared with scripts/test:cameraagent-ui; anchored to the result element rather than to the
-    # line, because a collapsed TRX defeats a line-oriented check in both directions (#769).
-    trx_assert_executed_and_passed "$trx" "$name Unit" || fail "$name Unit evidence did not record an executed, passing run"
+    run_unit_project "${entry%%:*}" "${entry##*:}"
 done
-printf 'unit-tests,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+printf 'unit-tests,%s\n' "$((SECONDS - unit_tests_started))" >> "$PHASE_DURATIONS"
 [[ "$(docker info --format '{{.ID}}')" == "$DOCKER_SERVER_ID" ]] || fail "Docker daemon changed after Unit tests"
 
-phase_started=$SECONDS
-dotnet restore "$CAMERA_PROJECT" --runtime linux-arm64
-dotnet publish "$CAMERA_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
+start_phase publish
+run_workload dotnet restore "$CAMERA_PROJECT" --runtime linux-arm64
+run_workload dotnet publish "$CAMERA_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
     --self-contained false -p:UseAppHost=true --output "$TEMP_ROOT/publish"
-dotnet restore "$REPLAY_RUNNER_PROJECT" --runtime linux-arm64
-dotnet publish "$REPLAY_RUNNER_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
+run_workload dotnet restore "$REPLAY_RUNNER_PROJECT" --runtime linux-arm64
+run_workload dotnet publish "$REPLAY_RUNNER_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
     --output "$TEMP_ROOT/replay-runner-publish"
 file "$TEMP_ROOT/publish/HVO.SkyMonitor.CameraAgent" | tee "$RESULTS/publish-elf.txt"
 readelf -h "$TEMP_ROOT/publish/HVO.SkyMonitor.CameraAgent" >> "$RESULTS/publish-elf.txt"
@@ -542,27 +609,27 @@ fi
     cd "$TEMP_ROOT/replay-runner-publish"
     find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RESULTS/replay-runner-linux-arm64.sha256"
 )
-printf 'publish,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
-HVO_INSTALLER_ALLOW_TEST_ROOT=1 dotnet run --project "$REPO_ROOT/src/HVO.SkyMonitor.Deployment.Cli" \
+start_phase catalog-install
+HVO_INSTALLER_ALLOW_TEST_ROOT=1 run_workload dotnet run --project "$REPO_ROOT/src/HVO.SkyMonitor.Deployment.Cli" \
     --no-build --configuration Release --runtime linux-arm64 -- \
     catalog install --catalog-bundle "$BUNDLE" --product-root "$STATE_ROOT" \
     > "$RESULTS/catalog-install.log"
 readonly CATALOG_DATABASE="$CATALOG_ROOT/current/hyg_v44.sqlite"
 [[ "$(sqlite3 "$CATALOG_DATABASE" 'PRAGMA quick_check;')" == ok ]] || fail "installed catalog quick_check failed"
 sha256sum "$CATALOG_DATABASE" > "$RESULTS/catalog-database.sha256"
-printf 'catalog-install,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
 git -C "$REPO_ROOT" rev-parse HEAD > "$RESULTS/source-revision.txt"
-phase_started=$SECONDS
+start_phase image-build
 # The pinned base images are the dotnet-sdk and dotnet-aspnet alias stages, kept on FROM lines for Dependabot (#1321).
 mapfile -t base_images < <(awk '$1 == "FROM" && $3 == "AS" && ($4 == "dotnet-sdk" || $4 == "dotnet-aspnet") { print $2 }' "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/Dockerfile" | sort -u)
 printf '[]\n' > "$RESULTS/base-images.json"
 SDK_IMAGE_DIGEST=""
 ASPNET_IMAGE_DIGEST=""
 for base_image in "${base_images[@]}"; do
-    docker pull --platform linux/arm64 "$base_image" >/dev/null
+    run_workload docker pull --platform linux/arm64 "$base_image" >/dev/null
     docker image inspect "$base_image" > "$TEMP_ROOT/base-image.json"
     jq -e '.[0].Architecture == "arm64" and .[0].Os == "linux" and (.[0].RepoDigests | length > 0)' \
         "$TEMP_ROOT/base-image.json" >/dev/null || fail "base image is not immutable native Linux ARM64: $base_image"
@@ -581,7 +648,7 @@ for base_image in "${base_images[@]}"; do
 done
 readonly SDK_IMAGE_DIGEST ASPNET_IMAGE_DIGEST
 [[ -n "$SDK_IMAGE_DIGEST" && -n "$ASPNET_IMAGE_DIGEST" ]] || fail "resolved base-image digests are incomplete"
-docker build --pull --platform linux/arm64 --build-arg "HVO_SOURCE_REVISION=$(<"$RESULTS/source-revision.txt")" \
+run_workload docker build --pull --platform linux/arm64 --build-arg "HVO_SOURCE_REVISION=$(<"$RESULTS/source-revision.txt")" \
     --build-arg "SOURCE_DATE_EPOCH=$(git -C "$REPO_ROOT" show -s --format=%ct "$(<"$RESULTS/source-revision.txt")")" \
     --build-arg "DOTNET_SDK_IMAGE=$SDK_IMAGE_DIGEST" \
     --build-arg "DOTNET_ASPNET_IMAGE=$ASPNET_IMAGE_DIGEST" \
@@ -593,7 +660,7 @@ image_config="$(tar -xOf "$TEMP_ROOT/image.tar" manifest.json | jq -er 'if lengt
 image_config_digest="$(tar -xOf "$TEMP_ROOT/image.tar" "$image_config" | sha256sum)"
 image_config_digest="sha256:${image_config_digest%% *}"
 printf '%s\n' "$image_config_digest" > "$RESULTS/image-config-digest.txt"
-docker load --input "$TEMP_ROOT/image.tar" > "$RESULTS/docker-load.log"
+run_workload docker load --input "$TEMP_ROOT/image.tar" > "$RESULTS/docker-load.log"
 IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
 rm -f -- "$TEMP_ROOT/image.tar"
 printf '%s\n' "$IMAGE_ID" | tee "$RESULTS/image-id.txt"
@@ -623,12 +690,12 @@ grep -q '"protocolVersion":1' "$RESULTS/replay-runner-image-capabilities.json" \
 grep -q '"status":"Completed"' "$RESULTS/replay-runner-image-capabilities.json" \
     || fail "embedded replay runner did not complete warmup"
 docker history --no-trunc "$IMAGE_ID" > "$RESULTS/image-history.txt"
-printf 'image-build,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
-python3 -B "$SILO_SMOKE" prepare "$RUN_KEY" "$SILO_NETWORK" "$SILO_ROOT" \
+start_phase silo-setup
+run_workload python3 -B "$SILO_SMOKE" prepare "$RUN_KEY" "$SILO_NETWORK" "$SILO_ROOT" \
     "$PUBLISH_SILO_SETTINGS" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
-printf 'silo-setup,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
 OWNER_PASSWORD="Arm64-$(tr -d '-' </proc/sys/kernel/random/uuid)-Aa1!"
 readonly OWNER_PASSWORD
@@ -643,7 +710,7 @@ readonly INSTALL_TOKEN
         "$CONFIG_PATH" > "$PUBLISH_SMOKE_CONFIG"
 )
 
-phase_started=$SECONDS
+start_phase publish-smoke
 (
     cd "$TEMP_ROOT/publish"
     exec env \
@@ -693,10 +760,10 @@ PUBLISH_PID=""
 if grep -Eq '\[[^]]+ (ERR|FTL)\]|Unhandled exception' "$RESULTS/publish-smoke.log"; then
     fail "published CameraAgent logged a runtime error"
 fi
-printf 'publish-smoke,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
-timeout 60 docker run --detach \
+start_phase container-smoke
+run_workload timeout 60 docker run --detach \
     --pull never \
     --name "$CONTAINER" \
     --label "$OWNERSHIP_LABEL" \
@@ -757,7 +824,7 @@ docker stats --no-stream --format '{{json .}}' "$CONTAINER" > "$RESULTS/containe
 ) > "$RESULTS/container-samples.jsonl" &
 CONTAINER_SAMPLER_PID=$!
 
-timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
+run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     -H "X-HVO-Installation-Token: $INSTALL_TOKEN" \
     http://127.0.0.1:8080/api/internal/owner-bootstrap/installation-verification \
     > "$RESULTS/installation-verification.json"
@@ -796,7 +863,7 @@ if grep -Fq 'Created camera module ZwoAsi' "$RESULTS/cameraagent.log"; then
     fail "ZWO module was created during VirtualSky smoke"
 fi
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "$CONTAINER")" == healthy ]] || fail "CameraAgent was not healthy before shutdown"
-timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
+run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     http://127.0.0.1:8080/health > "$RESULTS/health.json"
 jq -e '
     ([.checks[] | select(.status == "Unhealthy")] | length) == 0 and
@@ -804,7 +871,7 @@ jq -e '
         all(.[]; . as $required | any($health.checks[]; .name == $required and .status == "Healthy")))
 ' "$RESULTS/health.json" >/dev/null || fail "CameraAgent detailed health contains an unhealthy or missing required check"
 
-docker stop --time 45 "$CONTAINER" >/dev/null
+run_workload docker stop --time 45 "$CONTAINER" >/dev/null
 capture_docker_logs
 [[ "$(docker inspect --format '{{.State.ExitCode}}' "$CONTAINER")" == 0 ]] || fail "CameraAgent did not exit cleanly"
 grep -Fq 'Capture lane workers drained before shutdown' "$RESULTS/cameraagent.log" || fail "CameraAgent did not report drained capture lanes"
@@ -830,9 +897,9 @@ pending_count="$(sqlite3 "$RAW_INGRESS_DATABASE" "SELECT count(*) FROM capture_l
 (( pending_count == 0 )) || fail "capture lanes retained non-completed work after shutdown"
 abandoned_count="$(sqlite3 "$RAW_INGRESS_DATABASE" "SELECT count(*) FROM capture_lane_work WHERE state = 'abandoned';")"
 (( abandoned_count == 0 )) || fail "capture lanes abandoned work during the bounded smoke"
-python3 -B "$SILO_SMOKE" verify-captures "$RUN_KEY" "$SILO_NETWORK" "$AGENT_ROOT" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
-printf 'container-smoke,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+run_workload python3 -B "$SILO_SMOKE" verify-captures "$RUN_KEY" "$SILO_NETWORK" "$AGENT_ROOT" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
+finish_phase
 du -sb "$AGENT_ROOT" > "$RESULTS/retained-storage-bytes.txt"
 du -sb "$SILO_ROOT/silo" | awk '{ print $1 }' > "$RESULTS/silo-retained-storage-bytes.txt"
 
-printf 'Native ARM64 CameraAgent evidence completed: %s\n' "$RESULTS"
+printf 'Native ARM64 CameraAgent evidence completed: %s\n' "$UPLOAD_RESULTS"
