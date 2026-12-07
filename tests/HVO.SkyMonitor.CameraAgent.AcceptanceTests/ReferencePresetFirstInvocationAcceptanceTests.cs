@@ -86,10 +86,7 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
                       "dependsOn":["ProjectedScene"], "required":false,
                       "publication":{"persistence":"durable-local"} }
                     """));
-                steps.Add(JsonNode.Parse("""
-                    { "type":"SceneStylePresentationLayerV1", "id":"ScenePresentation", "required":false,
-                      "dependsOn":["ProjectedScene","Measured"] }
-                    """));
+                Find("ScenePresentation")["dependsOn"] = new JsonArray("ProjectedScene", "Measured");
             }
             await File.WriteAllTextAsync(Path.Combine(root, "cameraagent.browser.json"), config.ToJsonString()).ConfigureAwait(false);
             await File.WriteAllTextAsync(Path.Combine(evidenceRoot, "config.json"), config.ToJsonString()).ConfigureAwait(false);

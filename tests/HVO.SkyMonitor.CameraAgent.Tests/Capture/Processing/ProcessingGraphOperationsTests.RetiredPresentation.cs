@@ -68,12 +68,7 @@ public sealed partial class ProcessingGraphOperationsTests
             var config = await ReadInstallerGraphAsync(3, token).ConfigureAwait(false);
             var historical = await ReadBeta1SiloGraphAsync(generation, config, token).ConfigureAwait(false);
             var logger = new RetiredGraphLogger();
-            using var provider = CreateProvider(root, configureServices: services =>
-            {
-                services.AddSingleton<ILogger<CaptureProcessingPipelineFactory>>(logger);
-                services.AddSingleton<ICelestialCatalog>(new QueryFixtureCatalog());
-                services.AddCameraModule<VirtualSkyCameraModule>("VirtualSky");
-            });
+            using var provider = CreateBeta1InstallerProvider(root, logger);
             await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(token).ConfigureAwait(false);
             await provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>().InitializeAsync(historical, token).ConfigureAwait(false);
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
@@ -93,6 +88,128 @@ public sealed partial class ProcessingGraphOperationsTests
             var stored = await operations.ReadRevisionSnapshotAsync(revisionId, token).ConfigureAwait(false);
             CollectionAssert.AreEqual(pipelineJson, stored.PipelineJson);
             CollectionAssert.AreEqual(definitionJson, stored.DefinitionJson);
+        }
+        finally
+        {
+            DeletePhysicalQueryRoot(root);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    public async Task Beta1InstallerScheduleCanBePreviewedStagedActivatedAndRolledBack(int generation)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = timeout.Token;
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-retired-installer-schedule");
+        try
+        {
+            var current = await ReadInstallerGraphAsync(3, token).ConfigureAwait(false);
+            var historical = await ReadBeta1SiloGraphAsync(generation, current, token).ConfigureAwait(false);
+            var logger = new RetiredGraphLogger();
+            using var provider = CreateBeta1InstallerProvider(root, logger);
+            var store = provider.GetRequiredService<SqliteCaptureScheduleStore>();
+            var initial = await store.InitializeAsync(historical, token).ConfigureAwait(false);
+            var runtime = provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>();
+            await runtime.InitializeAsync(historical, token).ConfigureAwait(false);
+            var original = initial.ActiveRevision;
+            var schedule = original.Profile.Schedule;
+            var edited = original.Profile with
+            {
+                Schedule = schedule with
+                {
+                    SetpointProfiles = schedule.SetpointProfiles.Select(setpoint => setpoint with
+                    {
+                        CaptureInterval = setpoint.CaptureInterval + TimeSpan.FromSeconds(1)
+                    }).ToArray()
+                }
+            };
+
+            logger.Notices.Clear();
+            var preview = runtime.Preview(edited, 1);
+            Assert.AreEqual(CaptureScheduleContract.ComputeSha256(edited.Schedule), preview.ScheduleRevisionSha256);
+            AssertInstallerGraphNotices(logger);
+            var staged = await runtime.StageAsync(edited, "stage-beta1-schedule", initial.Version, "owner", null, token)
+                .ConfigureAwait(false);
+            Assert.IsNotNull(staged.PendingRevision);
+            Assert.AreEqual(LocalCaptureProfileContract.ComputeSha256(edited), staged.PendingRevision.ProfileSha256);
+            var activated = await runtime.ActivateAsync(staged.PendingRevision.RevisionId, "apply-beta1-schedule",
+                staged.Version, "owner", null, token).ConfigureAwait(false);
+            Assert.AreEqual(staged.PendingRevision.RevisionId, activated.ActiveRevision.RevisionId);
+            Assert.AreEqual(activated.ActiveRevision.RevisionId, runtime.Snapshot!.Revision.RevisionId);
+
+            var latest = await runtime.StageAsync(LocalCaptureProfileDefinition.CreateEffectiveForConfiguration(current),
+                "stage-beta2-schedule", activated.Version, "owner", null, token).ConfigureAwait(false);
+            Assert.IsNotNull(latest.PendingRevision);
+            var upgraded = await runtime.ActivateAsync(latest.PendingRevision.RevisionId, "apply-beta2-schedule",
+                latest.Version, "owner", null, token).ConfigureAwait(false);
+            logger.Notices.Clear();
+            var rolledBack = await runtime.RollbackAsync(original.RevisionId, "rollback-to-beta1-schedule",
+                upgraded.Version, "owner", null, token).ConfigureAwait(false);
+            Assert.AreEqual(original.RevisionId, rolledBack.ActiveRevision.RevisionId);
+            Assert.AreEqual(original.ProfileSha256,
+                LocalCaptureProfileContract.ComputeEffectiveSha256(runtime.Snapshot!.Configuration));
+            AssertInstallerGraphNotices(logger);
+
+            var reloaded = await store.GetRevisionAsync(original.RevisionId, token).ConfigureAwait(false);
+            Assert.AreEqual(original.ProfileSha256, reloaded.ProfileSha256);
+            CollectionAssert.AreEqual(historical.Pipeline.Steps.Select(step => step.Type).ToArray(),
+                reloaded.Profile.ProcessingSteps.Select(step => step.Type).ToArray());
+        }
+        finally
+        {
+            DeletePhysicalQueryRoot(root);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    public async Task Beta1InstallerScheduleAllowsNamedRigStagingAndStartupPreparation(int generation)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var token = timeout.Token;
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-retired-installer-named-rig");
+        try
+        {
+            var current = await ReadInstallerGraphAsync(3, token).ConfigureAwait(false);
+            var historical = await ReadBeta1SiloGraphAsync(generation, current, token).ConfigureAwait(false);
+            var logger = new RetiredGraphLogger();
+            using var provider = CreateBeta1InstallerProvider(root, logger);
+            var store = provider.GetRequiredService<SqliteCaptureScheduleStore>();
+            var initial = await store.InitializeAsync(historical, token).ConfigureAwait(false);
+            var runtime = provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>();
+            await runtime.InitializeAsync(historical, token).ConfigureAwait(false);
+            var rigs = provider.GetRequiredService<SqliteNamedRigProfileStore>();
+            var catalog = await rigs.ImportActiveAsync(initial.ActiveRevision, token).ConfigureAwait(false);
+            var installed = catalog.Revisions.Single();
+            var replacement = await rigs.RetainCalibratedOpticsAsync(installed.RevisionId, catalog.Selection.Version,
+                "Replacement optics", installed.Rig.Optics with { CalibrationVersion = "replacement-v2" }, token)
+                .ConfigureAwait(false);
+
+            logger.Notices.Clear();
+            var preview = await rigs.PreviewAsync(replacement.RevisionId, token).ConfigureAwait(false);
+            Assert.IsTrue(preview.Valid, preview.Failure);
+            AssertInstallerGraphNotices(logger);
+            logger.Notices.Clear();
+            var staged = await rigs.StageAsync(replacement.RevisionId, catalog.Selection.Version, "stage-named-rig",
+                "owner", true, preview.ScheduleRevisionId, preview.ScheduleProfileSha256, token).ConfigureAwait(false);
+            Assert.AreEqual("restart_required", staged.Disposition);
+            AssertInstallerGraphNotices(logger);
+
+            var snapshot = await store.GetSnapshotAsync(token).ConfigureAwait(false);
+            Assert.IsNotNull(snapshot.PendingRevision);
+            Assert.AreEqual(staged.ScheduleRevisionId, snapshot.PendingRevision.RevisionId);
+            logger.Notices.Clear();
+            var prepared = await runtime.PrepareStartupAsync(snapshot.PendingRevision,
+                snapshot.PendingRevision.Profile.ApplyTo(historical), token).ConfigureAwait(false);
+            Assert.AreEqual(snapshot.PendingRevision.ProfileSha256,
+                LocalCaptureProfileContract.ComputeEffectiveSha256(prepared.Configuration));
+            Assert.AreEqual(replacement.Rig.Optics, prepared.Configuration.Rig.Optics);
+            Assert.AreEqual(snapshot.Version, prepared.PreparedStateVersion);
+            Assert.AreEqual(initial.ActiveRevision.RevisionId, runtime.Snapshot!.Revision.RevisionId);
+            AssertInstallerGraphNotices(logger);
         }
         finally
         {
@@ -253,14 +370,22 @@ public sealed partial class ProcessingGraphOperationsTests
         => new FileCameraAgentConfigurationLoader(
             Options.Create(new CameraAgentHostOptions
             {
-                ConfigFilePath = InstallerFixturePath(generation),
+                ConfigFilePath = InstallerCameraModuleFixture.GetPath(generation),
                 Observatory = new ObservatoryLocation(0, 0, 0, "UTC")
             }), NullLogger<FileCameraAgentConfigurationLoader>.Instance).LoadAsync(token);
+
+    private static ServiceProvider CreateBeta1InstallerProvider(string root, RetiredGraphLogger logger)
+        => CreateProvider(root, configureServices: services =>
+        {
+            services.AddSingleton<ILogger<CaptureProcessingPipelineFactory>>(logger);
+            services.AddSingleton<ICelestialCatalog>(new QueryFixtureCatalog());
+            services.AddCameraModule<VirtualSkyCameraModule>("VirtualSky");
+        });
 
     private static async Task<CameraModuleConfig> ReadBeta1SiloGraphAsync(int generation, CameraModuleConfig current, CancellationToken token)
     {
         // The frozen beta.1 fixtures record filesystem options. Silo installs used the same edges and current storage options.
-        using var fixture = JsonDocument.Parse(await File.ReadAllBytesAsync(InstallerFixturePath(generation), token).ConfigureAwait(false));
+        using var fixture = JsonDocument.Parse(await File.ReadAllBytesAsync(InstallerCameraModuleFixture.GetPath(generation), token).ConfigureAwait(false));
         var pipeline = fixture.RootElement.GetProperty("pipeline").Deserialize<CapturePipelineConfig>(InstallerPipelineJson)!;
         var storage = current.Pipeline.Steps.Where(step => step.Type == "Storage").ToDictionary(step => step.Id!);
         return current with
@@ -272,10 +397,6 @@ public sealed partial class ProcessingGraphOperationsTests
             }
         };
     }
-
-    private static string InstallerFixturePath(int generation)
-        => Path.Combine(AppContext.BaseDirectory, "Fixtures", "installer-configuration-defaults",
-            $"installer-defaults-{generation}.camera-module.json");
 
     private static async Task<(string RevisionId, byte[] PipelineJson, byte[] DefinitionJson)> StoreBeta1RevisionAsync(
         string root, ProcessingGraphOperationsCoordinator operations, ProcessingGraphRegistryState registry,

@@ -118,9 +118,9 @@ public sealed class CaptureScheduleRuntimeCoordinator(
                 return initialized;
             }
             var durable = await _store.InitializeRuntimeAsync(configuration,
-                candidate => ValidateConfiguration(candidate, CaptureProcessingGraphCompilation.ConfiguredBootstrap), cancellationToken).ConfigureAwait(false);
+                candidate => ValidateConfiguration(candidate), cancellationToken).ConfigureAwait(false);
             var activeConfiguration = durable.ActiveRevision.Profile.ApplyTo(configuration);
-            ValidateConfiguration(activeConfiguration, CaptureProcessingGraphCompilation.ActiveProfile);
+            ValidateConfiguration(activeConfiguration, activeProfile: true);
             var snapshot = await CreateSnapshotAsync(
                 durable.ActiveRevision,
                 durable.PendingRevision?.RevisionId,
@@ -732,20 +732,18 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         };
     }
 
-    private void ValidateConfiguration(
-        CameraModuleConfig configuration, CaptureProcessingGraphCompilation compilation = CaptureProcessingGraphCompilation.Proposal)
+    private void ValidateConfiguration(CameraModuleConfig configuration, bool activeProfile = false)
     {
         try
         {
             FileCameraAgentConfigurationLoader.ValidateConfig(configuration);
             _moduleConfigurationValidator?.Validate(configuration);
             configuration = graphOperations?.ExpandConfiguredProfile(configuration) ?? configuration;
-            var graph = compilation switch
-            {
-                CaptureProcessingGraphCompilation.ConfiguredBootstrap => _pipelineFactory.CreateBootstrapGraph(configuration),
-                CaptureProcessingGraphCompilation.ActiveProfile => _pipelineFactory.CreateActiveProfileGraph(configuration),
-                _ => _pipelineFactory.CreateGraph(configuration)
-            };
+            // Schedule and named-rig edits can carry forward a saved pipeline verbatim.
+            // Omit retired nodes during validation without rewriting that pipeline.
+            var graph = activeProfile
+                ? _pipelineFactory.CreateActiveProfileGraph(configuration)
+                : _pipelineFactory.CreateBootstrapGraph(configuration);
             graph.DisposeSteps();
         }
         catch (CaptureProfileCompatibilityException)
