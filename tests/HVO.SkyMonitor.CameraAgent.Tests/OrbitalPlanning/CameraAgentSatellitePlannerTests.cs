@@ -2,8 +2,10 @@ using System.Globalization;
 using System.Text;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.SkyMap;
+using HVO.SkyMonitor.CameraAgent.Tests.Orbital;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.OrbitalPlanning;
 
@@ -70,6 +72,28 @@ public sealed class CameraAgentSatellitePlannerTests
         Assert.IsTrue(view.Context.Observer.EffectiveAtInstant);
         Assert.AreEqual(1, view.MatchingObjects);
         Assert.AreEqual(1, view.SelectedObjects);
+    }
+
+    [TestMethod]
+    [DataRow("123456", "payload")]
+    [DataRow("123457", "rocket-body")]
+    [DataRow("123458", "debris")]
+    public async Task PrivateGpPlanningSelectsWidePopulationAndRetainsProviderLineage(string catalogNumber, string type)
+    {
+        var input = new PlanningTestInputs();
+        var candidate = CelesTrakGpNormalizer.CreateSpaceTrackCandidate(CelesTrakGpTestData.Retrieved(SpaceTrackGpTestData.WideCsv()));
+        Assert.IsNotNull(candidate.Snapshot, candidate.Detail);
+        input.Snapshots.Current = candidate.Snapshot;
+        var request = await input.RequestAsync(catalogNumber).ConfigureAwait(false);
+        var result = await input.Planner.SearchAsync(request, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, result.Outcome, result.Message);
+        Assert.AreEqual(OrbitalContract.SpaceTrackGpCsvProfile, result.Value!.SnapshotProfileVersion);
+        var pass = result.Value.Passes.Single();
+        Assert.AreEqual(catalogNumber, pass.Pass.Lineage.ObjectIdentity.CatalogNumber);
+        Assert.AreEqual(SpaceTrackGpSource.DatasetKey, pass.Pass.Lineage.SourceDataset);
+        Assert.AreEqual(SpaceTrackGpSource.ProviderKey, pass.Source?.Provider);
+        Assert.AreEqual(type, candidate.Snapshot.RecordsFor(new("norad", catalogNumber)).Single().SourceAssertedType);
     }
 
     [TestMethod]

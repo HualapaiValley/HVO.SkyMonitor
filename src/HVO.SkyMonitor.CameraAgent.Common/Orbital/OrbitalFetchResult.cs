@@ -22,7 +22,10 @@ public enum OrbitalFetchDisposition
     TimedOut,
 
     /// <summary>A 200 response whose media type, encoding, declared length or size bounds were not accepted.</summary>
-    ResponseRejected
+    ResponseRejected,
+
+    /// <summary>The authenticated service answered without a usable session. Operator intervention is required.</summary>
+    AuthenticationHalt
 }
 
 /// <summary>

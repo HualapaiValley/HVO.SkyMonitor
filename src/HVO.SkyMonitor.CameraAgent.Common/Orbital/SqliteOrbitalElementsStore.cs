@@ -12,7 +12,7 @@ using Microsoft.Extensions.Logging;
 namespace HVO.SkyMonitor.CameraAgent.Common.Orbital;
 
 /// <summary>
-/// The durable CelesTrak GP acquisition authority for one CameraAgent: a STRICT WAL SQLite ledger plus immutable,
+/// The durable GP acquisition authority for one provider on one CameraAgent: a STRICT WAL SQLite ledger plus immutable,
 /// content-addressed raw, payload and manifest files under one exclusively locked root.
 /// </summary>
 /// <remarks>
@@ -29,7 +29,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
     /// <summary>The CelesTrak usage floor: no configuration may admit outbound attempts more often than this.</summary>
     public static readonly TimeSpan MinimumProviderAttemptInterval = TimeSpan.FromHours(2);
 
-    internal const string ProviderKey = "celestrak";
+    internal const string ProviderKey = CelesTrakGpSource.ProviderKey;
     internal const int MaximumRawBytes = 32 * 1024 * 1024;
     internal const int MaximumCodeLength = 128;
     internal const int MaximumTextLength = 512;
@@ -129,6 +129,13 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
 
     internal bool IsInitialized => _initialized;
 
+    internal bool AcceptsSource(OrbitalSnapshotManifestV1 manifest) => manifest.Sources.Count == 1 &&
+        (_settings.SpaceTrack
+            ? manifest.ProfileVersion == OrbitalContract.SpaceTrackGpCsvProfile &&
+                manifest.Sources[0] is { Provider: SpaceTrackGpSource.ProviderKey, DatasetKey: SpaceTrackGpSource.DatasetKey }
+            : manifest.ProfileVersion != OrbitalContract.SpaceTrackGpCsvProfile &&
+                manifest.Sources[0].Provider == ProviderKey);
+
     /// <summary>The active manifest identity as committed by this owner; null before the first activation.</summary>
     internal string? ActiveManifestSha256 => _activeManifestSha256;
 
@@ -156,7 +163,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 UPDATE orbital_provider_state
                 SET halt_since_unix_ms = $now, halt_reason = 'orbital.recovery-provider-authority-unknown',
                     revision = revision + 1
-                WHERE provider = 'celestrak' AND halt_since_unix_ms IS NULL;
+                WHERE halt_since_unix_ms IS NULL;
                 """, token, ("$now", ToUnixMilliseconds(Truncate(Now())))).ConfigureAwait(false);
             await transaction.CommitAsync(token).ConfigureAwait(false);
             return true;
@@ -179,7 +186,8 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
             using var transaction = BeginImmediate(connection);
             var policy = await ReadPolicyAsync(connection, transaction, token).ConfigureAwait(false);
             var now = Truncate(Now());
-            var floor = NextPermittedAttempt(policy.LastAttemptStartedUnixMs, policy.LastServerErrorCompletedUnixMs);
+            var floor = NextPermittedAttempt(policy.LastAttemptStartedUnixMs, policy.LastServerErrorCompletedUnixMs,
+                policy.LastAttemptCompletedUnixMs);
             if (policy.Halt is { } halt)
             {
                 return new OrbitalAttemptAdmission(OrbitalAdmissionStatus.Halted, null, floor, halt);
@@ -202,8 +210,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 ("$trigger", trigger.ToString()), ("$now", ToUnixMilliseconds(now))).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction, """
                 UPDATE orbital_provider_state
-                SET attempt_sequence = $sequence, last_attempt_started_unix_ms = $now, revision = revision + 1
-                WHERE provider = 'celestrak';
+                SET attempt_sequence = $sequence, last_attempt_started_unix_ms = $now, revision = revision + 1;
                 """, token, ("$sequence", sequence), ("$now", ToUnixMilliseconds(now))).ConfigureAwait(false);
             // The ledger row and the floor are durable before any outbound request can be made.
             await transaction.CommitAsync(token).ConfigureAwait(false);
@@ -234,9 +241,11 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 ? string.Create(CultureInfo.InvariantCulture, $"provider returned HTTP {defaultStatus}")
                 : string.Concat(InvalidHttpStatusReasonCode, ": no valid HTTP status recorded; the provider status line was outside 100-599")
             : boundedReason;
+        var authenticationHalt = _settings.SpaceTrack && normalizedReason.StartsWith(
+            OrbitalElementsRefreshJob.AuthenticationHaltReasonCode, StringComparison.Ordinal);
         var attemptReasonCode = httpStatusCode is { } status
             ? string.Create(CultureInfo.InvariantCulture, $"orbital.provider-http-{status}")
-            : InvalidHttpStatusReasonCode;
+            : authenticationHalt ? OrbitalElementsRefreshJob.AuthenticationHaltReasonCode : InvalidHttpStatusReasonCode;
         object statusValue = httpStatusCode.HasValue ? httpStatusCode.Value : DBNull.Value;
         // Deliberately not cancellable: a lost halt would permit another request to a refusing provider.
         _ = cancellationToken;
@@ -249,15 +258,14 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 attemptReasonCode, normalizedReason, now, token, httpStatus: httpStatusCode).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction, """
                 UPDATE orbital_provider_state
-                SET halt_since_unix_ms = $now, halt_http_status = $status, halt_reason = $reason, revision = revision + 1
-                WHERE provider = 'celestrak';
+                SET halt_since_unix_ms = $now, halt_http_status = $status, halt_reason = $reason, revision = revision + 1;
                 """, token, ("$now", now), ("$status", statusValue), ("$reason", normalizedReason)).ConfigureAwait(false);
             await transaction.CommitAsync(token).ConfigureAwait(false);
             if (httpStatusCode is { } logged)
             {
                 ProviderHalted(_logger, logged, attemptId);
             }
-            else
+            else if (!authenticationHalt)
             {
                 ProviderHaltedInvalidStatus(_logger, attemptId);
             }
@@ -289,8 +297,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
             }
             await ExecuteAsync(connection, transaction, """
                 UPDATE orbital_provider_state
-                SET last_retrieval_success_utc_ticks = $ticks, revision = revision + 1
-                WHERE provider = 'celestrak';
+                SET last_retrieval_success_utc_ticks = $ticks, revision = revision + 1;
                 """, token, ("$ticks", ticks)).ConfigureAwait(false);
             await transaction.CommitAsync(token).ConfigureAwait(false);
             return true;
@@ -329,7 +336,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 haltRecorded = await ExecuteAsync(connection, transaction, """
                     UPDATE orbital_provider_state
                     SET halt_since_unix_ms = $now, halt_http_status = NULL, halt_reason = $reason
-                    WHERE provider = 'celestrak' AND halt_since_unix_ms IS NULL;
+                    WHERE halt_since_unix_ms IS NULL;
                     """, token, ("$now", now), ("$reason", ProviderOutcomeUnknownHaltReason)).ConfigureAwait(false) > 0;
             }
             await BumpRevisionAsync(connection, transaction, token).ConfigureAwait(false);
@@ -438,11 +445,10 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
             }
             await ExecuteAsync(connection, transaction, """
                 UPDATE orbital_provider_state
-                SET halt_since_unix_ms = NULL, halt_http_status = NULL, halt_reason = NULL, revision = revision + 1
-                WHERE provider = 'celestrak';
+                SET halt_since_unix_ms = NULL, halt_http_status = NULL, halt_reason = NULL, revision = revision + 1;
                 """, token).ConfigureAwait(false);
             var revision = await ScalarLongAsync(connection, transaction,
-                "SELECT revision FROM orbital_provider_state WHERE provider = 'celestrak';", token).ConfigureAwait(false);
+                "SELECT revision FROM orbital_provider_state;", token).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction, """
                 INSERT INTO orbital_commands(idempotency_key, command_kind, payload_sha256, halt_since_unix_ms,
                     halt_http_status, actor, reason, revision, recorded_unix_ms)
@@ -728,7 +734,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
             var seed = await ReadSeedAsync(connection, cancellationToken).ConfigureAwait(false);
             _phaseOffset = ComputePhaseOffset(seed);
             _activeManifestSha256 = await ScalarStringAsync(connection, null,
-                "SELECT active_manifest_sha256 FROM orbital_provider_state WHERE provider = 'celestrak';",
+                "SELECT active_manifest_sha256 FROM orbital_provider_state;",
                 cancellationToken).ConfigureAwait(false);
             var orphans = await ReconcileFilesAsync(connection, cancellationToken).ConfigureAwait(false);
             _initializationFailure = null;
@@ -759,8 +765,16 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
         {
             return;
         }
-        Directory.CreateDirectory(_rootPath);
-        var root = PhysicalRoot.Open(_rootPath);
+        if (!_settings.SpaceTrack)
+        {
+            Directory.CreateDirectory(_rootPath);
+        }
+        var root = _settings.SpaceTrack ? OpenPrivateRoot(_rootPath) : PhysicalRoot.Open(_rootPath);
+        if (_settings.SpaceTrack)
+        {
+            // Refuse a copied public database before creating the lock or the private store layout.
+            CheckDatabaseSchema(VerifyDatabasePaths(root));
+        }
         var lockPath = root.Resolve(LockFileName);
         try
         {
@@ -778,6 +792,19 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
         _root = root;
     }
 
+    internal static PhysicalRoot OpenPrivateRoot(string path)
+    {
+        const UnixFileMode nonOwnerAccess = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        var root = PhysicalRoot.Open(path);
+        PhysicalRoot.VerifyPath(Path.GetPathRoot(root.Path)!, root.Path, "open-private-orbital-store");
+        if (!OperatingSystem.IsLinux() || (File.GetUnixFileMode(root.Path) & nonOwnerAccess) != 0)
+        {
+            throw new UnauthorizedAccessException("The Space-Track store requires an owner-only Linux directory.");
+        }
+        return root;
+    }
+
     private void ReleaseLock()
     {
         _lock?.Dispose();
@@ -791,10 +818,11 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
         {
             throw new ArgumentException("The orbital elements root must be a fully qualified directory.", nameof(settings));
         }
-        if (settings.MinimumAttemptInterval < MinimumProviderAttemptInterval || settings.MinimumAttemptInterval > MaximumAttemptInterval)
+        var minimum = settings.SpaceTrack ? SpaceTrackGpSource.MinimumAttemptInterval : MinimumProviderAttemptInterval;
+        if (settings.MinimumAttemptInterval < minimum || settings.MinimumAttemptInterval > MaximumAttemptInterval)
         {
             throw new ArgumentOutOfRangeException(nameof(settings), settings.MinimumAttemptInterval,
-                "The orbital attempt interval must be at least two hours and at most 31 days.");
+                "The orbital attempt interval must respect the provider floor and be at most 31 days.");
         }
         if (settings.MaximumRetainedSnapshots is < 1 or > 1024)
         {
@@ -841,11 +869,10 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 a.outcome, a.run_key, a.reason_code, p.last_retrieval_success_utc_ticks, p.last_activation_unix_ms,
                 p.halt_since_unix_ms, p.halt_http_status, p.halt_reason,
                 p.quarantine_observed_unix_ms, p.quarantine_raw_sha256, p.quarantine_reason,
-                CASE WHEN a.http_status BETWEEN 500 AND 599 THEN a.completed_unix_ms END
+                CASE WHEN a.http_status BETWEEN 500 AND 599 THEN a.completed_unix_ms END, a.completed_unix_ms
             FROM orbital_provider_state AS p
             LEFT JOIN orbital_snapshots AS s ON s.manifest_sha256 = p.active_manifest_sha256
-            LEFT JOIN orbital_attempts AS a ON a.attempt_sequence = p.attempt_sequence
-            WHERE p.provider = 'celestrak';
+            LEFT JOIN orbital_attempts AS a ON a.attempt_sequence = p.attempt_sequence;
             """);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -867,7 +894,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
             NullableString(reader, 10),
             NullableTicks(reader, 11),
             NullableLong(reader, 12) is { } activated ? FromUnixMilliseconds(activated) : null,
-            NextPermittedAttempt(lastAttempt, NullableLong(reader, 19)),
+            NextPermittedAttempt(lastAttempt, NullableLong(reader, 19), NullableLong(reader, 20)),
             NullableLong(reader, 13) is { } since
                 ? new OrbitalProviderHalt(FromUnixMilliseconds(since), NullableInt(reader, 14), reader.GetString(15))
                 : null,
@@ -876,13 +903,16 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 : null);
     }
 
-    private DateTimeOffset? NextPermittedAttempt(long? lastAttemptStartedUnixMs, long? lastServerErrorCompletedUnixMs)
+    private DateTimeOffset? NextPermittedAttempt(long? lastAttemptStartedUnixMs, long? lastServerErrorCompletedUnixMs,
+        long? lastAttemptCompletedUnixMs)
     {
         if (lastAttemptStartedUnixMs is not { } started)
         {
             return null;
         }
-        var floor = FromUnixMilliseconds(started) + _settings.MinimumAttemptInterval;
+        // A poll can include both login and GP. Use settlement for Space-Track so latency cannot move GP GETs closer.
+        var anchor = _settings.SpaceTrack ? lastAttemptCompletedUnixMs ?? started : started;
+        var floor = FromUnixMilliseconds(anchor) + _settings.MinimumAttemptInterval;
         // The immutable attempt keeps the 5xx cooldown even after an operator clears the provider halt.
         if (lastServerErrorCompletedUnixMs is { } completed)
         {
@@ -896,7 +926,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
     private readonly record struct LedgerReconciliation(int Interrupted, string? UnknownOutcomeAttemptId, bool HaltRecorded);
 
     private sealed record ProviderPolicy(long AttemptSequence, long? LastAttemptStartedUnixMs, OrbitalProviderHalt? Halt,
-        string? InFlightAttemptId, long? LastServerErrorCompletedUnixMs);
+        string? InFlightAttemptId, long? LastServerErrorCompletedUnixMs, long? LastAttemptCompletedUnixMs);
 
     private static async ValueTask<ProviderPolicy> ReadPolicyAsync(
         SqliteConnection connection,
@@ -906,10 +936,9 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
         using var command = CreateCommand(connection, transaction, """
             SELECT p.attempt_sequence, p.last_attempt_started_unix_ms, p.halt_since_unix_ms, p.halt_http_status, p.halt_reason,
                 (SELECT attempt_id FROM orbital_attempts WHERE outcome = 'InFlight'),
-                CASE WHEN a.http_status BETWEEN 500 AND 599 THEN a.completed_unix_ms END
+                CASE WHEN a.http_status BETWEEN 500 AND 599 THEN a.completed_unix_ms END, a.completed_unix_ms
             FROM orbital_provider_state AS p
-            LEFT JOIN orbital_attempts AS a ON a.attempt_sequence = p.attempt_sequence
-            WHERE p.provider = 'celestrak';
+            LEFT JOIN orbital_attempts AS a ON a.attempt_sequence = p.attempt_sequence;
             """);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -923,7 +952,8 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
                 ? new OrbitalProviderHalt(FromUnixMilliseconds(since), NullableInt(reader, 3), reader.GetString(4))
                 : null,
             NullableString(reader, 5),
-            NullableLong(reader, 6));
+            NullableLong(reader, 6),
+            NullableLong(reader, 7));
     }
 
     private static async ValueTask RequireInFlightAsync(
@@ -983,7 +1013,7 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
         SqliteTransaction transaction,
         CancellationToken cancellationToken)
         => await ExecuteAsync(connection, transaction,
-            "UPDATE orbital_provider_state SET revision = revision + 1 WHERE provider = 'celestrak';",
+            "UPDATE orbital_provider_state SET revision = revision + 1;",
             cancellationToken).ConfigureAwait(false);
 
     private static string? ValidateResume(OrbitalResumeRequest request)

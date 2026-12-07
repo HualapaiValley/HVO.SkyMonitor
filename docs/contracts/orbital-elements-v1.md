@@ -42,13 +42,23 @@ A normalized record contains:
 | Elements | Mean motion rev/day; eccentricity; inclination, ascending node, argument of pericenter and mean anomaly in degrees; BStar in inverse Earth radii; original GP DOT/DDOT fields and convention; ephemeris/classification fields; optional element-set/revolution numbers |
 | Provenance | Parser/normalizer/profile version and source-asserted type/status only when supplied |
 
-CelesTrak GP CSV and retained GP JSON use the documented model constants for
-omitted fields under their respective profiles. Reject conflicting center/frame/time/theory,
+The CelesTrak GP CSV, retained GP JSON and Space-Track GP CSV profiles use the
+documented model constants for omitted fields. Reject conflicting center/frame/time/theory,
 nonfinite values, invalid eccentricity/inclination/mean motion, malformed
 identities, invalid intervals and unsupported ephemeris/model combinations.
 Normalize angles and negative zero consistently in typed data before hashing;
 UTC is canonical. Preserve source bytes unchanged. Never serialize modern
 records through TLE text or silently clamp corrupt elements.
+
+The Space-Track profile is `space-track-gp-csv-v1` with dataset key
+`space-track:gp:on-orbit`. It retains the GP row identifier (`GP_ID`) when
+supplied, along with source-asserted `OBJECT_TYPE` values for payloads, rocket
+bodies and debris. When a payload carries an `OPS_STATUS_CODE`, `+`, `P`, `B`,
+`S` and `X` map to active and `-` maps to inactive. Absent or unrecognized
+type and status stay unknown. GP may omit operational status. The complete
+query includes potentially inactive payloads regardless of label, and does
+not infer inactivity from a name, age or absence from the CelesTrak group.
+Analyst numbers 80,000–89,999 are excluded from normalized stable identities.
 
 DOT/DDOT retain the provider GP/TLE-field convention; adapter unit conversion
 matches the pinned reference initializer, with no extra factors of two/six.
@@ -230,15 +240,25 @@ release bundle carries the same credit in its manifest and accompanying
 notice. Retained GP JSON can display expanded attribution while its original
 manifest and bytes stay immutable. [Attribution and permitted use](../planning/orbital-data-decision-527.md#attribution-and-permitted-use)
 
-Space-Track is a strictly optional future supplement using each site operator's
-own account, with at most one poll per hour at a randomized minute. Shared HVO
-logins are prohibited.
+Space-Track is an independent, disabled-by-default supplement under the site
+operator's own account. Poll at most once per hour at an installation-specific
+off-boundary minute. The fixed CSV GP query requests current Earth-orbit records
+with null decay date and epoch newer than ten days, subject to account access.
+Provenance records **US Space Force / Space-Track**, the fixed public query URI,
+and the exact downloaded CSV hash. Login and session facts stay out of those
+descriptors.
 
-As a conservative application of the Space-Track User Agreement, HVO prohibits
-redistribution and keeps direct downloads, normalized data, derived outputs and
-backups at the account holder's site. Client enablement requires qualified
-dataset selection and explicit approval of terms, precedence and redistribution.
-The shipped host refresh accepts CelesTrak GP only.
+The private ledger retains the last-known-good snapshot across provider refusal,
+transport failure, and restart. Authorized local planning can use a verified
+private snapshot within `StaleAfterHours` of retrieval and with a newest epoch
+at most 48 hours old. When a verified public snapshot is available, the private
+snapshot must be at least as recent by both measures. Otherwise planning falls
+back to CelesTrak. Exact historical lookups still use the requested manifest
+identity. Each selected record must pass the same epoch and validity policy.
+The two ledgers and their manifests remain independent. Capture, replay,
+public orbital status and standard backups
+use only the public store. Keep direct Space-Track downloads, normalized data,
+derived planning outputs and private backups at the account holder's site.
 [Optional Space-Track policy](../planning/orbital-data-decision-527.md#optional-space-track)
 
 CameraAgent.Common owns a separate operational DTO for #528/#1392. It includes

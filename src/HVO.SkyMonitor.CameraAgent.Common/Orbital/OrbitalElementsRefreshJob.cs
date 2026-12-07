@@ -56,6 +56,7 @@ public sealed partial class OrbitalElementsRefreshJob
     internal const string AttemptInFlightReasonCode = "orbital.attempt-in-flight";
     internal const string ClientErrorReasonCode = "orbital.client-error";
     internal const string InvalidHttpStatusReasonCode = SqliteOrbitalElementsStore.InvalidHttpStatusReasonCode;
+    internal const string AuthenticationHaltReasonCode = "orbital.space-track-authentication-halt";
     internal const string CandidateRejectedReasonCode = "orbital.candidate-rejected";
     internal const string AttemptCancelledReasonCode = SqliteOrbitalElementsStore.AttemptCancelledReasonCode;
     internal const string ProviderOutcomeUnknownReasonCode = SqliteOrbitalElementsStore.ProviderOutcomeUnknownReasonCode;
@@ -70,6 +71,7 @@ public sealed partial class OrbitalElementsRefreshJob
     private readonly TimeProvider _timeProvider;
     private readonly OrbitalElementsTelemetry? _telemetry;
     private readonly ILogger<OrbitalElementsRefreshJob> _logger;
+    private readonly bool _spaceTrack;
 
     [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
         Justification = "No wait handle is ever materialized; the job lives for the host's lifetime.")]
@@ -84,6 +86,19 @@ public sealed partial class OrbitalElementsRefreshJob
         OrbitalElementsTelemetry? telemetry,
         ILogger<OrbitalElementsRefreshJob> logger,
         OrbitalSnapshotReader? reader = null)
+        : this(store, client, options, timeProvider, telemetry, logger, reader, spaceTrack: false)
+    {
+    }
+
+    internal OrbitalElementsRefreshJob(
+        IOrbitalElementsStore store,
+        IOrbitalElementsProviderClient client,
+        IOptions<CameraAgentHostOptions> options,
+        TimeProvider timeProvider,
+        OrbitalElementsTelemetry? telemetry,
+        ILogger<OrbitalElementsRefreshJob> logger,
+        OrbitalSnapshotReader? reader,
+        bool spaceTrack)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(client);
@@ -97,6 +112,7 @@ public sealed partial class OrbitalElementsRefreshJob
         _timeProvider = timeProvider;
         _telemetry = telemetry;
         _logger = logger;
+        _spaceTrack = spaceTrack;
     }
 
     /// <summary>
@@ -178,7 +194,8 @@ public sealed partial class OrbitalElementsRefreshJob
         DateTimeOffset scheduledForUtc,
         CancellationToken cancellationToken)
     {
-        if (!_options.Value.OrbitalElements.Enabled)
+        var configured = _options.Value.OrbitalElements;
+        if (!(_spaceTrack ? configured.SpaceTrack.Enabled : configured.Enabled))
         {
             return Skipped(DisabledReasonCode, "orbital elements refresh is disabled by configuration");
         }
@@ -317,6 +334,13 @@ public sealed partial class OrbitalElementsRefreshJob
         var fetch = await FetchAsync(cancellationToken).ConfigureAwait(false);
         switch (fetch.Disposition)
         {
+            case OrbitalFetchDisposition.AuthenticationHalt when _spaceTrack:
+                {
+                    var reason = string.Concat(AuthenticationHaltReasonCode, ": ", fetch.ReasonCode);
+                    context.Pending = PendingSettlement.Halt(null, reason);
+                    await _store.RecordHaltAsync(attemptId, null, reason, CancellationToken.None).ConfigureAwait(false);
+                    return Settled(OrbitalAttemptOutcome.ProviderHalted, Failed(AuthenticationHaltReasonCode, fetch.ReasonCode));
+                }
             case OrbitalFetchDisposition.HttpStatusHalt when fetch.HttpStatusCode is { } status && IsHaltStatus(status):
                 {
                     var reason = string.Create(CultureInfo.InvariantCulture, $"provider returned HTTP {status}; {fetch.Detail}");
@@ -377,7 +401,7 @@ public sealed partial class OrbitalElementsRefreshJob
         catch (Exception exception) when (!(exception is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
             // A client defect is not provider evidence: it closes the attempt as a transport failure.
-            ClientFaulted(_logger, exception);
+            ClientFaulted(_logger, exception.GetType().Name);
             fetch = new OrbitalFetchResult(OrbitalFetchDisposition.TransportFailure, null, startedUtc, _timeProvider.GetUtcNow(),
                 null, null, 0, null, null, null, ClientErrorReasonCode, string.Concat("exception=", exception.GetType().Name));
         }
@@ -389,11 +413,14 @@ public sealed partial class OrbitalElementsRefreshJob
     private async ValueTask<LocalAutomationExecution> NormalizeAndPublishAsync(
         AttemptContext context, OrbitalFetchResult fetch, byte[] raw, CancellationToken cancellationToken)
     {
-        var candidate = CelesTrakGpNormalizer.CreateCandidate(fetch);
+        var candidate = _spaceTrack
+            ? CelesTrakGpNormalizer.CreateSpaceTrackCandidate(fetch)
+            : CelesTrakGpNormalizer.CreateCandidate(fetch);
+        ReadOnlyMemory<byte> quarantineRaw = _spaceTrack ? ReadOnlyMemory<byte>.Empty : raw;
         cancellationToken.ThrowIfCancellationRequested();
         if (candidate.Snapshot is not { } snapshot)
         {
-            context.Pending = PendingSettlement.Quarantine(raw,
+            context.Pending = PendingSettlement.Quarantine(quarantineRaw,
                 candidate.RejectionReasonCode ?? CandidateRejectedReasonCode, candidate.Detail);
             return await QuarantineAsync(context, cancellationToken).ConfigureAwait(false);
         }
@@ -406,7 +433,7 @@ public sealed partial class OrbitalElementsRefreshJob
         catch (ArgumentException exception)
         {
             // The candidate did not bind to its own bytes; the store left the attempt in flight for this record.
-            context.Pending = PendingSettlement.Quarantine(raw, CandidateRejectedReasonCode, string.Concat(
+            context.Pending = PendingSettlement.Quarantine(quarantineRaw, CandidateRejectedReasonCode, string.Concat(
                 "exception=", exception.GetType().Name, "; parameter=", exception.ParamName ?? "none"));
             return await QuarantineAsync(context, cancellationToken).ConfigureAwait(false);
         }
@@ -633,8 +660,8 @@ public sealed partial class OrbitalElementsRefreshJob
     [LoggerMessage(7743, LogLevel.Warning, "Orbital elements store could not admit an attempt ({ReasonCode}); no request was made.")]
     private static partial void AdmissionFailed(ILogger logger, string reasonCode, Exception exception);
 
-    [LoggerMessage(7744, LogLevel.Warning, "Orbital elements provider client threw instead of returning a disposition.")]
-    private static partial void ClientFaulted(ILogger logger, Exception exception);
+    [LoggerMessage(7744, LogLevel.Warning, "Orbital elements provider client threw {ExceptionType} instead of returning a disposition.")]
+    private static partial void ClientFaulted(ILogger logger, string exceptionType);
 
     [LoggerMessage(7745, LogLevel.Warning, "Orbital elements attempt {AttemptId} failed ({ReasonCode}); closing it.")]
     private static partial void AttemptFaulted(ILogger logger, string attemptId, string reasonCode, Exception exception);

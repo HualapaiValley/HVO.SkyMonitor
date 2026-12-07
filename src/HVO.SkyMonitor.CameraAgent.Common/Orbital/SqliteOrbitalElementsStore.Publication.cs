@@ -105,8 +105,7 @@ public sealed partial class SqliteOrbitalElementsStore
             await ExecuteAsync(connection, transaction, """
                 UPDATE orbital_provider_state
                 SET quarantine_observed_unix_ms = $now, quarantine_raw_sha256 = $raw, quarantine_reason = $reason,
-                    revision = revision + 1
-                WHERE provider = 'celestrak';
+                    revision = revision + 1;
                 """, token, ("$now", now), ("$raw", (object?)sha256 ?? DBNull.Value), ("$reason", reasonCode))
                 .ConfigureAwait(false);
             await ExecuteAsync(connection, transaction, """
@@ -133,18 +132,17 @@ public sealed partial class SqliteOrbitalElementsStore
         string ManifestSha256,
         string ManifestFileSha256)
     {
-        public string RawExtension => Snapshot.Manifest.ProfileVersion == OrbitalContract.CelesTrakGpCsvProfile
-            ? CsvExtension : JsonExtension;
+        public string RawExtension => Snapshot.Manifest.ProfileVersion == OrbitalContract.CelesTrakGpProfile
+            ? JsonExtension : CsvExtension;
     }
 
     /// <summary>Proves the candidate, its canonical bytes and the raw provider bytes bind to one identity.</summary>
-    private static PreparedPublication Prepare(OrbitalSnapshot candidate, ReadOnlyMemory<byte> rawBytes)
+    private PreparedPublication Prepare(OrbitalSnapshot candidate, ReadOnlyMemory<byte> rawBytes)
     {
         var manifest = candidate.Manifest;
-        if (manifest.Sources.Count != 1 ||
-            !string.Equals(manifest.Sources[0].Provider, ProviderKey, StringComparison.Ordinal))
+        if (!AcceptsSource(manifest))
         {
-            throw new ArgumentException("An orbital candidate must carry exactly one CelesTrak source.", nameof(candidate));
+            throw new ArgumentException("An orbital candidate must carry exactly one source from the configured provider.", nameof(candidate));
         }
         var source = manifest.Sources[0];
         if (rawBytes.Length is 0 or > MaximumRawBytes || rawBytes.Length != source.RawLengthBytes)
@@ -264,8 +262,7 @@ public sealed partial class SqliteOrbitalElementsStore
             SELECT p.active_manifest_sha256, p.previous_manifest_sha256, p.snapshot_sequence, s.payload_sha256,
                 (SELECT state FROM orbital_snapshots WHERE manifest_sha256 = $sha)
             FROM orbital_provider_state AS p
-            LEFT JOIN orbital_snapshots AS s ON s.manifest_sha256 = p.active_manifest_sha256
-            WHERE p.provider = 'celestrak';
+            LEFT JOIN orbital_snapshots AS s ON s.manifest_sha256 = p.active_manifest_sha256;
             """, ("$sha", prepared.ManifestSha256)))
         using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -329,8 +326,7 @@ public sealed partial class SqliteOrbitalElementsStore
                 last_activation_unix_ms = CASE WHEN $unchanged = 1 AND last_activation_unix_ms IS NOT NULL
                     THEN last_activation_unix_ms ELSE $now END,
                 revision = revision + 1,
-                quarantine_observed_unix_ms = NULL, quarantine_raw_sha256 = NULL, quarantine_reason = NULL
-            WHERE provider = 'celestrak';
+                quarantine_observed_unix_ms = NULL, quarantine_raw_sha256 = NULL, quarantine_reason = NULL;
             """, cancellationToken,
             ("$sha", prepared.ManifestSha256), ("$previous", (object?)nextPrevious ?? DBNull.Value),
             ("$sequence", snapshotSequence), ("$retrieved", prepared.Source.RetrievedUtc.UtcTicks), ("$now", now),
@@ -342,7 +338,7 @@ public sealed partial class SqliteOrbitalElementsStore
                 payload_sha256, kind, attempt_id, activated_unix_ms, revision)
             VALUES((SELECT COALESCE(MAX(history_sequence), 0) + 1 FROM orbital_activation_history), $sha, $replaced,
                 $payload, $kind, $attempt, $now,
-                (SELECT revision FROM orbital_provider_state WHERE provider = 'celestrak'));
+                (SELECT revision FROM orbital_provider_state));
             """, cancellationToken,
             ("$sha", prepared.ManifestSha256), ("$replaced", (object?)active ?? DBNull.Value),
             ("$payload", prepared.PayloadSha256), ("$kind", kind), ("$attempt", attemptId), ("$now", now))

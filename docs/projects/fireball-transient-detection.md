@@ -349,7 +349,7 @@ Resolved platform decisions:
 | Queue topology | Observable top-level lanes; no nested queues inside arbitrary operations | #95 |
 | Event contract owner | Processing; pure detector image algorithms remain in Imaging | #62 |
 | Virtual completion | Deterministic software evidence; physical sensitivity, false-positive, and ARM64 acceptance deferred | #65/#89 |
-| Satellite orbital-element source, terms and offline policy | Standalone CameraAgent uses local CelesTrak GP CSV/OMM snapshots. The optional per-site Space-Track supplement has approved account and polling conditions. Client enablement remains deferred pending dataset qualification and explicit approval of Space-Track terms, precedence and redistribution. Wider coverage and physical qualification remain open. | [#527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527) |
+| Satellite orbital-element source, terms and offline policy | Standalone CameraAgent uses local CelesTrak GP CSV/OMM snapshots. The optional per-operator Space-Track GP supplement adds wider coverage for site-only planning under its own account, cadence and retention rules. The public cadence measurement is recorded. Live authenticated access remains a qualification gate. | [#527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527) |
 
 The epic must not silently resolve the remaining product choices during an
 unrelated implementation:
