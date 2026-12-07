@@ -49,7 +49,8 @@ candidate="$(jq -rs --arg sha "$sha" --arg path ".github/workflows/$workflow" \
 IFS=$'\t' read -r run_id attempt <<< "$candidate"
 
 # Query the selected attempt explicitly. The default jobs view can mix successful
-# jobs from earlier attempts with a newer partial rerun.
+# jobs from earlier attempts with a newer partial rerun. A partial rerun earns
+# no receipt unless every required job has a success in the selected attempt.
 pages="$(timeout --kill-after=5s 20s gh api --method GET --paginate --slurp \
     "repos/$repository/actions/runs/$run_id/attempts/$attempt/jobs" -F per_page=100)"
 jq -rs --arg sha "$sha" --argjson id "$run_id" --argjson attempt "$attempt" '

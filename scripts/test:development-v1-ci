@@ -12,7 +12,7 @@ if ! "$yaml_python" -c 'import yaml' >/dev/null 2>&1; then
         exit 1
     fi
 fi
-"$yaml_python" - "$repo_root" <<'PY'
+"$yaml_python" - "$repo_root" "$@" <<'PY'
 import json
 import ast
 import concurrent.futures
@@ -42,7 +42,6 @@ except ImportError:
 print(f"Workflow YAML parser: PyYAML {yaml.__version__} ({sys.executable})")
 
 root = pathlib.Path(sys.argv[1])
-subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
 
 
 def read_queue_source(path):
@@ -216,6 +215,92 @@ def job_fields(workflow, job_id):
     return unique_mapping(jobs[job_id][1], f"job {job_id}")
 
 
+def top_level_conjuncts(expression):
+    """Find guards that must hold on every path through a job condition."""
+    expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
+    depth = start = 0
+    guards = set()
+    # Match string literals as whole tokens so their operators and parentheses
+    # never affect the expression's nesting.
+    for token in re.finditer(r"'(?:[^']|'')*'|\(|\)|&&|\|\|", expression):
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            depth -= 1
+        elif depth == 0 and token[0] == "||":
+            return set()
+        elif depth == 0 and token[0] == "&&":
+            guards.add(expression[start:token.start()].strip())
+            start = token.end()
+    guards.add(expression[start:].strip())
+    return guards
+
+
+def job_graph_violations(workflow):
+    jobs = unique_mapping(parsed_document(workflow)["jobs"][1], "jobs")
+    dependencies = {}
+    conditions = {}
+    for job_id, (_, node) in jobs.items():
+        fields = unique_mapping(node, f"job {job_id}")
+        if "if" in fields:
+            conditions[job_id] = scalar(fields["if"][1], f"{job_id} condition")
+        dependencies[job_id] = set()
+        if "needs" in fields:
+            needs = fields["needs"][1]
+            nodes = needs.value if isinstance(needs, yaml.SequenceNode) else [needs]
+            dependencies[job_id] = {scalar(node, f"{job_id} dependency") for node in nodes}
+        if unknown := dependencies[job_id] - jobs.keys():
+            raise ValueError(f"{job_id} needs unknown jobs: {sorted(unknown)}")
+
+    errors = []
+    for job_id, direct in dependencies.items():
+        ancestors = set()
+        pending = set(direct)
+        while pending:
+            dependency = pending.pop()
+            ancestors.add(dependency)
+            pending.update(dependencies[dependency] - ancestors)
+        if not ancestors.intersection(conditions):
+            continue
+
+        condition = conditions.get(job_id, "")
+        prefix = f"{job_id}: conditional ancestor requires"
+        if job_id == "preflight":
+            # Its mandatory first step reads and validates every dependency
+            # result, including cancellation, even when the job must run.
+            if condition != "always()" or direct != {"validation-plan", *companion_jobs}:
+                errors.append(f"{prefix} always() with all plan and companion results")
+        elif job_id in companion_jobs:
+            # The companions run on a missing, skipped or failed plan. Only
+            # success with the expected event and output authorizes a skip.
+            flag = companion_jobs[job_id][2]
+            expected = companion_condition + (" && " + classified_companion(flag) if flag else "")
+            if direct != {"validation-plan"} or condition != "${{ " + expected + " }}":
+                errors.append(f"{prefix} !cancelled() and explicit Validation Plan result handling")
+        else:
+            guards = top_level_conjuncts(condition)
+            if not guards.intersection(("!cancelled()", "always()")):
+                errors.append(f"{prefix} a top-level !cancelled() or always() guard")
+            for dependency in sorted(direct):
+                guard = f"needs.{dependency}.result == 'success'"
+                if guard not in guards:
+                    errors.append(f"{prefix} a top-level {guard} guard")
+    return errors
+
+
+graph_only = len(sys.argv) == 4 and sys.argv[2] == "--job-graph-only"
+if len(sys.argv) != 2 and not graph_only:
+    raise SystemExit("Usage: test:development-v1-ci [--job-graph-only WORKFLOW]")
+graph_source = pathlib.Path(sys.argv[3]).read_text() if graph_only else short
+if errors := job_graph_violations(graph_source):
+    raise SystemExit("\n".join(errors))
+print("Development v1 job graph contract passed.")
+if graph_only:
+    sys.exit(0)
+
+subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
+
+
 def step_settings(fields):
     return {
         key: ({name: scalar(value, name) for name, (_, value) in unique_mapping(node, key).items()}
@@ -370,12 +455,6 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     require("name: Development v1 / Preflight" in preflight, "required Preflight name")
     require("name: Development v1 / Build and Unit" in build, "required Build and Unit name")
     require("    name: Required CI" in job(full, "required").splitlines(), "required full qualification name")
-    require("needs: preflight" in build, "preflight dependency")
-    require(
-        "if: github.event_name == 'push' || github.event_name == 'merge_group' || "
-        "github.event.pull_request.draft == false" in build,
-        "draft exclusion",
-    )
     require(short.count("branches: [development/v1]") == 3, "v1 PR, push and merge queue triggers")
     short_triggers = short.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
     require(set(re.findall(r"^  (\w+):", short_triggers, re.M)) == {"pull_request", "push", "merge_group"},
@@ -516,8 +595,8 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     require("continue-on-error:" not in short, "required checks must fail closed")
     for command in (
         "ci:shell-syntax", "test:ci-classification", "test:coordination-guard",
-        "test:pr-review-tools", "test:development-v1-ci", "test:ci-guards-review-v1 MergeGroupTests",
-        "test:development-v1-unit",
+        "test:pr-review-tools", "test:development-v1-ci", "test:workflow-mutations",
+        "test:ci-guards-review-v1 MergeGroupTests", "test:development-v1-unit",
     ):
         require(f"          ./scripts/{command}\n" in preflight, f"preflight {command}")
     for profile, section, title, executable in (
@@ -577,6 +656,12 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
         require({key: data["name"] for key, data in v1_jobs.items()} ==
                 {key: f"Development v1 / {name}" for key, name in required.items()},
                 "Development v1 job names and producers are fixed and unique")
+        build_fields = job_fields(short, "build-unit")
+        require(scalar(build_fields["needs"][1], "Build and Unit dependency") == "preflight" and
+                scalar(build_fields["if"][1], "Build and Unit condition") ==
+                "${{ !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'push' || "
+                "github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}",
+                "Build and Unit requires successful Preflight on ready PRs, merge groups and pushes")
         preflight_fields = job_fields(short, "preflight")
         dependencies = preflight_fields["needs"][1]
         require(isinstance(dependencies, yaml.SequenceNode) and
@@ -2859,6 +2944,10 @@ for original, replacement in pi5_mutations:
 print(f"Pi 5 Performance workflow contract and {len(pi5_mutations)} mutation controls passed.")
 subprocess.run([sys.executable, "-B", str(root / "scripts/test:ci-advisory")], cwd=root, check=True)
 PY
+
+if (($#)); then
+    exit 0
+fi
 
 # Keep the cheap image and runtime-directory fixtures on the Preflight contract path.
 "$repo_root/scripts/test:ci-base-images"
