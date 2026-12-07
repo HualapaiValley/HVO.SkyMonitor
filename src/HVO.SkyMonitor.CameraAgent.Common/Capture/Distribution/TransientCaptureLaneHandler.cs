@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
@@ -23,6 +24,14 @@ internal sealed class TransientCaptureLaneHandler(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (SiloStoreUnavailableException)
+        {
+            return CaptureLaneHandlerResult.Wait("silo-store-unavailable");
+        }
+        catch (SiloConflictException exception)
+        {
+            return CaptureLaneHandlerResult.Terminal(exception.Code);
         }
         catch (Exception exception) when (
             exception is InvalidDataException or FileNotFoundException or TransientCandidateIdentityConflictException)

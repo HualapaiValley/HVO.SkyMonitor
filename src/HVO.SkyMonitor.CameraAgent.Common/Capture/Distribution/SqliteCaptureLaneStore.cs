@@ -552,7 +552,8 @@ internal sealed class SqliteCaptureLaneStore(
                     abandoned ? "processing." + reason : result.Reason,
                     terminal: !retry,
                     observedUtc: null,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    deferred).ConfigureAwait(false);
                 await RecomputeRetentionHoldAsync(connection, transaction, current.RawRowId, cancellationToken).ConfigureAwait(false);
             }
             if (siloRestored)
@@ -1179,7 +1180,8 @@ LIMIT 1;
         string? reason,
         bool terminal,
         DateTimeOffset? observedUtc,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool deferred = false)
     {
         var now = observedUtc ?? _timeProvider.GetUtcNow();
         if (status == ProcessingGraphExecutionStatus.Completed)
@@ -1230,7 +1232,8 @@ LIMIT 1;
                     AND execution.deadline_unix_ms > $now);
             UPDATE processing_executions
             SET status = $status, failure_reason = $reason,
-                completed_unix_ms = CASE WHEN $terminal = 1 THEN $now ELSE NULL END
+                completed_unix_ms = CASE WHEN $terminal = 1 THEN $now ELSE NULL END,
+                attempt_count = CASE WHEN $deferred = 1 THEN attempt_count - 1 ELSE attempt_count END
             WHERE execution_id = $execution AND execution_class = 'Live'
               AND ($status != 'Completed' OR (status = 'Running' AND deadline_unix_ms > $now));
             UPDATE processing_execution_input_pins
@@ -1254,6 +1257,7 @@ LIMIT 1;
         command.Parameters.AddWithValue("$status", status.ToString());
         command.Parameters.AddWithValue("$reason", (object?)reason ?? DBNull.Value);
         command.Parameters.AddWithValue("$terminal", terminal ? 1 : 0);
+        command.Parameters.AddWithValue("$deferred", deferred ? 1 : 0);
         command.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$execution", executionId.ToString("N"));
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

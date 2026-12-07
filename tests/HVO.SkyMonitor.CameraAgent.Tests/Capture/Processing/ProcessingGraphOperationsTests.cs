@@ -1752,7 +1752,9 @@ public sealed partial class ProcessingGraphOperationsTests
     }
 
     [TestMethod]
-    public async Task LiveProcessingDeadlineStartsAtFirstClaimAndSurvivesRetry()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task LiveProcessingDeadlineStartsAtFirstClaimAndSurvivesRetry(bool siloOutage)
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-processing-live-deadline");
         try
@@ -1787,11 +1789,20 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual(clock.GetUtcNow().AddSeconds(10), running.DeadlineUtc);
             Assert.AreEqual(1, running.AttemptCount);
 
-            await laneStore.ReleaseAsync(firstLease, CancellationToken.None).ConfigureAwait(false);
+            if (siloOutage)
+            {
+                Assert.AreEqual(CaptureLaneHandlerOutcome.Deferred, await laneStore.FailAsync(firstLease,
+                    CaptureLaneHandlerResult.Wait("silo-store-unavailable"), CancellationToken.None).ConfigureAwait(false));
+            }
+            else
+            {
+                await laneStore.ReleaseAsync(firstLease, CancellationToken.None).ConfigureAwait(false);
+            }
             var pendingRetry = await operations.ReadExecutionAsync(
                 running.ExecutionId, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNotNull(pendingRetry);
             Assert.AreEqual(ProcessingGraphExecutionStatus.Pending, pendingRetry.Status);
+            Assert.AreEqual(siloOutage ? 0 : 1, pendingRetry.AttemptCount);
             Assert.AreEqual(running.StartedUtc, pendingRetry.StartedUtc);
             Assert.AreEqual(running.DeadlineUtc, pendingRetry.DeadlineUtc);
 
@@ -1802,7 +1813,7 @@ public sealed partial class ProcessingGraphOperationsTests
             var retried = await operations.ReadExecutionAsync(
                 running.ExecutionId, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNotNull(retried);
-            Assert.AreEqual(2, retried.AttemptCount);
+            Assert.AreEqual(siloOutage ? 1 : 2, retried.AttemptCount);
             Assert.AreEqual(running.StartedUtc, retried.StartedUtc);
             Assert.AreEqual(running.DeadlineUtc, retried.DeadlineUtc);
 
@@ -3037,6 +3048,56 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.IsNotNull(
                 await provider.GetRequiredService<IProjectedSceneStagingReader>().ReadAsync(stageKey, CancellationToken.None).ConfigureAwait(false),
                 "replay must not delete or consume the recreated stage");
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReplayDefersUnavailablePinnedProjectedSceneAndKeepsItsPins()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-processing-replay-scene-outage");
+        try
+        {
+            var token = CancellationToken.None;
+            var live = await CompleteProjectedSceneLiveAsync(root, new string('a', 64), new string('1', 64)).ConfigureAwait(false);
+            using var provider = CreateProvider(root, new Dictionary<string, string?>
+            {
+                ["CameraAgent:ProcessingGraphs:ReplayRecoveryPollSeconds"] = "1"
+            });
+            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(token).ConfigureAwait(false);
+            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            var submitted = await operations.SubmitReplayAsync(
+                new ProcessingReplaySubmission(live.CaptureId, live.RevisionId, live.ArtifactId),
+                "projected-scene-outage", "owner-test", token).ConfigureAwait(false);
+            var executionId = submitted.Execution.ExecutionId;
+            var locator = await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider,
+                ProcessingIdentity.CreateArtifactId(live.OutputIdentity), live.OutputIdentity, token).ConfigureAwait(false);
+            var objects = provider.GetRequiredService<SiloTestStore>();
+            objects.ReadUnavailable = key => key == locator.Key;
+            var worker = provider.GetRequiredService<ProcessingReplayWorker>();
+            await worker.StartAsync(token).ConfigureAwait(false);
+            try
+            {
+                var deferred = await WaitForExecutionAsync(operations, executionId,
+                    detail => detail.Execution.FailureReason == "silo-store-unavailable", TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                Assert.AreEqual(ProcessingGraphExecutionStatus.Pending, deferred.Execution.Status);
+                Assert.AreEqual(0, deferred.Execution.AttemptCount);
+                Assert.HasCount(1, ReadOutputPins(root, executionId, "projected-scene"));
+                objects.ReadUnavailable = null;
+                var completed = await WaitForExecutionAsync(operations, executionId,
+                    detail => detail.Execution.Status == ProcessingGraphExecutionStatus.Completed, TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                Assert.AreEqual(1, completed.Execution.AttemptCount);
+                Assert.AreEqual(live.OutputIdentity, completed.Nodes.Single().Outputs.Single().OutputIdentitySha256);
+                Assert.IsEmpty(ReadOutputPins(root, executionId, "projected-scene"));
+            }
+            finally
+            {
+                await worker.StopAsync(token).ConfigureAwait(false);
+            }
         }
         finally
         {
