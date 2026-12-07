@@ -1,0 +1,206 @@
+# Orbital data source qualification for #527
+
+The 2026-12-06 milestone acceptance criteria govern this work. The reference
+propagation, observer/time/EOP, illumination model comparisons and immutable
+replay evidence are recorded in the merged offline qualification. Those
+results remain scoped to the reference models and fixtures.
+[Issue and acceptance discussion](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-7466340691)
+· [Offline reference qualification](orbital-reference-qualification-527.md)
+· [Decision ledger](../planning/orbital-data-decision-527.md)
+
+The issue body and discussion were read on 2026-12-06 UTC. The candidate
+starts from `development/v1` at `f5465a4998aa0e72bbaafe6dc44bf79ab863953f`.
+The local review tier is HIGH and validation tier is C. The protected
+profile is Development v1 / Preflight and Build and Unit.
+`scripts/ci:classify pull_request` selects
+`mode=full complete=false shared=true cameraagent=true delivery=true`
+with the deployment lanes and docs fast path off. This classification
+selects affected local lanes under the Development v1 profile.
+
+## Live CelesTrak observation
+
+One HTTPS GET of the documented CelesTrak `GROUP=active&FORMAT=CSV` resource
+per eligible window, without conditional headers, redirects or retries.
+Both observations use the same shared-egress budget. An HTTP status other
+than 200 ends the sequence pending provider investigation. Window 1 used
+an identity response and a 32 MiB limit. The raw CSV and headers are retained
+outside source control.
+[Usage policy](https://celestrak.org/usage-policy.php)
+· [Fixed GP endpoint](../runbooks/orbital-elements-refresh.md#provider-policy)
+
+| Field | Window 1 | Window 2 |
+| --- | --- | --- |
+| Local request start UTC | 2026-12-06 22:42:14.123561011 | 2026-12-07 00:42:20.796176416 |
+| Local transfer complete UTC | 2026-12-06 22:42:15.605508038 | 2026-12-07 00:42:21.781468997 |
+| HTTP | HTTP/2 200, 1.477165 s transfer | HTTP/2 200, 0.977345 s transfer |
+| Response headers | `Date: Sun, 06 Dec 2026 22:42:29 GMT`, `Content-Type: text/plain; charset=UTF-8`, `Server: Microsoft-IIS/10.0`, `Content-Disposition: filename="active.csv"`, `Content-Length: 2558977`. | Same type, server and disposition. `Date: Mon, 07 Dec 2026 00:42:36 GMT`, `Content-Length: 2531874`. |
+| Body bytes on the wire / decoded | 2,558,977 / 2,558,977 | 2,531,874 / 2,531,874 |
+| SHA-256 of the downloaded bytes | `aa97bb56e19ae0bc91e54977627334512a25380b30438212f89443deff9cd69e` | `ae008d3d139dcf833a86a728a806082edd6ea42ceab62ebce350f469b29ba632` |
+| Normalized payload bytes and SHA-256 | 21,853,467 bytes, `41F7FC262C7C1B1C926D77A01CD38B93579C080EFD9824FCC08D7FBF4DF4AA0E` | 21,826,420 bytes, `90F7A693825CB15A6A6C542DAFDF39028779DD140C90D66136704399350A8197` |
+| Manifest bytes and SHA-256 identity | 1,817 bytes, `32A9C064F81851604618ADAB4711621FE98318985737BA208F2236E01D33DE79` | 1,817 bytes, `01BEFA514634C8300D0A1136DEEF512228F58D37778847BFC5887BB1D6162044` |
+| Data rows / distinct NORAD identifiers | 16,930 / 16,930 | 16,930 / 16,930 |
+| Six-digit identifiers | 1,132 | 1,132 |
+| ISS by NORAD ID / Starlink by name prefix | 1 / 11,176 | 1 / 11,176 |
+| Name contains ` R/B` / ` DEB` | 4 / 0 | 4 / 0 |
+| Element epoch extrema UTC | 2026-11-19 03:18:24.319872 to 2026-12-07 06:26:48.824160 | Same extrema |
+
+GP CSV omits source-asserted type and status for this group. The name counts
+are report-only indicators. Both responses omitted Content-Encoding,
+Last-Modified, ETag, Retry-After and provider generation time. The HTTP
+Date above is the provider header. The elapsed time from Window 1
+completion to Window 2 start was 7,205.191 seconds, so both observations
+respected the two-hour floor. Both were whole-body transfers.
+The Release CelesTrak normalizer processed the retained raw bytes offline
+in 728 ms and allocated 80,028,456 managed bytes in one cold process.
+It used transfer completion as retrieval UTC and verified the raw hash.
+
+The two-window mean is 2,545,425.5 body bytes per request. A six-hour
+schedule at that size transfers 10,181,702 bytes per day per eligible
+egress. The two-hour ceiling transfers 30,545,106 bytes per day at the
+mean or 30,707,724 bytes at the larger observed size. For `E` independent
+eligible egresses, the maximum-size observed rate is `30,707,724 × E` bytes
+per day. Protocol overhead and future response variation add to the site
+budget. Local deterministic gzip estimates were 906,850 and 890,274 bytes.
+Both observed bodies used identity coding.
+
+Retention keeps at least the newest 12 manifests and those from the past
+48 hours, plus protected references. The two distinct raw bodies,
+normalized payloads and manifests occupy 48,774,372 bytes together.
+At the two-hour ceiling, 24 distinct sets at the mean observed size
+would occupy 585,292,464 bytes, including 61,090,212 raw bytes.
+Identical whole-file hashes reuse raw and normalized files.
+SQLite, quarantine and protected references also consume storage. The
+per-snapshot limits are 32 MiB raw, 128 MiB normalized and 1 MiB manifest.
+Space-Track keeps its own retention set and writes no rejected response
+body. Its at-most-hourly ceiling is 24 GP response bodies per day, with
+at most 768 MiB of body bytes per independently eligible account at the
+configured 32 MiB maximum. A private live-size estimate requires a real
+authorized response.
+
+### Window 2 comparison
+
+Both responses contain the same 16,930 NORAD identifiers. The canonical
+record-hash sets changed for 7,453 identifiers (44.0224%) and stayed
+identical for 9,477, with zero additions or removals. Comparing raw CSV
+values by identifier gave the same counts. This measures one update
+interval. Any change in the normalized body creates a new payload file,
+even when the snapshot retains many identical individual record hashes.
+
+## Acceptance and test audit
+
+| Criterion | Implementation and evidence | Status |
+| --- | --- | --- |
+| AC1 consecutive public observation | Two HTTP 200s, 7,205.191 seconds apart from Window 1 completion, same 16,930 identifiers, 7,453 canonical record-set changes and measured wire/retention reconciliation above. | Verified |
+| AC2 wider objects, provenance and retention | The fixed Space-Track bulk query covers available on-orbit GP across populations. The parser preserves explicit population and status values, excludes ambiguous analyst identities, records source and raw hashes and activates through a separate SQLite ledger. The normalizer and SQLite fixture cases below exercise the installed types and compatibility boundary. | Deterministic evidence, live population/access pending |
+| AC3 optional per-operator Space-Track | The provider is disabled by default. The private scheduler, cookie and response handling, durable floor/halt, and local-only reader boundary are exercised by the cases below. | Live authenticated verification requires the operator's credential |
+| AC4 contract and evidence | The contract, provider runbook, transient plan and decision ledger record the policy and point to this evidence. The offline reference report covers prior numerical exit criteria. | Closure depends on authenticated verification and final review |
+
+The final focused SDK 10.0.402 Release build completed with zero warnings or
+errors. The orbital acquisition and planning selection reported 881
+passes, zero failures and zero skips. It included 14 new Unit cases in
+`SpaceTrackGpTests`, five new Integration cases in
+`SpaceTrackRefreshIntegrationTests`, all three new
+`PrivateGpPlanningSelectsWidePopulationAndRetainsProviderLineage` cases,
+and the updated composition case.
+Across 14 TRX reports the Docker-disabled solution Unit gate recorded 18,317 passes,
+zero failures, and 251 skips under the catalog-absent local profile.
+After validating the pinned HYG 4.4 production bundle, the qualified
+delivery rerun recorded 3,573 CLI passes and 124 distribution passes,
+with zero failures and 12 allowlisted skips. Replacing those two
+initial results gives 18,554 unique Unit passes and 14 skips.
+The solution Integration gate recorded 863 passes, zero failures and
+zero skips. Included were 626 CameraAgent contract cases, 168 host
+Integration cases, 60 acceptance cases, seven architecture cases and
+two Astronomy cases.
+
+The solution Debug and Release builds, final formatting verification,
+package audit, changelog check, operations documentation audit and all
+four CI-control guards passed. Coverage policy accepted the four
+unchanged baselines. The first local aggregate merge recorded 91.4186%
+line and 77.5480% branch coverage and failed the line gate. It also
+reported 67 of 74 covered CameraGeometry lines despite the original
+reports recording 73. Several hot CameraGeometry lines had raw
+cross-report hit totals above the signed 32-bit range.
+
+As a local diagnostic, copies of the original reports reduced each
+nonzero hit count to one before merging, preserving zero hits and all
+branch data. Filtering the 14 Unit inputs to the assembly list generated
+by `scripts/coverage:development-v1 --settings` passed all 27 measurable
+v1 file floors. CameraGeometry measured 73/74 lines and 29/32 branches.
+Merging 30 presence-normalized Unit, Integration and catalog-backed
+delivery reports passed the aggregate and file floors at 92.1959% line
+and 78.0126% branch coverage. The original count-based merge result
+remains a recorded local validation limitation.
+
+```bash
+DOCKER_HOST="unix://${TMPDIR:?}/hvo-no-docker.sock" \
+  dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj \
+    --no-build --configuration Release \
+    --filter '(TestCategory=Unit|TestCategory=Integration)&(FullyQualifiedName~.Orbital.|FullyQualifiedName~.OrbitalPlanning.)'
+```
+
+| Added test | Behavior guarded |
+| --- | --- |
+| `WideCsvRetainsAssertionsNumericalLineageAndSixDigitIds` | Normalizes active and inactive payloads, rocket bodies, debris, unknown classifications, the original GP row ID, six-digit IDs and canonical source binding. It excludes a reused-range analyst identity. |
+| `InvalidOrUnusableWideCsvCannotPublish` | Refuses duplicate metadata, incompatible model metadata and bodies with only analyst, decayed or out-of-window records. |
+| `LoginPostsOnlyToFixedOriginAndOnlyItsSessionReachesTheGpQuery` | Confines the form to the login route, binds the cookie to the fixed GP route and omits validators from evidence. |
+| `RefusalAtEitherStepHaltsWithoutReadingTheBodyOrRetrying` | A login 429/503 or GP 302/401 ends the poll without another request or error-body read. |
+| `MissingSessionAndSensitivePayloadNeverYieldSnapshotBytes` | Missing sessions and an echoed fixture value cannot become snapshot bytes. |
+| `LoginFailureInHttp200DoesNotUseAnAnonymousCookie` | A documented JSON login refusal ends the poll even when a 200 response includes a cookie. |
+| `SchedulerUsesStableOffBoundarySlotsAndRespectsDurableFloor` | Poll slots stay away from the hour boundary and a durable floor delays or skips a slot. |
+| `PrivatePublicationAndHaltSurviveRestartWithoutChangingPublicReads` | Publishes and reloads a private wide catalog, preserves the public source, survives a 429 halt and respects the poll floor and planning staleness. |
+| `CancelledAuthenticatedPollHoldsProviderAndDoesNotPublishOrQuarantineBytes` | Cancellation with an unknown provider outcome leaves a durable halt and no bytes in either publication or quarantine. |
+| `HostCompositionMakesNoRequestWhenDisabledOrCredentialsAreAbsent` | The production registration performs no provider I/O or private initialization in either configuration and keeps the unkeyed reader on the public store. |
+| `HostedResumeRequiresTheExactHaltAndKeepsTheSettlementFloor` | The hosted scheduler ignores an unrelated halt timestamp, resumes the matching halt once, observes the durable floor and halts on a new refusal. |
+| `PrivateGpPlanningSelectsWidePopulationAndRetainsProviderLineage` | Planning selects inactive payloads, rocket bodies and debris from the private GP profile and reports the exact provider and dataset for the chosen record. |
+
+`InfrastructureResolvesOneSharedOrbitalGraph` now also checks that the default
+private catalog is disabled and that only the planning composition has a
+dedicated reader. Existing CelesTrak coverage, parser identity, legacy JSON
+replay, SQLite crash and retention cases still exercise the public path.
+No existing test was removed. The new fixture scenarios use in-process HTTP
+handlers.
+
+## Live Space-Track verification
+
+An operator must provision the process environment with their own
+`HVO_SPACE_TRACK_IDENTITY` and `HVO_SPACE_TRACK_PASSWORD` via non-persisting
+secret injection. Use the account on one polling authority. Allow the
+CameraAgent process to reach the first eligible seeded slot, which can
+take up to one hour on a fresh store. A credential should never be
+provided or displayed in shell commands, output or the issue.
+
+In an isolated development CameraAgent configuration, set
+`SPACE_TRACK_PRIVATE_DIR` to an existing mode-0700 directory outside
+capture roots. Run the previously built Release host with the provided
+process environment:
+
+```bash
+CameraAgent__OrbitalElements__Enabled=false \
+CameraAgent__OrbitalElements__SpaceTrack__Enabled=true \
+CameraAgent__OrbitalElements__SpaceTrack__PrivateStoreDirectory="$SPACE_TRACK_PRIVATE_DIR" \
+  dotnet run --project src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj \
+    --configuration Release --no-build --no-launch-profile
+```
+
+After one terminal poll, verify the durable result locally:
+
+```bash
+sqlite3 -readonly "$SPACE_TRACK_PRIVATE_DIR/orbital-elements.db" '
+SELECT p.provider, a.outcome,
+       CASE WHEN a.retrieved_utc_ticks IS NOT NULL THEN 200 ELSE a.http_status END,
+       a.reason_code,
+       s.record_count, s.object_count, s.raw_length_bytes,
+       s.payload_length_bytes, s.manifest_sha256
+FROM orbital_provider_state AS p
+JOIN orbital_attempts AS a ON a.attempt_sequence = p.attempt_sequence
+LEFT JOIN orbital_snapshots AS s ON s.manifest_sha256 = p.active_manifest_sha256;'
+```
+
+Require a successful HTTP 200 publication and inspect the manifest and
+categorical counts locally for the wide profile. Verify whether the
+returned schema includes operational status, and retain unknown counts
+where it does not. Record only approved aggregate evidence. A refusal
+or authentication failure must leave the provider halted. Stop the
+development host after the first terminal poll. Follow the runbook before
+resuming any halt. [Space-Track configuration and recovery](../runbooks/orbital-elements-refresh.md#optional-space-track-credentials-and-private-storage)

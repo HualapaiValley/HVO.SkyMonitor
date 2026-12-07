@@ -128,6 +128,14 @@ public sealed class OrbitalSnapshot
             OrbitalContract.IsSha256(m.NormalizedPayloadSha256), "manifest-schema-identity");
         OrbitalContract.Require(records.Length <= OrbitalContract.MaximumRecords && m.RecordCount == records.Length &&
             m.Sources is { Count: > 0 and <= OrbitalContract.MaximumSources } && m.Coverage is not null, "snapshot-bound");
+        if (m.ProfileVersion == OrbitalContract.SpaceTrackGpCsvProfile)
+        {
+            OrbitalContract.Require(m.Sources is [
+                {
+                    DatasetKey: OrbitalContract.SpaceTrackGpDataset,
+                    Provider: OrbitalContract.SpaceTrackGpProvider, EntityTag: null, LastModified: null
+                }], "source-provenance");
+        }
         var coverage = m.Coverage!;
         OrbitalContract.Require(OrbitalContract.Text(coverage.RequestedPopulation) && Enum.IsDefined(coverage.Completeness) &&
             coverage.KnownExclusions is { Count: <= 64 } && coverage.KnownExclusions.All(static s => OrbitalContract.Text(s)) &&
@@ -160,10 +168,10 @@ public sealed class OrbitalSnapshot
             (m.MaximumEpochUtc is null || OrbitalContract.Utc(m.MaximumEpochUtc.Value)) && m.ObjectCount == records.Select(static r => r.ObjectIdentity).Distinct().Count() &&
             m.MinimumEpochUtc == (records.Length == 0 ? null : records.Min(static r => r.EpochUtc)) &&
             m.MaximumEpochUtc == (records.Length == 0 ? null : records.Max(static r => r.EpochUtc)), "snapshot-count-or-epoch");
+        // Create already streamed these validated records once. Parse must also prove that the original
+        // input hashes to precisely the canonical form, including its byte length (no payload-sized copy).
         OrbitalContract.Require(payload.Length <= OrbitalContract.MaximumPayloadBytes && m.NormalizedPayloadLengthBytes == payload.Length &&
             m.NormalizedPayloadSha256 == payload.Sha256 &&
-            // Create already streamed these validated records once. Parse must also prove that the original
-            // input hashes to precisely the canonical form, including its byte length (no payload-sized copy).
             (recordsValidated || OrbitalCanonicalJson.Digest(records) == payload), "payload-integrity-or-canonical-form");
         OrbitalContract.Require(m.ManifestSha256 == ComputeManifestIdentity(m) &&
             OrbitalCanonicalJson.Digest(m).Length <= OrbitalContract.MaximumManifestBytes, "manifest-integrity");
@@ -178,6 +186,7 @@ public sealed class OrbitalSnapshot
         {
             OrbitalContract.CelesTrakGpProfile => uri.Query.Length == 0 || uri.Query == "?GROUP=active&FORMAT=JSON",
             OrbitalContract.CelesTrakGpCsvProfile => uri.OriginalString == "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=CSV",
+            OrbitalContract.SpaceTrackGpCsvProfile => uri.OriginalString == OrbitalContract.SpaceTrackGpCsvSource,
             _ => uri.Query.Length == 0
         };
     }

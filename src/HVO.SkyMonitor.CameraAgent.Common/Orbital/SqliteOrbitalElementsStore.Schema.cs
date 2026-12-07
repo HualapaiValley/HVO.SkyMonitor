@@ -10,11 +10,20 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Orbital;
 public sealed partial class SqliteOrbitalElementsStore
 {
     private const int ApplicationId = 0x48564F45;
+    private const int SpaceTrackApplicationId = 0x48564F53;
     internal const int CurrentSchemaVersion = 1;
     private const int BusyTimeoutSeconds = 5;
 
     private static readonly Lazy<IReadOnlyDictionary<string, string>> CanonicalSchemaDefinitions =
-        new(CreateCanonicalSchemaDefinitions);
+        new(() => CreateCanonicalSchemaDefinitions(CanonicalSchemaSql));
+
+    private static readonly string SpaceTrackSchemaSql = CanonicalSchemaSql.Replace(
+        "CHECK(provider = 'celestrak')", "CHECK(provider = 'space-track')", StringComparison.Ordinal);
+
+    private static readonly Lazy<IReadOnlyDictionary<string, string>> SpaceTrackSchemaDefinitions =
+        new(() => CreateCanonicalSchemaDefinitions(SpaceTrackSchemaSql));
+
+    private int StoreApplicationId => _settings.SpaceTrack ? SpaceTrackApplicationId : ApplicationId;
 
     /// <summary>
     /// Schema 1. Every table is STRICT; identities are 64 uppercase hexadecimal characters; tombstones, history,
@@ -198,17 +207,19 @@ public sealed partial class SqliteOrbitalElementsStore
         CancellationToken cancellationToken)
     {
         using var transaction = BeginImmediate(connection);
-        if (Sqlite.SqliteSchemaBaseline.NeedsCreation(connection, transaction, "Orbital elements", CurrentSchemaVersion, ApplicationId))
+        if (Sqlite.SqliteSchemaBaseline.NeedsCreation(connection, transaction, "Orbital elements", CurrentSchemaVersion, StoreApplicationId))
         {
-            await ExecuteAsync(connection, transaction, CanonicalSchemaSql, cancellationToken).ConfigureAwait(false);
+            await ExecuteAsync(connection, transaction, _settings.SpaceTrack ? SpaceTrackSchemaSql : CanonicalSchemaSql,
+                cancellationToken).ConfigureAwait(false);
             var now = ToUnixMilliseconds(Truncate(Now()));
             await ExecuteAsync(connection, transaction, """
                 INSERT INTO orbital_installation(installation_key, seed, created_unix_ms) VALUES(1, $seed, $now);
                 INSERT INTO orbital_provider_state(provider, revision, attempt_sequence, snapshot_sequence)
-                VALUES('celestrak', 0, 0, 0);
-                """, cancellationToken, ("$seed", RandomNumberGenerator.GetBytes(32)), ("$now", now)).ConfigureAwait(false);
+                VALUES($provider, 0, 0, 0);
+                """, cancellationToken, ("$seed", RandomNumberGenerator.GetBytes(32)), ("$now", now),
+                ("$provider", _settings.SpaceTrack ? SpaceTrackGpSource.ProviderKey : ProviderKey)).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction,
-                Sqlite.SqliteSchemaBaseline.Stamp(CurrentSchemaVersion, ApplicationId),
+                Sqlite.SqliteSchemaBaseline.Stamp(CurrentSchemaVersion, StoreApplicationId),
                 cancellationToken).ConfigureAwait(false);
         }
         await ValidateSchemaAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
@@ -232,7 +243,7 @@ public sealed partial class SqliteOrbitalElementsStore
             haltRecorded = await ExecuteAsync(connection, transaction, """
                 UPDATE orbital_provider_state
                 SET halt_since_unix_ms = $now, halt_http_status = NULL, halt_reason = $reason
-                WHERE provider = 'celestrak' AND halt_since_unix_ms IS NULL;
+                WHERE halt_since_unix_ms IS NULL;
                 """, cancellationToken, ("$now", reconciledAt), ("$reason", ProviderOutcomeUnknownHaltReason))
                 .ConfigureAwait(false) > 0;
         }
@@ -244,13 +255,13 @@ public sealed partial class SqliteOrbitalElementsStore
         return new(interrupted, unknown, haltRecorded);
     }
 
-    private static async ValueTask ValidateSchemaAsync(
+    private async ValueTask ValidateSchemaAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         CancellationToken cancellationToken)
     {
         var actual = await ReadSchemaDefinitionsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-        var expected = CanonicalSchemaDefinitions.Value;
+        var expected = (_settings.SpaceTrack ? SpaceTrackSchemaDefinitions : CanonicalSchemaDefinitions).Value;
         if (expected.Any(pair => !actual.TryGetValue(pair.Key, out var definition) ||
                 !string.Equals(definition, pair.Value, StringComparison.Ordinal)) ||
             actual.Keys.Any(name => !expected.ContainsKey(name)))
@@ -278,13 +289,15 @@ public sealed partial class SqliteOrbitalElementsStore
         }
     }
 
-    private static Dictionary<string, string> CreateCanonicalSchemaDefinitions()
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "The two callers pass only the fixed CelesTrak and Space-Track schema definitions.")]
+    private static Dictionary<string, string> CreateCanonicalSchemaDefinitions(string schema)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
         using (var command = connection.CreateCommand())
         {
-            command.CommandText = CanonicalSchemaSql;
+            command.CommandText = schema;
             command.ExecuteNonQuery();
         }
         using var definitions = CreateSchemaDefinitionCommand(connection, null);
@@ -347,7 +360,7 @@ public sealed partial class SqliteOrbitalElementsStore
         }
         cancellationToken.ThrowIfCancellationRequested();
         if (!_initialized)
-            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Orbital elements", CurrentSchemaVersion, ApplicationId, BusyTimeoutSeconds);
+            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Orbital elements", CurrentSchemaVersion, StoreApplicationId, BusyTimeoutSeconds);
         _connectionString ??= new SqliteConnectionStringBuilder
         {
             DataSource = path,

@@ -10,7 +10,13 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Orbital;
 internal sealed record CelesTrakGpElementSet(string CatalogNumber, string? ObjectName, string? ObjectId,
     DateTimeOffset EpochUtc, double MeanMotion, double Eccentricity, double Inclination, double AscendingNode,
     double ArgumentOfPericenter, double MeanAnomaly, double BStar, double MeanMotionDot, double MeanMotionDdot,
-    int EphemerisType, string Classification, long? ElementSetNumber, long? RevolutionNumber);
+    int EphemerisType, string Classification, long? ElementSetNumber, long? RevolutionNumber)
+{
+    public string? ObjectType { get; init; }
+    public string? OperationalStatusCode { get; init; }
+    public long? GpId { get; init; }
+    public string? DecayDate { get; init; }
+}
 
 internal sealed record CelesTrakGpParseResult(IReadOnlyList<CelesTrakGpElementSet>? ElementSets, string? ReasonCode,
     string Detail);
@@ -36,6 +42,7 @@ internal static class CelesTrakGpParser
 
     private const int MaximumEpochLength = 28;
     private const int MaximumTextBytes = MaximumTextLength * 4;
+    private const int MaximumSpaceTrackColumns = 64;
 
     internal enum MemberKind
     {
@@ -82,7 +89,12 @@ internal static class CelesTrakGpParser
         MeanElementTheory,
         OmmVersion,
         Comment,
-        Originator
+        Originator,
+        ObjectType,
+        OperationalStatusCode,
+        GpId,
+        DecayDate,
+        SpaceTrackExtra
     }
 
     /// <summary>The closed allow-list, indexed by <see cref="Member"/>. The software identity is derived from it.</summary>
@@ -119,7 +131,7 @@ internal static class CelesTrakGpParser
     /// <summary>Canonical text of every rule above. Changing any rule changes the parser's pinned identity.</summary>
     internal static string RuleDescriptor { get; } = BuildRuleDescriptor();
 
-    internal static CelesTrakGpParseResult Parse(ReadOnlySpan<byte> raw, DateTimeOffset retrievedUtc)
+    internal static CelesTrakGpParseResult Parse(ReadOnlySpan<byte> raw, DateTimeOffset retrievedUtc, bool spaceTrack = false)
     {
         if (raw.IsEmpty)
         {
@@ -134,10 +146,11 @@ internal static class CelesTrakGpParser
             raw = raw[3..];
         }
 
-        Span<Range> fields = stackalloc Range[Rules.Count];
-        Span<Member> columns = stackalloc Member[Rules.Count];
+        var maximumColumns = spaceTrack ? MaximumSpaceTrackColumns : Rules.Count;
+        Span<Range> fields = stackalloc Range[maximumColumns];
+        Span<Member> columns = stackalloc Member[maximumColumns];
         var header = ReadLine(ref raw);
-        var failure = ReadHeader(header, fields, columns, out var count);
+        var failure = ReadHeader(header, fields, columns, spaceTrack, out var count);
         if (failure is not null)
         {
             return failure;
@@ -246,16 +259,34 @@ internal static class CelesTrakGpParser
     }
 
     private static CelesTrakGpParseResult? ReadHeader(ReadOnlySpan<byte> row, Span<Range> fields, Span<Member> columns,
-        out int count)
+        bool spaceTrack, out int count)
     {
         if (!TryReadFields(row, fields, out count))
         {
             return Reject("orbital.csv-header", "invalid-header");
         }
         uint seen = 0;
+        var extraNames = spaceTrack ? new HashSet<string>(StringComparer.Ordinal) : null;
         for (var column = 0; column < count; column++)
         {
-            var member = Lookup(row[fields[column]]);
+            var name = row[fields[column]];
+            var member = Lookup(name);
+            if (member is null && extraNames is not null && IsSpaceTrackColumnName(name))
+            {
+                if (!extraNames.Add(Encoding.UTF8.GetString(name)))
+                {
+                    return Reject("orbital.duplicate-member", FormattableString.Invariant($"column={column}"));
+                }
+                columns[column] = name switch
+                {
+                    _ when name.SequenceEqual("OBJECT_TYPE"u8) => Member.ObjectType,
+                    _ when name.SequenceEqual("OPS_STATUS_CODE"u8) => Member.OperationalStatusCode,
+                    _ when name.SequenceEqual("GP_ID"u8) => Member.GpId,
+                    _ when name.SequenceEqual("DECAY_DATE"u8) => Member.DecayDate,
+                    _ => Member.SpaceTrackExtra
+                };
+                continue;
+            }
             if (member is null)
             {
                 return Reject("orbital.unknown-member", FormattableString.Invariant($"column={column}"));
@@ -277,6 +308,22 @@ internal static class CelesTrakGpParser
         return null;
     }
 
+    private static bool IsSpaceTrackColumnName(ReadOnlySpan<byte> name)
+    {
+        if (name.Length is < 1 or > 48 || name[0] is < (byte)'A' or > (byte)'Z')
+        {
+            return false;
+        }
+        foreach (var character in name)
+        {
+            if (character is not (>= (byte)'A' and <= (byte)'Z' or >= (byte)'0' and <= (byte)'9' or (byte)'_'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static Member? Lookup(ReadOnlySpan<byte> name)
     {
         for (var i = 0; i < Rules.Count; i++)
@@ -293,18 +340,18 @@ internal static class CelesTrakGpParser
         ReadOnlySpan<Member> columns, int index, DateTimeOffset maximumEpoch, out CelesTrakGpElementSet? set)
     {
         set = null;
-        string? objectName = null, objectId = null;
+        string? objectName = null, objectId = null, objectType = null, statusCode = null, decayDate = null;
         string catalog = string.Empty;
         DateTimeOffset epoch = default;
         double meanMotion = 0, eccentricity = 0, inclination = 0, node = 0, pericenter = 0, anomaly = 0,
             bstar = 0, dot = 0, ddot = 0;
-        long? elementSet = null, revolution = null;
+        long? elementSet = null, revolution = null, gpId = null;
 
         for (var column = 0; column < columns.Length; column++)
         {
             var member = columns[column];
             var field = row[fields[column]];
-            var rule = Rules[(int)member];
+            var rule = (int)member < Rules.Count ? Rules[(int)member] : null;
             var reason = member switch
             {
                 Member.ObjectName => ReadOptionalText(field, out objectName),
@@ -327,16 +374,27 @@ internal static class CelesTrakGpParser
                 Member.OmmVersion => field.SequenceEqual("2.0"u8) || field.SequenceEqual("3.0"u8)
                     ? null : "orbital.conflicting-metadata",
                 Member.Comment or Member.Originator => ReadOptionalText(field, out _),
-                _ => field.SequenceEqual(rule.FixedUtf8Value) ? null : "orbital.conflicting-metadata"
+                Member.ObjectType => ReadOptionalText(field, out objectType),
+                Member.OperationalStatusCode => ReadOptionalText(field, out statusCode),
+                Member.GpId => ReadOptionalUnsignedInteger(field, out gpId),
+                Member.DecayDate => ReadOptionalText(field, out decayDate),
+                Member.SpaceTrackExtra => ReadOptionalText(field, out _),
+                _ => field.SequenceEqual(rule!.FixedUtf8Value) ? null : "orbital.conflicting-metadata"
             };
             if (reason is not null)
             {
-                return Reject(reason, FormattableString.Invariant($"record={index} member={rule.Name}"));
+                return Reject(reason, FormattableString.Invariant($"record={index} member={rule?.Name ?? member.ToString()}"));
             }
         }
 
         set = new CelesTrakGpElementSet(catalog, objectName, objectId, epoch, meanMotion, eccentricity, inclination,
-            node, pericenter, anomaly, bstar, dot, ddot, EphemerisType: 0, Classification: "U", elementSet, revolution);
+            node, pericenter, anomaly, bstar, dot, ddot, EphemerisType: 0, Classification: "U", elementSet, revolution)
+        {
+            ObjectType = objectType,
+            OperationalStatusCode = statusCode,
+            GpId = gpId,
+            DecayDate = decayDate
+        };
         return null;
     }
 
