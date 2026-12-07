@@ -6,7 +6,7 @@ namespace HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 
 public sealed partial class BuilderOptionsInspector
 {
-    private static readonly HashSet<string> NoExcludedFields = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> NodeEnabledKeys = new(StringComparer.Ordinal) { "enabled" };
     private bool _expanded;
     private bool _collapsed;
     private int _accordionGeneration;
@@ -43,7 +43,7 @@ public sealed partial class BuilderOptionsInspector
 
     private async Task ResetAsync()
     {
-        Form.ResetAllToDefaults();
+        Form.ResetAllToDefaultsExcluding(NodeEnabledKeys);
         await Changed.InvokeAsync();
     }
 }

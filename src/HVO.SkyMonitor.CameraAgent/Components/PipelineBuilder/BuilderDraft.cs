@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -63,6 +64,15 @@ internal sealed class BuilderDraft
             {
                 foreach (var other in _rows.Nodes)
                     other.DependsOn.RemoveWhere(id => string.Equals(id, row.Id, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        if (pipeline.SchemaVersion == CapturePipelineSchemaVersions.LegacyV1)
+        {
+            foreach (var row in _rows.Nodes)
+            {
+                if (row.OptionsDescriptor?.Find("enabled") is not null && row.OptionsForm?.Get("enabled") == bool.FalseString)
+                    row.Enabled = false;
             }
         }
 
@@ -344,7 +354,8 @@ internal sealed class BuilderDraft
 
     public bool Connect(BuilderNode source, BuilderNode target)
     {
-        if (source == target || source.Module.IsHost || target.Module.IsHost || target.DisplayOnly ||
+        if (source == target || target.Row.DependsOn.Contains(source.Id) ||
+            source.Module.IsHost || target.Module.IsHost || target.DisplayOnly ||
             target.Row.IsSystemManaged || target.Id == BuilderModuleCatalog.Raw ||
             (source.Locked && target.Locked) || Reaches(source, target, []))
             return false;
@@ -354,14 +365,18 @@ internal sealed class BuilderDraft
         if (source.Slot == BuilderSlot.Presentation && target.Slot != BuilderSlot.Presentation &&
             target.Module.Alias is not ("OverlayManifest" or "PresentationMaterializer") && !target.IsSplitter)
             return false;
+        if (source.IsSplitter && source.Row.DependsOn.FirstOrDefault() is { } producer && target.Row.DependsOn.Contains(producer))
+        {
+            if (IsLockedEdge(target, producer))
+                return false;
+            target.Row.DependsOn.Remove(producer);
+        }
         if (source.DisplayOnly && source.Module.Alias == BuilderModuleCatalog.Prediction)
         {
             _rows.Nodes.Add(source.Row);
             Nodes.Remove(source);
             RefreshCenteredPrediction();
         }
-        if (source.IsSplitter && source.Row.DependsOn.FirstOrDefault() is { } producer)
-            target.Row.DependsOn.Remove(producer);
         return target.Row.DependsOn.Add(source.Id);
     }
 
@@ -412,8 +427,9 @@ internal sealed class BuilderDraft
             }
             foreach (var expected in node.Module.Inputs)
             {
-                // Imported definitions may legitimately use a different producer or optional port.
-                if (node.Row.SourceStep is not null || node.Locked || expected == BuilderModuleCatalog.Raw)
+                // The compiler checks artifact roles for modules whose default producer is interchangeable.
+                if (node.Row.SourceStep is not null || node.Locked || expected == BuilderModuleCatalog.Raw ||
+                    node.Module.Alias is "JpegEncoding" or "WeatherCloudOverlay" or "Storage")
                     continue;
                 if (!node.Row.DependsOn.SelectMany(input => Resolve(input, [])).Any(id => Find(id)?.Module.Alias ==
                     (BuilderModuleCatalog.Find(expected)?.Alias ?? expected)))
@@ -453,6 +469,13 @@ internal sealed class BuilderDraft
             return original with { Order = order, Enabled = row.Enabled == (original.Enabled ?? true) ? original.Enabled : row.Enabled, Options = row.BuildOptions() };
 
         var options = row.BuildOptions();
+        if (original is null && node.Module.Alias == "JpegEncoding" &&
+            resolved is [var producer] && Find(producer)?.Module.Alias is "Preview" or "CalibratedPreview" or "CombinedPreview")
+        {
+            var jpegOptions = options is { } value ? JsonObject.Create(value)! : new JsonObject();
+            jpegOptions["sourceRole"] = nameof(FrameArtifactRole.Preview);
+            options = JsonSerializer.SerializeToElement(jpegOptions, Json);
+        }
         return new(node.Module.Alias, node.Id, order, options, resolved, row.Required, row.Enabled ? null : false, row.Publication);
     }
 
@@ -574,7 +597,8 @@ internal sealed class BuilderDraft
             foreach (var id in (entry.Consumers ?? []).Take(entry.Outputs))
             {
                 // Layout can reroute a compiled edge through a Splitter, never introduce a new dependency.
-                if (Find(id) is { IsGraphStep: true } consumer && consumer.Row.DependsOn.Contains(root) && Connect(node, consumer))
+                if (Find(id) is { IsGraphStep: true } consumer && consumer.Row.DependsOn.Contains(root) &&
+                    !IsLockedEdge(consumer, root) && Connect(node, consumer))
                     consumer.Row.DependsOn.Remove(root);
             }
         }

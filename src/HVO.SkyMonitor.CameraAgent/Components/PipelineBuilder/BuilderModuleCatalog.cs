@@ -46,7 +46,7 @@ internal static class BuilderModuleCatalog
         new("MeasuredStellarAssociations", "Measured associations", BuilderCategory.Astronomy, BuilderSlot.Analysis, "associations", [Raw, "AstrometryPrediction"]),
         new("MeasuredAstrometry", "Measured astrometry", BuilderCategory.Astronomy, BuilderSlot.Analysis, "solution", ["MeasuredStellarAssociations"]),
         new("ExposureStellarAssociations", "Exposure stellar associations", BuilderCategory.Astronomy, BuilderSlot.Analysis, "associations", [Measurement, Prediction]),
-        new("ExposureMeasuredAstrometry", "Exposure measured astrometry", BuilderCategory.Astronomy, BuilderSlot.Analysis, "solution", ["ExposureStellarAssociations"]),
+        new("ExposureMeasuredAstrometry", "Exposure measured astrometry", BuilderCategory.Astronomy, BuilderSlot.Analysis, "solution", ["ExposureStellarAssociations", Prediction]),
         new(Measurement, "Exposure measurement", BuilderCategory.Astronomy, BuilderSlot.Analysis, "measurement", [Raw]),
         new(Prediction, "Exposure catalog prediction", BuilderCategory.Astronomy, BuilderSlot.Analysis, "prediction", [Raw]),
         new("CaptureSatelliteTracks", "Capture satellite predictions", BuilderCategory.Satellites, BuilderSlot.Analysis, "tracks", [Raw]),

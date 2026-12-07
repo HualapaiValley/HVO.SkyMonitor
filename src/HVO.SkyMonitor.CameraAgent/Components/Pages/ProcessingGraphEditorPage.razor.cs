@@ -27,6 +27,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     private bool _loading;
     private bool _busy;
     private string? _initialFrom;
+    private bool _loadedFromSection;
     private string? _message;
     private string? _missingSection;
     private string? _openSection;
@@ -45,7 +46,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     private string? _savePayload;
     private bool _fitOnRender;
     private bool _focusOnRender;
-    private IJSObjectReference? _module;
+    private Task<IJSObjectReference>? _moduleTask;
     private ElementReference _viewport;
     private ElementReference _inspector;
     private ElementReference _overlay;
@@ -66,20 +67,21 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     protected override async Task OnParametersSetAsync()
     {
         var routeSource = string.IsNullOrWhiteSpace(From) ? null : From.Trim();
-        if (_draft is not null && _initialFrom == routeSource &&
-            (routeSource is not null || !ProcessingNodeSectionRegistry.IsKnownSection(Section) || _draft.SourceRevisionId is not null))
+        var fromSection = routeSource is null && ProcessingNodeSectionRegistry.IsKnownSection(Section);
+        if (!_loading && _draft is not null && _initialFrom == routeSource && _loadedFromSection == fromSection)
         {
             SelectDeepLink();
             return;
         }
 
         _loading = true;
-        var generation = ++_generation;
+        InvalidatePlan();
+        var generation = _generation;
         var token = _lifetime.Token;
         try
         {
             var source = routeSource;
-            if (source is null && ProcessingNodeSectionRegistry.IsKnownSection(Section))
+            if (fromSection)
             {
                 var registry = await GraphService.GetRegistryAsync(token);
                 if (generation != _generation || RedirectIfDenied(registry.Kind))
@@ -119,6 +121,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
             _pins = pins;
             _loading = false;
             _initialFrom = routeSource;
+            _loadedFromSection = fromSection;
             OpenDraft(draft);
             _catalog = catalog;
             SelectDeepLink();
@@ -140,10 +143,10 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         _redo.Clear();
         _editState = draft.Snapshot();
         _catalog = [];
-        _selected = null;
+        Select(null);
         _placing = null;
-        _presentationSelected = false;
-        _missingSection = null;
+        _wireSource = null;
+        EndDrag();
         _fitOnRender = true;
         InvalidatePlan();
     }
@@ -275,6 +278,9 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         if (!CanToggle(node) || node.Row.Enabled == enabled)
             return;
         node.Row.Enabled = enabled;
+        if (enabled && node.Row.OptionsDescriptor?.Find("enabled") is not null &&
+            node.Row.OptionsForm is { } form && form.Get("enabled") == bool.FalseString)
+            form.Set("enabled", bool.TrueString);
         _draft!.Update(node);
         Changed();
         await PreviewAsync();
@@ -371,6 +377,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     private void InvalidatePlan()
     {
         _generation++;
+        _busy = false;
         _plan = null;
         _validatedPipeline = null;
         _conflicts = [];
@@ -395,7 +402,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
 
     private async Task PreviewAsync()
     {
-        if (_draft is null || _busy)
+        if (_draft is null || _loading || _busy)
             return;
         _conflicts = [];
         _plan = null;
@@ -434,17 +441,20 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         }
         finally
         {
-            _busy = false;
+            if (generation == _generation)
+                _busy = false;
         }
     }
 
     private async Task SaveAsync()
     {
-        if (_draft is not { } draft || _busy || _saved is not null)
+        if (_draft is not { } draft || _loading || _busy || _saved is not null)
             return;
+        var generation = _generation;
         if (_validatedPipeline is null)
             await PreviewAsync();
-        if (_validatedPipeline is not { } pipeline || !ReferenceEquals(draft, _draft) || !draft.HasGraphChanges(pipeline))
+        if (generation != _generation || _busy || _saved is not null ||
+            _validatedPipeline is not { } pipeline || !draft.HasGraphChanges(pipeline))
             return;
 
         var payload = string.Join('\n', draft.Name.Trim(), draft.Revision.Trim(), draft.SourceRevisionId, _plan?.DesiredSha256, _plan?.EffectiveSha256);
@@ -455,7 +465,6 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         }
 
         _busy = true;
-        var generation = _generation;
         var token = _lifetime.Token;
         try
         {
@@ -476,65 +485,78 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         }
         finally
         {
-            _busy = false;
+            if (generation == _generation)
+                _busy = false;
         }
     }
 
     private async Task ValidateAsync()
     {
+        if (_loading || _busy)
+            return;
         if (_saved is not { Lifecycle: ProcessingGraphRevisionLifecycle.Draft } saved)
         {
             await PreviewAsync();
             return;
         }
         _busy = true;
+        var generation = _generation;
+        var token = _lifetime.Token;
         try
         {
-            var result = await GraphService.ValidateAsync(saved.RevisionId, Guid.NewGuid().ToString("N"), null, _lifetime.Token);
-            if (RedirectIfDenied(result.Kind))
+            var result = await GraphService.ValidateAsync(saved.RevisionId, Guid.NewGuid().ToString("N"), null, token);
+            if (generation != _generation || RedirectIfDenied(result.Kind))
                 return;
             _saved = result.Value ?? saved;
             Message(result.Message ?? (result.IsSuccess ? "The saved draft is validated." : "Validation failed."), !result.IsSuccess);
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         finally
         {
-            _busy = false;
+            if (generation == _generation)
+                _busy = false;
         }
     }
 
     private async Task ImportAsync(InputFileChangeEventArgs args)
     {
-        if (_busy)
+        if (_loading || _busy)
             return;
         _busy = true;
+        var generation = _generation;
+        var token = _lifetime.Token;
         try
         {
-            await using var stream = args.File.OpenReadStream(BuilderDraft.MaximumImportBytes, _lifetime.Token);
+            await using var stream = args.File.OpenReadStream(BuilderDraft.MaximumImportBytes, token);
             using var reader = new StreamReader(stream);
-            var draft = BuilderDraft.Import(await reader.ReadToEndAsync(_lifetime.Token), GraphService.StepAliases);
+            var json = await reader.ReadToEndAsync(token);
+            if (generation != _generation)
+                return;
+            var draft = BuilderDraft.Import(json, GraphService.StepAliases);
             OpenDraft(draft);
             Message("Graph JSON imported.", false);
         }
         catch (Exception exception) when (exception is IOException or JsonException or NotSupportedException)
         {
-            Message("Import failed. Choose a supported pipeline JSON file of at most 1 MiB.", true);
+            if (generation == _generation)
+                Message("Import failed. Choose a supported pipeline JSON file of at most 1 MiB.", true);
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         finally
         {
-            _busy = false;
+            if (generation == _generation)
+                _busy = false;
         }
     }
 
     private async Task ExportAsync()
     {
         if (_draft!.TryCompile(out var pipeline, out _, requireAcknowledgement: false))
-            await (await GetModuleAsync()).InvokeVoidAsync("download", _draft.Export(pipeline));
+            await InvokeModuleAsync("download", _draft.Export(pipeline));
         else
             _showDetails = true;
     }
@@ -558,34 +580,43 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         _isError = error;
     }
 
-    private async ValueTask<IJSObjectReference> GetModuleAsync()
-        => _module ??= await JSRuntime.InvokeAsync<IJSObjectReference>("import", _lifetime.Token, "./Components/Pages/ProcessingGraphEditorPage.razor.js");
+    private Task<IJSObjectReference> GetModuleAsync(CancellationToken token)
+        => _moduleTask ??= JSRuntime.InvokeAsync<IJSObjectReference>("import", token, "./Components/Pages/ProcessingGraphEditorPage.razor.js").AsTask();
 
-    private async Task ZoomAsync(int direction)
-        => await (await GetModuleAsync()).InvokeVoidAsync("zoom", _viewport, direction);
+    private async Task InvokeModuleAsync(string identifier, params object?[] args)
+    {
+        try
+        {
+            var token = _lifetime.Token;
+            token.ThrowIfCancellationRequested();
+            var module = await GetModuleAsync(token);
+            token.ThrowIfCancellationRequested();
+            await module.InvokeVoidAsync(identifier, token, args);
+        }
+        catch (Exception exception) when (exception is JSDisconnectedException or ObjectDisposedException ||
+            exception is OperationCanceledException && _lifetime.IsCancellationRequested)
+        {
+        }
+    }
+
+    private Task ZoomAsync(int direction) => InvokeModuleAsync("zoom", _viewport, direction);
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (_draft is null || _loading)
             return;
-        try
+        if (_fitOnRender)
         {
-            if (_fitOnRender)
-            {
-                _fitOnRender = false;
-                await (await GetModuleAsync()).InvokeVoidAsync("zoom", _viewport, 0);
-            }
-            if (_focusOnRender)
-            {
-                _focusOnRender = false;
-                await (await GetModuleAsync()).InvokeVoidAsync("focusInspector", _inspector);
-            }
-            if (_selected is { } node && BuilderOverlayPreview.For(node) is { } preview)
-                await (await GetModuleAsync()).InvokeVoidAsync("drawOverlay", _overlay, preview);
+            _fitOnRender = false;
+            await ZoomAsync(0);
         }
-        catch (JSDisconnectedException)
+        if (_focusOnRender)
         {
+            _focusOnRender = false;
+            await InvokeModuleAsync("focusInspector", _inspector);
         }
+        if (_selected is { } node && BuilderOverlayPreview.For(node) is { } preview)
+            await InvokeModuleAsync("drawOverlay", _overlay, preview);
     }
 
     internal static string NextRevisionLabel(string current)
@@ -594,17 +625,22 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
 
     public async ValueTask DisposeAsync()
     {
-        await _lifetime.CancelAsync();
-        if (_module is not null)
+        if (_lifetime.IsCancellationRequested)
+            return;
+        _generation++;
+        try
         {
-            try
-            {
-                await _module.DisposeAsync();
-            }
-            catch (JSDisconnectedException)
-            {
-            }
+            await _lifetime.CancelAsync();
+            if (_moduleTask is not null)
+                await (await _moduleTask).DisposeAsync();
         }
-        _lifetime.Dispose();
+        catch (Exception exception) when (exception is JSDisconnectedException or ObjectDisposedException ||
+            exception is OperationCanceledException && _lifetime.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _lifetime.Dispose();
+        }
     }
 }

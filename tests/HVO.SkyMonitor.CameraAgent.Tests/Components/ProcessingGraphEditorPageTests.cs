@@ -13,7 +13,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 [TestClass]
 [TestCategory("Unit")]
 [TestProperty("Area", "Ui")]
-public sealed class ProcessingGraphEditorPageTests
+public sealed partial class ProcessingGraphEditorPageTests
 {
     private static readonly string[] RawDependency = ["$raw"];
     private static readonly JsonSerializerOptions FixtureJson = new(JsonSerializerDefaults.Web)
@@ -121,7 +121,17 @@ public sealed class ProcessingGraphEditorPageTests
     public void DetailLinksUseTheBuilderAndEscapedQueryValues()
     {
         Assert.AreEqual("/operations/pipeline/graphs/new?from=rev%2Fone&node=..", ProcessingGraphEditorPage.NodeHref("rev/one", ".."));
-        Assert.AreEqual("/operations/pipeline/graphs/new?from=rev-active&node=a%2Fb%3F", ProcessingGraphEditorPage.NodeHref("rev-active", "a/b?"));
+        using var context = new BunitContext();
+        Configure(context, new([new("Preview", "a/b?", DependsOn: ["$raw"])]));
+        var detail = context.Render<ProcessingGraphDetailPage>(parameters => parameters.Add(static page => page.RevisionId, "rev-active"));
+
+        var href = detail.Find(".definition-node__link").GetAttribute("href");
+        Assert.AreEqual(ProcessingGraphEditorPage.NodeHref("rev-active", "a/b?"), href);
+        Assert.AreEqual("/operations/pipeline/graphs/new?from=rev-active&node=a%2Fb%3F", href);
+
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo(href!);
+        var builder = PipelineBuilderTestSetup.RenderBuilder(context, node: "a/b?");
+        Assert.IsNotNull(builder.Find(".canvas-node.selected[data-node-id='a/b?']"));
     }
 
     [TestMethod]

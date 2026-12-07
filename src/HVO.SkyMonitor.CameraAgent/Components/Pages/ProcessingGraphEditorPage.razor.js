@@ -28,8 +28,9 @@ export function zoom(viewport, direction) {
 
     const width = diagram.offsetWidth;
     const height = diagram.offsetHeight;
+    if (!width || !height) return;
     const fit = Math.min(1, (viewport.clientWidth - 26) / width, (viewport.clientHeight - 40) / height);
-    const minScale = viewport.closest(".pipeline-builder").clientWidth <= 720 ? 1 : 0.35;
+    const minScale = (viewport.closest(".pipeline-builder")?.clientWidth ?? viewport.clientWidth) <= 720 ? 1 : 0.35;
     const factor = Math.max(minScale, Math.min(1.5, direction === 0 ? fit : state.scale * (direction > 0 ? 1.2 : 1 / 1.2)));
     const centerX = (viewport.scrollLeft + viewport.clientWidth / 2) / state.scale;
     const centerY = (viewport.scrollTop + viewport.clientHeight / 2) / state.scale;
@@ -120,8 +121,10 @@ export function drawOverlay(canvas, preview) {
         case "SceneStylePresentationLayerV1": {
             const stars = [[214, 73, "Vega"], [265, 98, "Deneb"], [247, 136, "Sadr"], [309, 163, "Albireo"], [315, 79, "Fawaris"], [349, 109, "Gienah"], [315, 210, "Altair"]];
             if (enabled("drawConstellationLines")) {
-                line([stars[1].slice(0, 2), stars[2].slice(0, 2), stars[3].slice(0, 2)], values.constellationColor || "#60a0ff", 2);
-                line([stars[4].slice(0, 2), stars[2].slice(0, 2), stars[5].slice(0, 2)], values.constellationColor || "#60a0ff", 2);
+                const color = values.constellationLineColor || "#60a0ff";
+                const thickness = number("constellationLineThickness", 2, 8);
+                line([stars[1].slice(0, 2), stars[2].slice(0, 2), stars[3].slice(0, 2)], color, thickness);
+                line([stars[4].slice(0, 2), stars[2].slice(0, 2), stars[5].slice(0, 2)], color, thickness);
             }
             if (enabled("drawImageCircle")) {
                 ctx.beginPath();
@@ -202,6 +205,8 @@ export function drawOverlay(canvas, preview) {
             ctx.strokeStyle = "#b2f5c0";
             ctx.beginPath();
             ctx.arc(253, 92, 6, 0, 2 * Math.PI);
+            ctx.stroke();
+            ctx.beginPath();
             ctx.arc(336, 174, 5, 0, 2 * Math.PI);
             ctx.stroke();
             ctx.font = "12px Menlo, Consolas, monospace";

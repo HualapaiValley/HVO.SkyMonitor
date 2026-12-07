@@ -38,7 +38,6 @@ public sealed partial class ProcessingNodeOptionsEditor : ComponentBase
             {
                 await NodeEnabledChanged.InvokeAsync(value).ConfigureAwait(false);
             }
-            await Changed.InvokeAsync().ConfigureAwait(false);
         }
         else
         {
