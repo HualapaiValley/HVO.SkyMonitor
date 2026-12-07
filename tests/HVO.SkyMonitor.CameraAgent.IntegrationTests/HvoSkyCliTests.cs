@@ -22,7 +22,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 public sealed class HvoSkyCliTests
 {
     private const string Url = "http://localhost/";
-    private static readonly string[] GroupOrder = ["site", "location", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather"];
+    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather"];
 
     [TestMethod]
     [DoNotParallelize]
@@ -119,6 +119,16 @@ public sealed class HvoSkyCliTests
             StringAssert.Contains(get.Out, "skyMap.maximumObjects", StringComparison.Ordinal);
 
             // This host loads no operator settings file, so the settings-file groups are read-only: refused before sending.
+            var preview = await RunAsync("config", "preview", "sceneContent", "sceneContent.depthPreset=Deep",
+                """sceneContent.constellationIds=["ORI","CYG"]""", "--json").ConfigureAwait(false);
+            Assert.AreEqual(0, preview.Code, preview.Error);
+            using (var proposed = JsonDocument.Parse(preview.Out))
+            {
+                Assert.AreEqual(5000, proposed.RootElement.GetProperty("projectedSceneMaximumResults").GetInt32());
+                Assert.AreEqual(2, proposed.RootElement.GetProperty("constellationIds").GetArrayLength());
+                Assert.IsTrue(proposed.RootElement.GetProperty("virtualSkyCatalogMatches").TryGetInt32(out _));
+            }
+
             var set = await RunAsync("config", "set", "skyMap.maximumObjects=401").ConfigureAwait(false);
             Assert.AreEqual(3, set.Code, set.Out + set.Error);
 

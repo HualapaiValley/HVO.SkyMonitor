@@ -14,7 +14,7 @@ public static class ProjectedSceneOptionDescriptors
         "ProjectedScene",
         "canonical-projected-scene-v1",
         "Projected scene query",
-        "Select catalog stars for physical predicted-scene staging. VirtualSky uses its separate module settings for stars and its authoritative rendered scene. The deep-sky controls also apply to VirtualSky unless its module explicitly overrides them. Save, validate and explicitly activate a new graph revision to change subsequent physical captures; retained scenes stay unchanged.",
+        "Scene settings controls the stellar query and constellation selection. This node controls endpoint stars, solar-system bodies and deep-sky selection. The deep-sky controls also apply to VirtualSky unless its module explicitly overrides them.",
         [
             ProcessingOptionDescriptor.Toggle("deepSkyEnabled", "deepSkyEnabled", "Enable deep-sky annotations", "Use the independently selected OpenNGC catalog for expected positions.", false),
             ProcessingOptionDescriptor.Toggle(AssessMeasuredDeepSky, AssessMeasuredDeepSky, "Assess measured deep sky on centered stacks",

@@ -40,6 +40,10 @@ else
             @ArchiveNavigation
         }
         <div class="site-heading-actions">
+            @if (!IsArchived)
+            {
+                <a href="/operations/pipeline/scene-settings" class="button secondary">Scene settings</a>
+            }
             @if (IsArchived)
             {
                 <a class="button secondary" href="/">Return to current sky</a>

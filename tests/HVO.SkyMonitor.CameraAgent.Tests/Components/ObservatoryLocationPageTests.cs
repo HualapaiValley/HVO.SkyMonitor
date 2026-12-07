@@ -462,7 +462,7 @@ public sealed class ObservatoryLocationPageTests
 
         var banner = cut.WaitForElement("section.site-scene .ops-note-banner.compact");
         Assert.Contains("Only the 2 brightest objects are projected.", banner.TextContent, StringComparison.Ordinal);
-        Assert.Contains("Raise the object limit under Operator settings", banner.TextContent, StringComparison.Ordinal);
+        Assert.IsNotNull(banner.QuerySelector("a[href='/operations/pipeline/scene-settings']"));
         Assert.AreEqual("2 objects", cut.Find("section.site-scene .state-chip.warning").TextContent.Trim());
     }
 
@@ -938,7 +938,7 @@ public sealed class ObservatoryLocationPageTests
     }
 
     [TestMethod]
-    public void Render_WithAnUnreadableSettingsFile_NamesTheProblemAndLocksTheLimit()
+    public void Render_WithAnUnreadableSettingsFile_NamesTheProblem()
     {
         using var context = CreateContext();
         context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(
@@ -951,7 +951,7 @@ public sealed class ObservatoryLocationPageTests
         var settings = cut.WaitForElement("section[aria-labelledby='site-settings-heading']");
         Assert.AreEqual("Needs correction", settings.QuerySelector(".state-chip")!.TextContent.Trim());
         Assert.Contains("not valid JSON (line 4)", settings.TextContent, StringComparison.Ordinal);
-        Assert.IsTrue(cut.Find("fieldset.site-settings-form").HasAttribute("disabled"));
+        Assert.IsEmpty(cut.FindAll("#site-object-limit"));
         Assert.Contains(
             "not valid JSON (line 4)",
             cut.Find("section[aria-labelledby='site-profile-heading']").TextContent,
@@ -959,100 +959,18 @@ public sealed class ObservatoryLocationPageTests
     }
 
     [TestMethod]
-    public void ObjectLimit_SavesAWholeNumberAndUseDefaultRemovesIt()
+    public void SceneContent_ShowsTheLimitAndLinksToTheEditor()
     {
         using var context = CreateContext();
-        var service = new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState());
-        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(service);
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(
+            SkyMapTestData.Result(Instant), manual: ManualState()));
+
         var cut = context.Render<ObservatoryLocationPage>();
-        var settings = cut.WaitForElement("section[aria-labelledby='site-settings-heading']");
-        Assert.AreEqual("Active", settings.QuerySelector(".state-chip")!.TextContent.Trim());
-        Assert.AreEqual(SettingsPath, Facts(cut, "site-settings-heading")["File"]);
-        Assert.IsTrue(SettingsButton(cut, "Use default").HasAttribute("disabled"));
 
-        cut.Find("#site-object-limit").Change(" 900 ");
-        SettingsButton(cut, "Save limit").Click();
-
-        Assert.AreEqual(new ObjectLimitCommand(900, "v1"), service.ObjectLimitCommands.Single());
-        Assert.Contains("Saved an object limit of 900.", cut.Find(".site-message[role='status']").TextContent, StringComparison.Ordinal);
-        Assert.AreEqual("900", cut.Find("#site-object-limit").GetAttribute("value"));
-
-        SettingsButton(cut, "Use default").Click();
-
-        Assert.AreEqual(new ObjectLimitCommand(null, "v2"), service.ObjectLimitCommands[1]);
-        Assert.Contains("The object limit is back to its default.", cut.Find(".site-message[role='status']").TextContent, StringComparison.Ordinal);
-        Assert.AreEqual(string.Empty, cut.Find("#site-object-limit").GetAttribute("value") ?? string.Empty);
-    }
-
-    [TestMethod]
-    [DataRow("0")]
-    [DataRow("-5")]
-    [DataRow("1.5")]
-    [DataRow("lots")]
-    [DataRow("5001")]
-    public void ObjectLimit_OutsideTheAdvertisedRange_IsRefusedWithoutACommand(string input)
-    {
-        using var context = CreateContext();
-        var service = new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState());
-        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(service);
-        var cut = context.Render<ObservatoryLocationPage>();
-        cut.WaitForElement("#site-object-limit");
-
-        cut.Find("#site-object-limit").Change(input);
-        SettingsButton(cut, "Save limit").Click();
-
-        Assert.IsEmpty(service.ObjectLimitCommands);
-        Assert.Contains("must be a whole number from 1 to", cut.Find(".site-message[role='alert']").TextContent, StringComparison.Ordinal);
-    }
-
-    [TestMethod]
-    public void ObjectLimit_WhenAnotherSourceSetsIt_SaysTheSavedValueHasNoEffect()
-    {
-        using var context = CreateContext();
-        var service = new SiteUiService(
-            SkyMapTestData.Result(Instant),
-            manual: ManualState(),
-            site: SiteView(objectLimit: new CameraAgentObjectLimitSetting("v1", "300", Overridden: true)));
-        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(service);
-        var cut = context.Render<ObservatoryLocationPage>();
-        cut.WaitForElement("#site-object-limit");
-
-        Assert.AreEqual("300", cut.Find("#site-object-limit").GetAttribute("value"));
-        Assert.Contains("Another setting source supplies the object limit", cut.Markup, StringComparison.Ordinal);
-
-        cut.Find("#site-object-limit").Change("400");
-        SettingsButton(cut, "Save limit").Click();
-
-        Assert.Contains("still supplies the limit, so it has no effect yet", cut.Find(".site-message[role='status']").TextContent, StringComparison.Ordinal);
-    }
-
-    [TestMethod]
-    public void ObjectLimit_OnConflict_KeepsTheEntryAndSavesAgainstTheFileAsItIsNow()
-    {
-        using var context = CreateContext();
-        var service = new SiteUiService(
-            SkyMapTestData.Result(Instant),
-            manual: ManualState(),
-            objectLimitResults:
-            [
-                OperatorUiResult<CameraAgentObjectLimitSetting>.Failure(
-                    OperatorUiResultKind.Conflict, "The settings file changed since this page was read.")
-            ]);
-        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(service);
-        var cut = context.Render<ObservatoryLocationPage>();
-        cut.WaitForElement("#site-object-limit");
-        cut.Find("#site-object-limit").Change("900");
-        service.Site = SiteView(objectLimit: new CameraAgentObjectLimitSetting("v2", "700", false));
-
-        SettingsButton(cut, "Save limit").Click();
-
-        Assert.Contains("changed since this page was read", cut.Find(".site-message[role='alert']").TextContent, StringComparison.Ordinal);
-        Assert.AreEqual("900", cut.Find("#site-object-limit").GetAttribute("value"));
-
-        SettingsButton(cut, "Save limit").Click();
-
-        Assert.AreEqual(new ObjectLimitCommand(900, "v1"), service.ObjectLimitCommands[0]);
-        Assert.AreEqual(new ObjectLimitCommand(900, "v2"), service.ObjectLimitCommands[1]);
+        cut.WaitForElement("#site-catalog-heading");
+        Assert.IsTrue(Facts(cut, "site-catalog-heading").ContainsKey("Scene object limit"));
+        Assert.IsNotEmpty(cut.FindAll("a[href='/operations/pipeline/scene-settings']"));
+        Assert.IsEmpty(cut.FindAll("#site-object-limit"));
     }
 
     [TestMethod]

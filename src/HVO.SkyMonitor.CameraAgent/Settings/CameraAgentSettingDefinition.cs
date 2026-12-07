@@ -102,6 +102,11 @@ internal sealed class CameraAgentSettingDefinition
                     .FirstOrDefault(choice => string.Equals(choice.Value, name, StringComparison.OrdinalIgnoreCase))
                     ?.Value ?? name;
                 break;
+            case CameraAgentSettingType.StringList when element.ValueKind == JsonValueKind.Array &&
+                element.GetArrayLength() <= (MaximumLength ?? int.MaxValue) &&
+                element.EnumerateArray().All(static item => item.ValueKind == JsonValueKind.String):
+                value = element.EnumerateArray().Select(static item => item.GetString()!.Trim()).ToArray();
+                break;
             default:
                 problem = $"{Title} must be {DescribeType()}.";
                 return false;
@@ -149,6 +154,7 @@ internal sealed class CameraAgentSettingDefinition
         int integer => JsonSerializer.SerializeToElement(integer),
         double number => JsonSerializer.SerializeToElement(number),
         string text => JsonSerializer.SerializeToElement(text),
+        IReadOnlyList<string> list => JsonSerializer.SerializeToElement(list),
         _ => throw new InvalidOperationException($"Unexpected setting value type {value.GetType().Name}.")
     };
 
@@ -214,6 +220,7 @@ internal sealed class CameraAgentSettingDefinition
         CameraAgentSettingType.Integer => "a whole number",
         CameraAgentSettingType.Number => "a number",
         CameraAgentSettingType.String => "text",
+        CameraAgentSettingType.StringList => "a bounded JSON array of strings",
         _ => "one of its allowed values"
     };
 }

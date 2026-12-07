@@ -22,6 +22,8 @@ internal static class SkySettingsContract
     public const string NumberType = "Number";
     public const string StringType = "String";
     public const string EnumType = "Enum";
+    public const string StringListType = "StringList";
+    public const string SceneContentGroup = "sceneContent";
 
     public const string CaptureGeometrySafety = "CaptureGeometry";
 }
@@ -75,7 +77,12 @@ internal sealed record SkySettingsGroupState(
     string Version,
     bool CanWrite,
     string? ReadOnlyReason,
-    IReadOnlyList<SkySettingState> Settings);
+    IReadOnlyList<SkySettingState> Settings,
+    SkySceneContentState? SceneContent = null);
+
+internal sealed record SkySceneContentState(bool Legacy, bool HasSavedProfile, bool RestartRequired,
+    IReadOnlyList<string> PipelineConstellationIds, IReadOnlyList<string>? VirtualSkyConstellationIds,
+    IReadOnlyList<string>? PresentationConstellationIds, IReadOnlyList<string>? SavedPresentationConstellationIds);
 
 internal sealed record SkySettingsValues(int SchemaVersion, IReadOnlyList<SkySettingsGroupState> Groups);
 

@@ -8,7 +8,7 @@ namespace HVO.SkyMonitor.CameraAgent.Settings;
 /// each setting once, the values with where each comes from, and version-checked group writes.
 /// </summary>
 /// <remarks>
-/// Values travel as JSON in the setting's type: integers and numbers as numbers, strings and enums as strings. A
+/// Values travel as JSON in the setting's type: integers and numbers as numbers, strings and enums as strings, lists as arrays. A
 /// nullable setting accepts null, which clears it so its default or fallback applies. No setting in the catalogue is
 /// secret today; a secret setting would be write-only and never returned.
 /// </remarks>
@@ -41,7 +41,10 @@ internal enum CameraAgentSettingType
     /// One of the allowed values. When the catalogue lists none, the values change with the host's state and each read
     /// of the values lists them.
     /// </summary>
-    Enum
+    Enum,
+
+    /// <summary>An array of unique string choices.</summary>
+    StringList
 }
 
 /// <summary>When a saved change takes effect.</summary>
@@ -133,7 +136,7 @@ internal sealed record CameraAgentSettingChoice(string Value, string Label, stri
 /// <param name="Group">The settings group, which is also the unit of one write.</param>
 /// <param name="Minimum">Smallest allowed value of a number.</param>
 /// <param name="Maximum">Largest allowed value of a number.</param>
-/// <param name="MaximumLength">Longest allowed text.</param>
+/// <param name="MaximumLength">Longest allowed text or largest list length.</param>
 /// <param name="AllowedValues">An enum's values, or null when each read of the values lists them.</param>
 /// <param name="Default">The value in effect when nothing sets it, or null when there is none.</param>
 /// <param name="ReadRole">The access needed to read it.</param>
@@ -211,7 +214,37 @@ internal sealed record CameraAgentSettingsGroupState(
     string Version,
     bool CanWrite,
     string? ReadOnlyReason,
-    IReadOnlyList<CameraAgentSettingState> Settings);
+    IReadOnlyList<CameraAgentSettingState> Settings,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SceneContentState? SceneContent = null);
+
+internal sealed record SceneContentState(
+    bool Legacy,
+    bool HasSavedProfile,
+    bool RestartRequired,
+    bool VirtualSky,
+    IReadOnlyList<string> PipelineConstellationIds,
+    IReadOnlyList<string>? VirtualSkyConstellationIds,
+    IReadOnlyList<string>? PresentationConstellationIds,
+    IReadOnlyList<string>? SavedPresentationConstellationIds,
+    double PipelineMaximumMagnitude,
+    int PipelineMaximumResults);
+
+internal sealed record SceneContentPreview(
+    string DepthPreset,
+    string ConstellationPreset,
+    int SkyMapMaximumObjects,
+    string VirtualSkySelection,
+    double VirtualSkyMaximumMagnitude,
+    int VirtualSkyMaximumCandidates,
+    double ProjectedSceneMaximumMagnitude,
+    int ProjectedSceneMaximumResults,
+    double MaximumLabelMagnitude,
+    int? VirtualSkyCatalogMatches,
+    int? ProjectedSceneCatalogMatches,
+    string RelativeCost,
+    IReadOnlyList<string> ConstellationIds,
+    IReadOnlyList<string> PresentationConstellationIds,
+    bool RestartRequired);
 
 /// <summary>Body of <c>GET settings</c>.</summary>
 internal sealed record CameraAgentSettingsResponse(

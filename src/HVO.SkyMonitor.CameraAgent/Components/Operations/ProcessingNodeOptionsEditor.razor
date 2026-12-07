@@ -8,7 +8,11 @@
             <button id="@($"{IdPrefix}-reset-defaults")" type="button" class="btn btn-sm btn-outline-secondary" disabled="@(!CanResetToDefaults)" @onclick="ResetAllToDefaultsAsync">Reset to code defaults</button>
         }
     </div>
-    @foreach (var option in Form.Descriptor.Options)
+    @if (ExcludedKeys.Count > 1)
+    {
+        <p><a href="/operations/pipeline/scene-settings">Scene settings</a> controls depth and constellation selection.</p>
+    }
+    @foreach (var option in Form.Descriptor.Options.Where(option => option.Key == "enabled" || !ExcludedKeys.Contains(option.Key)))
     {
         var inputId = $"{IdPrefix}-{option.Key}";
         @if (option.Key == "includeDeepSkyLayer" && !string.IsNullOrWhiteSpace(DeepSkyAnchorId))

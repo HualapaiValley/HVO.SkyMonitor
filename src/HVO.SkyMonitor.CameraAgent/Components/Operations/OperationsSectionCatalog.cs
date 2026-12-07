@@ -92,7 +92,7 @@ public static class OperationsSectionCatalog
             "Operate this camera and inspect local acquisition, processing and storage.", []),
         new("site", "Observatory & location", "Setup", "/operations/site",
             "Setup / geometry authority",
-            "Manage the observer coordinates, site profile, and local sky preview.", ["/operations/sky-map"]),
+            "Manage the observer coordinates, site profile, and local sky preview.", ["/operations/sky-map", "/observatory"]),
         new("camera", "Camera & rig", "Setup", "/operations/camera",
             "Setup / versioned capture profile",
             "Keep the camera implementation, native readout, and physical optics explicit while activating them as one capture-time profile.", []),

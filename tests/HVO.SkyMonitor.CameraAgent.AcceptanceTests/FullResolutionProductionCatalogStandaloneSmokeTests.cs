@@ -25,7 +25,7 @@ namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests;
 [DoNotParallelize]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 [SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "Configured async disposal would hide the strongly typed standalone fixture used throughout the smoke scope.")]
-public sealed class FullResolutionProductionCatalogStandaloneSmokeTests
+public sealed partial class FullResolutionProductionCatalogStandaloneSmokeTests
 {
     private const string CatalogRootEnvironmentVariable = "HVO_CATALOG_PERF_ROOT";
     private const string EvidenceRootEnvironmentVariable = "HVO_ISSUE_171_EVIDENCE_ROOT";

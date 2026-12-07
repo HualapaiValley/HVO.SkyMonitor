@@ -1,0 +1,158 @@
+@page "/operations/pipeline/scene-settings"
+@layout OperationsLayout
+@using HVO.SkyMonitor.CameraAgent.Authorization
+@using HVO.SkyMonitor.CameraAgent.Common.Configuration
+@using HVO.SkyMonitor.CameraAgent.Components.Operations
+@using HVO.SkyMonitor.CameraAgent.Settings
+@using static HVO.SkyMonitor.CameraAgent.Settings.CameraAgentSettingsCatalogue
+@using Microsoft.AspNetCore.Authorization
+@attribute [Authorize(Policy = CameraAgentAuthorizationPolicyNames.OperationsReadV1)]
+@rendermode InteractiveServer
+
+<PageTitle>Scene settings</PageTitle>
+
+<OperationsPageHeading Eyebrow="Pipeline" Title="Scene settings" HeadingId="scene-settings-heading"
+                       Description="Set the star-field depth and constellation figures used for future captures." />
+<nav aria-label="Pipeline views" class="scene-settings-nav">
+    <a href="/operations/pipeline">Configured pipeline</a>
+    <a href="/operations/pipeline/running">Running pipeline</a>
+    <a href="/operations/pipeline/scene-settings" aria-current="page">Scene settings</a>
+</nav>
+
+@if (_error is not null)
+{
+    <div class="ops-note-banner" role="alert">@_error</div>
+}
+@if (_notice is not null)
+{
+    <div class="ops-note-banner" role="status">@_notice</div>
+}
+@if (_group?.SceneContent is { } running)
+{
+    @if (running.RestartRequired)
+    {
+        <div class="ops-note-banner" role="status" id="scene-restart-required">Restart CameraAgent to apply the saved capture settings.</div>
+    }
+    @if (running.Legacy || running.RestartRequired)
+    {
+        <section class="ops-panel scene-settings-panel" aria-labelledby="scene-running-heading">
+            <h2 id="scene-running-heading">Running values</h2>
+            @if (running.Legacy)
+            {
+                <p>CameraAgent is using the values from the existing camera and pipeline configuration.</p>
+            }
+            <dl class="scene-readout">
+                @foreach (var field in DepthFields)
+                {
+                    <div><dt>@field.Title</dt><dd>@RunningValue(field.Key)</dd></div>
+                }
+                @if (running.Legacy && running.VirtualSky)
+                {
+                    <div><dt>Legacy graph query</dt><dd>mag @running.PipelineMaximumMagnitude · @running.PipelineMaximumResults results</dd></div>
+                }
+                <div><dt>Pipeline constellation IDs</dt><dd>@FormatIds(running.PipelineConstellationIds)</dd></div>
+                @if (running.VirtualSkyConstellationIds is { } virtualIds)
+                {
+                    <div><dt>VirtualSky constellation IDs</dt><dd>@FormatIds(virtualIds)</dd></div>
+                }
+                <div><dt>Presentation subset</dt><dd>@(running.PresentationConstellationIds is { } subset ? FormatIds(subset) : "All selected figures")</dd></div>
+            </dl>
+        </section>
+    }
+    <form @onsubmit="SaveAsync" @onsubmit:preventDefault>
+        <fieldset disabled="@(_saving || !_group.CanWrite)" class="scene-settings-form">
+            <section class="ops-panel scene-settings-panel" aria-labelledby="scene-depth-heading">
+                <h2 id="scene-depth-heading">Star-field depth</h2>
+                <label class="ops-field" for="scene-depth-preset">
+                    Depth preset
+                    <select id="scene-depth-preset" value="@DepthPreset" @onchange="SelectDepthAsync">
+                        @foreach (var preset in SceneContentSettings.DepthPresets.Keys)
+                        {
+                            <option value="@preset">@preset</option>
+                        }
+                        <option value="Custom">Custom</option>
+                    </select>
+                </label>
+                <dl class="scene-readout" aria-live="polite" id="scene-depth-readout">
+                    <div><dt>Sky-map object limit</dt><dd>@DraftValue(SkyMapLimitKey)</dd></div>
+                    <div><dt>VirtualSky</dt><dd>@DraftValue(VirtualSelectionKey) · mag @DraftValue(VirtualMagnitudeKey) · @DraftValue(VirtualCandidatesKey) candidates</dd></div>
+                    <div><dt>ProjectedScene</dt><dd>mag @DraftValue(ProjectedMagnitudeKey) · @DraftValue(ProjectedResultsKey) results</dd></div>
+                    <div><dt>Stellar label cutoff</dt><dd>mag @DraftValue(LabelMagnitudeKey)</dd></div>
+                    <div><dt>Catalog matches (approx.)</dt><dd>@CatalogMatches</dd></div>
+                    <div><dt>Relative processing cost</dt><dd>@(_preview?.RelativeCost ?? "—")</dd></div>
+                </dl>
+                <details open="@_advancedOpen">
+                    <summary>Advanced depth settings</summary>
+                    <div class="scene-readout">
+                        @foreach (var field in DepthFields)
+                        {
+                            <label class="ops-field" for="@field.Key">
+                                @field.Title
+                                @if (field.AllowedValues is { } choices)
+                                {
+                                    <select id="@field.Key" value="@DraftValue(field.Key)" @onchange="e => EditDepthAsync(field.Key, e)">
+                                        @foreach (var choice in choices)
+                                        {
+                                            <option value="@choice.Value">@choice.Label</option>
+                                        }
+                                    </select>
+                                }
+                                else
+                                {
+                                    <input id="@field.Key" type="number" min="@field.Minimum" max="@field.Maximum"
+                                           step="@(field.Type == CameraAgentSettingType.Integer ? "1" : "any")"
+                                           value="@DraftValue(field.Key)" required @oninput="e => EditDepthAsync(field.Key, e)" />
+                                }
+                            </label>
+                        }
+                    </div>
+                </details>
+            </section>
+            <section class="ops-panel scene-settings-panel" aria-labelledby="scene-constellations-heading">
+                <h2 id="scene-constellations-heading">Constellations</h2>
+                <label class="ops-field" for="scene-constellation-preset">
+                    Active set for the pipeline and VirtualSky
+                    <select id="scene-constellation-preset" value="@ConstellationPreset" @onchange="SelectConstellationsAsync">
+                        @foreach (var choice in ConstellationChoices)
+                        {
+                            <option value="@choice.Value">@choice.Label</option>
+                        }
+                    </select>
+                </label>
+                @if (ConstellationPreset == "Custom")
+                {
+                    <label class="ops-field" for="scene-constellation-ids">
+                        Active IAU abbreviations
+                        <input id="scene-constellation-ids" value="@_constellations" @oninput="EditConstellationsAsync"
+                               aria-describedby="scene-constellation-help" />
+                    </label>
+                    <p id="scene-constellation-help">Enter comma-separated abbreviations, such as CYG, LYR, ORI.</p>
+                }
+                <p id="scene-constellation-count">@ActiveIds.Length active · @FormatIds(ActiveIds)</p>
+                <label for="scene-restrict-presentation">
+                    <input id="scene-restrict-presentation" type="checkbox" checked="@_restrictPresentation" @onchange="RestrictPresentationAsync" />
+                    Use a presentation subset
+                </label>
+                @if (_restrictPresentation)
+                {
+                    <label class="ops-field" for="scene-presentation-ids">
+                        Presentation subset IAU abbreviations
+                        <input id="scene-presentation-ids" value="@_presentationIds" @oninput="EditPresentationAsync"
+                               aria-describedby="scene-presentation-help" />
+                    </label>
+                    <p id="scene-presentation-help">Only figures in both lists are drawn. An empty overlap draws zero figures.</p>
+                }
+                <p aria-live="polite" id="scene-presentation-count">@PresentationCount figures eligible for presentation</p>
+            </section>
+            <button id="scene-save" class="button primary" type="submit" disabled="@(!TryDraft(out _))">Save scene settings</button>
+        </fieldset>
+        @if (!_group.CanWrite)
+        {
+            <p>@_group.ReadOnlyReason</p>
+        }
+    </form>
+}
+else if (_error is null)
+{
+    <p role="status">Loading scene settings.</p>
+}

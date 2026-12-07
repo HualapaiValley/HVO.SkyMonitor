@@ -1,7 +1,8 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Antiforgery;
-using Microsoft.AspNetCore.Mvc;
 
 namespace HVO.SkyMonitor.CameraAgent.Endpoints;
 
@@ -40,6 +41,11 @@ internal static class CameraAgentSettingsEndpoints
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
 
+        settings.MapPost("/sceneContent/preview", PreviewSceneContentAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithMetadata(new RequestSizeLimitAttribute(16 * 1024))
+            .Produces<SceneContentPreview>();
+
         settings.MapPut("/{group}", PutAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
@@ -65,6 +71,14 @@ internal static class CameraAgentSettingsEndpoints
         => await service.GetGroupAsync(group, cancellationToken).ConfigureAwait(false) is { } state
             ? Results.Ok(state)
             : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No settings group has this name.");
+
+    private static async Task<IResult> PreviewSceneContentAsync(
+        [FromBody] Dictionary<string, JsonElement> values,
+        CameraAgentSettingsService service,
+        CancellationToken cancellationToken)
+        => await service.PreviewSceneContentAsync(values, cancellationToken).ConfigureAwait(false) is { } preview
+            ? Results.Ok(preview)
+            : Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "The scene preview values are invalid or unavailable.");
 
     private static async Task<IResult> PutAsync(
         string group,

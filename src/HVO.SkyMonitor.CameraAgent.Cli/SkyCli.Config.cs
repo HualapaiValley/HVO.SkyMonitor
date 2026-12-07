@@ -46,6 +46,7 @@ internal static partial class SkyCli
             command.Add(CreateConfigShowCommand());
             command.Add(CreateConfigGetCommand());
             command.Add(CreateConfigSetCommand());
+            command.Add(CreateSceneContentPreviewCommand());
             command.Add(CreateConfigDiffCommand());
             command.Add(CreateConfigApplyCommand());
             return command;
@@ -88,6 +89,7 @@ internal static partial class SkyCli
                             version = shown.State?.Version,
                             canWrite = shown.State?.CanWrite == true,
                             readOnlyReason = shown.State?.ReadOnlyReason,
+                            sceneContent = shown.State?.SceneContent,
                             settings = shown.Fields.Select(DescribeFieldJson)
                         })
                     });
@@ -105,6 +107,17 @@ internal static partial class SkyCli
                     first = false;
                     var note = shown.State is { CanWrite: false, ReadOnlyReason: { } reason } ? $" (read-only: {reason})" : string.Empty;
                     await context.Out.WriteLineAsync($"[{shown.Name}] {shown.Descriptor.Title}{note}");
+                    if (shown.State?.SceneContent is { } scene)
+                    {
+                        if (scene.Legacy)
+                        {
+                            await context.Out.WriteLineAsync("Running pipeline constellations: " + string.Join(", ", scene.PipelineConstellationIds));
+                            if (scene.VirtualSkyConstellationIds is { } ids)
+                                await context.Out.WriteLineAsync("Running VirtualSky constellations: " + string.Join(", ", ids));
+                        }
+                        if (scene.RestartRequired)
+                            await context.Out.WriteLineAsync("Restart CameraAgent to apply the saved capture settings.");
+                    }
                     SkyCliFormat.WriteTable(
                         context.Out,
                         ["SETTING", "VALUE", "SOURCE", "NOTES"],
@@ -244,7 +257,8 @@ internal static partial class SkyCli
                     }
 
                     var value = SkySettingsForm.ParseText(field, assignment[(separator + 1)..]);
-                    if (!SkySettingsForm.SameValue(field.ValueToEdit, value))
+                    if (field.Setting.Group == SkySettingsContract.SceneContentGroup ||
+                        !SkySettingsForm.SameValue(field.ValueToEdit, value))
                     {
                         changes.Add(new SkySettingChange(field, value));
                     }
@@ -261,6 +275,58 @@ internal static partial class SkyCli
                 var outcomes = await ApplyChangesAsync(context, client, form, changes, why, parseResult.GetValue(dryRun), parseResult.GetValue(force), cancellationToken)
                     .ConfigureAwait(false);
                 return outcomes;
+            });
+            return command;
+        }
+
+        private Command CreateSceneContentPreviewCommand()
+        {
+            var group = new Argument<string>("group") { Description = "The sceneContent settings group." };
+            var assignments = new Argument<string[]>("key=value") { Arity = ArgumentArity.ZeroOrMore };
+            RejectOptions(assignments);
+            var command = new Command("preview", "Preview scene settings and installed catalog counts without saving.") { group, assignments };
+            SetAction(command, async (context, parseResult, cancellationToken) =>
+            {
+                if (!string.Equals(parseResult.GetRequiredValue(group), SkySettingsContract.SceneContentGroup, StringComparison.OrdinalIgnoreCase))
+                    throw new SkyCliUsageException("config preview accepts the sceneContent group.");
+                using var client = context.Connect();
+                var form = await LoadFormAsync(client, cancellationToken).ConfigureAwait(false);
+                var values = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                foreach (var assignment in parseResult.GetValue(assignments) ?? [])
+                {
+                    var separator = assignment.IndexOf('=', StringComparison.Ordinal);
+                    if (separator <= 0) throw new SkyCliUsageException("Write scene preview values as key=value.");
+                    var field = FindField(form, assignment[..separator].Trim());
+                    if (field.Setting.Group != SkySettingsContract.SceneContentGroup ||
+                        !values.TryAdd(field.Key, SkySettingsForm.ParseText(field, assignment[(separator + 1)..])))
+                        throw new SkyCliUsageException("Each preview value must name a unique sceneContent setting.");
+                }
+
+                var result = await client.SendAsync(HttpMethod.Post, SkySettingsContract.Route + "/sceneContent/preview", values,
+                    cancellationToken).ConfigureAwait(false);
+                if (context.Json)
+                {
+                    context.WriteJson(result);
+                }
+                else
+                {
+                    SkyCliFormat.WriteTable(context.Out, ["SCENE SETTINGS", "PREVIEW"],
+                    [
+                        ["Depth preset", Text("depthPreset")],
+                        ["Sky-map object limit", Text("skyMapMaximumObjects")],
+                        ["VirtualSky", $"{Text("virtualSkySelection")} mag {Text("virtualSkyMaximumMagnitude")} / {Text("virtualSkyMaximumCandidates")} candidates"],
+                        ["ProjectedScene", $"mag {Text("projectedSceneMaximumMagnitude")} / {Text("projectedSceneMaximumResults")} results"],
+                        ["Scene stellar label cutoff", Text("maximumLabelMagnitude")],
+                        ["Catalog matches (approx.)", $"VirtualSky {Text("virtualSkyCatalogMatches")}, ProjectedScene {Text("projectedSceneCatalogMatches")}"],
+                        ["Relative processing cost", Text("relativeCost")],
+                        ["Active constellations", $"{Text("constellationPreset")} {Text("constellationIds")}"],
+                        ["Presentation subset", Text("presentationConstellationIds")],
+                        ["Restart required", Text("restartRequired")]
+                    ]);
+                }
+                return (int)SkyExitCode.Success;
+
+                string Text(string key) => result.TryGetProperty(key, out var value) ? SkySettingText.Describe(value) : "Unavailable";
             });
             return command;
         }
@@ -317,7 +383,7 @@ internal static partial class SkyCli
                 var settings = ReadSettingsFile(context, parseResult.GetRequiredValue(file));
                 using var client = context.Connect();
                 var form = await LoadFormAsync(client, cancellationToken).ConfigureAwait(false);
-                var (changes, _) = Compare(form, settings);
+                var (changes, _) = Compare(form, settings, includeExplicitSceneValues: true);
                 return await ApplyChangesAsync(context, client, form, changes, why, parseResult.GetValue(dryRun), parseResult.GetValue(force), cancellationToken)
                     .ConfigureAwait(false);
             });
@@ -398,7 +464,8 @@ internal static partial class SkyCli
         /// <summary>Checks every value of a settings file against the catalogue, and splits them into changes and unchanged keys.</summary>
         private static (List<SkySettingChange> Changes, List<string> Unchanged) Compare(
             SkySettingsForm form,
-            IReadOnlyDictionary<string, JsonElement> settings)
+            IReadOnlyDictionary<string, JsonElement> settings,
+            bool includeExplicitSceneValues = false)
         {
             var changes = new List<SkySettingChange>();
             var unchanged = new List<string>();
@@ -416,7 +483,9 @@ internal static partial class SkyCli
                 }
 
                 var checkedValue = SkySettingsForm.Check(field, value);
-                if (SkySettingsForm.SameValue(field.ValueToEdit, checkedValue))
+                // An explicit advanced value in the same apply can override a preset, even if it equals the old value.
+                var keepExplicit = includeExplicitSceneValues && field.Setting.Group == SkySettingsContract.SceneContentGroup;
+                if (!keepExplicit && SkySettingsForm.SameValue(field.ValueToEdit, checkedValue))
                 {
                     unchanged.Add(field.Key);
                 }
@@ -556,6 +625,7 @@ internal static partial class SkyCli
                     status = response.Status,
                     version = response.Group.Version,
                     recorded = response.Recorded,
+                    sceneContent = response.Group.SceneContent,
                     changes = group.Select(static change => change.ToJson())
                 });
                 if (!context.Json)

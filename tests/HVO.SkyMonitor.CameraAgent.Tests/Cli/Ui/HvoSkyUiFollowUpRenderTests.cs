@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Cli.Client;
 using HVO.SkyMonitor.CameraAgent.Cli.Ui;
 using HVO.SkyMonitor.TerminalUi;
+using HVO.SkyMonitor.CameraAgent.Settings;
 using Terminal.Gui.Input;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Cli.Ui;
@@ -15,6 +16,9 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Cli.Ui;
 [UnsupportedOSPlatform("windows")]
 public sealed class HvoSkyUiFollowUpRenderTests
 {
+    private static readonly string[] RunningSceneIds = ["ORI"];
+    private static readonly string[] PendingSceneIds = ["CYG", "LYR"];
+
     public TestContext TestContext { get; set; } = null!;
 
     private static CliHarness Operator()
@@ -244,6 +248,44 @@ public sealed class HvoSkyUiFollowUpRenderTests
             "PendingRestart" => "next CameraAgent start",
             _ => "in effect at once"
         }, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void F2EditsSceneConstellationsAsAJsonArrayAndShowsTheRestartReceipt()
+    {
+        using var harness = Operator();
+        const string group = "sceneContent";
+        const string key = "sceneContent.constellationIds";
+        var descriptor = CameraAgentSettingsCatalogue.Find(key)!.ToDescriptor();
+        var state = new CameraAgentSettingState(key, JsonSerializer.SerializeToElement(RunningSceneIds),
+            true, CameraAgentSettingSource.SettingsFile, null, true, null, null, null, null);
+        var before = new CameraAgentSettingsGroupState(group, "scene-v1", true, null, [state]);
+        var after = before with
+        {
+            Version = "scene-v2",
+            Settings = [state with { PendingValue = JsonSerializer.SerializeToElement(PendingSceneIds) }]
+        };
+        harness.Api.Json("GET", Fake.SettingsRoute + "/catalogue", new CameraAgentSettingsCatalogueResponse(1,
+            [new(group, "Scene settings", "Scene content", "settingsFile", [descriptor])]));
+        harness.Api.Json("GET", Fake.SettingsRoute, new CameraAgentSettingsResponse(1, [before]));
+        harness.Api.Json("PUT", Fake.SettingsRoute + "/sceneContent",
+            new CameraAgentSettingsWriteResponse(CameraAgentSettingsWriteStatus.PendingRestart, after, ["sceneContent.profile"]));
+
+        using var driver = SkyUiDriver.Start(harness);
+        driver.Press(Key.F2);
+        Assert.AreEqual(1, driver.Ui.PageIndex);
+        driver.WaitIdle("loading F2 scene settings", () => driver.Ui.Data.Settings.Value is not null);
+        var field = driver.Ui.Data.Settings.Value!.FindField(key, exactOnly: true)!;
+        var prompt = SkyUiSettingChange.Open(driver.Ui, field);
+        Assert.AreEqual("""["ORI"]""", prompt.Fields[0].Text);
+        prompt.Fields[0].Text = """["lyr","cyg"]""";
+        prompt.Choose();
+        driver.WaitIdle("saving typed constellation IDs");
+
+        var request = harness.Api.RequestsTo("PUT", Fake.SettingsRoute + "/sceneContent").Single().BodyJson();
+        Assert.AreEqual("scene-v1", request.GetProperty("expectedVersion").GetString());
+        Assert.AreEqual("""["CYG","LYR"]""", request.GetProperty("values").GetProperty(key).GetRawText());
+        StringAssert.Contains(driver.Ui.Notice.Message, "next CameraAgent start", StringComparison.Ordinal);
     }
 
     [TestMethod]

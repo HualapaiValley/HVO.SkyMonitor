@@ -125,6 +125,7 @@ nothing about CameraAgent's state. A key CameraAgent refuses (HTTP 401 or 403) e
 | `status [--watch [--interval S]]` | Read | The instance's status: capture control, the camera, the raw-ingress, lane and processing queues, and storage. `--json` is CameraAgent's operations summary as it is. `--watch` reads it again every `--interval` seconds (default 2) and writes one line per change, and a line when CameraAgent stops or starts answering, until Ctrl+C; **`status --watch`**, above this table, gives its deadline and exit codes. A line ends `(stale)` when CameraAgent last observed that part more than 5 minutes ago, `(not observed yet)` when it has not observed it, and `(disabled)` when it is switched off. `Capture` is CameraAgent's live pause-or-run state and is never stale. |
 | `info` | Read | `hvo-sky`'s own version, then CameraAgent's version, runtime, start time, catalog, whether it can restart itself, and the key in use and where it came from. |
 | `config show [GROUP]` | Read | The settings by group, from CameraAgent's settings catalogue: each value, where it comes from, and whether it can be changed here. |
+| `config preview sceneContent [KEY=VALUE...]` | Read | Resolve a scene profile with installed catalog counts, relative processing cost, and the restart requirement. |
 | `config get KEY` | Read | One setting: value, default, source, what it accepts, when a change applies, what it affects, and why it is read-only when it is. `KEY` is the full key, or the part after the group when that is unique. |
 | `config set KEY=VALUE... [--reason R] [--dry-run] [--force]` | ReadWrite | Changes settings of one group. Each value is checked against the catalogue first (exit 2 and nothing sent when it is refused), and the group is sent with the version read, so a change made meanwhile is refused as a conflict rather than overwritten. An empty value clears a setting that may be empty. |
 | `config diff FILE` | Read | How a settings file differs from the instance's settings. Nothing is sent. |
@@ -146,6 +147,19 @@ The settings are the ones CameraAgent's catalogue describes
 deployment location, the sky map's object limit, the virtual sky's lighting and the active schedule revision. Paths,
 listeners and credentials are not settings; the installer owns them.
 
+Use `config show sceneContent` for running and pending settings. To preview
+Exhaustive depth with all constellations, then save a custom active list:
+
+```bash
+hvo-sky config preview sceneContent sceneContent.depthPreset=Exhaustive sceneContent.constellationPreset=All
+hvo-sky config set sceneContent.depthPreset=Deep 'sceneContent.constellationIds=["CYG","LYR","ORI"]' --json
+```
+
+In F2, open **Scene settings** and choose **Change** on a preset, advanced
+value, or list. Lists use JSON array syntax in both terminal interfaces.
+For the presentation subset, `[]` draws zero figures and an empty value
+clears the restriction. The receipt reports whether a restart is needed.
+
 - **One group at a time.** A group is the unit of one write. `config set` refuses settings of two groups (exit 2).
 - **Read-only settings.** A setting that an environment variable, a secrets file or another source above the settings
   file supplies is read-only, and the reason names that source. `config set` and `config apply` refuse such a setting
@@ -159,7 +173,7 @@ listeners and credentials are not settings; the installer owns them.
   or misspelt key, or a value of the wrong type is an error (exit 2), before anything is sent:
 
   ```json
-  {"schemaVersion": 1, "settings": {"skyMap.maximumObjects": 500, "site.observatoryName": "Hualapai Valley"}}
+  {"schemaVersion": 1, "settings": {"sceneContent.skyMapMaximumObjects": 500, "site.observatoryName": "Hualapai Valley"}}
   ```
 
   `config show --json` gives every value. This writes a file of the settings you may change:
