@@ -71,6 +71,7 @@ finish_phase() {
 }
 
 interrupt() {
+    trap '' INT TERM
     local signal="$1" status="$2"
     if [[ -n "$ACTIVE_PHASE" ]]; then
         printf '%s-interrupted-%s,%s\n' "$ACTIVE_PHASE" "$signal" "$((SECONDS - phase_started))" >> "$PHASE_DURATIONS" || true
@@ -85,6 +86,9 @@ run_workload() {
     setsid -- "$@" &
     WORKLOAD_PID=$!
     wait "$WORKLOAD_PID" || status=$?
+    if kill -0 -- "-$WORKLOAD_PID" 2>/dev/null; then
+        stop_process_group "$WORKLOAD_PID" 3 || fail "workload process group did not stop"
+    fi
     WORKLOAD_PID=""
     return "$status"
 }
@@ -128,26 +132,40 @@ run_unit_project() {
     trx_assert_executed_and_passed "$RESULTS/unit-$name/${trx##*/}" "$name Unit" || fail "$name Unit evidence did not record an executed, passing run"
 }
 
-stop_process() {
-    local pid="$1" deadline exit_code process_state
-    kill -TERM "$pid" >/dev/null 2>&1 || return 1
-    deadline=$((SECONDS + 45))
-    while kill -0 "$pid" >/dev/null 2>&1 && (( SECONDS < deadline )); do
-        process_state="$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null)"
-        [[ "$process_state" != Z ]] || break
-        sleep 1
-    done
-    if kill -0 "$pid" >/dev/null 2>&1; then
-        process_state="$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null)"
-        if [[ "$process_state" != Z ]]; then
-            kill -KILL "$pid" >/dev/null 2>&1 || true
-            wait "$pid" >/dev/null 2>&1 || true
-            return 124
+wait_for_process_group() {
+    local pid="$1" polls="$2" attempt
+    for ((attempt = 0; attempt < polls; attempt++)); do
+        if ! kill -0 -- "-$pid" 2>/dev/null && ! kill -0 -- "$pid" 2>/dev/null; then
+            return 0
         fi
+        sleep 0.1
+    done
+    return 1
+}
+
+stop_process_group() {
+    local pid="$1" grace_seconds="$2" live
+    # The leader can exit while descendants are still writing evidence. The
+    # PID fallback covers cancellation before setsid establishes the group.
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM -- "$pid" 2>/dev/null || true
+    if wait_for_process_group "$pid" "$((grace_seconds * 10))"; then
+        return 0
     fi
-    wait "$pid"
-    exit_code=$?
-    return "$exit_code"
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL -- "$pid" 2>/dev/null || true
+    if wait_for_process_group "$pid" 10; then
+        return 0
+    fi
+    # A killed orphan can still appear in kill -0 until its new parent reaps it.
+    live="$(ps -e -o pid=,pgid=,stat= | awk -v pid="$pid" '($1 == pid || $2 == pid) && $3 !~ /^Z/ { print $1 }')" || return 1
+    [[ -z "$live" ]]
+}
+
+copy_missing_evidence() {
+    local -a update_option=(-n)
+    if cp --update=none --version >/dev/null 2>&1; then
+        update_option=(--update=none)
+    fi
+    cp -R "${update_option[@]}" -- "$1/." "$2/"
 }
 
 read_throttle() {
@@ -260,16 +278,25 @@ require_clean_docker_inventory() {
 }
 
 cleanup() {
-    local status=$? cleanup_failed=0 evidence_safe=1 remaining_containers=-1 remaining_images=-1 remaining_networks=-1
+    local status=$?
+    trap '' INT TERM
+    trap - EXIT
+    local cleanup_failed=0 evidence_safe=1 processes_stopped=1 remaining_containers=-1 remaining_images=-1 remaining_networks=-1
     local secret file scan_status final_throttle sample_count credential
     local secret_patterns="$TEMP_ROOT/secret-patterns" secret_matches="$TEMP_ROOT/secret-matches"
     local -a secrets=("${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}")
-    trap - EXIT INT TERM
     set +e
     mkdir -m 700 -- "$UPLOAD_STAGING" || { cleanup_failed=1; evidence_safe=0; }
+    # Leave time for evidence publication and Docker cleanup before the runner
+    # escalates cancellation from SIGINT to SIGTERM after 7.5 seconds.
     if [[ -n "$WORKLOAD_PID" ]]; then
-        kill -TERM -- "-$WORKLOAD_PID" 2>/dev/null || kill -TERM "$WORKLOAD_PID" 2>/dev/null || true
-        stop_process "$WORKLOAD_PID" >/dev/null 2>&1 || true
+        if stop_process_group "$WORKLOAD_PID" 3; then
+            wait "$WORKLOAD_PID" 2>/dev/null || true
+        else
+            printf 'workload-process-cleanup-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+            cleanup_failed=1
+            processes_stopped=0
+        fi
     fi
     if [[ -n "$SAMPLER_PID" ]]; then
         kill "$SAMPLER_PID" >/dev/null 2>&1 || true
@@ -280,10 +307,13 @@ cleanup() {
         wait "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
     fi
     if [[ -n "$PUBLISH_PID" ]]; then
-        stop_process "$PUBLISH_PID" >/dev/null 2>&1 || {
-            printf 'published-process-cleanup-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        if stop_process_group "$PUBLISH_PID" 3; then
+            wait "$PUBLISH_PID" 2>/dev/null || true
+        else
+            printf 'published-process-cleanup-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
             cleanup_failed=1
-        }
+            processes_stopped=0
+        fi
     fi
     final_throttle="$(read_throttle)"
     jq -n \
@@ -347,17 +377,19 @@ cleanup() {
     fi
     # The upload directory may already hold workflow metadata and live evidence.
     # Publish only the scanned snapshot and leave every existing file in place.
-    if (( evidence_safe != 0 )); then
-        cp -Rn -- "$UPLOAD_STAGING/." "$UPLOAD_RESULTS/" || cleanup_failed=1
+    if (( evidence_safe != 0 && processes_stopped != 0 )); then
+        copy_missing_evidence "$UPLOAD_STAGING" "$UPLOAD_RESULTS" || cleanup_failed=1
     fi
-    chmod -R u+w "$TEMP_ROOT" >/dev/null 2>&1 || {
-        printf 'temp-root-permission-reset-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
-        cleanup_failed=1
-    }
-    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$TEMP_ROOT" || {
-        printf 'temp-root-removal-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
-        cleanup_failed=1
-    }
+    if (( processes_stopped != 0 )); then
+        chmod -R u+w "$TEMP_ROOT" >/dev/null 2>&1 || {
+            printf 'temp-root-permission-reset-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+            cleanup_failed=1
+        }
+        python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$TEMP_ROOT" || {
+            printf 'temp-root-removal-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+            cleanup_failed=1
+        }
+    fi
     if [[ -e "$TEMP_ROOT" || -L "$TEMP_ROOT" ]]; then
         printf 'temp-root-remains\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
         cleanup_failed=1
@@ -386,7 +418,7 @@ if [[ ! -d "${HVO_OPENNGC_CATALOG_BUNDLE:-}" || -L "${HVO_OPENNGC_CATALOG_BUNDLE
     fail "HVO_OPENNGC_CATALOG_BUNDLE must name the verified standalone OpenNGC bundle directory"
 fi
 
-for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk mktemp nproc python3 readelf readlink setsid sha256sum sqlite3 stat tar tee timeout wc; do
+for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk mktemp nproc ps python3 readelf readlink setsid sha256sum sqlite3 stat tar tee timeout wc; do
     require_command "$command"
 done
 
@@ -713,7 +745,7 @@ readonly INSTALL_TOKEN
 start_phase publish-smoke
 (
     cd "$TEMP_ROOT/publish"
-    exec env \
+    exec setsid -- env \
         ASPNETCORE_ENVIRONMENT=Production \
         ASPNETCORE_URLS=http://127.0.0.1:0 \
         HOME="$PUBLISH_SMOKE_ROOT/home" \
@@ -751,10 +783,9 @@ while (( SECONDS < deadline )); do
 done
 grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not report application readiness"
 grep -Fq "$SILO_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not verify its Silo binding"
-set +e
-stop_process "$PUBLISH_PID"
-publish_exit=$?
-set -e
+stop_process_group "$PUBLISH_PID" 45 || fail "published CameraAgent process group did not stop"
+publish_exit=0
+wait "$PUBLISH_PID" || publish_exit=$?
 PUBLISH_PID=""
 (( publish_exit == 0 )) || fail "published CameraAgent did not stop cleanly"
 if grep -Eq '\[[^]]+ (ERR|FTL)\]|Unhandled exception' "$RESULTS/publish-smoke.log"; then

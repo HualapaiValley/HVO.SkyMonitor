@@ -3,10 +3,12 @@
 from contextlib import suppress
 import copy
 import csv
+import io
 import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import subprocess
@@ -21,8 +23,89 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 
 import cameraagent_arm64_smoke as smoke
+import cameraagent_arm64_test_activity as test_activity
 
 HARNESS = (ROOT / "scripts/test:cameraagent-arm64-ci").read_text()
+TRACE_LINE_PREFIX = b"TpTrace Verbose: 0 : 123, 4, 2026/12/07, 19:02:50.221, 42, testhost.dll, "
+
+
+class TestActivityTests(unittest.TestCase):
+    def test_malformed_stats_shapes_do_not_hide_valid_activity(self):
+        def event(payload):
+            return {"MessageType": "TestExecution.StatsChange", "Payload": payload}
+
+        case = {"FullyQualifiedName": "Fixture.Suite.Case", "DisplayName": "Case (data row)"}
+        events = (
+            [event({})], event(["bad-payload"]), event({"ActiveTests": {"bad": case}}),
+            event({"ActiveTests": 42}), event({"ActiveTests": [None, "bad-case", case]}),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            traces = Path(directory)
+            prefix = TRACE_LINE_PREFIX + b"TestRequestHandler.SendData: sending data from testhost: "
+            (traces / "vstest.host.fixture.log").write_bytes(b"".join(
+                prefix + json.dumps(value, separators=(",", ":")).encode() + b"\n" for value in events
+            ))
+            activity = io.BytesIO()
+            test_activity.drain_activity(traces, activity, {})
+            self.assertEqual(activity.getvalue(), TRACE_LINE_PREFIX
+                             + b'Active test: ["Fixture.Suite.Case", "Case (data row)"]\n')
+
+    def test_trace_drain_orders_files_and_retries_short_writes(self):
+        class ShortWriter(io.BytesIO):
+            def write(self, data):
+                return super().write(data[:7])
+
+        with tempfile.TemporaryDirectory() as directory:
+            traces = Path(directory)
+            marker = TRACE_LINE_PREFIX + b"TestExecutionRecorder.RecordStart: Starting test: "
+            first, second = marker + b"First\n", marker + b"Second\n"
+            (traces / "vstest.host.z.log").write_bytes(second)
+            (traces / "vstest.host.a.log").write_bytes(first)
+            activity = ShortWriter()
+            test_activity.drain_activity(traces, activity, {})
+            self.assertEqual(activity.getvalue(), first + second)
+
+    def test_direct_sigint_and_sigterm_reap_child_and_drain_termination_trace(self):
+        child = """
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+trace = Path(sys.argv[1])
+
+def terminate(_signum, _frame):
+    trace.write_bytes(bytes.fromhex(sys.argv[2]))
+    if sys.argv[3] == "exit":
+        sys.exit(0)
+
+signal.signal(signal.SIGTERM, terminate)
+print(os.getpid(), flush=True)
+time.sleep(30)
+"""
+        for sig, behavior in ((signal.SIGINT, "exit"), (signal.SIGTERM, "stay")):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                evidence = root / "activity.log"
+                line = TRACE_LINE_PREFIX + b"TestExecutionRecorder.RecordEnd: test: Fixture.Terminated\n"
+                with subprocess.Popen([
+                    sys.executable, str(ROOT / "scripts/lib/cameraagent_arm64_test_activity.py"),
+                    str(root), str(evidence), sys.executable, "-c", child,
+                    str(root / "vstest.host.child.log"), line.hex(), behavior,
+                ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True) as wrapper:
+                    try:
+                        # Signalling only the wrapper requires it to forward TERM itself.
+                        self.assertTrue(select.select([wrapper.stdout], [], [], 5)[0])
+                        child_pid = int(wrapper.stdout.readline())
+                        wrapper.send_signal(sig)
+                        stdout, stderr = wrapper.communicate(timeout=4)
+                        self.assertEqual(wrapper.returncode, 128 + sig, stdout + stderr)
+                        self.assertFalse(Path(f"/proc/{child_pid}").exists(), "wrapper did not reap its child")
+                        self.assertEqual(evidence.read_bytes(), line)
+                    finally:
+                        with suppress(ProcessLookupError):
+                            os.killpg(wrapper.pid, signal.SIGKILL)
 
 
 class EvidencePersistenceTests(unittest.TestCase):
@@ -56,6 +139,9 @@ if [[ "$project" == */HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj ]]; then
     printf '%s\n' "$$" > "$FIXTURE/test.pid"
     printf 'TpTrace Verbose: 0 : 123, 4, 2026/12/07, 19:02:50.221, 42, testhost.dll, TestExecutionRecorder.RecordStart: Starting test: Fixture.Suite.RunningCase.\n' >> "$trace"
     printf 'TpTrace Verbose: 0 : 123, 5, 2026/12/07, 19:02:50.225, 43, testhost.dll, TestRequestHandler.SendData: sending data from testhost: {"MessageType":"TestExecution.StatsChange","Payload":{"ActiveTests":[{"FullyQualifiedName":"Fixture.Suite.RunningCase","DisplayName":"RunningCase (data row)","Other":"%s"}]}}\n' "$SILO_TEST_SECRET" >> "$trace"
+    if [[ "$SCENARIO" == stubborn ]]; then
+        exec python3 "$FIXTURE/workload.py" "$results"
+    fi
     exec sleep 30
 fi
 outcome=Passed
@@ -65,6 +151,34 @@ mkdir "$results/attachment"
 printf 'test attachment\n' > "$results/attachment/case.txt"
 [[ "$SCENARIO" != failed-process ]] || exit 23
 '''
+
+    STUBBORN_WORKLOAD = """
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+fixture = Path(os.environ["FIXTURE"])
+private = Path(sys.argv[1])
+leader = os.getpid()
+child = os.fork()
+if child == 0:
+    child = os.getpid()
+    grandchild = os.fork()
+    if grandchild == 0:
+        def record_term(_signum, _frame):
+            (fixture / "term-seen").touch()
+
+        signal.signal(signal.SIGTERM, record_term)
+        pids = fixture / "workload-pids"
+        pids.with_suffix(".tmp").write_text(f"{leader} {child} {os.getpid()}\\n")
+        pids.with_suffix(".tmp").replace(pids)
+        while True:
+            (private / "grandchild-evidence").touch()
+            time.sleep(0.02)
+time.sleep(30)
+"""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -80,6 +194,7 @@ printf 'test attachment\n' > "$results/attachment/case.txt"
         (scripts / "lib").symlink_to(ROOT / "scripts/lib", target_is_directory=True)
         self.executable(scripts / "test:linux-build-rids", "#!/usr/bin/env bash\nexit 0\n")
         self.executable(bin_dir / "dotnet", self.DOTNET)
+        (self.root / "workload.py").write_text(self.STUBBORN_WORKLOAD)
         self.executable(bin_dir / "docker", "#!/usr/bin/env bash\nprintf 'fixture-daemon\\n'\n")
         self.executable(bin_dir / "git", "#!/usr/bin/env bash\nexit 0\n")
         self.executable(bin_dir / "grep", """#!/usr/bin/env bash
@@ -102,14 +217,33 @@ exec /usr/bin/grep "$@"
         publish = HARNESS.index('\nstart_phase publish\n', projects)
         self.harness = scripts / "test:cameraagent-arm64-ci"
         self.executable(self.harness, HARNESS[:tool_check] + HARNESS[startup:host_check] + r'''
+if [[ "$SCENARIO" == stubborn ]]; then
+''' + CleanupTests.DOCKER + r'''
+    mkdir -p "$FIXTURE"/{container,image,network}
+    printf '%s\n' "$RUN_KEY" | tee "$FIXTURE/container/silo" "$FIXTURE/image/agent" > "$FIXTURE/network/silo-bridge"
+    DOCKER_RESOURCES_ACTIVE=true
+fi
 DOCKER_ROOT="$TEMP_BASE"
 sample_host >> "$HOST_SAMPLES" &
 SAMPLER_PID=$!
 mkdir -p "$SILO_ROOT/store-secrets"
 printf '%s\n' "$SILO_TEST_SECRET" > "$SILO_ROOT/store-secrets/root-password"
-printf 'unsanitized: %s\n' "$SILO_TEST_SECRET" > "$RESULTS/publish-smoke.log"
+if [[ "$SCENARIO" != stubborn ]]; then
+    printf 'unsanitized: %s\n' "$SILO_TEST_SECRET" > "$RESULTS/publish-smoke.log"
+fi
 printf 'clean smoke evidence\n' > "$RESULTS/health.json"
 printf 'must never overwrite live samples\n' > "$RESULTS/host-samples.csv"
+python3() {
+    if [[ "$SCENARIO" == stubborn && "$1" == -c && "$2" == *shutil.rmtree* ]]; then
+        local pid state
+        for pid in $(<"$FIXTURE/workload-pids"); do
+            if state="$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null)" && [[ "$state" != Z ]]; then
+                printf '%s\n' "$pid" >> "$FIXTURE/removal-while-live"
+            fi
+        done
+    fi
+    command python3 "$@"
+}
 ''' + HARNESS[projects:publish])
 
     @staticmethod
@@ -199,6 +333,59 @@ printf 'must never overwrite live samples\n' > "$RESULTS/host-samples.csv"
                     self.assertGreaterEqual(int(phases[f"unit-cameraagent-acceptance-interrupted-{sig.name[3:]}"]), 0)
                 else:
                     self.assertNotIn("unit-cameraagent-acceptance", phases)
+
+    def test_cancellation_kills_stubborn_descendants_before_removing_private_state(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig.name):
+                pid_file = self.root / "workload-pids"
+                term_seen = self.root / "term-seen"
+                pid_file.unlink(missing_ok=True)
+                term_seen.unlink(missing_ok=True)
+                removed = self.root / "removed"
+                removed.unlink(missing_ok=True)
+                shutil.rmtree(self.upload)
+                self.upload.mkdir()
+                output_path = self.root / "stubborn.log"
+                with output_path.open("w") as output, self.launch("stubborn", output) as process:
+                    group = None
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not pid_file.exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(pid_file.exists(), output_path.read_text())
+                        pids = [int(pid) for pid in pid_file.read_text().split()]
+                        group = os.getpgid(pids[0])
+                        started = time.monotonic()
+                        process.send_signal(sig)
+                        while not term_seen.exists() and process.poll() is None and time.monotonic() - started < 3:
+                            time.sleep(0.02)
+                        self.assertTrue(term_seen.exists(), output_path.read_text())
+                        process.send_signal(signal.SIGTERM)
+                        self.assertEqual(process.wait(timeout=max(0, 7.5 - (time.monotonic() - started))),
+                                         128 + sig, output_path.read_text())
+                        # The trace wrapper is the session and group leader.
+                        for pid in (group, *pids):
+                            with suppress(FileNotFoundError):
+                                stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                                self.assertEqual(stat[0], "Z", f"process {pid} survived cleanup")
+                        self.assertFalse((self.root / "removal-while-live").exists())
+                        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-1").exists())
+                        self.assertEqual(json.loads((self.upload / "cleanup.json").read_text()),
+                                         {"exitCode": 128 + sig, "cleanupFailed": False, "remainingContainers": 0,
+                                          "remainingImages": 0, "remainingNetworks": 0})
+                        self.assertEqual(removed.read_text().splitlines(),
+                                         ["container silo", "image agent", "network silo-bridge"])
+                        self.assertEqual((self.upload / "health.json").read_text(), "clean smoke evidence\n")
+                        self.assertNotIn("warning:", output_path.read_text())
+                    finally:
+                        if process.poll() is None:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        if group is None and pid_file.exists():
+                            with suppress(ProcessLookupError):
+                                group = os.getpgid(int(pid_file.read_text().split()[0]))
+                        if group is not None:
+                            with suppress(ProcessLookupError):
+                                os.killpg(group, signal.SIGKILL)
 
     def test_trx_survives_nonzero_test_exit_and_validation_failure(self):
         for scenario, status, outcome in (("failed-process", 23, "Passed"), ("rejected-trx", 1, "NotExecuted")):
@@ -290,9 +477,10 @@ class SiloStartupTests(unittest.TestCase):
                         smoke.private_bridge(docker, service, (service, "camera"))
 
     def test_cameraagent_launches_use_separate_key_per_file_directories(self):
-        setup, publish = HARNESS.split('exec env \\\n', 1)
+        setup, publish = HARNESS.split('start_phase publish-smoke\n', 1)
         publish, container = publish.split('timeout 60 docker run --detach', 1)
         self.assertIn('prepare "$RUN_KEY" "$SILO_NETWORK"', setup)
+        self.assertIn('exec setsid -- env', publish)
         self.assertIn('HVO_KEY_PER_FILE_DIRECTORY="$PUBLISH_SILO_SETTINGS"', publish)
         self.assertIn('ASPNETCORE_URLS=http://127.0.0.1:0', publish)
         self.assertIn('grep -Fq "$SILO_READY_SIGNAL"', publish)
@@ -305,11 +493,15 @@ class SiloStartupTests(unittest.TestCase):
 
 class CleanupTests(unittest.TestCase):
     # Exercise the real trap and cleanup functions while modelling a Docker daemon's label inventories.
-    FIXTURE = r'''
+    DOCKER = r'''
 timeout() { shift; "$@"; }
 docker() {
     local kind="$1" action="$2" resource label
     local last="${@: -1}"
+    if [[ "$kind" == info ]]; then
+        printf 'fixture-daemon\n'
+        return 0
+    fi
     case "$action" in
         ls)
             [[ "$SCENARIO:$kind" != inventory-error:network ]] || return 5
@@ -339,7 +531,9 @@ docker() {
         *) return 9 ;;
     esac
 }
+'''
 
+    FIXTURE = r'''
 mkdir -p "$RESULTS" "$UPLOAD_RESULTS" "$FIXTURE"/{container,image,network} "$SILO_ROOT/store-secrets"
 touch "$FIXTURE/network/unlabelled-bridge"
 printf '%s\n' "$RUN_KEY" > "$FIXTURE/network/silo-bridge"
@@ -376,7 +570,7 @@ esac
             env = {**os.environ, "RUNNER_TEMP": directory, "TEST_SCRIPTS": str(ROOT / "scripts"),
                    "HVO_ARM64_RESULTS_ROOT": str(results), "GITHUB_RUN_ID": "fixture", "GITHUB_RUN_ATTEMPT": "1",
                    "FIXTURE": str(fixture), "SCENARIO": scenario, "SILO_TEST_SECRET": secrets.token_hex(24)}
-            process = subprocess.run(["bash", "-c", prefix + "\n" + self.FIXTURE],
+            process = subprocess.run(["bash", "-c", prefix + self.DOCKER + self.FIXTURE],
                                      env=env, capture_output=True, text=True, timeout=10)
             self.assertFalse((root / "hvo-arm64-fixture-1").exists(), process.stderr)
             self.assertFalse((results / "leak.log").exists())
