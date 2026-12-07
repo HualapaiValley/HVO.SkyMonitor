@@ -11,10 +11,14 @@ internal static class SiloOperationsTelemetry
         "camera_agent.silo.retention.transitions", "{transition}");
     private static readonly Counter<long> ArchiveTransitions = Meter.CreateCounter<long>(
         "camera_agent.silo.archive.transitions", "{transition}");
-    private static readonly Histogram<long> ArchivePrefixLag = Meter.CreateHistogram<long>(
-        "camera_agent.silo.archive.prefix.lag", "{segment}", "Committed journal segments beyond the verified archive prefix.");
-    private static readonly Histogram<double> OldestDueReceipt = Meter.CreateHistogram<double>(
-        "camera_agent.silo.archive.receipt.oldest_due.age", "s", "Age since publication of the oldest unsettled receipt eligible now, or zero.");
+    private static long _archivePrefixLag;
+    private static double _oldestDueReceiptAge;
+    private static readonly ObservableGauge<long> ArchivePrefixLag = Meter.CreateObservableGauge(
+        "camera_agent.silo.archive.prefix.lag", () => Volatile.Read(ref _archivePrefixLag), "{segment}",
+        "Committed journal segments beyond the verified archive prefix at the last worker poll.");
+    private static readonly ObservableGauge<double> OldestDueReceipt = Meter.CreateObservableGauge(
+        "camera_agent.silo.archive.receipt.oldest_due.age", () => Volatile.Read(ref _oldestDueReceiptAge), "s",
+        "Age since publication of the oldest unsettled receipt eligible at the last worker poll, or zero.");
     private static readonly Counter<long> ExactVersionMisses = Meter.CreateCounter<long>(
         "camera_agent.silo.archive.exact_version.misses", "{miss}");
     private static readonly Histogram<double> ArchiveReadDuration = Meter.CreateHistogram<double>(
@@ -35,9 +39,9 @@ internal static class SiloOperationsTelemetry
 
     internal static bool MeasureOldestDueReceipt => OldestDueReceipt.Enabled;
 
-    internal static void RecordArchivePrefixLag(long segments) => ArchivePrefixLag.Record(segments);
+    internal static void SetArchivePrefixLag(long segments) => Volatile.Write(ref _archivePrefixLag, segments);
 
-    internal static void RecordOldestDueReceipt(TimeSpan age) => OldestDueReceipt.Record(Math.Max(0, age.TotalSeconds));
+    internal static void SetOldestDueReceiptAge(TimeSpan age) => Volatile.Write(ref _oldestDueReceiptAge, Math.Max(0, age.TotalSeconds));
 
     internal static void RecordExactVersionMiss(string kind) => ExactVersionMisses.Add(1,
         new KeyValuePair<string, object?>("kind", kind));

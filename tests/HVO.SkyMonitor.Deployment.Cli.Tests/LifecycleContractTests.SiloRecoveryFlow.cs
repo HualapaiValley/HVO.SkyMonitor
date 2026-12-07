@@ -137,7 +137,8 @@ public sealed partial class LifecycleContractTests
             {
                 var before = FileSystemActivity.Snapshot(fixture.Root);
                 var dockerCalls = runner.Calls.Count;
-                var invalidOwnerState = await Assert.ThrowsExactlyAsync<InvalidOperationException>(ActivateAsync);
+                var invalidOwnerState = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
+                Assert.IsTrue(invalidOwnerState.IsRefusal);
                 Assert.AreEqual("The retained installation result has an unsupported owner bootstrap state.", invalidOwnerState.Message);
                 Assert.AreEqual(dockerCalls, runner.Calls.Count);
                 Assert.AreEqual(0, openings);

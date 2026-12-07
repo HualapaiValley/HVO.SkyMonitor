@@ -27,7 +27,7 @@ internal sealed class SkyMonitorMetricViews
         }
 
         // Selecting by instrument kind and UCUM unit also covers start jitter, capture intervals
-        // and fetch latency. A seconds-valued backlog age gauge must stay a gauge.
+        // and fetch latency. Backlog age and archive prefix lag use current-value gauges.
         var type = instrument.GetType();
         var tags = TagKeys(meter, name);
         if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Histogram<>) &&
@@ -59,6 +59,8 @@ internal sealed class SkyMonitorMetricViews
         Camera + "ProcessingGraph" when name == "camera_agent.processing.replay.dispositions" => ["outcome"],
         Camera + "ProcessingGraph" when name is "camera_agent.silo.archive.exact_version.misses" or
             "camera_agent.silo.archive.read.duration" => ["kind"],
+        Camera + "ProcessingGraph" when name is "camera_agent.silo.archive.prefix.lag" or
+            "camera_agent.silo.archive.receipt.oldest_due.age" => [],
         Camera + "ProcessingGraph" => ["role", "required", "outcome", "state", "execution.class"],
         Camera + "Calibration" => ["kind", "outcome", "state", "source", "boundary", "reason"],
         Camera + "Automation" => ["trigger", "outcome"],

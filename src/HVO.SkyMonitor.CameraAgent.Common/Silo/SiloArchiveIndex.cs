@@ -228,7 +228,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1849", Justification = "SQLite exposes deferred read transactions through this overload.")]
-    internal async ValueTask<SiloArchiveBacklog> ReadBacklogAsync(CancellationToken cancellationToken, DateTimeOffset? measureDueAt = null)
+    internal async ValueTask<SiloArchiveBacklog> ReadBacklogAsync(CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
         using var transaction = connection.BeginTransaction(deferred: true);
@@ -245,15 +245,6 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
             await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             (count, bytes, blocked, failed) = (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(3), reader.GetInt64(4));
             oldest = NullableLong(reader, 2) is { } ticks ? FromTicks(ticks) : null;
-        }
-        if (measureDueAt is { } now)
-        {
-            using var due = CreateCommand(connection, transaction, """
-                SELECT MIN(created_ticks) FROM archive_work
-                WHERE state <> 'policy-expired' AND state <> 'reachable' AND next_ticks BETWEEN 0 AND $now;
-                """, ("$now", Ticks(now)));
-            var oldestDue = await due.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-            SiloOperationsTelemetry.RecordOldestDueReceipt(oldestDue is long ticks ? now - FromTicks(ticks) : TimeSpan.Zero);
         }
         using var cutoff = CreateCommand(connection, transaction, """
             WITH first_gap AS (
@@ -277,6 +268,17 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
             """);
         return new(count, bytes, oldest, await ReadReceiptAsync(cutoff, cancellationToken).ConfigureAwait(false),
             await ReadReceiptAsync(latest, cancellationToken).ConfigureAwait(false), blocked, failed);
+    }
+
+    internal async ValueTask<TimeSpan> ReadOldestDueReceiptAgeAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var due = CreateCommand(connection, null, """
+            SELECT MIN(created_ticks) FROM archive_work
+            WHERE state <> 'policy-expired' AND state <> 'reachable' AND next_ticks BETWEEN 0 AND $now;
+            """, ("$now", Ticks(now)));
+        var oldestDue = await due.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return oldestDue is long ticks ? now - FromTicks(ticks) : TimeSpan.Zero;
     }
 
     internal async ValueTask<CameraAgentSiloArchivePublication?> FindAsync(string groupId, string revisionId, CancellationToken cancellationToken)
