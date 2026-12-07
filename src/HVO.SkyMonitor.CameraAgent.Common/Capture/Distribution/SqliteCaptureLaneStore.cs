@@ -298,7 +298,8 @@ internal sealed class SqliteCaptureLaneStore(
                 expires,
                 context)
             {
-                SiloEvidenceVisibleAtClaim = siloEvidenceVisible
+                SiloEvidenceVisibleAtClaim = siloEvidenceVisible,
+                PreviousSiloWaitMilliseconds = candidate.PreviousSiloWaitMilliseconds
             };
         }
         finally
@@ -495,7 +496,9 @@ internal sealed class SqliteCaptureLaneStore(
                     .ConfigureAwait(false);
             var now = _timeProvider.GetUtcNow();
             var state = retry ? "retry_wait" : abandoned ? "abandoned" : "quarantined";
-            var available = retry ? now + RetryDelay(lease.Attempt) : now;
+            var available = deferred && CaptureLaneHandlerResult.IsSiloWaitReason(reason)
+                ? now + SiloWaitDelay(lease.PreviousSiloWaitMilliseconds)
+                : retry ? now + RetryDelay(lease.Attempt) : now;
             if (siloRestored)
             {
                 EnsureOwned(lease, current, now);
@@ -680,7 +683,7 @@ internal sealed class SqliteCaptureLaneStore(
 SELECT w.work_id, w.required, w.ordered, w.state, w.attempt_count,
        w.available_unix_ms, w.lease_expires_unix_ms, r.raw_capture_row_id,
        r.manifest_json, r.manifest_sha256, r.payload_relative_path, c.context_json, c.context_sha256
-       {executionColumns}
+       {executionColumns}, w.failure_reason, w.updated_unix_ms
 FROM capture_lane_work w
 JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
 LEFT JOIN capture_lane_contexts c ON c.raw_capture_row_id = r.raw_capture_row_id
@@ -693,7 +696,7 @@ LIMIT 1;
 SELECT w.work_id, w.required, w.ordered, w.state, w.attempt_count,
        w.available_unix_ms, w.lease_expires_unix_ms, r.raw_capture_row_id,
        r.manifest_json, r.manifest_sha256, r.payload_relative_path, c.context_json, c.context_sha256
-       {executionColumns}
+       {executionColumns}, w.failure_reason, w.updated_unix_ms
 FROM capture_lane_work w
 JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
 LEFT JOIN capture_lane_contexts c ON c.raw_capture_row_id = r.raw_capture_row_id
@@ -713,6 +716,12 @@ LIMIT 1;
         {
             return null;
         }
+        // Read the prior wait before claiming or renewing overwrites its update timestamp.
+        var previousWait = reader.GetString(3) == "retry_wait" &&
+            !await reader.IsDBNullAsync(20, cancellationToken).ConfigureAwait(false) &&
+            CaptureLaneHandlerResult.IsSiloWaitReason(reader.GetString(20))
+                ? reader.GetInt64(5) - reader.GetInt64(21)
+                : 0;
         return new Candidate(
             reader.GetInt64(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetString(3), reader.GetInt32(4),
             DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(5)),
@@ -736,7 +745,8 @@ LIMIT 1;
                 : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(18)),
             await reader.IsDBNullAsync(19, cancellationToken).ConfigureAwait(false)
                 ? null
-                : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(19)));
+                : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(19)),
+            previousWait);
     }
 
     private static async ValueTask<bool> HasExecutionSchemaAsync(
@@ -1366,6 +1376,14 @@ LIMIT 1;
         return TimeSpan.FromSeconds(seconds);
     }
 
+    private TimeSpan SiloWaitDelay(long previousWaitMilliseconds)
+    {
+        var initial = 1000L * _options.RetryInitialDelaySeconds;
+        var cap = 1000L * Math.Min(_options.RetryMaximumDelaySeconds, 8);
+        var delay = Math.Clamp(previousWaitMilliseconds, 0, cap) * 2;
+        return TimeSpan.FromMilliseconds(Math.Min(cap, Math.Max(initial, delay)));
+    }
+
     private static string NormalizeReason(string reason)
     {
         if (string.IsNullOrWhiteSpace(reason) || reason.Length > 64 ||
@@ -1710,7 +1728,8 @@ LIMIT 1;
         bool AllowAutomaticPublication,
         DateTimeOffset? ExecutionAcceptedUtc,
         DateTimeOffset? ExecutionDeadlineUtc,
-        DateTimeOffset? ExecutionStartedUtc);
+        DateTimeOffset? ExecutionStartedUtc,
+        long PreviousSiloWaitMilliseconds);
 
     private sealed record Ownership(
         long RawRowId,

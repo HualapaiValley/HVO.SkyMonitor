@@ -193,8 +193,8 @@ public sealed partial class SqliteCalibrationLibraryStoreTests
                 await store.ConfirmFamilyMastersAsync(high, CancellationToken.None).ConfigureAwait(false));
             objects.MissOnRead = null;
             objects.ReadUnavailable = key => key == locator.Key;
-            Assert.AreEqual(CalibrationFamilyReasonCodes.MasterUnreadable,
-                await store.ConfirmFamilyMastersAsync(high, CancellationToken.None).ConfigureAwait(false));
+            await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(() =>
+                store.ConfirmFamilyMastersAsync(high, CancellationToken.None)).ConfigureAwait(false);
             objects.ReadUnavailable = null;
             Assert.IsNull(await store.ConfirmFamilyMastersAsync(high, CancellationToken.None).ConfigureAwait(false));
         }

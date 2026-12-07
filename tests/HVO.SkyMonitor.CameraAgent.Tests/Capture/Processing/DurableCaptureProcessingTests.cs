@@ -2706,6 +2706,54 @@ public sealed partial class DurableCaptureProcessingTests
         ]), cloudPresentation, manifest, materializer);
     }
 
+    [TestMethod]
+    [TestCategory("Unit")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SiloWriterConflictFailsCaptureOnlyForRequiredStep(bool required)
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-processing-silo-conflict");
+        try
+        {
+            var fixture = await CreateFixtureAsync(root).ConfigureAwait(false);
+            using var telemetry = new CaptureProcessingTelemetry();
+            using var store = new SqliteCaptureProcessingStore(fixture.Options);
+            var persistence = CreatePersistence(fixture.Options, store, telemetry);
+            var step = new SiloWriterConflictStep();
+            var graph = new CaptureProcessingGraph([new CaptureProcessingGraphNode(
+                step.Name, step, [], required, null, null, null, new string('1', 64))]);
+
+            var result = await FrameProcessingWorker.ProcessGraphItemAsync(
+                fixture.Item, graph, persistence, telemetry, 1, NullLogger.Instance, CancellationToken.None,
+                maximumAttempts: 1).ConfigureAwait(false);
+
+            Assert.AreEqual(required
+                ? CaptureLaneHandlerResult.Terminal(SiloWriterConflictStep.Reason)
+                : CaptureLaneHandlerResult.Success, result);
+            if (!required)
+            {
+                var node = await store.ReadNodeAsync(fixture.Manifest.Descriptor.Capture.CaptureId, step.Name,
+                    CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(DurableProcessingNodeStatus.TerminalFailure, node?.Status);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class SiloWriterConflictStep : ICaptureProcessingStep
+    {
+        internal const string Reason = "silo.writer-generation-mismatch";
+
+        public string Name => "writer-conflict";
+        public int Order => 0;
+
+        public ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
+            => throw new SiloConflictException(Reason, "The writer fence changed.");
+    }
+
     private static CaptureProcessingGraph CreateW6OptionalCloudGraph(
         ICaptureProcessingStep cloud,
         ICaptureProcessingStep manifest,

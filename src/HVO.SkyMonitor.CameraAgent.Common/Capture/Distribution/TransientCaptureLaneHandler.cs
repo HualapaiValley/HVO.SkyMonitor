@@ -27,7 +27,11 @@ internal sealed class TransientCaptureLaneHandler(
         }
         catch (SiloStoreUnavailableException)
         {
-            return CaptureLaneHandlerResult.Wait("silo-store-unavailable");
+            return CaptureLaneHandlerResult.Wait(CaptureLaneHandlerResult.SiloUnavailableReason);
+        }
+        catch (SiloSpoolFullException)
+        {
+            return CaptureLaneHandlerResult.Wait(CaptureLaneHandlerResult.SiloStagingPressureReason);
         }
         catch (SiloConflictException exception)
         {

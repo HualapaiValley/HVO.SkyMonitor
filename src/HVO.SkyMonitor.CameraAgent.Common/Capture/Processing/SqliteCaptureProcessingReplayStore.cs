@@ -1290,7 +1290,10 @@ internal sealed partial class SqliteCaptureProcessingStore
                   AND $terminal = 1 AND $status != 'Completed';
                 """;
             update.Parameters.AddWithValue("$work_state", workState);
-            update.Parameters.AddWithValue("$available", now.AddSeconds(Math.Min(60, 1 << Math.Min(current.AttemptCount, 6))).ToUnixTimeMilliseconds());
+            var retryDelaySeconds = deferred && CaptureLaneHandlerResult.IsSiloWaitReason(result.Reason)
+                ? 1 << Math.Clamp(lease.ClaimCount - 1, 0, 3)
+                : Math.Min(60, 1 << Math.Min(current.AttemptCount, 6));
+            update.Parameters.AddWithValue("$available", now.AddSeconds(retryDelaySeconds).ToUnixTimeMilliseconds());
             update.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
             update.Parameters.AddWithValue("$work", lease.WorkId);
             update.Parameters.AddWithValue("$status", executionStatus.ToString());

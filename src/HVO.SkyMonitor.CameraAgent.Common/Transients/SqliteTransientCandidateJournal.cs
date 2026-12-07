@@ -1851,7 +1851,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
     }
 
     private static bool IsSourceEvidenceException(Exception exception)
-        => exception is not SiloStoreUnavailableException &&
+        => exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
             exception is IOException or InvalidDataException or UnauthorizedAccessException or TransientCandidateIdentityConflictException;
 
     private static bool IsSnapshotDecodeException(Exception exception)

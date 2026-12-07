@@ -371,7 +371,8 @@ internal sealed class FrameProcessingWorker
                                 replayExecution.ExecutionId, node.Id, cancellationToken).ConfigureAwait(false));
                         }
                         catch (Exception caught) when (
-                            caught is not SiloStoreUnavailableException && caught is IOException or InvalidDataException)
+                            caught is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+                            caught is IOException or InvalidDataException)
                         {
                             context.SetFrozenAuxiliaryInputFailure(
                                 caught is FileNotFoundException or DirectoryNotFoundException
@@ -434,7 +435,8 @@ internal sealed class FrameProcessingWorker
                     throw;
                 }
                 catch (Exception caught) when (
-                    caught is not (PublishedSiloEvidenceException or SiloStoreUnavailableException or SiloConflictException))
+                    caught is not (PublishedSiloEvidenceException or SiloStoreUnavailableException or SiloSpoolFullException) &&
+                    (!required || caught is not SiloConflictException))
                 {
                     exception = caught;
                     logger.CaptureProcessingStepFailed(node.Id, context.Submission.CaptureStartedUtc, caught);
@@ -537,7 +539,8 @@ internal sealed class FrameProcessingWorker
                             products is [{ SchemaVersion: ExposureMeasurementProducts.SchemaVersion }] &&
                             rawCapture.Manifest.CenteredExposure is not null &&
                             item.Execution is { ExecutionClass: ProcessingGraphExecutionClass.Live, AllowAutomaticPublication: true } &&
-                            caught is not (SiloStoreUnavailableException or FileSystemFaultException { Kind: FileSystemFaultKind.Containment }))
+                            caught is not (SiloStoreUnavailableException or SiloSpoolFullException or
+                                FileSystemFaultException { Kind: FileSystemFaultKind.Containment }))
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                             // Only a successful fixed product's publication is retried here, not source reads,
@@ -635,17 +638,15 @@ internal sealed class FrameProcessingWorker
             }
             throw;
         }
-        catch (SiloStoreUnavailableException)
+        catch (Exception exception) when (exception is SiloStoreUnavailableException or SiloSpoolFullException)
         {
             // Both live and replay durable work can wait for Silo without spending its failure budget.
-            const string reason = "silo-store-unavailable";
+            var reason = exception is SiloSpoolFullException
+                ? CaptureLaneHandlerResult.SiloStagingPressureReason
+                : CaptureLaneHandlerResult.SiloUnavailableReason;
             return Finish(item.RawCapture is not null
                 ? CaptureLaneHandlerResult.Wait(reason)
                 : CaptureLaneHandlerResult.Retry(reason));
-        }
-        catch (SiloSpoolFullException)
-        {
-            return Finish(CaptureLaneHandlerResult.Retry("silo-staging-pressure"));
         }
         catch (SiloConflictException exception)
         {
@@ -699,7 +700,8 @@ internal sealed class FrameProcessingWorker
             return true;
         }
         catch (Exception exception) when (
-            !cleanup.RequiresSuccessfulCommitCallback || exception is not (SiloStoreUnavailableException or SiloConflictException))
+            !cleanup.RequiresSuccessfulCommitCallback ||
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException or SiloConflictException))
         {
             var reason = exception is OperationCanceledException ? "cancelled" : "failed";
             telemetry.RecordPostCommitCleanupFailure(node, reason);

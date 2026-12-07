@@ -8,6 +8,7 @@ using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.Hosting;
@@ -448,7 +449,7 @@ public sealed class VirtualCalibrationAcquisitionCoordinator(
                 CalibrationLibraryReasonCodes.PublicationConflict,
                 "Virtual calibration publication conflicts with committed evidence.", exception);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not (SiloStoreUnavailableException or SiloSpoolFullException))
         {
             var current = await _store.RecordAcquisitionAttemptFailureAsync(
                 job.Plan.JobId, CancellationToken.None).ConfigureAwait(false);
@@ -846,6 +847,10 @@ public sealed class VirtualCalibrationAcquisitionRecoveryService(
         catch (InvalidDataException)
         {
             if (_ingress is null || await _ingress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false)) throw;
+            return false;
+        }
+        catch (Exception exception) when (exception is SiloStoreUnavailableException or SiloSpoolFullException)
+        {
             return false;
         }
         catch (CaptureControlConflictException)

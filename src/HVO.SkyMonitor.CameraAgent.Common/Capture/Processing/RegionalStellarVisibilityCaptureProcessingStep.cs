@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
@@ -414,7 +415,9 @@ internal sealed class RegionalStellarVisibilityCaptureProcessingStep(
         {
             lease = await custody.OpenLinearAsync(linearProduct, TimeSpan.FromMinutes(2), cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
+        catch (Exception exception) when (
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+            exception is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             // Retained detections still supply local background for their own tiles.
             return null;
@@ -502,7 +505,9 @@ internal sealed class RegionalStellarVisibilityCaptureProcessingStep(
                 defectSha256,
                 new Linear16Frame(layout.Width, layout.Height, layout.StrideBytes, layout.PixelFormat, artifact.Payload));
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        catch (Exception exception) when (
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+            exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             return null;
         }
