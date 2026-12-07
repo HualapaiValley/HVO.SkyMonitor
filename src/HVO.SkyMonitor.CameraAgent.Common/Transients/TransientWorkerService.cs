@@ -825,7 +825,7 @@ internal sealed class TransientWorkerService(
                 {
                     throw new TransientWorkerExecutionException("transient-runtime.capture-rig-unavailable", exception);
                 }
-                if (!string.Equals(revision.ProfileSha256, admission.LocalProfileSha256, StringComparison.OrdinalIgnoreCase) ||
+                if (!revision.MatchesProfileSha256(admission.LocalProfileSha256) ||
                     !string.Equals(revision.ScheduleSha256, admission.ScheduleRevisionSha256, StringComparison.OrdinalIgnoreCase))
                     throw new TransientWorkerExecutionException("transient-runtime.capture-rig-mismatch", retryable: false);
                 configuration = revision.Profile.ApplyTo(_configuration!);

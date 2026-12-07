@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
+using System.Text;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
@@ -26,6 +27,82 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.RawIngress;
 public sealed partial class RawCaptureIngressTests
 {
     public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    [DataRow(false, DisplayName = "Effective beta.2 run hash")]
+    [DataRow(true, DisplayName = "Persisted beta.1 run hash")]
+    public async Task SqliteCenteredViews_IssueLiveOnlyForMatchingVerifiedScheduleProfile(bool usePersistedHash)
+    {
+        var root = CreateRoot();
+        var token = TestContext.CancellationToken;
+        var start = Timestamp(8).AddMinutes(5);
+        var config = CenteredContinuousConfiguration(start);
+        var camera = new CameraKey(config.AgentId!, config.CenteredExposure!.CameraId);
+        try
+        {
+            using var silo = SiloInfrastructureFixture.OpenStore(root);
+            using var setup = new CenteredFixture(root, siloProvider: silo);
+            using var scheduleStore = new SqliteCaptureScheduleStore(setup.Ingress, setup.Options, TimeProvider.System);
+            var active = (await scheduleStore.InitializeAsync(config, token).ConfigureAwait(false)).ActiveRevision;
+            var beta1 = active.Profile with { DependencyPolicy = CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent };
+            var beta1Hash = LocalCaptureProfileContract.ComputePersistedRevisionSha256(beta1);
+            Assert.AreNotEqual(beta1Hash, active.ProfileSha256);
+            var runHash = usePersistedHash ? beta1Hash : active.ProfileSha256;
+
+            using var journal = await OpenJournalAsync(root).ConfigureAwait(false);
+            await StoreActiveProfileAsync(beta1, beta1Hash).ConfigureAwait(false);
+            var reservation = await setup.DispatchAsync(config, new(active.ScheduleSha256, runHash, "continuous",
+                "same-window", null, CaptureCadenceMode.Continuous)).ConfigureAwait(false);
+            await setup.Ingress.AcceptCenteredAsync(config, CenteredSubmission(start), reservation, token).ConfigureAwait(false);
+
+            var views = new SqliteCenteredViews(setup.Store, TimeProvider.System, NullLogger<SqliteCenteredViews>.Instance,
+                setup.Ingress, setup.InstalledSilo);
+            var (selected, _) = await ProcessAndDrainAsync(setup, config, camera, token, views).ConfigureAwait(false);
+            var stream = selected.View.Base.Definition.Stream;
+            var baseId = selected.View.Base.BaseId;
+            var layer = new CenteredViewLayer(new("schedule-profile-test", CenteredViewLayerScope.Reference,
+                selected.View.Base.Definition.Reference.Capture.CaptureId), 1, null, start,
+                CenteredViewReadiness.Incompatible, "test evidence", null);
+            var live = await views.PublishLayerAsync(baseId, layer, token).ConfigureAwait(false);
+            Assert.IsNotNull(live);
+            await SettleViewsAsync(views, token).ConfigureAwait(false);
+            Assert.AreEqual(live.Revision.RevisionId,
+                (await views.ReadLastLiveAsync(camera, token).ConfigureAwait(false))?.View.Revision.RevisionId);
+
+            var different = beta1 with { ProcessingSteps = [beta1.ProcessingSteps[0] with { Required = true }] };
+            var differentHash = LocalCaptureProfileContract.ComputePersistedRevisionSha256(different);
+            Assert.AreNotEqual(beta1Hash, differentHash);
+            await StoreActiveProfileAsync(different, differentHash).ConfigureAwait(false);
+            Assert.IsNull(await views.SelectLiveAsync(stream, baseId, token).ConfigureAwait(false));
+            var mismatched = await views.PublishLayerAsync(baseId, layer with { EvidenceOrder = 2 }, token).ConfigureAwait(false);
+            Assert.IsNotNull(mismatched);
+
+            // Even if the stored hash matches the run, the hash must match the stored profile.
+            await StoreActiveProfileAsync(different, runHash).ConfigureAwait(false);
+            Assert.IsNull(await views.SelectLiveAsync(stream, baseId, token).ConfigureAwait(false));
+            var corrupt = await views.PublishLayerAsync(baseId, layer with { EvidenceOrder = 3 }, token).ConfigureAwait(false);
+            Assert.IsNotNull(corrupt);
+            await SettleViewsAsync(views, token).ConfigureAwait(false);
+            Assert.AreEqual(live.Revision.RevisionId,
+                (await views.ReadLastLiveAsync(camera, token).ConfigureAwait(false))?.View.Revision.RevisionId);
+            Assert.AreNotEqual(live.Revision.RevisionId, mismatched.Revision.RevisionId);
+            Assert.AreNotEqual(mismatched.Revision.RevisionId, corrupt.Revision.RevisionId);
+
+            async Task StoreActiveProfileAsync(LocalCaptureProfileDefinition profile, string hash)
+            {
+                using var command = journal.CreateCommand();
+                command.CommandText = """
+                    UPDATE capture_schedule_revisions SET profile_json = $json, profile_sha256 = $hash
+                    WHERE revision_id = $id;
+                    """;
+                command.Parameters.AddWithValue("$json", Encoding.UTF8.GetBytes(CaptureContractJson.SerializeToElement(profile).GetRawText()));
+                command.Parameters.AddWithValue("$hash", hash);
+                command.Parameters.AddWithValue("$id", active.RevisionId);
+                Assert.AreEqual(1, await command.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            }
+        }
+        finally { DeleteRoot(root); }
+    }
 
     [TestMethod]
     public async Task CenteredViewDrainsRealLinearCommitAndReopensAcrossRunChange()
@@ -222,7 +299,7 @@ public sealed partial class RawCaptureIngressTests
     }
 
     private static async Task<(CenteredViewCurrent Issued, long Cursor)> ProcessAndDrainAsync(
-        CenteredFixture setup, CameraModuleConfig config, CameraKey camera, CancellationToken token)
+        CenteredFixture setup, CameraModuleConfig config, CameraKey camera, CancellationToken token, SqliteCenteredViews? views = null)
     {
         var clock = TimeProvider.System;
         await SiloInfrastructureFixture.SettleRawAdmissionsAsync(setup.Ingress, token).ConfigureAwait(false);
@@ -234,7 +311,7 @@ public sealed partial class RawCaptureIngressTests
             new CaptureLaneState(clock, setup.Options), setup.Factory, clock);
         var persistence = new CaptureProcessingPersistence(setup.Options, setup.Store, setup.Telemetry,
             NullLogger<CaptureProcessingPersistence>.Instance, silo: setup.Silo);
-        var views = new SqliteCenteredViews(setup.Store, clock, NullLogger<SqliteCenteredViews>.Instance, silo: setup.InstalledSilo);
+        views ??= new SqliteCenteredViews(setup.Store, clock, NullLogger<SqliteCenteredViews>.Instance, silo: setup.InstalledSilo);
         var products = new CenteredExposureProductReader(setup.Ingress, setup.Store);
         var producer = new CenteredViewProducer(persistence, artifacts, views, setup.Options, setup.Store);
         var layers = new CenteredViewSourceLayers(setup.Store, views, new CenteredViewLayerProducer(views, persistence));

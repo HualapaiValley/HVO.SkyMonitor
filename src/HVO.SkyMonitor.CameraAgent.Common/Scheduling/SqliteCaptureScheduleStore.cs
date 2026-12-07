@@ -22,6 +22,13 @@ public sealed record CaptureScheduleRevisionSnapshot(
     DateTimeOffset CreatedUtc)
 {
     public CaptureScheduleDefinition Definition => Profile.Schedule;
+
+    // Retained admissions may name the verified identity from before read-time normalization.
+    internal string PersistedProfileSha256 { get; init; } = ProfileSha256;
+
+    internal bool MatchesProfileSha256(string? sha256) => sha256 is not null &&
+        (string.Equals(ProfileSha256, sha256, StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(PersistedProfileSha256, sha256, StringComparison.OrdinalIgnoreCase));
 }
 
 public sealed record CaptureScheduleStoreSnapshot(
@@ -92,6 +99,9 @@ public sealed class SqliteCaptureScheduleStore(
     {
         Converters = { new JsonStringEnumConverter() }
     };
+
+    internal static LocalCaptureProfileDefinition? DeserializePersistedProfile(ReadOnlySpan<byte> json)
+        => JsonSerializer.Deserialize<LocalCaptureProfileDefinition>(json, SerializerOptions);
 
     private readonly IRawCaptureIngress _rawCaptureIngress = rawCaptureIngress;
     private readonly string _connectionString = new SqliteConnectionStringBuilder
@@ -1563,8 +1573,7 @@ public sealed class SqliteCaptureScheduleStore(
         {
             return null;
         }
-        var persistedProfile = JsonSerializer.Deserialize<LocalCaptureProfileDefinition>(
-            (byte[])reader.GetValue(1), SerializerOptions)
+        var persistedProfile = DeserializePersistedProfile((byte[])reader.GetValue(1))
             ?? throw new InvalidDataException("A durable local capture profile is invalid JSON.");
         var validation = LocalCaptureProfileContract.ValidatePersistedRevision(persistedProfile);
         var persistedProfileSha256 = reader.GetString(2);
@@ -1599,7 +1608,8 @@ public sealed class SqliteCaptureScheduleStore(
             reader.GetString(4),
             reader.GetString(5),
             await reader.IsDBNullAsync(6, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(6),
-            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)));
+            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)))
+        { PersistedProfileSha256 = persistedProfileSha256 };
     }
 
     private static async Task<CaptureScheduleOverride?> ReadOverrideAsync(

@@ -1980,9 +1980,11 @@ public sealed partial class RawCaptureIngressTests
             Ingress = _services.GetRequiredService<RawCaptureIngress>();
         }
 
-        internal async Task<CenteredExposureReservation> DispatchAsync(CameraModuleConfig config)
+        internal async Task<CenteredExposureReservation> DispatchAsync(
+            CameraModuleConfig config, CenteredScheduleBinding? schedule = null)
         {
-            var reservation = await Ingress.ReserveCenteredAsync(config, CenteredTestResources, null, CancellationToken.None)
+            var reservation = await Ingress.ReserveCenteredAsync(config, CenteredTestResources, null, CancellationToken.None,
+                schedule: schedule)
                 .ConfigureAwait(false);
             await Ingress.DispatchCenteredAsync(reservation.Pending.Key, CenteredTestSettings, null, "fixture",
                 CancellationToken.None).ConfigureAwait(false);
