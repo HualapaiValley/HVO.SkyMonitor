@@ -216,7 +216,7 @@ resuming. See [Storage and replay recovery](capture-node-options.md) and
 compiled `definition` with its node versions, dependencies, inputs and outputs. `pipeline catalog` reports each
 registered module's option schema, default order, auto-inclusion, and capabilities such as windowed input and
 system-managed status. It also returns required and optional edges in the configured graph. `show`, `catalog`,
-`export` and `preview` write JSON by default.
+`export`, `preview` and `validate --file` write JSON by default.
 
 ```bash
 hvo-sky pipeline export "$revision_id" > graph.json

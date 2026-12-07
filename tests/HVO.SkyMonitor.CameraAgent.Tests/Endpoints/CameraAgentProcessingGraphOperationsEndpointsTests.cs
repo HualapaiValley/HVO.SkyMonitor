@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -78,6 +79,10 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             Assert.AreEqual(
                 "GetCameraAgentProcessingExecutionOutputContent",
                 outputContent.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName);
+            var revision = routes.Single(route => route.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName ==
+                "GetCameraAgentProcessingGraphRevision");
+            Assert.IsTrue(revision.Metadata.GetOrderedMetadata<IProducesResponseTypeMetadata>()
+                .Any(metadata => metadata.StatusCode == StatusCodes.Status400BadRequest));
         }
         finally
         {
@@ -117,18 +122,35 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
     public async Task EveryRouteExecutesItsOperationAndUsesExpectedSuccessStatus()
     {
         var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Loose);
+        var revisionId = "revision-1";
+        var revision = new ProcessingGraphRevisionState(revisionId, "test", "1", ProcessingGraphRevisionLifecycle.Draft,
+            new string('A', 64), new string('B', 64), new string('C', 64), DateTimeOffset.UtcNow, null, null, null);
+        var pipeline = new CapturePipelineConfig([]);
+        var plan = new CaptureProcessingPlanPreview(pipeline.SchemaVersion, pipeline.DependencyPolicy, "desired", "effective", [], []);
+        operations.Setup(value => value.ReadRevisionDefinitionAsync(revisionId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ProcessingGraphRevisionDefinition(revision, pipeline, JsonSerializer.SerializeToElement(new { })));
+        operations.Setup(value => value.ReadConfiguredPlanAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(plan);
+        operations.Setup(value => value.PreviewRevisionAsync(It.IsAny<CapturePipelineConfig>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(plan);
         var artifacts = new Mock<ICameraAgentArtifactService>(MockBehavior.Strict);
         artifacts.Setup(value => value.OpenReplayOutputContentAsync(
                 It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
             .Returns(() => ValueTask.FromResult(new CameraAgentArtifactContentResult(
                 CameraAgentArtifactReadStatus.NotFound)));
         await using var app = CreateApp(operations.Object, artifacts.Object);
-        var revisionId = "revision-1";
         var executionId = Guid.NewGuid();
         var artifactId = Guid.NewGuid();
 
         Assert.AreEqual(StatusCodes.Status200OK, await InvokeAsync(
             app, "GetCameraAgentProcessingGraphRegistry", HttpMethods.Get).ConfigureAwait(false));
+        Assert.AreEqual(StatusCodes.Status200OK, await InvokeAsync(
+            app, "GetCameraAgentProcessingGraphRevision", HttpMethods.Get,
+            routeValues: new() { ["revisionId"] = revisionId }).ConfigureAwait(false));
+        Assert.AreEqual(StatusCodes.Status200OK, await InvokeAsync(
+            app, "GetCameraAgentProcessingGraphCatalog", HttpMethods.Get).ConfigureAwait(false));
+        Assert.AreEqual(StatusCodes.Status200OK, await InvokeAsync(
+            app, "PreviewCameraAgentProcessingGraphRevision", HttpMethods.Post, new { pipeline }).ConfigureAwait(false));
         Assert.AreEqual(StatusCodes.Status200OK, await InvokeAsync(
             app,
             "CreateCameraAgentProcessingGraphRevision",
@@ -137,7 +159,7 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             {
                 name = "test",
                 revision = "1",
-                pipeline = new CapturePipelineConfig([]),
+                pipeline,
                 reason = "test"
             }).ConfigureAwait(false));
         foreach (var endpoint in new[]
@@ -193,6 +215,9 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             new() { ["executionId"] = executionId.ToString() }).ConfigureAwait(false));
 
         operations.Verify(value => value.GetRegistryAsync(It.IsAny<CancellationToken>()), Times.Once);
+        operations.Verify(value => value.ReadRevisionDefinitionAsync(revisionId, It.IsAny<CancellationToken>()), Times.Once);
+        operations.Verify(value => value.ReadConfiguredPlanAsync(It.IsAny<CancellationToken>()), Times.Once);
+        operations.Verify(value => value.PreviewRevisionAsync(It.IsAny<CapturePipelineConfig>(), It.IsAny<CancellationToken>()), Times.Once);
         operations.Verify(value => value.CreateRevisionAsync(
             "test", "1", It.IsAny<CapturePipelineConfig>(), It.IsAny<string>(), "owner", "test",
             It.IsAny<CancellationToken>()), Times.Once);
@@ -226,6 +251,9 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             .Returns(() => ValueTask.FromException<ProcessingGraphRevisionState>(new ProcessingGraphStoreConflictException("secret")))
             .Returns(() => ValueTask.FromException<ProcessingGraphRevisionState>(new ProcessingReplayCapacityException()))
             .Returns(() => ValueTask.FromException<ProcessingGraphRevisionState>(new InvalidDataException("secret")))
+            .Returns(() => ValueTask.FromException<ProcessingGraphRevisionState>(new JsonException("secret")))
+            .Returns(() => ValueTask.FromException<ProcessingGraphRevisionState>(
+                new OptionsValidationException("test", typeof(CapturePipelineConfig), ["secret"])))
             .Returns(() => ValueTask.FromException<ProcessingGraphRevisionState>(new IOException("secret")));
         await using var app = CreateApp(operations.Object, Mock.Of<ICameraAgentArtifactService>());
 
@@ -262,11 +290,15 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             StatusCodes.Status409Conflict,
             StatusCodes.Status429TooManyRequests,
             StatusCodes.Status422UnprocessableEntity,
+            StatusCodes.Status422UnprocessableEntity,
+            StatusCodes.Status422UnprocessableEntity,
             StatusCodes.Status500InternalServerError
         })
         {
-            Assert.AreEqual(expected, await InvokeAsync(
-                app, "CreateCameraAgentProcessingGraphRevision", HttpMethods.Post, body).ConfigureAwait(false));
+            var (status, responseBody) = await InvokeForBodyAsync(
+                app, "CreateCameraAgentProcessingGraphRevision", HttpMethods.Post, body).ConfigureAwait(false);
+            Assert.AreEqual(expected, status);
+            Assert.DoesNotContain("secret", responseBody, StringComparison.Ordinal);
         }
         Assert.AreEqual(StatusCodes.Status403Forbidden, await InvokeAsync(
             app,

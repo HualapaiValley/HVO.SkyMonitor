@@ -59,7 +59,7 @@ internal static class ProcessingGraphAuthoring
                     ? step with
                     {
                         DependsOn = dependencies.Select(dependency => IsRoutingReference(dependency)
-                                ? resolved[dependency.Trim()] : dependency)
+                                ? resolved[dependency.Trim()] : dependency.Trim())
                             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
                     }
                     : step).ToArray()

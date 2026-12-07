@@ -11,6 +11,7 @@ public sealed class SkyCliPipelineTests
 {
     private const string Graphs = "/api/v1/operations/processing-graphs";
     private const string RevisionRoute = Graphs + "/revisions/rev-1";
+    private const int MaximumDocumentBytes = 1024 * 1024;
     private static readonly string[] BlockingDependents = ["preview", "storage"];
 
     [TestMethod]
@@ -43,6 +44,71 @@ public sealed class SkyCliPipelineTests
             Assert.IsTrue(JsonElement.DeepEquals(JsonSerializer.Deserialize<JsonElement>(pipeline), body.GetProperty("pipeline")));
         }
         Assert.AreEqual(3, requests[1].BodyJson().GetProperty("x-builderLayout").GetProperty("node").GetProperty("rank").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task PreviewLiftsStandaloneBuilderLayoutIntoTheRequestEnvelope()
+    {
+        using var cli = new CliHarness
+        {
+            StandardInput = """{"steps":[],"x-builderLayout":{"node":{"rank":3}}}"""
+        };
+        cli.Api.Json("POST", Graphs + "/preview", new { });
+
+        var result = await cli.RunAsync("pipeline", "preview", "-").ConfigureAwait(false);
+
+        Assert.AreEqual(0, result.ExitCode, result.All);
+        var request = Assert.ContainsSingle(cli.Api.RequestsTo("POST", Graphs + "/preview")).BodyJson();
+        Assert.AreEqual(3, request.GetProperty("x-builderLayout").GetProperty("node").GetProperty("rank").GetInt32());
+        var pipeline = request.GetProperty("pipeline");
+        Assert.AreEqual(JsonValueKind.Array, pipeline.GetProperty("steps").ValueKind);
+        Assert.IsFalse(pipeline.TryGetProperty("x-builderLayout", out _));
+    }
+
+    [TestMethod]
+    [DataRow("{", "not valid JSON")]
+    [DataRow("""{"steps":[],"x-builderLayout":[]}""", "x-builderLayout must be a JSON object or null")]
+    [DataRow("""{"pipeline":{"steps":[]},"x-builderLayout":true}""", "x-builderLayout must be a JSON object or null")]
+    public async Task PreviewRejectsMalformedJsonAndInvalidLayoutFromFileAndStdin(string document, string message)
+    {
+        using var cli = new CliHarness { StandardInput = document };
+        var path = cli.WriteFile("graph.json", document);
+
+        foreach (var input in new[] { path, "-" })
+        {
+            var result = await cli.RunAsync("pipeline", "preview", input, "--json").ConfigureAwait(false);
+            Assert.AreEqual(2, result.ExitCode, result.All);
+            StringAssert.Contains(result.Json().GetProperty("error").GetProperty("message").GetString(), message,
+                StringComparison.Ordinal);
+        }
+        Assert.IsEmpty(cli.Api.Requests);
+    }
+
+    [TestMethod]
+    public async Task PipelineDocumentEnforcesOneMiBOfBytesForFileAndStdin()
+    {
+        const string header = """{"steps":[]}""";
+        var atLimit = header.PadRight(MaximumDocumentBytes);
+        var oversized = atLimit + " ";
+        using var cli = new CliHarness { StandardInput = atLimit };
+        cli.Api.Json("POST", Graphs + "/preview", new { });
+        var acceptedPath = cli.WriteFile("accepted.json", atLimit);
+        var oversizedPath = cli.WriteFile("oversized.json", oversized);
+        foreach (var input in new[] { acceptedPath, "-" })
+        {
+            var result = await cli.RunAsync("pipeline", "preview", input).ConfigureAwait(false);
+            Assert.AreEqual(0, result.ExitCode, result.All);
+        }
+
+        cli.StandardInput = oversized;
+        foreach (var input in new[] { oversizedPath, "-" })
+        {
+            var result = await cli.RunAsync("pipeline", "preview", input, "--json").ConfigureAwait(false);
+            Assert.AreEqual(2, result.ExitCode, result.All);
+            StringAssert.Contains(result.Json().GetProperty("error").GetProperty("message").GetString(),
+                "larger than 1 MiB", StringComparison.Ordinal);
+        }
+        Assert.HasCount(2, cli.Api.Requests);
     }
 
     [TestMethod]

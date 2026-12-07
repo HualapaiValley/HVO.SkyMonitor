@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Cli.Client;
 
 namespace HVO.SkyMonitor.CameraAgent.Cli;
@@ -9,6 +10,7 @@ internal static partial class SkyCli
     internal sealed partial class CommandBuilder
     {
         private const int MaximumPipelineReasonLength = 256;
+        private const int MaximumPipelineDocumentBytes = 1024 * 1024;
 
         private Command CreatePipelineCommand() => new("pipeline", "Inspect, preview and manage CameraAgent processing graph revisions.")
         {
@@ -237,8 +239,7 @@ internal static partial class SkyCli
                 if (path == "-" && context.Host.IsInteractive)
                     throw new SkyCliUsageException("Redirect a graph JSON document to standard input to use '-'.");
 
-                var text = path == "-" ? context.ReadAllInput()
-                    : await File.ReadAllTextAsync(path, token).ConfigureAwait(false);
+                var text = await ReadPipelineTextAsync(context.Host, path, token).ConfigureAwait(false);
                 using var document = JsonDocument.Parse(text);
                 var root = document.RootElement;
                 if (root.ValueKind == JsonValueKind.Object)
@@ -247,7 +248,10 @@ internal static partial class SkyCli
                         string.Equals(property.Name, "pipeline", StringComparison.OrdinalIgnoreCase));
                     var draft = wrapped
                         ? root.Deserialize<SkyPipelineDocument>(SkyApiClient.Json)
-                        : new SkyPipelineDocument(null, null, root.Clone());
+                        : ReadStandalonePipeline(root);
+                    if (draft?.BuilderLayout is { ValueKind: not (JsonValueKind.Object or JsonValueKind.Null) })
+                        throw new SkyCliUsageException("x-builderLayout must be a JSON object or null.");
+
                     if (draft?.Pipeline.ValueKind == JsonValueKind.Object &&
                         draft.Pipeline.EnumerateObject().Any(static property =>
                             string.Equals(property.Name, "steps", StringComparison.OrdinalIgnoreCase) &&
@@ -264,6 +268,41 @@ internal static partial class SkyCli
                 throw new SkyCliUsageException("The graph document is not valid JSON for a processing pipeline.");
             }
             throw new SkyCliUsageException("The graph document must contain a pipeline object with a steps array.");
+        }
+
+        private static async Task<string> ReadPipelineTextAsync(SkyCliHost host, string path, CancellationToken token)
+        {
+            if (path == "-")
+            {
+                using var stdin = host.OpenStandardInput();
+                return await ReadAsync(stdin, token).ConfigureAwait(false);
+            }
+
+            using var file = File.OpenRead(path);
+            return await ReadAsync(file, token).ConfigureAwait(false);
+
+            static async Task<string> ReadAsync(Stream input, CancellationToken token)
+            {
+                var buffer = new byte[MaximumPipelineDocumentBytes + 1];
+                var length = await input.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, token)
+                    .ConfigureAwait(false);
+                if (length > MaximumPipelineDocumentBytes)
+                    throw new SkyCliUsageException("The graph JSON document is larger than 1 MiB.");
+
+                using var reader = new StreamReader(new MemoryStream(buffer, 0, length, writable: false));
+                return await reader.ReadToEndAsync(token).ConfigureAwait(false);
+            }
+        }
+
+        private static SkyPipelineDocument ReadStandalonePipeline(JsonElement root)
+        {
+            if (!root.TryGetProperty("x-builderLayout", out var layout))
+                return new SkyPipelineDocument(null, null, root.Clone());
+
+            var pipeline = JsonObject.Create(root)!;
+            pipeline.Remove("x-builderLayout");
+            return new SkyPipelineDocument(null, null, JsonSerializer.SerializeToElement(pipeline),
+                BuilderLayout: layout.ValueKind == JsonValueKind.Null ? null : layout.Clone());
         }
 
         private void SetPipelineAction(Command command, Func<SkyCliContext, ParseResult, CancellationToken, Task<int>> action)

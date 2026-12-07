@@ -45,6 +45,9 @@ internal static partial class CameraAgentProcessingGraphOperationsEndpoints
         IProcessingGraphOperations operations,
         CancellationToken cancellationToken)
     {
+        if (IsInvalidBuilderLayout(request.BuilderLayout))
+            return InvalidBuilderLayout();
+
         try
         {
             var pipeline = ProcessingGraphAuthoring.Normalize(request.Pipeline);
@@ -125,6 +128,12 @@ internal static partial class CameraAgentProcessingGraphOperationsEndpoints
         TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver(),
         Converters = { new JsonStringEnumConverter() }
     };
+
+    private static bool IsInvalidBuilderLayout(JsonElement? layout)
+        => layout is { ValueKind: not (JsonValueKind.Object or JsonValueKind.Null) };
+
+    private static IResult InvalidBuilderLayout()
+        => Problem(StatusCodes.Status400BadRequest, "x-builderLayout must be a JSON object or null.");
 
     private sealed record ProcessingGraphPreviewRequest(
         CapturePipelineConfig? Pipeline,

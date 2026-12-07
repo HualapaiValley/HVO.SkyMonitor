@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.Versioning;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Authentication;
@@ -23,6 +24,7 @@ public sealed class ProcessingGraphPipelineCliTests
 {
     private const string Graphs = "/api/v1/operations/processing-graphs";
     private const string Policy = "reject-enabled-hard-dependent-v1";
+    private const int MaximumRequestBytes = 1024 * 1024;
     private static readonly string[] FanOutConsumers = ["RollingCombination", "CalibratedPreview"];
 
     [TestMethod]
@@ -117,10 +119,76 @@ public sealed class ProcessingGraphPipelineCliTests
     }
 
     [TestMethod]
+    public async Task AuthoringRejectsMalformedBodiesLayoutsAndOversizedRequestsWithoutWriting()
+    {
+        // TestServer does not enforce Kestrel's request body size limit.
+        using var fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync(useKestrel: true).ConfigureAwait(false);
+        await WaitForGraphConfigurationAsync(fixture).ConfigureAwait(false);
+        using var client = fixture.CreateCameraAgentClient();
+        var key = await CreateKeyAsync(fixture, ApiKeyAccessLevel.ReadWrite).ConfigureAwait(false);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        client.DefaultRequestHeaders.Add("Idempotency-Key", "authoring-body-test");
+        var before = await GetJsonAsync(client, Graphs).ConfigureAwait(false);
+        var revisionId = before.GetProperty("activeRevisionId").GetString();
+        var detail = await GetJsonAsync(client, $"{Graphs}/revisions/{revisionId}").ConfigureAwait(false);
+        var draft = new JsonObject
+        {
+            ["name"] = "body-test",
+            ["revision"] = "1",
+            ["pipeline"] = JsonNode.Parse(detail.GetProperty("pipeline").GetRawText())
+        };
+        foreach (var route in new[] { "preview", "revisions" })
+        {
+            await ExpectStatusAsync(route, "{", HttpStatusCode.BadRequest).ConfigureAwait(false);
+            foreach (var layout in new[] { "[]", "\"layout\"", "42", "true" })
+            {
+                draft["x-builderLayout"] = JsonNode.Parse(layout);
+                await ExpectStatusAsync(route, draft.ToJsonString(), HttpStatusCode.BadRequest).ConfigureAwait(false);
+            }
+            draft["x-builderLayout"] = null;
+            var json = draft.ToJsonString();
+            var atLimit = json + new string(' ', MaximumRequestBytes - Encoding.UTF8.GetByteCount(json));
+            await ExpectStatusAsync(route, atLimit + " ", HttpStatusCode.RequestEntityTooLarge).ConfigureAwait(false);
+            await ExpectStatusAsync(route, atLimit + " ", HttpStatusCode.RequestEntityTooLarge, chunked: true).ConfigureAwait(false);
+            if (route == "preview")
+                await ExpectStatusAsync(route, atLimit, HttpStatusCode.OK).ConfigureAwait(false);
+        }
+
+        var steps = draft["pipeline"]!["steps"]!.AsArray();
+        FindStep(steps, "CalibratedPreview")["publication"] = new JsonObject { ["persistence"] = 1 };
+        await ExpectStatusAsync("preview", draft.ToJsonString(), HttpStatusCode.BadRequest).ConfigureAwait(false);
+        FindStep(steps, "CalibratedPreview").AsObject().Remove("publication");
+        FindStep(steps, "CalibratedPreview")["type"] = "UnregisteredKindSentinel";
+        using var unknown = await client.PostAsJsonAsync(Relative(Graphs + "/preview"), draft).ConfigureAwait(false);
+        _ = await ReadJsonAsync(unknown, HttpStatusCode.UnprocessableEntity).ConfigureAwait(false);
+        Assert.IsTrue(JsonElement.DeepEquals(before, await GetJsonAsync(client, Graphs).ConfigureAwait(false)));
+
+        async Task ExpectStatusAsync(string route, string json, HttpStatusCode status, bool chunked = false)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, Relative($"{Graphs}/{route}"))
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+            if (chunked)
+                request.Headers.TransferEncodingChunked = true;
+            using var response = await client.SendAsync(request).ConfigureAwait(false);
+            Assert.AreEqual(status, response.StatusCode, await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+        }
+    }
+
+    [TestMethod]
     public async Task CliExportsAndRecreatesTheSameGraphThenManagesItsLifecycle()
     {
         using var fixture = new CameraAgentIntegrationFixture();
-        await fixture.InitializeAsync().ConfigureAwait(false);
+        await fixture.InitializeAsync(configureCamera: json =>
+        {
+            var config = JsonNode.Parse(json)!;
+            var steps = config["pipeline"]!["steps"]!.AsArray();
+            FindStep(steps, "CalibratedPreview")["publication"] = new JsonObject { ["persistence"] = "durable-local" };
+            FindStep(steps, "Preview")["publication"] = new JsonObject { ["persistence"] = "memory-only" };
+            return config.ToJsonString();
+        }).ConfigureAwait(false);
         await WaitForGraphConfigurationAsync(fixture).ConfigureAwait(false);
         var readKey = await CreateKeyAsync(fixture, ApiKeyAccessLevel.Read).ConfigureAwait(false);
         var writeKey = await CreateKeyAsync(fixture, ApiKeyAccessLevel.ReadWrite).ConfigureAwait(false);
@@ -129,6 +197,7 @@ public sealed class ProcessingGraphPipelineCliTests
         var registry = await SuccessAsync("list").ConfigureAwait(false);
         var originalId = registry.GetProperty("activeRevisionId").GetString()!;
         var original = await SuccessAsync("show", originalId).ConfigureAwait(false);
+        AssertPublication(original.GetProperty("pipeline").GetProperty("steps"));
         var catalog = await SuccessAsync("catalog").ConfigureAwait(false);
         var module = catalog.GetProperty("modules").EnumerateArray().Single(module => module.GetProperty("alias").GetString() == "Calibration");
         Assert.AreEqual(JsonValueKind.Object, module.GetProperty("optionsSchema").ValueKind);
@@ -141,7 +210,9 @@ public sealed class ProcessingGraphPipelineCliTests
         input = output;
         var exported = JsonSerializer.Deserialize<JsonElement>(output);
         Assert.IsTrue(JsonElement.DeepEquals(original.GetProperty("pipeline"), exported.GetProperty("pipeline")));
-        _ = await SuccessAsync("preview", "-").ConfigureAwait(false);
+        AssertPublication(exported.GetProperty("pipeline").GetProperty("steps"));
+        var preview = await SuccessAsync("preview", "-").ConfigureAwait(false);
+        AssertPublication(preview.GetProperty("plan").GetProperty("desiredNodes"));
         _ = await SuccessAsync("validate", "--file", "-").ConfigureAwait(false);
 
         var draft = JsonNode.Parse(input)!.AsObject();
@@ -168,11 +239,34 @@ public sealed class ProcessingGraphPipelineCliTests
         Assert.AreEqual(403, JsonSerializer.Deserialize<JsonElement>(refusal).GetProperty("error").GetProperty("status").GetInt32());
 
         key = writeKey;
+        using (var writer = fixture.CreateCameraAgentClient())
+        {
+            writer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", writeKey);
+            writer.DefaultRequestHeaders.Add("Idempotency-Key", "invalid-step-options");
+            var invalid = JsonNode.Parse(output)!.AsObject();
+            invalid["name"] = "invalid-options";
+            var options = FindStep(invalid["pipeline"]!["steps"]!.AsArray(), "RollingCombination")["options"]!;
+            foreach (var windowSize in new[] { "{}", "0" })
+            {
+                options["windowSize"] = JsonNode.Parse(windowSize);
+                using var response = await writer.PostAsJsonAsync(Relative(Graphs + "/revisions"), invalid).ConfigureAwait(false);
+                _ = await ReadJsonAsync(response, HttpStatusCode.UnprocessableEntity).ConfigureAwait(false);
+                input = invalid.ToJsonString();
+                var (invalidCode, invalidOut, invalidError) = await RunAsync(true, "create", "-").ConfigureAwait(false);
+                Assert.AreEqual(3, invalidCode, invalidOut + invalidError);
+                var failure = JsonSerializer.Deserialize<JsonElement>(invalidOut).GetProperty("error");
+                Assert.AreEqual("Refused", failure.GetProperty("kind").GetString());
+                Assert.AreEqual(422, failure.GetProperty("status").GetInt32());
+            }
+            Assert.IsTrue(JsonElement.DeepEquals(registry, await SuccessAsync("list").ConfigureAwait(false)));
+        }
+        input = routed.ToJsonString();
         var created = await SuccessAsync("create", "-", "--name", "cli-graph", "--revision", "1").ConfigureAwait(false);
         var revisionId = created.GetProperty("revisionId").GetString()!;
         Assert.AreNotEqual(originalId, revisionId);
         var saved = await SuccessAsync("show", revisionId).ConfigureAwait(false);
         Assert.IsTrue(JsonElement.DeepEquals(exported.GetProperty("pipeline"), saved.GetProperty("pipeline")));
+        AssertPublication(saved.GetProperty("pipeline").GetProperty("steps"));
         Assert.IsFalse(saved.TryGetProperty("x-builderLayout", out _));
         Assert.AreEqual(original.GetProperty("state").GetProperty("definitionIdentitySha256").GetString(),
             saved.GetProperty("state").GetProperty("definitionIdentitySha256").GetString());
@@ -218,12 +312,26 @@ public sealed class ProcessingGraphPipelineCliTests
                     _ => null
                 },
                 ReadLine = (_, _) => null,
-                ReadAllInput = () => input,
+                OpenStandardInput = () => new MemoryStream(Encoding.UTF8.GetBytes(input)),
                 CreateHandler = fixture.CreateCameraAgentHandler
             };
             string[] command = json ? ["pipeline", .. args, "--json"] : ["pipeline", .. args];
             var result = await SkyCli.RunAsync(command, host).ConfigureAwait(false);
             return (result, stdout.ToString(), stderr.ToString());
+        }
+    }
+
+    private static void AssertPublication(JsonElement nodes)
+    {
+        AssertPersistence("CalibratedPreview", "durable-local");
+        AssertPersistence("Preview", "memory-only");
+
+        void AssertPersistence(string id, string expected)
+        {
+            var node = nodes.EnumerateArray().Single(node => node.GetProperty("id").GetString() == id);
+            var persistence = node.GetProperty("publication").GetProperty("persistence");
+            Assert.AreEqual(JsonValueKind.String, persistence.ValueKind);
+            Assert.AreEqual(expected, persistence.GetString());
         }
     }
 

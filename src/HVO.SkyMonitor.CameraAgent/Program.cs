@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Asp.Versioning;
@@ -39,6 +40,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpLogging;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -319,6 +321,12 @@ public class Program
                     options.SubstituteApiVersionInUrl = true;
                 })
             .AddOpenApi();
+
+        // Match pipeline configuration JSON on the HTTP wire without changing persisted plan identities.
+        builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.Converters.Add(
+            new JsonStringEnumConverter<CaptureProcessingPersistenceMode>(allowIntegerValues: false)));
+        // Preserve client-error statuses from request binding in Development as well.
+        builder.Services.Configure<RouteHandlerOptions>(options => options.ThrowOnBadRequest = false);
 
         var healthChecks = builder.Services.AddSkyMonitorHealthChecks();
         builder.Services.AddSingleton<CameraAgentOperatorTelemetry>();
