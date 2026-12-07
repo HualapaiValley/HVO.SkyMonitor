@@ -25,6 +25,9 @@ verify = driver["verify"]
 camera_agent = driver["CAMERA_AGENT"]
 names = tuple(f"cameraagent-shard-{number}" for number in range(1, 5))
 CLASS_NAME = "Fixture.CameraSuite"
+CALIBRATION_CLASS = (
+    f"{camera_agent}.Capture.Calibration.VirtualCalibrationAcquisitionCoordinatorTests"
+)
 SHARD_MAP = REPO_ROOT / driver["SHARD_MAP"]
 
 
@@ -247,18 +250,55 @@ class UnitContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "appear in multiple shard TRXs"), contextlib.redirect_stdout(io.StringIO()):
                 verify(evidence, plan | {names[-1]: entry | {"cases": duplicate}}, names)
 
-    def test_checked_in_cameraagent_unit_shards_map_is_valid(self):
+    def test_checked_in_map_moves_only_the_complete_calibration_class_in_both_profiles(self):
         manifest = json.loads(SHARD_MAP.read_text(encoding="utf-8"), object_pairs_hook=driver["unique_keys"])
         areas = [area for group in manifest["areaGroups"] for area in group]
-        synthetic_cases = [discovered(index, area) for index, area in enumerate(areas, 1)]
+        cases = [discovered(index, area) for index, area in enumerate(areas, 1)]
         method_group = manifest["methodGroup"]
         for method in method_group["methods"]:
-            synthetic_cases.append(discovered(len(synthetic_cases) + 1, method_group["area"],
-                                              name=f"{method_group['class']}.{method}"))
-        plan, _ = partition(manifest, synthetic_cases)
-        self.assertEqual(tuple(plan), names)
-        self.assertCountEqual([case for cases in plan.values() for case in cases],
-                              [test["Id"] for test in synthetic_cases])
+            cases.append(discovered(len(cases) + 1, method_group["area"], name=f"{method_group['class']}.{method}"))
+        area = "Capture.Calibration"
+        first_id = len(cases) + 1
+        moved = [discovered(number, area, name=f"{CALIBRATION_CLASS}.{method}")
+                 for number, method in enumerate(["Parameterized"] * 58 + ["OtherMethod"], first_id)]
+        unmoved = [
+            discovered(first_id + 59, area, name=f"{CALIBRATION_CLASS}Neighbor.OtherMethod"),
+            discovered(first_id + 60, area, name=f"{CALIBRATION_CLASS}.Nested.OtherMethod"),
+            discovered(first_id + 61, area, ("Unit", "Performance"), f"{CALIBRATION_CLASS}.Benchmark"),
+        ]
+        cases.extend(moved + unmoved)
+        moved_ids = {test["Id"] for test in moved}
+        full_driver = runpy.run_path(str(DRIVER_PATH.with_name("ci:full-unit")))
+        baseline_manifest = {key: manifest[key] for key in ("areaGroups", "methodGroup")}
+        for unit_filter in (driver["UNIT_FILTER"], full_driver["UNIT_FILTER"]):
+            with self.subTest(unit_filter=unit_filter):
+                before, before_filters = partition(baseline_manifest, cases, unit_filter)
+                after, after_filters = partition(manifest, cases, unit_filter)
+                self.assertEqual(tuple(after), names)
+                self.assertCountEqual([case for shard in after.values() for case in shard],
+                                      [test["Id"] for test in cases[:-1]])
+                for shard in names[:2]:
+                    self.assertEqual(after[shard], before[shard])
+                    self.assertEqual(after_filters[shard], before_filters[shard])
+                self.assertEqual(after[names[2]], {case: name for case, name in before[names[2]].items()
+                                                  if case not in moved_ids})
+                self.assertEqual(after[names[3]], before[names[3]] | {test["Id"]: test["Name"] for test in moved})
+                for method in ("Parameterized", "OtherMethod"):
+                    name = f"{CALIBRATION_CLASS}.{method}"
+                    self.assertIn(f"FullyQualifiedName!={name}", after_filters[names[2]])
+                    self.assertIn(f"FullyQualifiedName={name}", after_filters[names[3]])
+                self.assertNotIn("FullyQualifiedName~", after_filters[names[3]])
+                self.assertIn("Area=Modules.VirtualSky", after_filters[names[3]])
+                self.assertNotIn(f"{CALIBRATION_CLASS}.Benchmark", after_filters[names[3]])
+
+    def test_class_group_rejects_invalid_move_or_no_selected_cases(self):
+        group = {"area": "Capture.Processing", "shard": names[3], "class": CLASS_NAME}
+        for invalid in ({"shard": names[0]}, {"shard": "cameraagent-shard-5"}, {"area": "Unmapped"},
+                        {"class": f"{CLASS_NAME}|Area=Gallery"}, {"methods": ["Parameterized"]}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "invalid CameraAgent class group"):
+                partition(self.manifest | {"classGroup": group | invalid}, self.cases)
+        with self.assertRaisesRegex(ValueError, "class group contains no discovered Unit cases"):
+            partition(self.manifest | {"classGroup": group | {"class": "Fixture.Missing"}}, self.cases)
 
     def test_full_workload_launches_all_shards_and_all_other_unit_projects(self):
         self.check_launch()
