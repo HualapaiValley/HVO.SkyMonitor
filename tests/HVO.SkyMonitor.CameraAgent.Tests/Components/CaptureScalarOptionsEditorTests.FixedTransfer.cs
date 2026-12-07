@@ -14,7 +14,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         const string source = """{ "FixedTransfer": { "BlackLevel":1e+02, "WhiteLevel":4095, "Gamma":1.20, "future":[1e+02] }, "blackPercentile":0.25, "AsinhStrength":8, "future":true }""";
         var service = Configure(context, alias, source);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         foreach (var field in new[] { "blackLevel", "whiteLevel", "gamma" })
         {
             var id = "node-options-0-" + field;
@@ -28,13 +28,13 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.IsEmpty(cut.FindAll("input[id*='Percentile'],input[id*='asinhStrength']"));
         cut.Find("#node-options-0-gamma").Change("2.2");
         cut.Find("#node-options-0-gamma").Change("1.2");
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-blackLevel").Change("100.5");
         cut.Find("#node-options-0-whiteLevel").Change("5000");
         cut.Find("#node-options-0-gamma").Change("2.2");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         Assert.AreEqual(source.Replace(":1e+02,", ":100.5,", StringComparison.Ordinal).Replace(":4095", ":5000", StringComparison.Ordinal)
             .Replace(":1.20", ":2.2", StringComparison.Ordinal), service.Created.Single().Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.IsEmpty(service.Commands);
@@ -55,13 +55,13 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, "Preview", """{"FixedTransfer":{}}""");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-gamma").Change("1");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + field).Change(value);
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
         Assert.IsEmpty(service.Created);
     }

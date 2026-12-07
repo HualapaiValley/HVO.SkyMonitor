@@ -19,14 +19,14 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, SceneStylePresentation.StepAlias, "{ \"future\":[1e+02] }");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-pointGlyph").Change("Crosshair");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + key).Change(value);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder();
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
 
@@ -36,12 +36,12 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         const string json = "{ \"LabelFont\":\"MonoBold\", \"future\":[1e+02] }";
         var service = Configure(context, SceneStylePresentation.StepAlias, json);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-pointGlyph").Change("Crosshair");
         cut.Find("#node-options-0-pointGlyph").Change("Circle");
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
-        Assert.AreEqual(json, service.RevisionDetail!.Pipeline.Steps.Single().Options!.Value.GetRawText());
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
+        Assert.AreEqual(json, service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.IsEmpty(service.Created);
     }
 
@@ -52,11 +52,11 @@ public sealed partial class CaptureScalarOptionsEditorTests
         const string source = "{ \"future\":[1e+02] }";
         var service = Configure(context, SceneStylePresentation.StepAlias, source);
         service.Create = _ => OperatorUiResult<ProcessingGraphRevisionState>.Failure(OperatorUiResultKind.Unauthorized, "Denied");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-pointGlyph").Change("Crosshair");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
-        Assert.AreEqual(source, service.RevisionDetail!.Pipeline.Steps.Single().Options!.Value.GetRawText());
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
+        Assert.AreEqual(source, service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.IsEmpty(service.Commands);
     }
 

@@ -27,6 +27,8 @@ public sealed partial class FrameFactsOptionsEditor : ComponentBase
     [Parameter] public EventCallback Changed { get; set; }
     [Parameter] public bool ShowResetToDefaults { get; set; }
 
+    [Parameter] public bool UseBuilderPreview { get; set; }
+
     private bool CanResetToDefaults => Form.HasNonDefaultValuesExcluding(DimensionKeys);
 
     private async Task ResetAllToDefaultsAsync()

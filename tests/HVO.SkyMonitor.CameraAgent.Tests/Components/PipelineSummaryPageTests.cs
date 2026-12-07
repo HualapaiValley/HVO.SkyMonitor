@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
+using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
@@ -421,48 +422,52 @@ public sealed class PipelineSummaryPageTests
         using var context = CreateContext(schedule, observed.Object);
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         navigation.NavigateTo($"/operations/pipeline/graphs/new?from={Uri.EscapeDataString(revisionId)}");
+        observed.Setup(service => service.PreviewBuilderAsync(It.IsAny<CapturePipelineConfig>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns((CapturePipelineConfig pipeline, string? sourceRevisionId, CancellationToken token) =>
+                graphs.PreviewBuilderAsync(pipeline, sourceRevisionId, token));
         var editor = context.Render<ProcessingGraphEditorPage>();
-        editor.WaitForElement(".node-row");
+        editor.WaitForElement(".canvas-node");
         var generated = admitted.Steps.Where(static step => ExposureMeasurementProducts.IsSystemManagedStepAlias(step.Type)).ToArray();
         Assert.HasCount(2, generated);
         foreach (var step in generated)
         {
-            var row = editor.Find($".node-row[data-node-alias='{step.Type}']");
-            Assert.Contains("System-managed step", row.TextContent);
-            foreach (var dependency in step.DependsOn!)
-                Assert.Contains(dependency == RawInput ? "raw capture" : dependency, row.TextContent);
-            Assert.IsEmpty(row.QuerySelectorAll("input, select, button"));
-            Assert.IsEmpty(editor.FindAll($"select option[value='{step.Type}']"));
+            var node = editor.Find($".canvas-node.locked[data-node-alias='{step.Type}'] .select-node");
+            await node.ClickAsync().ConfigureAwait(false);
+            Assert.Contains("System-managed step", editor.Find(".builder-inspector").TextContent);
+            Assert.IsEmpty(editor.FindAll(".builder-inspector input, .builder-inspector select"));
         }
-        Assert.IsNotNull(editor.Find(".node-row[data-node-alias='Preview'] input[type='checkbox']"));
+        Assert.IsNotNull(editor.Find(".canvas-node[data-node-alias='Preview'] .node-toggle"));
+        var repair = editor.FindAll("button").SingleOrDefault(static button => button.TextContent == "Acknowledge restored spine");
+        if (repair is not null)
+            await repair.ClickAsync().ConfigureAwait(false);
 
         const string associationAlias = ExposureAssociationProducts.StepAlias;
         const string fitAlias = ExposureAstrometryCaptureProcessingStep.CenteredAlias;
-        var associationOutput = editor.Find($".node-row[data-node-alias='{associationAlias}'] input[id$='-outputVariant']");
-        var stride = editor.Find($".node-row[data-node-alias='{fitAlias}'] input[id$='-captureStride']");
+        await editor.Find($".canvas-node[data-node-alias='{associationAlias}'] .select-node").ClickAsync().ConfigureAwait(false);
+        var associationOutput = editor.Find(".builder-inspector input[id$='-outputVariant']");
         Assert.AreEqual(new MeasuredStellarAssociationProcessingStepOptions().OutputVariant, associationOutput.GetAttribute("value"));
-        Assert.AreEqual("60", stride.GetAttribute("value"));
         await associationOutput.ChangeAsync(new ChangeEventArgs { Value = "verified-exposure-association" }).ConfigureAwait(false);
+        await editor.Find($".canvas-node[data-node-alias='{fitAlias}'] .select-node").ClickAsync().ConfigureAwait(false);
+        var stride = editor.Find(".builder-inspector input[id$='-captureStride']");
+        Assert.AreEqual("60", stride.GetAttribute("value"));
         await stride.ChangeAsync(new ChangeEventArgs { Value = "120" }).ConfigureAwait(false);
-        await editor.Find($".node-row[data-node-alias='{fitAlias}'] input[id$='-outputVariant']")
+        await editor.Find(".builder-inspector input[id$='-outputVariant']")
             .ChangeAsync(new ChangeEventArgs { Value = "verified-exposure-astrometry" }).ConfigureAwait(false);
-        await editor.FindAll("label").Single(static label => label.TextContent.StartsWith("Graph name", StringComparison.Ordinal))
-            .QuerySelector("input")!.ChangeAsync(new ChangeEventArgs { Value = "centered-options" }).ConfigureAwait(false);
-        await editor.Find("form").SubmitAsync().ConfigureAwait(false);
-        editor.WaitForElement(".editor-preview .plan-view");
-        var previewBanner = editor.Find(".editor-banner").TextContent;
-        var saveButton = editor.Find(".editor-actions .btn-primary");
+        await editor.Find(".builder-toolbar input")
+            .ChangeAsync(new ChangeEventArgs { Value = "centered-options" }).ConfigureAwait(false);
+        await editor.Find("#builder-validate").ClickAsync().ConfigureAwait(false);
+        var previewBanner = editor.Find(".validation-bar").TextContent;
+        var saveButton = editor.Find("#builder-save");
         var saveEnabled = !saveButton.HasAttribute("disabled");
         Assert.IsTrue(saveEnabled, $"Save disabled after preview. Banner={previewBanner}; route={navigation.Uri}");
         await saveButton.ClickAsync().ConfigureAwait(false);
-        var saveBanner = editor.FindAll(".editor-banner").SingleOrDefault()?.TextContent;
+        var saveBanner = editor.Find(".validation-bar").TextContent;
         var saveTrace = $"Save enabled={saveEnabled}; preview={previewBanner}; result={saveResult?.Kind}: {saveResult?.Message}; route={navigation.Uri}; banner={saveBanner}; logs={GraphDiagnostics(graphLog)}";
-        Console.WriteLine(saveTrace);
         Assert.IsNotNull(saveResult, saveTrace);
         Assert.IsTrue(saveResult.IsSuccess, saveTrace);
         var savedId = saveResult.Value!.RevisionId;
         Assert.AreEqual($"/operations/pipeline/graphs/{Uri.EscapeDataString(savedId)}",
-            editor.FindAll(".editor-banner a").SingleOrDefault()?.GetAttribute("href"), saveTrace);
+            editor.FindAll(".validation-bar a").SingleOrDefault()?.GetAttribute("href"), saveTrace);
         var saved = await graphs.GetRevisionDetailAsync(savedId, CancellationToken.None).ConfigureAwait(false);
         Assert.IsTrue(saved.IsSuccess, saved.Message);
         Assert.IsNotNull(saved.Value?.Plan);
@@ -493,35 +498,31 @@ public sealed class PipelineSummaryPageTests
         CapturePipelineConfig pipeline, IReadOnlyList<CaptureProcessingStepConfig> generated,
         Mock<ILogger<CameraAgentProcessingGraphUiService>> graphLog)
     {
-        var model = ProcessingGraphDraftModel.FromPipeline(pipeline, null, "centered-structure", "1");
-        model.AddNode("Telemetry");
-        var telemetry = model.Nodes.Single(static node => node.Type == "Telemetry");
-        var storage = model.Nodes.Single(static node => node.Type == SiloCaptureProcessingStep.StableAlias);
-        telemetry.Required = false;
-        telemetry.ToggleDependency(ProcessingGraphDraftModel.RawInput, selected: false);
-        telemetry.ToggleDependency(storage.Id, selected: true);
-        Assert.IsTrue(model.TryBuild(out var added, out var addErrors), string.Join(' ', addErrors));
+        var model = BuilderDraft.Open(pipeline, "centered-structure", "1", null, null, graphs.StepAliases);
+        var quality = model.Add(BuilderModuleCatalog.Find("ImageQuality")!, BuilderSlot.Pre);
+        Assert.IsNotNull(quality);
+        Assert.IsTrue(model.TryCompile(out var added, out var addErrors), string.Join(' ', addErrors));
         var addition = await graphs.CreateRevisionAsync(model.Name, model.Revision, added, "centered-add", null, CancellationToken.None).ConfigureAwait(false);
         Assert.IsTrue(addition.IsSuccess,
-            $"Add Telemetry: {addition.Kind}: {addition.Message}; logs={GraphDiagnostics(graphLog)}; step changes={DraftStepChanges(pipeline, added)}");
+            $"Add ImageQuality: {addition.Kind}: {addition.Message}; logs={GraphDiagnostics(graphLog)}; step changes={DraftStepChanges(pipeline, added)}");
         var reopened = await graphs.GetRevisionDetailAsync(addition.Value!.RevisionId, CancellationToken.None).ConfigureAwait(false);
         Assert.IsTrue(reopened.IsSuccess, reopened.Message);
         Assert.IsNotNull(reopened.Value?.Plan);
-        var restoredTelemetry = reopened.Value.Pipeline.Steps.Single(static step => step.Type == "Telemetry");
-        Assert.IsFalse(restoredTelemetry.Required);
-        CollectionAssert.AreEqual(new[] { storage.Id }, restoredTelemetry.DependsOn!.ToArray());
+        var restored = reopened.Value.Pipeline.Steps.Single(step => step.Id == quality.Id);
+        Assert.IsFalse(restored.Required);
+        Assert.AreEqual(RawInput, restored.DependsOn!.Single());
         AssertGeneratedSteps(generated, reopened.Value.Pipeline);
 
-        model = ProcessingGraphDraftModel.FromPipeline(reopened.Value.Pipeline, addition.Value.RevisionId, model.Name, "2");
-        model.Remove(model.Nodes.Single(static node => node.Type == "Telemetry"));
-        Assert.IsTrue(model.TryBuild(out var removed, out var removeErrors), string.Join(' ', removeErrors));
+        model = BuilderDraft.Open(reopened.Value.Pipeline, model.Name, "2", addition.Value.RevisionId, reopened.Value.NodeVersions, graphs.StepAliases);
+        model.Remove(model.Find(quality.Id)!);
+        Assert.IsTrue(model.TryCompile(out var removed, out var removeErrors), string.Join(' ', removeErrors));
         var removal = await graphs.CreateRevisionAsync(model.Name, model.Revision, removed, "centered-remove", null, CancellationToken.None).ConfigureAwait(false);
         Assert.IsTrue(removal.IsSuccess,
-            $"Remove Telemetry: {removal.Kind}: {removal.Message}; logs={GraphDiagnostics(graphLog)}; step changes={DraftStepChanges(reopened.Value.Pipeline, removed)}");
+            $"Remove ImageQuality: {removal.Kind}: {removal.Message}; logs={GraphDiagnostics(graphLog)}; step changes={DraftStepChanges(reopened.Value.Pipeline, removed)}");
         var final = await graphs.GetRevisionDetailAsync(removal.Value!.RevisionId, CancellationToken.None).ConfigureAwait(false);
         Assert.IsTrue(final.IsSuccess, final.Message);
         Assert.IsNotNull(final.Value?.Plan);
-        Assert.IsFalse(final.Value.Pipeline.Steps.Any(static step => step.Type == "Telemetry"));
+        Assert.IsFalse(final.Value.Pipeline.Steps.Any(step => step.Id == quality.Id));
         AssertGeneratedSteps(generated, final.Value.Pipeline);
     }
 

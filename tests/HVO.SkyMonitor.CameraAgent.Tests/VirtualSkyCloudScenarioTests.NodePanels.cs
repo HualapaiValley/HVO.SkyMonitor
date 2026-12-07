@@ -64,36 +64,46 @@ public sealed partial class VirtualSkyCloudScenarioTests
                 operations, provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), accessor, null, TimeProvider.System,
                 NullLogger<CameraAgentProcessingGraphUiService>.Instance));
             var navigation = context.Services.GetRequiredService<NavigationManager>();
-            navigation.NavigateTo("/operations/pipeline/graphs/new?from=" + initial.ActiveRevisionId);
             var source = await context.Services.GetRequiredService<ICameraAgentProcessingGraphUiService>()
                 .GetRevisionDetailAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
             Assert.IsTrue(source.IsSuccess, source.Message);
+            var node = source.Value!.Pipeline.Steps[index];
+            Assert.AreEqual(alias, node.Type);
+            var nodeId = node.Id ?? node.Type;
+            navigation.NavigateTo(ProcessingGraphEditorPage.NodeHref(initial.ActiveRevisionId, nodeId));
             var cut = context.Render<ProcessingGraphEditorPage>();
-            var selector = "#node-options-" + index + "-" + key;
+            await AcknowledgeBuilderRepairsAsync(cut).ConfigureAwait(false);
+            var selector = $".builder-inspector input[id$='-{key}']";
             await cut.WaitForElement(selector).ChangeAsync(new() { Value = value }).ConfigureAwait(false);
-            if (alias == "CaptureSatelliteTracks") await cut.Find("#node-options-4-inputVariant").ChangeAsync(new() { Value = value }).ConfigureAwait(false);
-            if (alias == "CaptureSatelliteLayer") await cut.Find("#node-options-3-outputVariant").ChangeAsync(new() { Value = value }).ConfigureAwait(false);
-            await cut.Find("form").SubmitAsync().ConfigureAwait(false);
-            cut.WaitForAssertion(() => Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled")));
+            if (alias is "CaptureSatelliteTracks" or "CaptureSatelliteLayer")
+            {
+                var tracksChanged = alias == "CaptureSatelliteTracks";
+                var pairedAlias = tracksChanged ? "CaptureSatelliteLayer" : "CaptureSatelliteTracks";
+                var pairedKey = tracksChanged ? "inputVariant" : "outputVariant";
+                await cut.Find($".canvas-node[data-node-alias='{pairedAlias}'] .select-node").ClickAsync().ConfigureAwait(false);
+                await cut.Find($".builder-inspector input[id$='-{pairedKey}']").ChangeAsync(new() { Value = value }).ConfigureAwait(false);
+                await cut.Find($".canvas-node[data-node-alias='{alias}'] .select-node").ClickAsync().ConfigureAwait(false);
+            }
+            await cut.Find("#builder-validate").ClickAsync().ConfigureAwait(false);
+            cut.WaitForAssertion(() => Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled")));
             await cut.Find(selector).ChangeAsync(new() { Value = invalid }).ConfigureAwait(false);
-            await cut.Find("form").SubmitAsync().ConfigureAwait(false);
-            Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+            Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
             Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
             await cut.Find(selector).ChangeAsync(new() { Value = value }).ConfigureAwait(false);
-            await cut.Find("form").SubmitAsync().ConfigureAwait(false);
-            cut.WaitForAssertion(() => Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled")));
-            await cut.Find("button.btn-primary").ClickAsync(new()).ConfigureAwait(false);
-            cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "saved as an immutable revision", StringComparison.Ordinal));
+            await cut.Find("#builder-validate").ClickAsync().ConfigureAwait(false);
+            cut.WaitForAssertion(() => Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled")));
+            await cut.Find("#builder-save").ClickAsync(new()).ConfigureAwait(false);
+            cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "Saved as an immutable draft.", StringComparison.Ordinal));
             var registry = await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(initial.ActiveRevisionId, registry.ActiveRevisionId);
             var saved = registry.Revisions.Single(revision => revision.RevisionId != initial.ActiveRevisionId);
             Assert.AreEqual(ProcessingGraphRevisionLifecycle.Draft, saved.Lifecycle);
             cut.Dispose();
-            navigation.NavigateTo("/operations/pipeline/graphs/new?from=" + saved.RevisionId);
+            navigation.NavigateTo(ProcessingGraphEditorPage.NodeHref(saved.RevisionId, nodeId));
             var reload = context.Render<ProcessingGraphEditorPage>();
             reload.WaitForAssertion(() => Assert.AreEqual(value, reload.Find(selector).GetAttribute("value")));
-            await reload.Find("form").SubmitAsync().ConfigureAwait(false);
-            Assert.IsTrue(reload.Find("button.btn-primary").HasAttribute("disabled"));
+            await reload.Find("#builder-validate").ClickAsync().ConfigureAwait(false);
+            Assert.IsTrue(reload.Find("#builder-save").HasAttribute("disabled"));
         }
         finally
         {

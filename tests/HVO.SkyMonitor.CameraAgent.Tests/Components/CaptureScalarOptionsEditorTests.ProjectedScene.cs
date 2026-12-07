@@ -13,14 +13,14 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         var service = Configure(context, "ProjectedScene", """{"future":[1e+02],"deepSkyEnabled":false}""");
         var original = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-deepSkyEnabled").Change(true);
         cut.Find("#node-options-0-deepSkyNgc").Change(false);
         cut.Find("#node-options-0-deepSkyIc").Change(false);
         cut.Find("#node-options-0-deepSkyMaximumMagnitude").Change("8");
         cut.Find("#node-options-0-deepSkyMinimumSizeArcminutes").Change("1");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var options = service.Created.Single().Pipeline.Steps[0].Options!.Value;
         Assert.IsTrue(options.GetProperty("deepSkyEnabled").GetBoolean());
         Assert.IsFalse(options.GetProperty("deepSkyNgc").GetBoolean());
@@ -37,7 +37,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var service = Configure(context, "pRoJeCtEdScEnE", """{ "MaximumMagnitude":6.50, "maximumResults":2000, "includeConstellationEndpointStars":false, "OutputVariant":"retained-scene", "AstronomyAlgorithmVersion":"retained-v1", "ConstellationIds":[ "ORI" ], "SolarSystemBodies":[ "Mars" ], "CuratedAnnotations":null, "future":[1e+02] }""");
         var source = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=projected-scene#projected-scene");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var panel = cut.Find("#projected-scene[aria-label='Projected scene query']");
         const string measuredKey = "assessMeasuredDeepSky";
         Assert.HasCount(16, panel.QuerySelectorAll("input"));
@@ -62,8 +62,8 @@ public sealed partial class CaptureScalarOptionsEditorTests
         cut.Find("#node-options-0-maximumMagnitude").Change("2");
         cut.Find("#node-options-0-maximumResults").Change("1");
         cut.Find("#node-options-0-includeConstellationEndpointStars").Change(true);
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         Assert.AreEqual(source.Replace("6.50", "2", StringComparison.Ordinal).Replace("2000", "1", StringComparison.Ordinal)
             .Replace("Stars\":false", "Stars\":true", StringComparison.Ordinal),
             service.Created.Single().Pipeline.Steps[0].Options!.Value.GetRawText());
@@ -82,14 +82,14 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, "ProjectedScene", null);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-maximumResults").Change("1");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + field).Change(value);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder();
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
 
@@ -102,17 +102,17 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, "ProjectedScene", json);
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-maximumMagnitude").Change("2");
         cut.Find("#node-options-0-maximumMagnitude").Change("6.5");
         cut.Find("#node-options-0-maximumResults").Change("1");
         cut.Find("#node-options-0-maximumResults").Change("2000");
         cut.Find("#node-options-0-includeConstellationEndpointStars").Change(true);
         cut.Find("#node-options-0-includeConstellationEndpointStars").Change(false);
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
         Assert.AreEqual(json, service.RevisionDetail!.Pipeline.Steps[0].Options?.GetRawText());
     }
@@ -123,7 +123,8 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         Configure(context, "Telemetry", null);
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=projected-scene#projected-scene");
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        StringAssert.Contains(cut.Find("p[role='status']").TextContent, "no supported projected scene node", StringComparison.Ordinal);
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, completeSpine: false);
+        StringAssert.Contains(cut.Find(".validation-details").TextContent, "Required spine node ProjectedScene was missing", StringComparison.Ordinal);
+        Assert.IsNotNull(cut.Find("#projected-scene"));
     }
 }

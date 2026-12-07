@@ -17,7 +17,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var step = service.RevisionDetail!.Pipeline.Steps[0];
         service.RevisionDetail = service.RevisionDetail with { Pipeline = service.RevisionDetail.Pipeline with { Steps = [step with { Enabled = false, DependsOn = ["$raw"] }] } };
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=" + section + "#" + section);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var panel = cut.Find("#" + section + "[aria-label='" + title + "']");
         Assert.HasCount(section == "cloud-layer" ? 2 : 4, panel.QuerySelectorAll("input"));
         foreach (var input in panel.QuerySelectorAll("input"))
@@ -25,14 +25,14 @@ public sealed partial class CaptureScalarOptionsEditorTests
             Assert.IsNotEmpty(cut.Find("label[for='" + input.Id + "']").TextContent);
             foreach (var id in input.GetAttribute("aria-describedby")!.Split(' ')) Assert.IsNotNull(cut.Find("#" + id));
         }
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         var inputField = cut.Find("#node-options-0-" + field);
         var original = inputField.GetAttribute("value")!;
         inputField.Change(value);
         inputField.Change(original);
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         inputField.Change(value);
         if (section == "cloud-layer") cut.Find("#node-options-0-drawLabels").Change(false);
         else
@@ -43,8 +43,8 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var path = Path.Combine(TestContext.TestResultsDirectory!, section + "-options.html");
         File.WriteAllText(path, "<!doctype html><html lang='en' data-theme='hvo-dark'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Retained layer options</title><body data-theme='hvo-dark'>" + cut.Markup + "</body></html>");
         TestContext.AddResultFile(path);
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var saved = service.Created.Single().Pipeline.Steps[0];
         Assert.IsFalse(saved.Enabled);
         string[] expectedDependencies = ["$raw"];
@@ -61,14 +61,14 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, alias, null);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-" + field).Change("3");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + field).Change(value);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder();
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
 
@@ -81,8 +81,8 @@ public sealed partial class CaptureScalarOptionsEditorTests
             using var context = new BunitContext();
             var service = Configure(context, alias, "{\"future\":null}");
             context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=" + section + "#" + section);
-            var cut = context.Render<ProcessingGraphEditorPage>();
-            StringAssert.Contains(cut.Find("p[role='status']").TextContent, "no supported", StringComparison.Ordinal);
+            var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+            StringAssert.Contains(cut.Find(".validation-details").TextContent, "no supported", StringComparison.Ordinal);
             Assert.IsEmpty(cut.FindAll("#" + section + ", .conversion-review"));
             Assert.IsEmpty(service.Created);
         }

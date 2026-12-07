@@ -17,6 +17,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
         await using var host = await CameraAgentKestrelFixture.CreateAsync(prepareRoot: async root =>
         {
+            await ConfigureBuilderPipelineAsync(root).ConfigureAwait(false);
             var path = Path.Combine(root, "cameraagent.browser.json");
             var configuration = JsonNode.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false))!;
             configuration["pipeline"]!["steps"]!.AsArray().Insert(2, JsonNode.Parse("""
@@ -67,10 +68,11 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var sourceId = before.ActiveRevisionId;
         var original = await operations.ReadRevisionPipelineAsync(sourceId, CancellationToken.None).ConfigureAwait(false);
         var originalOptions = original!.Steps.Single(step => step.Id == "MixedGain").Options!.Value;
-        await page.GotoAsync("/operations/pipeline/graphs/new?from=" + sourceId).ConfigureAwait(false);
+        await page.GotoAsync("/operations/pipeline/graphs/new?node=MixedGain&from=" + sourceId).ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
-        var panel = page.Locator("section[aria-label='Mixed-gain rolling combination']");
-        await VisibleAsync(panel.GetByRole(AriaRole.Heading, new() { Name = "Mixed-gain rolling combination", Level = 3 })).ConfigureAwait(false);
+        var panel = page.Locator(".builder-inspector");
+        await VisibleAsync(panel.GetByRole(AriaRole.Heading, new() { Name = "Mixed-gain rolling combination", Level = 2 })).ConfigureAwait(false);
+        await panel.GetByRole(AriaRole.Button, new() { Name = "Expand", Exact = true }).ClickAsync().ConfigureAwait(false);
         var size = panel.Locator("input[id$='-windowSize']");
         await Assertions.Expect(size).ToHaveValueAsync("7").ConfigureAwait(false);
         foreach (var width in new[] { 1440, 390, 320 })
@@ -83,15 +85,14 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 .ConfigureAwait(false);
         }
 
-        var preview = page.GetByRole(AriaRole.Button, new() { Name = "Preview plan", Exact = true });
-        var save = page.GetByRole(AriaRole.Button, new() { Name = "Save immutable draft", Exact = true });
+        var preview = page.GetByRole(AriaRole.Button, new() { Name = "Validate", Exact = true });
+        var save = page.GetByRole(AriaRole.Button, new() { Name = "Save as draft", Exact = true });
         await size.FillAsync("8").ConfigureAwait(false);
         await size.PressAsync("Tab").ConfigureAwait(false);
         await preview.ClickAsync().ConfigureAwait(false);
         await Assertions.Expect(save).ToBeEnabledAsync().ConfigureAwait(false);
         await size.FillAsync("0").ConfigureAwait(false);
         await size.PressAsync("Tab").ConfigureAwait(false);
-        await preview.ClickAsync().ConfigureAwait(false);
         await VisibleAsync(page.Locator(".option-errors[role='alert']").First).ConfigureAwait(false);
         Assert.IsTrue(await save.IsDisabledAsync().ConfigureAwait(false));
         Assert.AreEqual(before.Revisions.Count, (await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false)).Revisions.Count);
@@ -104,7 +105,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await preview.ClickAsync().ConfigureAwait(false);
         await Assertions.Expect(save).ToBeEnabledAsync().ConfigureAwait(false);
         await save.ClickAsync().ConfigureAwait(false);
-        await VisibleAsync(page.GetByText("saved as an immutable revision")).ConfigureAwait(false);
+        await VisibleAsync(page.GetByText("Saved as an immutable draft.", new() { Exact = true })).ConfigureAwait(false);
         var after = await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(sourceId, after.ActiveRevisionId);
         var saved = after.Revisions.Single(revision => before.Revisions.All(old => old.RevisionId != revision.RevisionId));
@@ -117,12 +118,14 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var untouched = await operations.ReadRevisionPipelineAsync(sourceId, CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(originalOptions.GetRawText(), untouched!.Steps.Single(step => step.Id == "MixedGain").Options!.Value.GetRawText());
 
-        await page.GotoAsync("/operations/pipeline/graphs/new?from=" + saved.RevisionId).ConfigureAwait(false);
+        await page.GotoAsync("/operations/pipeline/graphs/new?node=MixedGain&from=" + saved.RevisionId).ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await Assertions.Expect(size).ToHaveValueAsync("8").ConfigureAwait(false);
         await Assertions.Expect(age).ToHaveValueAsync("12.5").ConfigureAwait(false);
         await preview.ClickAsync().ConfigureAwait(false);
-        Assert.IsTrue(await save.IsDisabledAsync().ConfigureAwait(false), "Reloading an unchanged revision cannot create another draft.");
+        await Assertions.Expect(page.Locator(".validation-bar"))
+            .ToContainTextAsync("No graph changes.", new() { Timeout = DefaultTimeoutMilliseconds }).ConfigureAwait(false);
+        await Assertions.Expect(save).ToBeDisabledAsync().ConfigureAwait(false);
         await diagnostics.CompleteAsync().ConfigureAwait(false);
     }
 }

@@ -1,172 +1,349 @@
 @page "/operations/pipeline/graphs/new"
 @layout OperationsLayout
-@using HVO.SkyMonitor.AgentCore
+@using System.Globalization
 @using HVO.SkyMonitor.CameraAgent.Authorization
 @using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing
+@using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder
 @using HVO.SkyMonitor.CameraAgent.Services
 @using HVO.SkyMonitor.Processing
 @using Microsoft.AspNetCore.Authorization
 @attribute [Authorize(Policy = CameraAgentAuthorizationPolicyNames.OperationsReadV1)]
 @rendermode InteractiveServer
 
-<PageTitle>Draft graph</PageTitle>
+<PageTitle>Pipeline builder</PageTitle>
 
-<div class="editor-page">
-    <PageHeader Eyebrow="New immutable draft" Title="Draft graph" Lead="Compose a processing graph as an ordered node list. Preview compiles it against this CameraAgent without writing anything; saving creates an immutable draft revision that is validated and activated from the Named graphs list. Nothing here touches the live capture path.">
-        <a class="btn btn-outline-light" href="/operations/pipeline/graphs">Back to named graphs</a>
-    </PageHeader>
+@if (_loading)
+{
+    <PageStateNotice Kind="PageStateNotice.PageStateKind.Loading" Title="Loading pipeline builder" Message="Reading the processing graph." />
+}
+else if (_draft is not { } draft)
+{
+    <PageStateNotice Kind="PageStateNotice.PageStateKind.Error" Title="Graph unavailable" Message="@_message">
+        <a href="/operations/pipeline/graphs">Named graphs</a>
+    </PageStateNotice>
+}
+else
+{
+    var canvasLayout = new BuilderCanvasLayout(draft);
+    draft.TryCompile(out _, out var problems);
+    <div class="pipeline-builder" data-pipeline-builder>
+        <header class="builder-toolbar">
+            <div class="builder-heading">
+                <a href="/operations/pipeline/graphs">Operations · Pipeline</a>
+                <h1 id="page-heading">Pipeline builder</h1>
+            </div>
+            <label>Graph name<input @bind="draft.Name" @bind:after="Changed" disabled="@_busy" /></label>
+            <label>Revision label<input @bind="draft.Revision" @bind:after="Changed" disabled="@_busy" /></label>
+            <span class="builder-state">@(_saved?.Lifecycle.ToString() ?? (draft.SourceRevisionId is null ? "New draft" : "Editing revision"))</span>
+            <button type="button" aria-label="Undo" disabled="@(_busy || _undo.Count == 0)" @onclick="() => History(_undo, _redo)">↶</button>
+            <button type="button" aria-label="Redo" disabled="@(_busy || _redo.Count == 0)" @onclick="() => History(_redo, _undo)">↷</button>
+            <button type="button" disabled="@_busy" @onclick="AutoLayout">Auto-layout</button>
+            <label class="import-button">Import<InputFile OnChange="ImportAsync" accept=".json,application/json" disabled="@_busy" aria-label="Import graph JSON" /></label>
+            <button type="button" disabled="@_busy" @onclick="ExportAsync">Export</button>
+            <button id="builder-save" type="button" disabled="@(_busy || _saved is not null || problems.Count > 0 || _conflicts.Count > 0 || _validationRejected || (_validatedPipeline is { } checkedPipeline && !draft.HasGraphChanges(checkedPipeline)))" @onclick="SaveAsync">Save as draft</button>
+            <button id="builder-validate" type="button" disabled="@(_busy || problems.Count > 0)" @onclick="ValidateAsync">Validate</button>
+            @if (_saved?.Lifecycle == ProcessingGraphRevisionLifecycle.Validated)
+            {
+                <a class="builder-action builder-primary" href="/operations/pipeline/graphs">Activate…</a>
+            }
+        </header>
 
-    @if (_loading)
-    {
-        <PageStateNotice Kind="PageStateNotice.PageStateKind.Loading" Title="Preparing the draft" Message="@(_from is null ? "Starting an empty draft." : "Loading the source revision's definition.")" />
-    }
-    else
-    {
-        @if (_message is not null)
-        {
-            <section class="editor-banner @(_messageIsError ? "editor-banner--error" : null)" role="@(_messageIsError ? "alert" : "status")">@_message @if (_savedRevisionId is not null) { <a href="/operations/pipeline/graphs/@Uri.EscapeDataString(_savedRevisionId)">Open the saved draft</a> }</section>
-        }
-        @if (_model.SourceRevisionId is not null)
-        {
-            <p class="editor-note" role="note">Started from revision <code>@_model.SourceRevisionId</code>. Only edited options change; unknown options and step aliases are preserved. Saving creates a new revision.</p>
-        }
-
-        <form class="editor-form" aria-labelledby="editor-form-heading" @onsubmit="PreviewAsync" @onsubmit:preventDefault>
-            <header class="editor-form-header">
-                <h2 id="editor-form-heading">Graph definition</h2>
-            </header>
-            <fieldset class="editor-group" disabled="@_busy">
-                <legend>Identity</legend>
-                <div class="field-grid">
-                    <label>Graph name<input class="form-control" @bind="_model.Name" @bind:after="FormChanged" /></label>
-                    <label>Revision label<input class="form-control" @bind="_model.Revision" @bind:after="FormChanged" /></label>
-                </div>
-                <dl class="identity-facts">
-                    <div><dt>Pipeline schema</dt><dd>@_model.SchemaVersion</dd></div>
-                    <div><dt>Dependency policy</dt><dd>@_model.DependencyPolicy</dd></div>
-                </dl>
-                <p class="editor-note">Schema and dependency policy are carried from the source revision and are not editable here.</p>
-            </fieldset>
-
-            <fieldset class="editor-group" disabled="@_busy">
-                <legend>Nodes in execution order</legend>
-                <p class="editor-note">Choose inputs from the raw capture, preceding nodes, and system-managed steps. Use the move buttons to reorder editable nodes.</p>
-                @if (_model.Nodes.Count == 0)
-                {
-                    <p class="editor-note">No nodes yet. Add the first node below.</p>
-                }
-                <ol class="node-rows">
-                    @foreach (var node in _model.Nodes)
+        <div class="builder-workspace">
+            <aside class="builder-palette" aria-label="Module palette">
+                <label class="palette-search"><span class="visually-hidden">Search optional modules</span>
+                    <input @bind="_search" @bind:event="oninput" placeholder="Search optional modules…" />
+                </label>
+                <div class="palette-items">
+                    @if (string.IsNullOrWhiteSpace(_search))
                     {
-                        var index = _model.Nodes.IndexOf(node);
-                        <li class="node-row" id="@RowId(node)" data-node-alias="@node.Type" tabindex="-1" @key="node">
-                            @if (node.StoredStepVersion is { } version)
+                        <h2>Presets</h2>
+                        <button class="palette-module" type="button" style="--module-color:#e3b341" disabled="@_busy" @onclick="AddAstrometryBranch">
+                            <strong>Measured astrometry branch</strong>
+                            <small>Prediction → associations → solve</small>
+                        </button>
+                    }
+                    @foreach (var group in draft.Palette.Where(MatchesSearch).GroupBy(static item => item.Category).OrderBy(static group => group.Key == BuilderCategory.Spine ? int.MaxValue : (int)group.Key))
+                    {
+                        <h2 style="@($"--module-color:{BuilderModuleCatalog.Color(group.Key)}")">@BuilderModuleCatalog.CategoryName(group.Key)</h2>
+                        @foreach (var module in group)
+                        {
+                            var count = draft.Nodes.Count(node => node.Module == module);
+                            <button class="palette-module" type="button" data-module="@module.Alias" disabled="@_busy"
+                                    style="@($"--module-color:{BuilderModuleCatalog.Color(module.Category)}")"
+                                    draggable="@(!module.IsHost && module.Slot != BuilderSlot.Spine && !BuilderModuleCatalog.IsSystem(module.Alias) ? "true" : "false")"
+                                    @ondragstart="() => StartDrag(module)" @ondragend="EndDrag" @onclick="() => ChooseModule(module)">
+                                <strong>@module.Title</strong>
+                                <small>@module.Alias · @(module.Scheduled ? "Schedule" : BuilderModuleCatalog.SlotName(module.Slot))</small>
+                                @if (count > 0) { <span class="palette-count">×@count</span> }
+                            </button>
+                        }
+                    }
+                </div>
+                <div class="canvas-legend" aria-label="Connection legend">
+                    @foreach (var (label, color) in Legend)
+                    {
+                        <span style="@($"--port-color:{color}")">@label</span>
+                    }
+                </div>
+            </aside>
+
+            <section class="builder-center" aria-label="Graph canvas">
+                <div class="canvas-zoom" aria-label="Canvas zoom">
+                    <button type="button" aria-label="Zoom out" @onclick="() => ZoomAsync(-1)">−</button>
+                    <button type="button" aria-label="Zoom in" @onclick="() => ZoomAsync(1)">+</button>
+                    <button type="button" @onclick="() => ZoomAsync(0)">Fit</button>
+                </div>
+                <div class="canvas-viewport" @ref="_viewport" tabindex="0" aria-label="Scrollable pipeline graph">
+                    <div class="canvas-scale">
+                        <div class="canvas-inner" style="@FormattableString.Invariant($"width:{BuilderCanvasLayout.Width}px;height:{canvasLayout.Height}px")">
+                            @foreach (var band in canvasLayout.Bands)
                             {
-                                <p class="editor-note">Pinned version <code>@version</code></p>
-                            }
-                            @if (node.IsSystemManaged)
-                            {
-                                var builtIn = ProcessingNodeSectionRegistry.DescribeBuiltInStage(node.Type);
-                                <div class="node-row--builtin">
-                                    <strong>@node.Id</strong>
-                                    <span>System-managed step</span>
-                                    <p>@builtIn.RoleSummary</p>
-                                    <p>Fixed settings: @builtIn.FixedSettingsSummary</p>
-                                    <p>Inputs: @string.Join(", ", node.DependsOn.Select(static input => input == ProcessingGraphDraftModel.RawInput ? "raw capture" : input))</p>
-                                    @if (_model.SourceRevisionId is { } sourceId)
+                                <div class="canvas-band band-@band.Slot.ToString().ToLowerInvariant()" style="@band.Style"
+                                     data-slot="@band.Slot" @ondragover:preventDefault @ondrop="() => Drop(band.Slot)">
+                                    @if (band.Slot == BuilderSlot.Presentation)
                                     {
-                                        @if (CanLinkToSourceRevision(node))
-                                        {
-                                            <p><a href="@ProcessingNodeConfigPage.NodeConfigHref(sourceId, node.Id.Trim())">Inspect built-in stage</a></p>
-                                        }
-                                        else if (_savedRevisionId is not null)
-                                        {
-                                            <p class="editor-note">Added in the saved draft — open the saved draft above to inspect this built-in stage.</p>
-                                        }
-                                        else
-                                        {
-                                            <p class="editor-note">Added in this unsaved draft. Save the draft before inspecting this built-in stage on its own page.</p>
-                                        }
+                                        <button class="band-title" type="button" @onclick="SelectPresentation">Presentation</button>
                                     }
-                                </div>
-                            }
-                            else
-                            {
-                                <div class="node-row__head">
-                                    <label>Identifier<input class="form-control" aria-label="Node identifier" @bind="node.Id" @bind:after="FormChanged" /></label>
-                                    <label>Type<select class="form-select" aria-label="Node type" @bind="node.Type" @bind:after="() => NodeConfigurationChanged(node)">@if (!GraphService.StepAliases.Contains(node.Type, StringComparer.Ordinal)) { <option value="@node.Type">@node.Type</option> }@foreach (var alias in GraphService.StepAliases) { <option value="@alias">@alias</option> }</select></label>
-                                    <label class="check"><input type="checkbox" @bind="node.Required" @bind:after="FormChanged" /> Required</label>
-                                    <label class="check"><input type="checkbox" checked="@node.Enabled" @onchange="args => NodeEnabledChanged(node, args.Value is true)" /> Enabled</label>
-                                    <span class="node-row__actions">
-                                        <button type="button" class="btn btn-sm btn-outline-light" aria-label="Move @node.Id up" disabled="@(index == 0)" @onclick="() => Move(node, -1)">Move up</button>
-                                        <button type="button" class="btn btn-sm btn-outline-light" aria-label="Move @node.Id down" disabled="@(index == _model.Nodes.Count - 1)" @onclick="() => Move(node, 1)">Move down</button>
-                                        <button type="button" class="btn btn-sm btn-outline-danger" aria-label="Remove @node.Id" @onclick="() => Remove(node)">Remove</button>
-                                    </span>
-                                </div>
-                                <fieldset class="node-row__dependencies">
-                                    <legend>Inputs of @node.Id</legend>
-                                    @{ var eligible = _model.EligibleDependencies(node); }
-                                    @foreach (var candidate in _model.RenderableDependencies(node))
+                                    else
                                     {
-                                        var selected = node.DependsOn.Contains(candidate);
-                                        var stale = selected && !eligible.Contains(candidate, StringComparer.Ordinal);
-                                        <label class="@(stale ? "check check--stale" : "check")"><input type="checkbox" checked="@selected" @onchange="args => ToggleDependency(node, candidate, args.Value is true)" /> @(candidate == ProcessingGraphDraftModel.RawInput ? "raw capture" : candidate)@(stale ? " (no longer above this node; clear it)" : "")</label>
+                                        <span class="band-title">@BuilderModuleCatalog.SlotName(band.Slot)</span>
                                     }
-                                </fieldset>
-                                @if (node.OptionsForm is { } optionsForm)
+                                    <small>@band.Hint</small>
+                                </div>
+                                @if (band.Slot != BuilderSlot.Spine)
                                 {
-                                    <section class="node-options-section" id="@OptionsSection(node)" aria-label="@optionsForm.Descriptor.Title">
-                                        <div class="node-options-section__head">
-                                            <h3 id="@SceneOptionsAnchor(node)">@optionsForm.Descriptor.Title</h3>
-                                            @if (_model.SourceRevisionId is { } sourceId && CanLinkToSourceRevision(node))
+                                    var cell = draft.Nodes.Where(node => node.Slot == band.Slot).Select(static node => node.Cell).DefaultIfEmpty(-1).Max() + 1;
+                                    if (cell < band.Columns * band.Rows)
+                                    {
+                                        <button type="button" class="drop-cell" style="@canvasLayout.DropStyle(band, cell)" aria-label="@($"Drop module in {BuilderModuleCatalog.SlotName(band.Slot)}")"
+                                                @ondragover:preventDefault @ondrop="() => Drop(band.Slot)" @onclick="() => Drop(band.Slot)">
+                                            @(_placing is null ? "Drop module here" : $"Place {_placing.Title} here")
+                                        </button>
+                                    }
+                                }
+                            }
+                            <svg class="canvas-wires" viewBox="@($"0 0 {BuilderCanvasLayout.Width} {canvasLayout.Height}")" aria-hidden="true">
+                                @foreach (var target in draft.Nodes)
+                                {
+                                    @foreach (var input in target.Row.DependsOn)
+                                    {
+                                        @if (draft.Find(input) is { } source)
+                                        {
+                                            <path d="@canvasLayout.Path(source, target)" stroke="@BuilderCanvasLayout.PortColor(source)" class="@(!source.Row.Enabled || !target.Row.Enabled ? "inactive-wire" : EdgePolicy(target, input) == "optional" ? "optional-wire" : null)" />
+                                        }
+                                    }
+                                }
+                                @{
+                                    var groupBand = canvasLayout.Bands.First(static band => band.Slot == BuilderSlot.Presentation);
+                                    var groupInputs = draft.Nodes.Where(static node => node.Slot == BuilderSlot.Presentation)
+                                        .SelectMany(static node => node.Row.DependsOn).Distinct(StringComparer.OrdinalIgnoreCase)
+                                        .Select(draft.Find).OfType<BuilderNode>().Where(static node => node.Slot != BuilderSlot.Presentation);
+                                    var (groupX, groupY) = canvasLayout.PresentationOutput;
+                                }
+                                @foreach (var source in groupInputs)
+                                {
+                                    <circle cx="@groupBand.X" cy="@canvasLayout.PresentationInputY(source)" r="5" fill="@BuilderCanvasLayout.PortColor(source)" />
+                                }
+                                <circle cx="@groupX" cy="@groupY" r="5" fill="#ffa657" />
+                            </svg>
+                            @foreach (var node in draft.Nodes)
+                            {
+                                var pins = _pins.Where(pin => string.Equals(pin.NodeId, node.Id, StringComparison.OrdinalIgnoreCase)).ToArray();
+                                <article class="canvas-node @(node.Locked ? "locked" : null) @(node == _selected ? "selected" : null) @(!node.Row.Enabled ? "off" : null)"
+                                         data-node-id="@node.Id" data-node-alias="@node.Module.Alias" style="@canvasLayout.NodeStyle(node)" @key="node"
+                                         draggable="@(!node.Locked && !_busy ? "true" : "false")" @ondragstart="() => StartDrag(node)" @ondragend="EndDrag"
+                                         @ondragover:preventDefault @ondrop="() => Drop(node.Slot, node.Cell)">
+                                    <button type="button" class="select-node" aria-pressed="@(node == _selected ? "true" : "false")" @onclick="() => SelectFromCanvas(node)">
+                                        <strong>@(node.Slot == BuilderSlot.Spine && node.Module.Alias == "Storage" ? node.Id : node.Module.Title)</strong>
+                                        <small>@(node.Id == node.Module.Alias ? node.Module.Alias : node.Id)</small>
+                                    </button>
+                                    @if (node.Locked)
+                                    {
+                                        <span class="node-lock" title="Locked node" aria-label="Locked node"><i class="bi bi-lock" aria-hidden="true"></i></span>
+                                    }
+                                    else if (!node.IsSplitter)
+                                    {
+                                        <button type="button" class="node-toggle" disabled="@_busy" aria-label="@($"Enable {node.Id}")" aria-pressed="@(node.Row.Enabled ? "true" : "false")"
+                                                @onclick="() => SetEnabledAsync(node, !node.Row.Enabled)"></button>
+                                    }
+                                    @if (!node.Module.IsHost)
+                                    {
+                                        <div class="node-ports">
+                                            @if (node.Id != BuilderModuleCatalog.Raw)
                                             {
-                                                <a class="node-options-page-link" href="@ProcessingNodeConfigPage.NodeConfigHref(sourceId, node.Id.Trim())">Configure on its own page</a>
+                                                <button type="button" class="node-input" disabled="@(_busy || node.Row.IsSystemManaged)" aria-label="@($"Connect to {node.Id} input")" @onclick="() => Wire(node)">
+                                                    <span></span>@(node.Row.DependsOn.Count > 1 ? $"inputs ×{node.Row.DependsOn.Count}" : "input")
+                                                </button>
+                                            }
+                                            @if (node.Module.Output.Length > 0)
+                                            {
+                                                <button type="button" class="node-output @(node == _wireSource ? "wire-source" : null)" disabled="@_busy"
+                                                        style="@($"--port-color:{BuilderCanvasLayout.PortColor(node)}")"
+                                                        aria-label="@($"Connect from {node.Id} output")" @onclick="() => SetWireSource(node)">
+                                                    @node.Module.Output<span></span>
+                                                </button>
                                             }
                                         </div>
-                                        @if (optionsForm.Descriptor.StepAlias == FrameFactsPresentation.StepAlias)
-                                        {
-                                            <FrameFactsOptionsEditor @key="optionsForm" IdPrefix="@($"node-options-{index}")" Form="optionsForm" Changed="FormChanged" ShowResetToDefaults="true" />
-                                        }
-                                        else
-                                        {
-                                            <ProcessingNodeOptionsEditor IdPrefix="@($"node-options-{index}")" Form="optionsForm" Changed="FormChanged"
-                                                NodeEnabled="@(_model.SchemaVersion == CapturePipelineSchemaVersions.ExplicitV2 ? node.Enabled : null)"
-                                                NodeEnabledChanged="value => NodeEnabledChanged(node, value)"
-                                                ShowResetToDefaults="true"
-                                                DeepSkyAnchorId="@DeepSkyOptionsAnchor(node)" />
-                                        }
-                                    </section>
-                                }
-                                else if (node.HasOptions || node.StoredStepVersion is not null) { <p class="editor-note">Carries opaque options from the source revision. This step has no supported option editor; no version upgrade is applied.</p> }
+                                    }
+                                    @if (pins.Length > 0)
+                                    {
+                                        <div class="node-pins">
+                                            @foreach (var pin in pins)
+                                            {
+                                                <a class="product-pin" href="/operations/schedule">Used by @PinLabel(pin.Product)</a>
+                                            }
+                                        </div>
+                                    }
+                                </article>
                             }
-                        </li>
-                    }
-                </ol>
-                <div class="add-node">
-                    <label>Add node of type<select class="form-select" aria-label="New node type" @bind="_newType">@foreach (var alias in GraphService.StepAliases) { <option value="@alias">@alias</option> }</select></label>
-                    <button type="button" class="btn btn-outline-light" disabled="@(string.IsNullOrWhiteSpace(_newType))" @onclick="AddNode">Add node</button>
+                        </div>
+                    </div>
                 </div>
-            </fieldset>
-
-            <div class="editor-actions">
-                <button type="submit" class="btn btn-outline-light" disabled="@_busy">Preview plan</button>
-                <button type="button" class="btn btn-primary" disabled="@(_busy || _plan is null || !_graphChanged || _savedRevisionId is not null)" @onclick="SaveDraftAsync">Save immutable draft</button>
-                @if (_plan is null) { <span class="editor-note">Preview the plan before saving.</span> }
-            </div>
-        </form>
-        @if (MissingSectionNotice() is { } missingNotice)
-        {
-            <p role="@missingNotice.Role">@missingNotice.Message</p>
-        }
-
-        @if (_plan is not null)
-        {
-            <section class="editor-preview" aria-labelledby="editor-preview-heading">
-                <h2 id="editor-preview-heading">Compiled preview</h2>
-                <p class="editor-note">The diagram shows the compiled plan. Select a step to inspect its row above.</p>
-                <GraphDependencyDiagram Nodes="_plan.DesiredNodes" NodeSelected="FocusRowAsync" />
-                <GraphPlanView Plan="_plan" />
+                <footer class="validation-bar @((problems.Count > 0 || _isError) ? "invalid" : null)">
+                    <div role="@((problems.Count > 0 || _isError) ? "alert" : "status")">
+                        <strong>@(problems.Count > 0 || _conflicts.Count > 0 ? "Graph needs attention" : _plan is not null ? "Graph is valid" : "Draft graph")</strong>
+                        <span>@draft.Nodes.Count(static node => node.IsGraphStep) steps · @draft.Nodes.Count(static node => node.Module.IsHost) instance modules</span>
+                        @if (_message is not null) { <span>@_message</span> }
+                        @if (_saved is not null) { <a href="@($"/operations/pipeline/graphs/{Uri.EscapeDataString(_saved.RevisionId)}")">Open saved revision</a> }
+                    </div>
+                    <button type="button" aria-expanded="@(_showDetails ? "true" : "false")" @onclick="() => _showDetails = !_showDetails">@(_showDetails ? "Hide details" : "Show details")</button>
+                </footer>
+                @if (_showDetails || problems.Count > 0 || draft.Notices.Count > 0 || _missingSection is not null)
+                {
+                    <div class="validation-details" aria-label="Graph validation">
+                        @foreach (var problem in problems)
+                        {
+                            <div class="issue">
+                                @if (draft.Find(problem.NodeId) is { } node)
+                                {
+                                    <button type="button" @onclick="() => SelectFromCanvas(node)">@problem.Message</button>
+                                }
+                                else { @problem.Message }
+                            </div>
+                        }
+                        @if (draft.Repairs.Count > 0)
+                        {
+                            <button type="button" disabled="@_busy" @onclick="AcknowledgeRepairs">Acknowledge restored spine</button>
+                        }
+                        @foreach (var conflict in _conflicts)
+                        {
+                            <p class="issue">@conflict.DisabledNodeId is disabled. Required by @string.Join(", ", conflict.BlockingDependents).</p>
+                        }
+                        @foreach (var notice in draft.Notices) { <p role="status">@notice</p> }
+                        @if (_missingSection is not null) { <p role="status">@_missingSection</p> }
+                        @if (_showDetails && _plan is not null) { <GraphPlanView Plan="_plan" /> }
+                    </div>
+                }
             </section>
-        }
-    }
-</div>
+
+            @if (_selected is not null || _presentationSelected || _scheduledModule is not null)
+            {
+                <aside class="builder-inspector" aria-label="Module inspector" tabindex="-1" @ref="_inspector">
+                    <button class="close-inspector" type="button" aria-label="Close inspector" @onclick="() => Select(null)">×</button>
+                    @if (_presentationSelected)
+                    {
+                        <p class="inspector-kind">Presentation group</p>
+                        <h2>Presentation</h2>
+                        <p>Layers use their own inputs and feed Overlay manifest and Presentation materializer. Use a layer input to draw after another layer.</p>
+                        @foreach (var layer in draft.Nodes.Where(static node => node.Slot == BuilderSlot.Presentation))
+                        {
+                            <button type="button" class="inspector-node-link" @onclick="() => SelectFromCanvas(layer)">@layer.Id</button>
+                        }
+                    }
+                    else if ((_selected?.Module.IsHost == true ? _selected.Module : _scheduledModule) is { } host)
+                    {
+                        <BuilderHostInspector Alias="@host.Alias" />
+                    }
+                    else if (_selected is { } node)
+                    {
+                        <p class="inspector-kind">@BuilderModuleCatalog.SlotName(node.Slot)</p>
+                        <h2>@(node.Row.OptionsDescriptor?.Title ?? node.Module.Title)</h2>
+                        <p class="node-id">@node.Id @if (node.Locked) { <span class="builder-state">Locked</span> }</p>
+                        @if (BuilderOverlayPreview.Supports(node.Module.Alias))
+                        {
+                            <figure class="overlay-preview">
+                                <canvas width="560" height="300" @ref="_overlay" aria-label="Approximate overlay on a synthetic sky"></canvas>
+                                <figcaption>Live preview · synthetic sky, approximate</figcaption>
+                            </figure>
+                        }
+                        @if (node.Row.IsSystemManaged)
+                        {
+                            var stage = ProcessingNodeSectionRegistry.DescribeBuiltInStage(node.Module.Alias);
+                            <p>System-managed step</p><p>@stage.RoleSummary</p><p>@stage.FixedSettingsSummary</p>
+                            @if (node.DisplayOnly) { <p>This stage is available when a centered analysis module needs it.</p> }
+                        }
+                        else if (node.IsSplitter)
+                        {
+                            <p>@node.Module.Hint</p>
+                            <label>Outputs
+                                <input type="number" min="2" max="8" value="@node.Outputs" disabled="@_busy" @onchange="args => SetOutputs(node, args.Value)" />
+                            </label>
+                        }
+                        else if (node.Row.OptionsForm is { } form)
+                        {
+                            <fieldset disabled="@_busy" class="inspector-options" id="@(form.Descriptor.StepAlias == FrameFactsPresentation.StepAlias || ProcessingNodeSectionRegistry.IsSceneAlias(form.Descriptor.StepAlias) ? null : ProcessingNodeSectionRegistry.SectionForAlias(form.Descriptor.StepAlias))" aria-label="@form.Descriptor.Title">
+                                <BuilderOptionsInspector Form="form" IdPrefix="@("node-options-" + draft.StepIndex(node))"
+                                                         SelectedSection="@_openSection" Changed="Changed" @key="node"
+                                                         NodeEnabled="@(CanToggle(node) ? node.Row.Enabled : null)"
+                                                         NodeEnabledChanged="value => SetEnabledAsync(node, value)" />
+                            </fieldset>
+                        }
+                        else if (node.Module.Hint is not null)
+                        {
+                            <p>@node.Module.Hint</p>
+                        }
+                        @foreach (var extension in Services.GetServices<IBuilderInspectorExtension>())
+                        {
+                            @extension.Render(new(node.Id, node.Module.Alias, draft.SourceRevisionId, node.Row.OptionsForm,
+                                node.Row.IsSystemManaged || _busy, EventCallback.Factory.Create(this, Changed)))
+                        }
+                        @if (node.Id != BuilderModuleCatalog.Raw)
+                        {
+                            <details class="inspector-section">
+                                <summary>Connections</summary>
+                                @foreach (var input in node.Row.DependsOn)
+                                {
+                                    <div class="connection">
+                                        <span>← @input @EdgePolicy(node, input)</span>
+                                        @if (!draft.IsLockedEdge(node, input))
+                                        {
+                                            <button type="button" disabled="@_busy" aria-label="@($"Disconnect {input} from {node.Id}")" @onclick="() => SetDependency(node, input, false)">×</button>
+                                        }
+                                    </div>
+                                }
+                                @if (!node.Row.IsSystemManaged)
+                                {
+                                    <label>Add input
+                                        <select value="" disabled="@_busy" @onchange="args => SetDependency(node, args.Value?.ToString() ?? string.Empty, true)">
+                                            <option value="">Choose a producer…</option>
+                                            @foreach (var producer in draft.Nodes.Where(other => other != node && !other.Module.IsHost && !node.Row.DependsOn.Contains(other.Id) && !(node.Locked && other.Locked)))
+                                            {
+                                                <option value="@producer.Id">@producer.Id</option>
+                                            }
+                                        </select>
+                                    </label>
+                                }
+                            </details>
+                        }
+                        @if (node.Locked && CanToggle(node) && node.Row.OptionsDescriptor?.Find("enabled") is null)
+                        {
+                            <button type="button" disabled="@_busy" @onclick="() => SetEnabledAsync(node, !node.Row.Enabled)">@(node.Row.Enabled ? "Disable" : "Enable")</button>
+                        }
+                        @if (!node.Locked)
+                        {
+                            <div class="inspector-actions">
+                                @if (node.Row.OptionsDescriptor?.Find("enabled") is null && !node.IsSplitter)
+                                {
+                                    <button type="button" disabled="@_busy" @onclick="() => SetEnabledAsync(node, !node.Row.Enabled)">@(node.Row.Enabled ? "Disable" : "Enable")</button>
+                                }
+                                <button type="button" disabled="@(_busy || node.Cell == 0)" @onclick="() => MoveNode(node, -1)">Move earlier</button>
+                                <button type="button" disabled="@_busy" @onclick="() => MoveNode(node, 1)">Move later</button>
+                                <button type="button" disabled="@_busy" @onclick="() => Remove(node)">Remove</button>
+                            </div>
+                        }
+                    }
+                </aside>
+            }
+        </div>
+    </div>
+}
