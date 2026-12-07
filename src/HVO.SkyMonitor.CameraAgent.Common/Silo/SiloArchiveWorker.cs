@@ -37,8 +37,13 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                var result = await RunCycleAsync(stoppingToken).ConfigureAwait(false);
+                var (result, continuePromptly) = await RunBatchAsync(stoppingToken).ConfigureAwait(false);
                 consecutiveFaults = result.State is "blocked" or "failed" ? Math.Min(consecutiveFaults + 1, 5) : 0;
+                if (continuePromptly)
+                {
+                    await Task.Yield();
+                    continue;
+                }
                 await Task.Delay(TimeSpan.FromSeconds(consecutiveFaults == 0 ? 2 : 2 << consecutiveFaults), clock, stoppingToken)
                     .ConfigureAwait(false);
             }
@@ -48,9 +53,12 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         }
     }
 
+    internal async ValueTask<CameraAgentSiloArchiveStatus> RunCycleAsync(CancellationToken stoppingToken) =>
+        (await RunBatchAsync(stoppingToken).ConfigureAwait(false)).Status;
+
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The optional archive worker reports isolated failures without terminating local capture.")]
-    internal async ValueTask<CameraAgentSiloArchiveStatus> RunCycleAsync(CancellationToken stoppingToken)
+    private async ValueTask<(CameraAgentSiloArchiveStatus Status, bool ContinuePromptly)> RunBatchAsync(CancellationToken stoppingToken)
     {
         var enabled = false;
         string? storeId = null;
@@ -58,6 +66,10 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         SiloArchiveIndex? index = null;
         string? state = null;
         string? reason = null;
+        var continuePromptly = false;
+        SiloInstalledStorage? source = null;
+        SiloJournalPosition? writerHead = null;
+        SiloJournalPosition verifiedPrefix = default;
         try
         {
             var settings = Settings;
@@ -66,11 +78,11 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             {
                 Volatile.Write(ref _index, null);
                 _prefixRetry = null;
-                return Publish(new("disabled", null));
+                return (Publish(new("disabled", null)), false);
             }
             var marker = SiloArchiveStore.ReadMarker(settings);
             (storeId, bucket) = (marker.StoreId, marker.Bucket);
-            var source = services.GetService<SiloInstalledStorage>();
+            source = services.GetService<SiloInstalledStorage>();
             var bound = source is not null && source.Binding.BindingId == marker.SourceBindingId &&
                 source.Binding.Bucket != marker.Bucket;
             if (!bound) Volatile.Write(ref _index, null);
@@ -80,7 +92,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 if (bound)
                     index = await TryOpenIndexAsync(source!, marker, create: false, stoppingToken).ConfigureAwait(false);
                 var disabled = index is null ? null : await index.ReadBacklogAsync(stoppingToken).ConfigureAwait(false);
-                return Publish(new("disabled", null, storeId, bucket, VerifiedCutoff: disabled?.Cutoff, LatestVerifiedReceipt: disabled?.Latest));
+                return (Publish(new("disabled", null, storeId, bucket, VerifiedCutoff: disabled?.Cutoff, LatestVerifiedReceipt: disabled?.Latest)), false);
             }
             if (!bound || source is null)
                 throw new SiloArchiveException("blocked", "archive-source-binding-mismatch");
@@ -92,8 +104,9 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
 
             ArgumentNullException.ThrowIfNull(index);
             using var archive = SiloArchiveStore.Create(settings, marker, clock);
-            var (verifiedPrefix, verifiedSha) = await index.ReadPrefixAsync(stoppingToken).ConfigureAwait(false);
-            var writerHead = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position;
+            string? verifiedSha;
+            (verifiedPrefix, verifiedSha) = await index.ReadPrefixAsync(stoppingToken).ConfigureAwait(false);
+            writerHead = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position;
             if (verifiedPrefix != default && (writerHead is null || verifiedPrefix > writerHead ||
                 await source.State.CommittedSha256Async(verifiedPrefix, stoppingToken).ConfigureAwait(false) != verifiedSha))
                 throw new SiloArchiveException("failed", "archive-prefix-outside-writer-history");
@@ -102,14 +115,29 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             await archive.VerifyAsync(stoppingToken).ConfigureAwait(false);
             var verification = new SiloArchiveVerification(archive, clock);
             var due = await index.ReadDueAsync(clock.GetUtcNow(), VerifyLimit, stoppingToken).ConfigureAwait(false);
+            var receiptProgress = false;
             foreach (var work in due)
             {
                 if (source.Retention.ReadUnsettledTarget() is not null) break;
-                await VerifyAttemptAsync(source, archive, verification, index, work, stoppingToken).ConfigureAwait(false);
+                receiptProgress |= await VerifyAttemptAsync(source, archive, verification, index, work, stoppingToken).ConfigureAwait(false);
             }
 
-            if (await AdvancePrefixAsync(source, archive, index, verifiedPrefix, verifiedSha, stoppingToken).ConfigureAwait(false) is { } prefix)
+            var (position, head, prefix) = await AdvancePrefixAsync(source, archive, index, verifiedPrefix, verifiedSha, stoppingToken)
+                .ConfigureAwait(false);
+            var prefixProgress = position > verifiedPrefix;
+            (verifiedPrefix, writerHead) = (position, head);
+            var morePrefix = prefix is null && position < head;
+            if (prefix is not null)
                 (state, reason) = (prefix.State, prefix.Reason);
+            else if (morePrefix)
+                (state, reason) = ("pending", "archive-journal-verification-pending");
+
+            // Each path still honors its own retry deadline while the other can advance.
+            continuePromptly = morePrefix ||
+                (receiptProgress || prefixProgress) &&
+                prefix?.Reason is not (SiloArchiveStore.UnreachableReason or "archive-journal-unavailable") &&
+                source.Retention.ReadUnsettledTarget() is null &&
+                await index.HasDueAsync(clock.GetUtcNow(), stoppingToken).ConfigureAwait(false);
         }
         catch (SiloArchiveException exception)
         {
@@ -127,14 +155,19 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         }
 
         SiloArchiveBacklog? backlog = null;
+        var now = clock.GetUtcNow();
         try
         {
             if (index is not null)
-                backlog = await index.ReadBacklogAsync(stoppingToken).ConfigureAwait(false);
+                backlog = await index.ReadBacklogAsync(stoppingToken, SiloOperationsTelemetry.MeasureOldestDueReceipt ? now : null)
+                    .ConfigureAwait(false);
+            if (SiloOperationsTelemetry.MeasureArchivePrefixLag && source is not null && writerHead is { } writer && writer >= verifiedPrefix)
+                SiloOperationsTelemetry.RecordArchivePrefixLag(await source.State.CountSegmentsBetweenAsync(verifiedPrefix, writer, stoppingToken)
+                    .ConfigureAwait(false));
         }
         catch (Exception) when (!stoppingToken.IsCancellationRequested)
         {
-            return Publish(Status with { State = "failed", Reason = "archive-work-index-unavailable" });
+            return (Publish(Status with { State = "failed", Reason = "archive-work-index-unavailable" }), false);
         }
 
         state = state is "blocked" or "failed" ? state
@@ -143,9 +176,9 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             : state == "pending" || backlog?.Count > 0 ? "pending"
             : "reachable";
         reason ??= state switch { "failed" => "archive-receipt-verification-failed", "blocked" => "archive-replica-backlog-blocked", _ => null };
-        return Publish(new(state, reason, storeId, bucket, enabled, backlog?.Count ?? 0, backlog?.Bytes ?? 0,
-            backlog?.Oldest is { } oldest ? Math.Max(0, (long)(clock.GetUtcNow() - oldest).TotalSeconds) : null,
-            backlog?.Cutoff, backlog?.Latest));
+        return (Publish(new(state, reason, storeId, bucket, enabled, backlog?.Count ?? 0, backlog?.Bytes ?? 0,
+            backlog?.Oldest is { } oldest ? Math.Max(0, (long)(now - oldest).TotalSeconds) : null,
+            backlog?.Cutoff, backlog?.Latest)), continuePromptly);
     }
 
     private static bool HasArchiveConfiguration(IConfigurationSection settings) =>
@@ -231,13 +264,14 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         return status;
     }
 
-    private async ValueTask VerifyAttemptAsync(SiloInstalledStorage source, SiloArchiveStore archive, SiloArchiveVerification verification,
+    private async ValueTask<bool> VerifyAttemptAsync(SiloInstalledStorage source, SiloArchiveStore archive, SiloArchiveVerification verification,
         SiloArchiveIndex index, SiloArchiveWork work, CancellationToken stoppingToken)
     {
         var state = "reachable";
         string? reason = null;
         SiloCommittedSegment? receipt = null;
         var awaitingRefresh = false;
+        var committedReceipt = false;
         SiloJournalPosition? expiryPosition = null;
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
         {
@@ -261,8 +295,11 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 }
                 else
                 {
+                    var (candidate, historical, appended) = await GetOrCommitReceiptAsync(source, archive, verification, work,
+                        evidence, retentionEpoch, deadline.Token).ConfigureAwait(false);
+                    committedReceipt = appended;
                     bool current;
-                    (receipt, awaitingRefresh, current) = await VerifyReceiptAsync(source, archive, verification, work, evidence, prefix, retentionEpoch, deadline.Token)
+                    (receipt, awaitingRefresh, current) = await VerifyReceiptAsync(verification, work, evidence, candidate, historical, prefix, deadline.Token)
                         .ConfigureAwait(false);
                     if (!current)
                         (state, reason) = ("pending", "archive-receipt-refresh-pending");
@@ -291,8 +328,10 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         var retry = now + (resetAttempts
             ? TimeSpan.FromDays(1)
             : TimeSpan.FromSeconds(2 << Math.Min(work.Attempts, 7)));
-        await index.CompleteAttemptAsync(work, state, reason, retry, receipt, now, resetAttempts, stoppingToken, expiryPosition)
+        var settled = await index.CompleteAttemptAsync(work, state, reason, retry, receipt, now, resetAttempts, stoppingToken, expiryPosition)
             .ConfigureAwait(false);
+        // The receipt commit can advance work even while that exact journal version is still replicating.
+        return committedReceipt || settled && !awaitingRefresh;
     }
 
     private async ValueTask RecordArchiveDispositionsAsync(SiloInstalledStorage source, SiloArchiveStore archive,
@@ -327,40 +366,42 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         }
     }
 
-    private static async ValueTask<(SiloCommittedSegment? Receipt, bool AwaitingRefresh, bool Current)> VerifyReceiptAsync(
+    private static async ValueTask<(SiloCommittedSegment Receipt, SiloArchiveReceiptEvidence? Historical, bool Appended)> GetOrCommitReceiptAsync(
         SiloInstalledStorage source, SiloArchiveStore archive, SiloArchiveVerification verification, SiloArchiveWork work,
-        SiloArchivePublicationEvidence evidence, SiloJournalPosition prefix, string? retentionEpoch, CancellationToken cancellationToken)
+        SiloArchivePublicationEvidence evidence, string? retentionEpoch, CancellationToken cancellationToken)
     {
         var position = work.Publication.Position;
         var previous = work.Receipt;
         var operation = FormattableString.Invariant($"archive-copy/{archive.Marker.StoreId}/{position.Generation}/{position.Sequence}/{work.Publication.Index}");
         if (previous is not null) operation += "/" + previous.Sha256;
-        if (await source.State.ReadPendingAsync(cancellationToken).ConfigureAwait(false) is { } pending && pending.OperationId == operation)
-            await CommitArchiveEvidenceAsync(source, retentionEpoch, async () =>
-            {
-                await source.ArchiveJournal.ReconcilePendingAsync(cancellationToken).ConfigureAwait(false);
-                return true;
-            }, cancellationToken).ConfigureAwait(false);
+        var reconciled = await source.State.ReadPendingAsync(cancellationToken).ConfigureAwait(false) is { } pending &&
+            pending.OperationId == operation;
+        if (reconciled)
+            await CommitArchiveEvidenceAsync(source, retentionEpoch, () => source.ArchiveJournal.ReconcilePendingAsync(cancellationToken),
+                cancellationToken).ConfigureAwait(false);
 
         var recorded = await source.State.ReadOperationAsync(operation, cancellationToken).ConfigureAwait(false);
-        SiloCommittedSegment receipt;
-        SiloArchiveReceiptEvidence? historical = null;
         if (recorded is not null)
-        {
-            receipt = new(recorded.Position, recorded.Sha256, recorded.VersionId);
-        }
-        else
-        {
-            if (previous is not null)
-            {
-                historical = await verification.ReadReceiptAsync(previous, work.Publication, verifyCopies: false, cancellationToken, evidence)
-                    .ConfigureAwait(false);
-                if (!NeedsReceiptRefresh(evidence, historical)) return (previous, false, true);
-            }
-            receipt = await CommitArchiveEvidenceAsync(source, retentionEpoch,
-                () => source.ArchiveJournal.AppendAsync(evidence.Records, operation, cancellationToken), cancellationToken).ConfigureAwait(false);
-        }
+            return (new(recorded.Position, recorded.Sha256, recorded.VersionId), null, reconciled);
 
+        SiloArchiveReceiptEvidence? historical = null;
+        if (previous is not null)
+        {
+            historical = await verification.ReadReceiptAsync(previous, work.Publication, verifyCopies: false, cancellationToken, evidence)
+                .ConfigureAwait(false);
+            if (!NeedsReceiptRefresh(evidence, historical)) return (previous, historical, false);
+        }
+        var receipt = await CommitArchiveEvidenceAsync(source, retentionEpoch,
+            () => source.ArchiveJournal.AppendAsync(evidence.Records, operation, cancellationToken), cancellationToken).ConfigureAwait(false);
+        return (receipt, historical, true);
+    }
+
+    private static async ValueTask<(SiloCommittedSegment? Receipt, bool AwaitingRefresh, bool Current)> VerifyReceiptAsync(
+        SiloArchiveVerification verification, SiloArchiveWork work, SiloArchivePublicationEvidence evidence,
+        SiloCommittedSegment receipt, SiloArchiveReceiptEvidence? historical, SiloJournalPosition prefix, CancellationToken cancellationToken)
+    {
+        var previous = work.Receipt;
+        if (receipt == previous && historical is not null) return (receipt, false, true);
         if (previous is not null && receipt.Position > prefix)
         {
             historical ??= await verification.ReadReceiptAsync(previous, work.Publication, verifyCopies: false, cancellationToken, evidence)
@@ -383,7 +424,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             if (retention.Attempt is not null || retention.LastSettledAttemptId != retentionEpoch)
                 throw new SiloArchiveException("pending", "archive-retention-evidence-changed");
             return await commit().ConfigureAwait(false);
-        }, cancellationToken);
+        }, cancellationToken, measureArchiveWait: true);
 
     private static bool NeedsReceiptRefresh(SiloArchivePublicationEvidence current, SiloArchiveReceiptEvidence historical)
     {
@@ -398,13 +439,14 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         historical.Copies.All(copy => current.Copies.TryGetValue(copy.Identity.Role, out var verified) &&
             verified.Locator == copy.Locator && verified.Identity == copy.Identity);
 
-    private async ValueTask<SiloArchiveException?> AdvancePrefixAsync(SiloInstalledStorage source, SiloArchiveStore archive,
+    private async ValueTask<(SiloJournalPosition Position, SiloJournalPosition Head, SiloArchiveException? Fault)> AdvancePrefixAsync(
+        SiloInstalledStorage source, SiloArchiveStore archive,
         SiloArchiveIndex index, SiloJournalPosition position, string? sha, CancellationToken stoppingToken)
     {
+        var head = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position ?? default;
         if (_prefixRetry is { } retry && retry.Marker == archive.Marker && retry.Position == position &&
             clock.GetUtcNow() < retry.Next)
-            return retry.Fault;
-        var head = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position ?? default;
+            return (position, head, retry.Fault);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         deadline.CancelAfter(AttemptLimit);
         try
@@ -433,17 +475,21 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 (position, sha) = (committed.Position, committed.Sha256);
             }
             _prefixRetry = null;
-            return position < head ? new("pending", "archive-journal-verification-pending") : null;
+            return (position, head, null);
         }
         catch (SiloArchiveException exception)
         {
-            return DeferPrefix(archive.Marker, position, exception);
+            return (position, head, DeferPrefix(archive.Marker, position, exception));
+        }
+        catch (Exception exception) when (exception is SiloDataException or JsonException)
+        {
+            return (position, head, DeferPrefix(archive.Marker, position, new("failed", "archive-journal-evidence-invalid")));
         }
         catch (Exception exception) when (exception is IOException ||
             exception is OperationCanceledException && !stoppingToken.IsCancellationRequested)
         {
             stoppingToken.ThrowIfCancellationRequested();
-            return DeferPrefix(archive.Marker, position, new("blocked", "archive-journal-unavailable"));
+            return (position, head, DeferPrefix(archive.Marker, position, new("blocked", "archive-journal-unavailable")));
         }
     }
 

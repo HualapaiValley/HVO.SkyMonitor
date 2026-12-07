@@ -90,6 +90,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     internal async ValueTask VerifyAsync(CancellationToken cancellationToken)
     {
+        using var timing = SiloOperationsTelemetry.MeasureArchiveRead(clock, "profile");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(RequestTimeout);
         try
@@ -154,10 +155,15 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     internal async ValueTask<SiloJournalSegment> ReadSegmentAsync(SiloCommittedSegment segment, CancellationToken cancellationToken)
     {
-        var bytes = await ReadMetadataAsync(SiloVerifier.ReadExactMetadataAsync(Objects, SegmentLocator(segment), cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        byte[]? bytes;
+        using (SiloOperationsTelemetry.MeasureArchiveRead(clock, "journal"))
+            bytes = await ReadMetadataAsync(SiloVerifier.ReadExactMetadataAsync(Objects, SegmentLocator(segment), cancellationToken),
+                cancellationToken).ConfigureAwait(false);
         if (bytes is null)
+        {
+            SiloOperationsTelemetry.RecordExactVersionMiss("journal");
             throw new SiloArchiveException("pending", "archive-journal-version-pending");
+        }
         if (SiloHash.Sha256(bytes) != segment.Sha256)
             throw new SiloArchiveException("failed", "archive-journal-digest-mismatch");
         var journal = SiloJson.ReadSegment(bytes, "archive journal");
@@ -172,8 +178,12 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
         if (locator.StoreId != Marker.StoreId || locator.Bucket != Marker.Bucket ||
             captureBytes && identity.Length > SiloJson.MaximumMetadataObjectBytes || identity.Length > SiloS3ObjectStore.MaximumPutBytes)
             throw new SiloArchiveException("failed", "archive-copy-identity-mismatch");
-        var proof = await SiloVerifier.ProbeAsync(Objects, locator, identity.Length, identity.Sha256, clock, captureBytes,
-            cancellationToken).ConfigureAwait(false);
+        SiloProbe proof;
+        using (SiloOperationsTelemetry.MeasureArchiveRead(clock, "object"))
+            proof = await SiloVerifier.ProbeAsync(Objects, locator, identity.Length, identity.Sha256, clock, captureBytes,
+                cancellationToken).ConfigureAwait(false);
+        if (proof.Status == SiloProbeStatus.Absent)
+            SiloOperationsTelemetry.RecordExactVersionMiss("object");
         return RequireConnection(proof);
     }
 
@@ -182,6 +192,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     internal async ValueTask<SiloArchiveRetention> ReadRetentionAsync(SiloExactLocator locator, CancellationToken cancellationToken)
     {
+        using var timing = SiloOperationsTelemetry.MeasureArchiveRead(clock, "retention");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(RequestTimeout);
         try
@@ -208,6 +219,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
         }
         catch (AmazonS3Exception exception) when (exception.StatusCode == HttpStatusCode.NotFound)
         {
+            SiloOperationsTelemetry.RecordExactVersionMiss("retention");
             throw new SiloArchiveException("pending", "archive-retention-version-pending");
         }
         catch (Exception exception) when (SiloS3ObjectStore.IsTlsFailure(exception))
@@ -278,6 +290,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
     internal async ValueTask<bool> WasExpiredAsync(SiloExactLocator locator, CancellationToken cancellationToken)
     {
         if (!locator.Key.StartsWith("p/", StringComparison.Ordinal)) return false;
+        using var timing = SiloOperationsTelemetry.MeasureArchiveRead(clock, "expiry");
         var identity = Encoding.UTF8.GetBytes(string.Join('\n', locator.StoreId, locator.Bucket, locator.Key, locator.VersionId));
         var key = "meta/archive-expiry/" + SiloHash.Sha256(identity) + ".json";
         var current = await ReadMetadataAsync(SiloVerifier.ReadCurrentAsync(Objects, key, 4096, cancellationToken),
