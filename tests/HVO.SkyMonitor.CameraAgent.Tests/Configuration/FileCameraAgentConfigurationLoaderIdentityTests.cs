@@ -20,7 +20,8 @@ public sealed class FileCameraAgentConfigurationLoaderIdentityTests
 {
     [TestMethod]
     [DataRow(2, "reject-enabled-dependent-v1")]
-    [DataRow(3, "reject-enabled-hard-dependent-v1")]
+    [DataRow(3, "reject-enabled-dependent-v1")]
+    [DataRow(4, "reject-enabled-hard-dependent-v1")]
     public async Task LoadAsync_AcceptsInstalledSiloDefaultsBeforeAndAfterPolicyUpgrade(int generation, string storedPolicy)
     {
         if (!OperatingSystem.IsLinux())

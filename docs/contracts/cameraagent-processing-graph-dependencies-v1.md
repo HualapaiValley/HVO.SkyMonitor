@@ -40,11 +40,10 @@ edges. The consumer continues using its remaining inputs.
   "dependencyPolicy": "reject-enabled-hard-dependent-v1",
   "nodeCatalog": [
     {
-      "id": "Annotation",
-      "alias": "Annotation",
+      "id": "ScenePresentation",
+      "alias": "SceneStylePresentationLayerV1",
       "enabled": true,
       "dependencies": [
-        {"producerId": "Preview", "required": true},
         {"producerId": "ProjectedScene", "required": true},
         {"producerId": "MeasuredStellarAssociations", "required": false}
       ]
@@ -71,8 +70,8 @@ ID remains a validation error even for an optional input.
   "dependencyPolicy": "reject-enabled-hard-dependent-v1",
   "conflicts": [
     {
-      "disabledNodeId": "Preview",
-      "blockingDependents": ["Annotation", "LocalStorage", "Telemetry"]
+      "disabledNodeId": "Calibration",
+      "blockingDependents": ["CalibratedPreview", "LocalStorage", "Preview", "RollingCombination", "Telemetry"]
     }
   ]
 }

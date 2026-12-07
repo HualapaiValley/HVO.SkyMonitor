@@ -23,8 +23,9 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 public sealed class OwnerAuthorizationTests
 {
-    private static readonly string[] RequiredAnnotationInputs = ["Preview", "ProjectedScene"];
-    private static readonly string[] PreviewBlockingDependents = ["Annotation", "LocalStorage", "Telemetry"];
+    private static readonly string[] RequiredScenePresentationInputs = ["ProjectedScene"];
+    private static readonly string[] CalibrationBlockingDependents =
+        ["CalibratedPreview", "LocalStorage", "Preview", "RollingCombination", "Telemetry"];
 
     [TestMethod]
     [DoNotParallelize]
@@ -1088,22 +1089,21 @@ public sealed class OwnerAuthorizationTests
         Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, payload);
         using var preview = JsonDocument.Parse(payload);
         Assert.AreEqual("reject-enabled-hard-dependent-v1", preview.RootElement.GetProperty("dependencyPolicy").GetString());
-        var annotation = preview.RootElement.GetProperty("nodeCatalog").EnumerateArray()
-            .Single(node => node.GetProperty("id").GetString() == "Annotation");
-        var dependencies = annotation.GetProperty("dependencies").EnumerateArray()
+        var scenePresentation = preview.RootElement.GetProperty("nodeCatalog").EnumerateArray()
+            .Single(node => node.GetProperty("id").GetString() == "ScenePresentation");
+        var dependencies = scenePresentation.GetProperty("dependencies").EnumerateArray()
             .ToDictionary(edge => edge.GetProperty("producerId").GetString()!, edge => edge.GetProperty("required").GetBoolean(),
                 StringComparer.Ordinal);
-        Assert.IsTrue(dependencies["Preview"]);
         Assert.IsTrue(dependencies["ProjectedScene"]);
         Assert.IsFalse(dependencies["MeasuredStellarAssociations"]);
         var effective = preview.RootElement.GetProperty("effectiveNodes").EnumerateArray()
-            .Single(node => node.GetProperty("id").GetString() == "Annotation");
-        CollectionAssert.AreEqual(RequiredAnnotationInputs,
+            .Single(node => node.GetProperty("id").GetString() == "ScenePresentation");
+        CollectionAssert.AreEqual(RequiredScenePresentationInputs,
             effective.GetProperty("dependencies").EnumerateArray().Select(dependency => dependency.GetString()).ToArray());
 
         association["enabled"] = true;
-        var previewStep = steps.Single(step => step!["id"]!.GetValue<string>() == "Preview")!;
-        previewStep["enabled"] = false;
+        var calibration = steps.Single(step => step!["id"]!.GetValue<string>() == "Calibration")!;
+        calibration["enabled"] = false;
         var token = await GetAntiforgeryTokenAsync(client).ConfigureAwait(false);
         var expectedVersion = state.RootElement.GetProperty("stateVersion").GetInt64();
         var pipeline = new JsonObject
@@ -1128,13 +1128,13 @@ public sealed class OwnerAuthorizationTests
             Assert.AreEqual("reject-enabled-hard-dependent-v1", problem.RootElement.GetProperty("dependencyPolicy").GetString(), path);
             Assert.AreEqual("processing-graph.disabled-required-dependency", problem.RootElement.GetProperty("code").GetString(), path);
             var conflict = Assert.ContainsSingle(problem.RootElement.GetProperty("conflicts").EnumerateArray());
-            Assert.AreEqual("Preview", conflict.GetProperty("disabledNodeId").GetString(), path);
-            // Named graph drafts use the submitted steps. Profile routes restore the same nodes from the basis.
-            CollectionAssert.AreEqual(PreviewBlockingDependents,
+            Assert.AreEqual("Calibration", conflict.GetProperty("disabledNodeId").GetString(), path);
+            // LocalStorage and Preview require Calibration through intermediate nodes.
+            CollectionAssert.AreEqual(CalibrationBlockingDependents,
                 conflict.GetProperty("blockingDependents").EnumerateArray().Select(dependent => dependent.GetString()).ToArray(), path);
         }
 
-        previewStep["enabled"] = true;
+        calibration["enabled"] = true;
         profile["dependencyPolicy"] = "reject-enabled-dependent-v1";
         pipeline["dependencyPolicy"] = "reject-enabled-dependent-v1";
         pipeline["steps"] = steps.DeepClone();

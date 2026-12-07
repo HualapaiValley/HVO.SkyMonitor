@@ -228,8 +228,12 @@ public sealed partial class ProcessingGraphOperationsTests
             }
 
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            var proposal = historical.Pipeline with
+            {
+                DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent
+            };
             var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
-                await operations.CreateRevisionAsync(historical, "new-retired-graph", "1", historical.Pipeline,
+                await operations.CreateRevisionAsync(historical, "new-retired-graph", "1", proposal,
                     "reject-retired-proposal", "owner", null, token).ConfigureAwait(false)).ConfigureAwait(false);
             StringAssert.Contains(error.Message, "is retired and cannot be used in a new graph", StringComparison.Ordinal);
 
