@@ -118,9 +118,9 @@ public sealed class CaptureScheduleRuntimeCoordinator(
                 return initialized;
             }
             var durable = await _store.InitializeRuntimeAsync(configuration,
-                candidate => ValidateConfiguration(candidate), cancellationToken).ConfigureAwait(false);
+                candidate => ValidateConfiguration(candidate, CaptureProcessingGraphCompilation.ConfiguredBootstrap), cancellationToken).ConfigureAwait(false);
             var activeConfiguration = durable.ActiveRevision.Profile.ApplyTo(configuration);
-            ValidateConfiguration(activeConfiguration, activeProfile: true);
+            ValidateConfiguration(activeConfiguration, CaptureProcessingGraphCompilation.ActiveProfile);
             var snapshot = await CreateSnapshotAsync(
                 durable.ActiveRevision,
                 durable.PendingRevision?.RevisionId,
@@ -732,14 +732,20 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         };
     }
 
-    private void ValidateConfiguration(CameraModuleConfig configuration, bool activeProfile = false)
+    private void ValidateConfiguration(
+        CameraModuleConfig configuration, CaptureProcessingGraphCompilation compilation = CaptureProcessingGraphCompilation.Proposal)
     {
         try
         {
             FileCameraAgentConfigurationLoader.ValidateConfig(configuration);
             _moduleConfigurationValidator?.Validate(configuration);
             configuration = graphOperations?.ExpandConfiguredProfile(configuration) ?? configuration;
-            var graph = activeProfile ? _pipelineFactory.CreateActiveProfileGraph(configuration) : _pipelineFactory.CreateGraph(configuration);
+            var graph = compilation switch
+            {
+                CaptureProcessingGraphCompilation.ConfiguredBootstrap => _pipelineFactory.CreateBootstrapGraph(configuration),
+                CaptureProcessingGraphCompilation.ActiveProfile => _pipelineFactory.CreateActiveProfileGraph(configuration),
+                _ => _pipelineFactory.CreateGraph(configuration)
+            };
             graph.DisposeSteps();
         }
         catch (CaptureProfileCompatibilityException)

@@ -21,8 +21,7 @@ public sealed partial class ProcessingNodeOptionsTests
         {
             var valid = option.Kind == ProcessingOptionKind.Toggle ? new[] { "true", "false" }
                 : new[] { option.MinimumWholeNumber!.Value.ToString(CultureInfo.InvariantCulture), option.MaximumWholeNumber!.Value.ToString(CultureInfo.InvariantCulture) };
-            var invalid = new List<string> { "\"1\"", "[]", "1.0", "1e0" };
-            if (option.Kind != ProcessingOptionKind.NullableWholeNumber) invalid.Add("null");
+            var invalid = new List<string> { "\"1\"", "[]", "1.0", "1e0", "null" };
             if (option.Kind == ProcessingOptionKind.Toggle) invalid.Add("1");
             else
             {

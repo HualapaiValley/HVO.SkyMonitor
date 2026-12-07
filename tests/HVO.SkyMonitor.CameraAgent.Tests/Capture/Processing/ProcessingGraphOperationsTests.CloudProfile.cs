@@ -79,6 +79,8 @@ public sealed partial class ProcessingGraphOperationsTests
             {
                 services.AddSingleton<IObservingDayCalendarProvider>(new FixedObservingDayCalendarProvider(ObservingDayCalendar.Utc));
                 services.AddSingleton<IDeploymentLocationProtector, DataProtectionDeploymentLocationProtector>();
+                // macOS exercises rendering through the same capture path with a test spool. Linux uses the durable file spool.
+                if (OperatingSystem.IsMacOS()) services.AddSingleton<ISiloPayloadSpool, SiloTestPayloads>();
             });
             var catalog = new InMemoryCelestialCatalog(Enumerable.Range(0, 360).Select(index =>
                 new CelestialCatalogObject($"cloud-star-{index}", $"Cloud star {index}", (index % 24), -60 + (index / 24) * 10, 1 + index % 5)));

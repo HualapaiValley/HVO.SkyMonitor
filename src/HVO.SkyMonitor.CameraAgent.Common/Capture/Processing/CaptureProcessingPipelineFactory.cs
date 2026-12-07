@@ -148,6 +148,9 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         string definitionRevision)
         => CreateGraph(config, definitionName, definitionRevision, CaptureProcessingGraphCompilation.Proposal);
 
+    public CaptureProcessingGraph CreateBootstrapGraph(CameraModuleConfig config)
+        => CreateGraph(config, "cameraagent-capture-processing", config.Pipeline.SchemaVersion, CaptureProcessingGraphCompilation.ConfiguredBootstrap);
+
     public CaptureProcessingGraph CreateActiveProfileGraph(CameraModuleConfig config)
         => CreateGraph(config, "cameraagent-capture-processing", config.Pipeline.SchemaVersion, CaptureProcessingGraphCompilation.ActiveProfile);
 
@@ -186,6 +189,11 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         }
         var originalSteps = config.Pipeline.Steps;
         var retired = originalSteps.Where(static step => IsRetiredPresentationKind(step.Type)).ToArray();
+        if (compilation == CaptureProcessingGraphCompilation.Proposal && retired.Length > 0)
+        {
+            throw new InvalidOperationException(
+                $"Capture processing step type '{retired[0].Type}' is retired and cannot be used in a new graph.");
+        }
         var configuredSteps = retired.Length == 0
             ? originalSteps
             : originalSteps.Where(step => !IsRetiredPresentationKind(step.Type)).ToArray();
@@ -319,7 +327,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 if (measuredScenes is not [var measuredScene] ||
                     !string.Equals(measuredScene, sceneId, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (compilation == CaptureProcessingGraphCompilation.Proposal)
+                    if (compilation is CaptureProcessingGraphCompilation.Proposal or CaptureProcessingGraphCompilation.ConfiguredBootstrap)
                     {
                         throw new InvalidOperationException(
                             $"MeasuredAstrometry step '{astrometry.Step.Name}' and its association producer '{measurement.Step.Name}' must depend on the same scene producer.");
@@ -1463,14 +1471,14 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             id,
             registration.ImplementationType.FullName ?? registration.ImplementationType.Name,
             order);
-        var allowRetainedLegacyDeepSkyFont = compilation != CaptureProcessingGraphCompilation.Proposal;
+        var allowRetainedLegacyDeepSkyFont = compilation is CaptureProcessingGraphCompilation.ActiveProfile or CaptureProcessingGraphCompilation.RetainedCapture;
         if (registration.Alias == SceneStylePresentation.StepAlias)
         {
             var decoded = ProcessingNodeOptionsCodec.Decode(
                 SceneStylePresentation.Descriptor,
                 config.Options ?? JsonSerializer.SerializeToElement(new { }),
                 ProcessingNodeOptionsCodec.DefaultPath,
-                allowQuotedNumbers: true,
+                allowQuotedNumbers: false,
                 allowRetainedLegacyDeepSkyFont: allowRetainedLegacyDeepSkyFont);
             if (!decoded.IsValid) throw new ValidationException(string.Join(' ', decoded.Diagnostics.Select(item => item.Message)));
         }

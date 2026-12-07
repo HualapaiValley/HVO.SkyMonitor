@@ -48,7 +48,7 @@ public sealed class CameraAgentConfigurationInitializer(
         if (_scheduleStore is not null)
         {
             var schedule = await _scheduleStore.InitializeAsync(config,
-                configuration => _pipelineFactory.CreateGraph(configuration).DisposeSteps(), cancellationToken).ConfigureAwait(false);
+                configuration => _pipelineFactory.CreateBootstrapGraph(configuration).DisposeSteps(), cancellationToken).ConfigureAwait(false);
             if (_namedRigProfiles is not null)
             {
                 var startupSelection = (await _namedRigProfiles.GetAsync(cancellationToken).ConfigureAwait(false)).Selection;
@@ -74,7 +74,7 @@ public sealed class CameraAgentConfigurationInitializer(
         {
             await _calibrationLibrary.InitializeAsync(cancellationToken).ConfigureAwait(false);
         }
-        var graph = _scheduleStore is null ? _pipelineFactory.CreateGraph(config) : _pipelineFactory.CreateActiveProfileGraph(config);
+        var graph = _scheduleStore is null ? _pipelineFactory.CreateBootstrapGraph(config) : _pipelineFactory.CreateActiveProfileGraph(config);
         graph.DisposeSteps();
         _accessor.SetConfiguration(config);
         _logger.ConfigurationInitialized(config.ModuleType);

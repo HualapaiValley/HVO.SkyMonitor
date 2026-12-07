@@ -170,15 +170,16 @@ internal static class CameraConfiguration
             64, 4095, 3872));
 
     /// <summary>The newest generation <see cref="Generate(InstallRequest, Guid, int)"/> writes.</summary>
-    internal const int LatestGeneration = 2;
+    internal const int LatestGeneration = 3;
 
     /// <summary>
     /// The processing pipeline of <paramref name="generation"/>. Generation 2 (Refs #1722) adds the cloud assessment and its
-    /// presentation layer, which the overlay manifest and the presentation materializer then depend on.
+    /// presentation layer. Generation 3 (Refs #2399) replaces the scene and environment layer kinds.
     /// </summary>
     private static List<CaptureProcessingStepConfig> CreateProcessingSteps(int generation, CameraAgentStorageLayout storageLayout)
     {
         var cloud = generation >= 2;
+        var modernPresentation = generation >= 3;
         var steps = new List<CaptureProcessingStepConfig>
         {
             Step("ProjectedScene", "ProjectedScene", 5, new
@@ -213,7 +214,7 @@ internal static class CameraConfiguration
                 clearReferenceManifestPath = "references/cloud/clear-reference.manifest.json"
             }, RawDependency, durable: true, required: false));
         }
-        steps.Add(Step("ScenePresentation", "SceneStylePresentationLayerV1", 70, new
+        steps.Add(Step("ScenePresentation", modernPresentation ? "SceneStylePresentationLayerV1" : "ScenePresentationLayer", 70, new
         {
             annotationOutputVariant = "scene-annotation-layer-v1",
             cardinalOutputVariant = "scene-cardinal-layer-v1",
@@ -230,7 +231,7 @@ internal static class CameraConfiguration
                 requireQuantifiedAssessment = true
             }, CloudDependency, durable: true, required: false));
         }
-        steps.Add(Step("EnvironmentPresentation", "FrameFactsPresentationLayerV1", 72, new
+        steps.Add(Step("EnvironmentPresentation", modernPresentation ? "FrameFactsPresentationLayerV1" : "EnvironmentPresentationLayer", 72, modernPresentation ? new
         {
             widthPixels = 1936,
             heightPixels = 1216,
@@ -240,23 +241,28 @@ internal static class CameraConfiguration
             topRightTemplate = "ACQUISITION\nSCHEDULE {{acquisition.scheduleProfile}}\nEXPOSURE {{acquisition.exposureSeconds|fixed3}} S\nGAIN {{acquisition.gain|fixed3}}\nOFFSET {{acquisition.offset|fixed1}}\nSETPOINT {{acquisition.sensorSetpointC|fixed1}} C",
             bottomLeftTemplate = "ENVIRONMENT\nAirTemperature {{environment.airTemperature}} C\nRelativeHumidity {{environment.relativeHumidity}} %\nAtmosphericPressure {{environment.atmosphericPressure}} Pa\nWindSpeed {{environment.windSpeed}} m/s\nRainState {{environment.rainState}} TRUE/FALSE\nCloudCover {{environment.cloudCover}} fraction [0,1]",
             bottomRightTemplate = "LINEAGE\nCATALOG {{lineage.catalog.name}} {{lineage.catalog.version}}\nCALIBRATION {{lineage.calibration.version}} / {{lineage.calibration.shortHash}}\nSTACK {{stack.count}} {{stack.integrationSeconds|fixed3}} S\nPROFILE {{lineage.processing.version}} / {{lineage.processing.shortHash}}"
+        } : new
+        {
+            widthPixels = 1936,
+            heightPixels = 1216,
+            stackPreviewVariant = "combined-preview"
         }, CombinedPreviewDependencies, durable: true));
-        steps.Add(Step("OverlayManifest", "OverlayManifest", 80, new
+        steps.Add(Step("OverlayManifest", "OverlayManifest", 80, modernPresentation ? new
         {
             useSceneStyle = true,
             useRichFrameFacts = true,
             environmentFactsVariant = "presentation-metadata-facts-v3",
             environmentVariant = "environment-layer-v2"
-        },
+        } : new { },
             cloud ? ManifestDependencies : ManifestDependenciesWithoutCloud, durable: true));
-        steps.Add(Step("PresentationMaterializer", "PresentationMaterializer", 81, new
+        steps.Add(Step("PresentationMaterializer", "PresentationMaterializer", 81, modernPresentation ? new
         {
             outputVariant = "installer-annotated-preview",
             useSceneStyle = true,
             useRichFrameFacts = true,
             environmentFactsVariant = "presentation-metadata-facts-v3",
             environmentVariant = "environment-layer-v2"
-        },
+        } : new { outputVariant = "installer-annotated-preview" },
             cloud ? MaterializerDependencies : MaterializerDependenciesWithoutCloud, durable: true));
         // Older filesystem configurations are still fingerprinted by the configuration-default tests.
         var silo = storageLayout == CameraAgentStorageLayout.Silo;

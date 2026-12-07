@@ -158,9 +158,9 @@ public sealed class ProcessingNodeOptionsShippedPipelineTests
             SceneStylePresentation.Descriptor, SceneOptions(edited)).Diagnostics.Single().Code);
     }
 
-    // The runtime accepts retained quoted numbers. An editor validates its typed input before writing JSON.
+    // Both the step binder and the editor require numeric tokens for Scene Style options.
     [TestMethod]
-    [DataRow("quoted-number", true, ProcessingOptionReasonCodes.WrongType)]
+    [DataRow("quoted-number", false, ProcessingOptionReasonCodes.WrongType)]
     [DataRow("duplicate-member", false, ProcessingOptionReasonCodes.DuplicateMember)]
     [DataRow("case-variant-duplicate-member", false, ProcessingOptionReasonCodes.DuplicateMember)]
     [DataRow("comment", false, null)]

@@ -9,6 +9,9 @@ public interface ICaptureProcessingPipelineFactory
 
     CaptureProcessingGraph CreateGraph(CameraModuleConfig config);
 
+    /// <summary>Loads the startup file profile with authored validation and retired-node omission.</summary>
+    CaptureProcessingGraph CreateBootstrapGraph(CameraModuleConfig config) => CreateGraph(config);
+
     /// <summary>Restores an already committed active profile under the current acquisition policy.</summary>
     CaptureProcessingGraph CreateActiveProfileGraph(CameraModuleConfig config) => CreateGraph(config);
 
@@ -30,6 +33,7 @@ public interface ICaptureProcessingPipelineFactory
 internal enum CaptureProcessingGraphCompilation
 {
     Proposal,
+    ConfiguredBootstrap,
     ActiveProfile,
     RetainedCapture
 }
