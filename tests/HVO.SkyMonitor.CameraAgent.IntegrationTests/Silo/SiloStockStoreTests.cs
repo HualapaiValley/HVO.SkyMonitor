@@ -99,7 +99,7 @@ public sealed partial class SiloStockStoreTests
 
     internal static IContainer BuildStockContainer(string accessKey, string secretKey, string sync,
         INetwork? network = null, string? certificateDirectory = null, string? dataRoot = null, string? user = null,
-        string? entrypoint = null, string? recoverySecrets = null)
+        string? entrypoint = null, string? recoverySecrets = null, int? hostPort = null)
     {
         var builder = new ContainerBuilder(StockImage)
             .WithEnvironment("MINIO_ROOT_USER", accessKey)
@@ -107,7 +107,6 @@ public sealed partial class SiloStockStoreTests
             .WithEnvironment("MINIO_BROWSER", "off")
             .WithEnvironment("MINIO_FS_OSYNC", sync)
             .WithCommand("server", "/data", "--address", ":9000")
-            .WithPortBinding(Port, assignRandomHostPort: true)
             .WithCreateParameterModifier(parameters =>
             {
                 if (user is not null)
@@ -120,6 +119,9 @@ public sealed partial class SiloStockStoreTests
             })
             .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(
                 request => request.ForPort(Port).ForPath("/minio/health/ready")));
+        builder = hostPort is { } port
+            ? builder.WithPortBinding(port, Port)
+            : builder.WithPortBinding(Port, assignRandomHostPort: true);
         if (network is not null)
         {
             builder = builder.WithNetwork(network)

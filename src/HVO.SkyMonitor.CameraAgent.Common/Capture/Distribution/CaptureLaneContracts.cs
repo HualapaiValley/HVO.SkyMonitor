@@ -52,6 +52,9 @@ public readonly record struct CaptureLaneHandlerResult(
     CaptureLaneHandlerOutcome Outcome,
     string Reason)
 {
+    internal const string SiloUnavailableReason = "silo-store-unavailable";
+    internal const string SiloStagingPressureReason = "silo-staging-pressure";
+
     internal bool DiscardExecutionAttempt { get; init; }
     internal bool PublishedSiloEvidenceFailed { get; init; }
 
@@ -68,6 +71,9 @@ public readonly record struct CaptureLaneHandlerResult(
 
     public static CaptureLaneHandlerResult Abandon(string reason)
         => new(CaptureLaneHandlerOutcome.Abandoned, reason);
+
+    internal static bool IsSiloWaitReason(string? reason)
+        => reason is SiloUnavailableReason or SiloStagingPressureReason;
 }
 
 internal sealed record CaptureLaneLease(
@@ -82,6 +88,7 @@ internal sealed record CaptureLaneLease(
     CaptureLaneHandlerContext Context)
 {
     internal bool SiloEvidenceVisibleAtClaim { get; init; }
+    internal long PreviousSiloWaitMilliseconds { get; init; }
 }
 
 internal sealed record CaptureLanePendingCapture(string AgentId, long CaptureSequence);

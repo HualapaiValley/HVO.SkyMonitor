@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 
@@ -148,7 +149,9 @@ internal sealed class CenteredWindowRegistrationResult
         return new(outcome, result);
     }
 
-    internal static bool IsRetryableInputRead(Exception exception) => exception is IOException or UnauthorizedAccessException;
+    internal static bool IsRetryableInputRead(Exception exception) =>
+        exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+        exception is IOException or UnauthorizedAccessException;
 
     internal static CenteredWindowRegistrationAttempt UnreadableInput(
         ExposureKey exposure, CenteredStackArtifactPin pin, Exception? exception = null) =>

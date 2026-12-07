@@ -4,6 +4,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 
@@ -207,7 +208,7 @@ public sealed partial class SqliteCalibrationLibraryStoreTests
     }
 
     [TestMethod]
-    public async Task SelectFamilyMastersAsync_ExcludesAPayloadThatDoesNotHashOrCannotBeRead()
+    public async Task SelectFamilyMastersAsync_RejectsCorruptAndMissingPayloadsAndPropagatesSiloOutage()
     {
         var root = CreateRoot();
         try
@@ -239,7 +240,7 @@ public sealed partial class SqliteCalibrationLibraryStoreTests
                 Assert.AreEqual(CalibrationFamilyReasonCodes.MasterCorrupt, corrupt.ReasonCode);
             }
 
-            // A pruned payload is missing; one that cannot be read is unreadable (#1475).
+            // Missing evidence remains a selection result. A Silo outage must reach the durable lane.
             objects.ReadContentOverride = null;
             objects.MissOnRead = key => key == locator.Key;
             var missing = await store.SelectFamilyMastersAsync(family, light, CancellationToken.None).ConfigureAwait(false);
@@ -247,9 +248,8 @@ public sealed partial class SqliteCalibrationLibraryStoreTests
             Assert.AreEqual(CalibrationFamilyReasonCodes.MasterMissing, missing.ReasonCode);
             objects.MissOnRead = null;
             objects.ReadUnavailable = key => key == locator.Key;
-            var unreadable = await store.SelectFamilyMastersAsync(family, light, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsFalse(unreadable.IsSelected);
-            Assert.AreEqual(CalibrationFamilyReasonCodes.MasterUnreadable, unreadable.ReasonCode);
+            await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(() =>
+                store.SelectFamilyMastersAsync(family, light, CancellationToken.None)).ConfigureAwait(false);
             Assert.IsTrue((await store.SelectFamilyMastersAsync(
                 family, fixture.Lights[LowGain], CancellationToken.None).ConfigureAwait(false)).IsSelected);
 

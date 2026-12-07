@@ -31,7 +31,7 @@ public sealed partial class DurableCaptureProcessingTests
                 var blocked = await FrameProcessingWorker.ProcessGraphItemAsync(
                     fixture.Item, graph, persistence, telemetry, attempt, NullLogger.Instance,
                     CancellationToken.None).ConfigureAwait(false);
-                Assert.AreEqual(CaptureLaneHandlerOutcome.RetryableFailure, blocked.Outcome);
+                Assert.AreEqual(CaptureLaneHandlerOutcome.Deferred, blocked.Outcome);
                 Assert.AreEqual("silo-store-unavailable", blocked.Reason);
                 var durable = await store.ReadNodeAsync(captureId, "metadata", CancellationToken.None).ConfigureAwait(false);
                 Assert.IsTrue(durable is null || durable.Outputs.Count == 0, "An unsettled Silo publication cannot commit an output.");

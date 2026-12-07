@@ -736,7 +736,9 @@ public sealed partial class SqliteCalibrationLibraryStore(
             activity?.SetStatus(ActivityStatusCode.Ok);
             return snapshot;
         }
-        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+            exception is InvalidDataException or IOException or UnauthorizedAccessException)
         {
             _telemetry?.RecordValidationFailure("publish", CalibrationLibraryReasonCodes.Corrupt);
             activity?.SetStatus(ActivityStatusCode.Error);
@@ -1134,7 +1136,9 @@ public sealed partial class SqliteCalibrationLibraryStore(
                 {
                     await ValidateEvidenceCachedAsync(active, cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+                catch (Exception exception) when (
+                    exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+                    exception is InvalidDataException or IOException or UnauthorizedAccessException)
                 {
                     reason = CalibrationLibraryReasonCodes.Corrupt;
                     SetActiveValidation(state.ActiveBundle, reason);
@@ -1196,7 +1200,9 @@ public sealed partial class SqliteCalibrationLibraryStore(
             SetActiveValidation(active, "calibration.library.selected");
             return "calibration.library.selected";
         }
-        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (
+            exception is not (SiloStoreUnavailableException or SiloSpoolFullException) &&
+            exception is InvalidDataException or IOException or UnauthorizedAccessException)
         {
             SetActiveValidation(active, CalibrationLibraryReasonCodes.Corrupt);
             _telemetry?.RecordValidationFailure("select", CalibrationLibraryReasonCodes.Corrupt);

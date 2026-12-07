@@ -513,7 +513,8 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         return (settings, installed);
     }
 
-    private static async Task<(SiloInstalledSettings Settings, SiloInstalledStore Store, SiloTestStore TestStore)> CreateRecoverySiloWithStoreAsync(string? dataRoot = null)
+    private static async Task<(SiloInstalledSettings Settings, SiloInstalledStore Store, SiloTestStore TestStore)> CreateRecoverySiloWithStoreAsync(
+        string? dataRoot = null, int maximumStagedFiles = SiloInstalledSettings.DefaultMaximumStagedFiles)
     {
         var instance = Guid.NewGuid();
         var binding = new SiloStorageBinding(instance.ToString("D"), CameraAgentSiloBinding.StoreIdFor(instance),
@@ -527,6 +528,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         section["Silo:WriterGeneration"] = "1";
         section["Silo:Endpoint"] = "http://127.0.0.1";
         section["Silo:DataRoot"] = dataRoot;
+        section["Silo:MaximumStagedFiles"] = maximumStagedFiles.ToString(System.Globalization.CultureInfo.InvariantCulture);
         section["Silo:AccessKey"] = accessKey;
         section["Silo:SecretKey"] = "fixturewritersecret";
         var settings = SiloInstalledSettings.Read(section.GetSection("Silo"));
