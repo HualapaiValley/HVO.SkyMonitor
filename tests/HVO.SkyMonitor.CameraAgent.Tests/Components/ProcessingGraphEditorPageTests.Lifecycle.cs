@@ -1,10 +1,12 @@
 using Bunit;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
@@ -219,6 +221,69 @@ public sealed partial class ProcessingGraphEditorPageTests
         Assert.AreEqual(2, runtime.Module.Calls.Count(call => call.Identifier == "zoom"));
         Assert.AreEqual(1, runtime.Module.Calls.Count(call => call.Identifier == "download"));
         Assert.IsTrue(runtime.Module.Calls.All(call => call.Token == runtime.ImportToken && call.Token.CanBeCanceled));
+    }
+
+    [TestMethod]
+    public async Task BusyStateDisablesDropCellsAndIgnoresDrop()
+    {
+        using var context = new BunitContext();
+        var service = Configure(context);
+        var pending = new TaskCompletionSource<OperatorUiResult<CaptureProcessingPlanPreview>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.PendingPreview = pending.Task;
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        await cut.Find("button[data-module='PredictedSmallBodyLayer']").DragStartAsync(new DragEventArgs()).ConfigureAwait(false);
+
+        var validateTask = cut.Find("#builder-validate").ClickAsync(new MouseEventArgs());
+        cut.WaitForAssertion(() => Assert.IsTrue(cut.Find("#builder-validate").HasAttribute("disabled")));
+        Assert.IsTrue(cut.FindAll(".drop-cell").All(static button => button.HasAttribute("disabled")));
+
+        await cut.Find(".canvas-band[data-slot='Presentation']").DropAsync(new DragEventArgs()).ConfigureAwait(false);
+        Assert.IsEmpty(cut.FindAll(".canvas-node[data-node-id='PredictedSmallBodyLayer']"));
+
+        pending.SetResult(service.Preview!(CapturePipelineConfig.Empty));
+        await validateTask.ConfigureAwait(false);
+        Assert.IsTrue(cut.FindAll(".drop-cell").All(static button => !button.HasAttribute("disabled")));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task JsExceptionIsCaughtAndLoggedAndFaultedModuleTaskIsToleratedOnDispose(bool faultImport)
+    {
+        using var context = new BunitContext();
+        var runtime = new BuilderJsRuntime();
+        var logger = new RecordingLogger();
+        if (faultImport)
+        {
+            runtime.Import.SetException(new JSException("Module import failed."));
+        }
+        else
+        {
+            runtime.Import.SetResult(runtime.Module);
+            runtime.Module.Failure = new JSException("Canvas draw failed.");
+        }
+        context.Services.AddSingleton<IJSRuntime>(runtime);
+        context.Services.AddSingleton<ILogger<ProcessingGraphEditorPage>>(logger);
+
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context), "ScenePresentation");
+        await cut.Find("button[aria-label='Zoom out']").ClickAsync(new MouseEventArgs()).ConfigureAwait(false);
+        await cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+
+        Assert.IsNotEmpty(logger.Warnings);
+        Assert.IsTrue(logger.Warnings.Any(message => message.Contains("zoom", StringComparison.Ordinal)));
+        Assert.AreEqual(faultImport ? 0 : 1, runtime.Module.Disposals);
+    }
+
+    private sealed class RecordingLogger : ILogger<ProcessingGraphEditorPage>
+    {
+        public List<string> Warnings { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+                Warnings.Add(formatter(state, exception));
+        }
     }
 
     private sealed class BuilderJsRuntime : IJSRuntime

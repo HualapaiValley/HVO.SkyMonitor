@@ -53,7 +53,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-constellationIds-0").Change(invalid);
         Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
         Assert.IsEmpty(service.Created);
     }
@@ -113,7 +113,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         var service = Configure(context, "ProjectedScene", """{"constellationIds":null,"future":1e+02}""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
         cut.Find("#node-options-0-constellationIds-add").Click();
@@ -151,7 +151,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.IsTrue(cut.Find("#node-options-0-constellationIds-add").HasAttribute("disabled"));
         Assert.IsTrue(cut.Find("#node-options-0-solarSystemBodies-add").HasAttribute("disabled"));
         cut.Find("#node-options-0-solarSystemBodies-0").Change("Pluto");
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         // Adding never repeats a body, so ten requests select each of the nine bodies once and stay within the count.
         var form = new ProcessingNodeOptionsForm(ProjectedSceneOptionDescriptors.Descriptor, null);

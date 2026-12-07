@@ -635,6 +635,11 @@
       "payloadSha256": "5e47e9b64152f7f6bec74fea454ed6eec394b755600beeb4e0b6641cb2f37e7f",
       "source": "https://api.nuget.org/v3/index.json"
     },
+    "microsoft.netcore.app.host.linux-x64/10.0.15": {
+      "archiveSha256": "251e96d072db6ce0ba6ed5cbe2e9b64afdbd80740e12cc0a954cc3b43472b8f8",
+      "payloadSha256": "66243a6b78c230fe7cfcc7c86fcfb31ba551797c10cbe095f8753e91d76ef99e",
+      "source": "https://api.nuget.org/v3/index.json"
+    },
     "microsoft.netcore.app.runtime.linux-arm64/10.0.13": {
       "archiveSha256": "7edf8c541cc01ab2a131aac82d18f0abd6aec785a17f1a7b735bf2e3c1665c1e",
       "payloadSha256": "5debc5b3f19c3d729776f212932fac62df4204172298791a3e1d164fa6dd113e",
@@ -1070,7 +1075,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Cli/HVO.SkyMonitor.CameraAgent.Cli.csproj": {
-      "graphSha256": "620531f283a9abf81d8494e305a11730b35238dc0b618c09be52e9c69b8edc57",
+      "graphSha256": "383810bf5a37156753d03efa438a966824e6b10c48ac6edf33d011650d0ee399",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"
@@ -1213,7 +1218,7 @@
       }
     },
     "src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj": {
-      "graphSha256": "34f0d5e02e1445e464a296f2c90197d4af027124ce058264b240c45f8a5ad313",
+      "graphSha256": "50d8d226b27119ec689cf27b8802d49e545aa79b74962f047f78ebc56266c544",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"

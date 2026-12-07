@@ -7,6 +7,7 @@ using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Forms;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.JSInterop;
 
@@ -207,6 +208,8 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
 
     private void Place(BuilderModule module, BuilderSlot slot)
     {
+        if (_busy)
+            return;
         if (_draft!.Add(module, slot) is not { } node)
         {
             Message($"{module.Title} cannot be added to {BuilderModuleCatalog.SlotName(slot)}.", true);
@@ -227,6 +230,11 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
 
     private void Drop(BuilderSlot slot, int? cell = null)
     {
+        if (_busy)
+        {
+            EndDrag();
+            return;
+        }
         if (cell is null && (_draggedModule ?? _placing) is { } module)
             Place(module, slot);
         else if (_draggedNode is { } node)
@@ -278,9 +286,6 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         if (!CanToggle(node) || node.Row.Enabled == enabled)
             return;
         node.Row.Enabled = enabled;
-        if (enabled && node.Row.OptionsDescriptor?.Find("enabled") is not null &&
-            node.Row.OptionsForm is { } form && form.Get("enabled") == bool.FalseString)
-            form.Set("enabled", bool.TrueString);
         _draft!.Update(node);
         Changed();
         await PreviewAsync();
@@ -593,11 +598,19 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
             token.ThrowIfCancellationRequested();
             await module.InvokeVoidAsync(identifier, token, args);
         }
+        catch (JSException exception)
+        {
+            if (Services.GetService<ILogger<ProcessingGraphEditorPage>>() is { } logger)
+                LogModuleInteropFailed(logger, identifier, exception);
+        }
         catch (Exception exception) when (exception is JSDisconnectedException or ObjectDisposedException ||
             exception is OperationCanceledException && _lifetime.IsCancellationRequested)
         {
         }
     }
+
+    [LoggerMessage(LogLevel.Warning, "Pipeline builder JavaScript interop call '{Identifier}' failed.")]
+    private static partial void LogModuleInteropFailed(ILogger logger, string identifier, Exception exception);
 
     private Task ZoomAsync(int direction) => InvokeModuleAsync("zoom", _viewport, direction);
 
@@ -631,10 +644,10 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         try
         {
             await _lifetime.CancelAsync();
-            if (_moduleTask is not null)
+            if (_moduleTask is not null && !_moduleTask.IsFaulted && !_moduleTask.IsCanceled)
                 await (await _moduleTask).DisposeAsync();
         }
-        catch (Exception exception) when (exception is JSDisconnectedException or ObjectDisposedException ||
+        catch (Exception exception) when (exception is JSException or JSDisconnectedException or ObjectDisposedException ||
             exception is OperationCanceledException && _lifetime.IsCancellationRequested)
         {
         }

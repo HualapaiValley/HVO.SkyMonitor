@@ -90,7 +90,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var service = Configure(context, "PresentationMaterializer", """{"enabledLayerKinds":null,"future":1e+02}""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         const string id = "#node-options-0-enabledLayerKinds";
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find(id + "-clear").Click();
         cut.Find(id + "-add").Click();

@@ -6,6 +6,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 using HVO.SkyMonitor.Processing;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Forms;
@@ -65,9 +66,8 @@ public sealed partial class ProcessingGraphEditorPageTests
         var options = hasEditedGrid
             ? JsonSerializer.SerializeToElement(new { enabled = false, gridColumns = 8 })
             : JsonSerializer.SerializeToElement(new { enabled = false });
-        var service = Configure(context, new([new("CloudAssessment", "cloud", 10, options, ["$raw"])],
-            CapturePipelineSchemaVersions.LegacyV1, CapturePipelineDependencyPolicy.LegacyInference));
-        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service, "cloud");
+        var service = Configure(context, LegacyPipelineWithCloud(options));
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service, "cloud", completeSpine: false);
         const string checkbox = ".inspector-options input[id$='-enabled']";
         const string reset = ".inspector-options button[id$='-reset-defaults']";
         const string grid = ".inspector-options input[id$='-gridColumns']";
@@ -82,17 +82,107 @@ public sealed partial class ProcessingGraphEditorPageTests
         Assert.IsFalse(cut.Find(checkbox).HasAttribute("checked"));
         Assert.IsTrue(cut.Find(reset).HasAttribute("disabled"));
         cut.Find("#builder-save").Click();
-        var saved = service.Created.Single().Pipeline.Steps.Single(step => step.Id == "cloud");
+        var savedPipeline = service.Created.Single().Pipeline;
+        Assert.AreEqual(CapturePipelineSchemaVersions.ExplicitV2, savedPipeline.SchemaVersion);
+        var saved = savedPipeline.Steps.Single(step => step.Id == "cloud");
         Assert.AreEqual(false, saved.Enabled);
-        Assert.IsFalse(saved.Options!.Value.GetProperty("enabled").GetBoolean());
+        AssertNoTopLevelEnabled(saved.Options);
         if (hasEditedGrid)
-            Assert.AreEqual(16, saved.Options.Value.GetProperty("gridColumns").GetInt32());
+            Assert.AreEqual(16, saved.Options!.Value.GetProperty("gridColumns").GetInt32());
+        else
+            Assert.IsNull(saved.Options);
 
         cut.Find(checkbox).Change(true);
         cut.Find("#builder-save").Click();
-        var reenabled = service.Created.Last().Pipeline.Steps.Single(step => step.Id == "cloud");
+        var reenabledPipeline = service.Created.Last().Pipeline;
+        Assert.AreEqual(CapturePipelineSchemaVersions.ExplicitV2, reenabledPipeline.SchemaVersion);
+        var reenabled = reenabledPipeline.Steps.Single(step => step.Id == "cloud");
         Assert.AreNotEqual(false, reenabled.Enabled);
-        Assert.IsTrue(reenabled.Options!.Value.GetProperty("enabled").GetBoolean());
+        AssertNoTopLevelEnabled(reenabled.Options);
+        if (hasEditedGrid)
+            Assert.AreEqual(16, reenabled.Options!.Value.GetProperty("gridColumns").GetInt32());
+        else
+            Assert.IsNull(reenabled.Options);
+
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-legacy-cloud-preview");
+        try
+        {
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            var factory = provider.GetRequiredService<ICaptureProcessingPipelineFactory>();
+            var baseline = EdgeUpgradeLaneTests.CreateConfiguration();
+            var disabledPlan = factory.PreviewPlan(baseline with { Pipeline = savedPipeline });
+            Assert.IsFalse(disabledPlan.EffectiveNodes.Any(node => node.Id == "cloud"));
+            var enabledPlan = factory.PreviewPlan(baseline with { Pipeline = reenabledPipeline });
+            Assert.IsTrue(enabledPlan.EffectiveNodes.Any(node => node.Id == "cloud"));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void LegacyEnabledStrippingPreservesRetainedJsonAndNestedOverlayLayerEnabled()
+    {
+        var manifestJson = """{"useSceneStyle":true,"useRichFrameFacts":true,"environmentFactsVariant":"presentation-metadata-facts-v3","environmentVariant":"environment-layer-v2","layers":[{"kind":"cloud-mask","enabled":false}]}""";
+        var cloudJson = """{"Enabled":false,"gridColumns":"8"}""";
+        var legacy = LegacyPipelineWithCloud(JsonSerializer.Deserialize<JsonElement>(cloudJson),
+            JsonSerializer.Deserialize<JsonElement>(manifestJson));
+
+        var draft = BuilderDraft.Open(legacy, "legacy", "2", "rev-legacy", null, PipelineBuilderTestSetup.Aliases);
+        Assert.IsTrue(draft.TryCompile(out var compiled, out var problems), string.Join(", ", problems));
+        Assert.AreEqual(CapturePipelineSchemaVersions.ExplicitV2, compiled.SchemaVersion);
+
+        var compiledCloud = compiled.Steps.Single(step => step.Id == "cloud");
+        Assert.AreEqual(false, compiledCloud.Enabled);
+        AssertNoTopLevelEnabled(compiledCloud.Options);
+        Assert.AreEqual("""{"gridColumns":"8"}""", compiledCloud.Options!.Value.GetRawText());
+
+        var compiledManifest = compiled.Steps.Single(step => step.Id == "OverlayManifest");
+        Assert.AreEqual(manifestJson, compiledManifest.Options!.Value.GetRawText());
+
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-legacy-nested-preview");
+        try
+        {
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            var factory = provider.GetRequiredService<ICaptureProcessingPipelineFactory>();
+            var plan = factory.PreviewPlan(EdgeUpgradeLaneTests.CreateConfiguration() with { Pipeline = compiled });
+            Assert.IsFalse(plan.EffectiveNodes.Any(node => node.Id == "cloud"));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static CapturePipelineConfig LegacyPipelineWithCloud(JsonElement cloudOptions, JsonElement? manifestOptions = null)
+    {
+        var starterDraft = BuilderDraft.Start(PipelineBuilderTestSetup.Aliases);
+        Assert.IsTrue(starterDraft.TryCompile(out var starter, out _));
+        var legacySteps = starter.Steps
+            .Where(step => step.Id is not ("CloudPresentation" or "CloudAssessment"))
+            .Select(step => step.Id switch
+            {
+                "OverlayManifest" => step with
+                {
+                    DependsOn = step.DependsOn!.Where(dep => dep != "CloudPresentation").ToArray(),
+                    Options = manifestOptions ?? step.Options
+                },
+                "PresentationMaterializer" => step with
+                {
+                    DependsOn = step.DependsOn!.Where(dep => dep != "CloudPresentation").ToArray()
+                },
+                _ => step
+            })
+            .Append(new("CloudAssessment", "cloud", 10, cloudOptions, ["$raw"], Required: false))
+            .ToArray();
+        return new(legacySteps, CapturePipelineSchemaVersions.LegacyV1, CapturePipelineDependencyPolicy.LegacyInference);
+    }
+
+    private static void AssertNoTopLevelEnabled(JsonElement? options)
+    {
+        if (options is { ValueKind: JsonValueKind.Object } obj)
+            Assert.IsFalse(obj.EnumerateObject().Any(static property => string.Equals(property.Name, "enabled", StringComparison.OrdinalIgnoreCase)));
     }
 
     [TestMethod]
@@ -168,6 +258,58 @@ public sealed partial class ProcessingGraphEditorPageTests
 
         Assert.IsNotNull(imported.Find("second"));
         Assert.IsTrue(imported.Find("CombinedPreview")!.Row.DependsOn.SetEquals(["RollingCombination"]));
+    }
+
+    [TestMethod]
+    public void NestedSplittersRejectLockedSpineEdgeAndReplaceDuplicateNonLockedRootEdge()
+    {
+        var draft = BuilderDraft.Start(PipelineBuilderTestSetup.Aliases);
+        var first = draft.Add(BuilderModuleCatalog.Find(BuilderModuleCatalog.Splitter)!, BuilderSlot.Pre)!;
+        var second = draft.Add(BuilderModuleCatalog.Find(BuilderModuleCatalog.Splitter)!, BuilderSlot.Pre)!;
+        var producer = draft.Find("RollingCombination")!;
+        var lockedConsumer = draft.Find("CombinedPreview")!;
+        draft.Disconnect(first, "$raw");
+        draft.Disconnect(second, "$raw");
+        Assert.IsTrue(draft.Connect(producer, first));
+        Assert.IsTrue(draft.Connect(first, second));
+
+        Assert.IsFalse(draft.Connect(second, lockedConsumer));
+        CollectionAssert.AreEqual(new[] { producer.Id }, lockedConsumer.Row.DependsOn.ToArray());
+
+        var optionalConsumer = draft.Add(BuilderModuleCatalog.Find("Storage")!, BuilderSlot.Outputs)!;
+        draft.Disconnect(optionalConsumer, "PresentationMaterializer");
+        Assert.IsTrue(draft.Connect(producer, optionalConsumer));
+        Assert.IsTrue(draft.Connect(second, optionalConsumer));
+        CollectionAssert.AreEqual(new[] { second.Id }, optionalConsumer.Row.DependsOn.ToArray());
+        Assert.IsTrue(draft.TryCompile(out var compiled, out var errors), string.Join(", ", errors));
+        CollectionAssert.AreEqual(new[] { producer.Id }, compiled.Steps.Single(step => step.Id == optionalConsumer.Id).DependsOn!.ToArray());
+    }
+
+    [TestMethod]
+    public void MixedGainRollingCombinationPreservesUntouchedPreSlotStepOrders()
+    {
+        var starterDraft = BuilderDraft.Start(PipelineBuilderTestSetup.Aliases);
+        Assert.IsTrue(starterDraft.TryCompile(out var starter, out _));
+        var mixedGain = new CaptureProcessingStepConfig("RollingCombination", "MixedGainStack", 10,
+            JsonSerializer.SerializeToElement(new { recipe = "mixed-gain-normalized-mean", windowSize = 5 }), ["$raw"], Required: false);
+        var preview = new CaptureProcessingStepConfig("Preview", "AuxPreview", 20, null, ["$raw"], Required: false);
+        var source = starter with { Steps = [.. starter.Steps, mixedGain, preview] };
+
+        var draft = BuilderDraft.Open(source, "mixed", "2", "rev-mixed", null, PipelineBuilderTestSetup.Aliases);
+        Assert.AreEqual(BuilderSlot.Pre, draft.Find("MixedGainStack")!.Slot);
+        Assert.AreEqual(0, draft.Find("MixedGainStack")!.Cell);
+        Assert.AreEqual(BuilderSlot.Pre, draft.Find("AuxPreview")!.Slot);
+        Assert.AreEqual(1, draft.Find("AuxPreview")!.Cell);
+
+        Assert.IsTrue(draft.TryCompile(out var compiled, out var errors), string.Join(", ", errors));
+        Assert.AreEqual(10, compiled.Steps.Single(step => step.Id == "MixedGainStack").Order);
+        Assert.AreEqual(20, compiled.Steps.Single(step => step.Id == "AuxPreview").Order);
+        Assert.IsFalse(draft.HasGraphChanges(compiled));
+
+        Assert.IsTrue(draft.MoveRelative(draft.Find("AuxPreview")!, -1));
+        Assert.IsTrue(draft.TryCompile(out var reordered, out errors), string.Join(", ", errors));
+        Assert.AreEqual(0, reordered.Steps.Single(step => step.Id == "AuxPreview").Order);
+        Assert.AreEqual(1, reordered.Steps.Single(step => step.Id == "MixedGainStack").Order);
     }
 
     [TestMethod]

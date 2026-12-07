@@ -60,7 +60,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         cut.ValidateBuilder();
         Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-maximumDimension").Change(input);
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
         Assert.IsEmpty(service.Created);

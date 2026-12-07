@@ -90,7 +90,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
             cut.ValidateBuilder();
             Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
             cut.Find("#node-options-0-maximumIntegrationMilliseconds").Change(invalid);
-            cut.ValidateBuilder();
+            cut.ValidateBuilder(expectEnabled: false);
             Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
             Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
         }
@@ -103,7 +103,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var centered = PipelineBuilderTestSetup.RenderBuilder(centeredContext, centeredService);
         Assert.AreEqual("65", centered.Find("#node-options-0-windowSize").GetAttribute("value"));
         Assert.AreEqual("Centered", centered.Find("#node-options-0-windowKind").GetAttribute("value"));
-        centered.ValidateBuilder();
+        centered.ValidateBuilder(expectEnabled: false);
         Assert.IsTrue(centered.Find("#builder-save").HasAttribute("disabled"));
         StringAssert.Contains(centered.Find(".option-errors").TextContent, "64", StringComparison.Ordinal);
         centered.Find("#node-options-0-windowSize").Change("64");

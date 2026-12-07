@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -91,11 +92,9 @@ internal sealed class BuilderDraft
                 continue;
 
             var module = BuilderModuleCatalog.Find(row.Type)!;
-            if (module.Alias == "RollingCombination" &&
-                row.OptionsDescriptor?.DescriptorId == RollingCombinationOptionDescriptors.MixedGain.DescriptorId)
+            var slot = InitialSlot(row);
+            if (module.Alias == "RollingCombination" && slot == BuilderSlot.Pre)
                 module = module with { Slot = BuilderSlot.Pre };
-            // Keep invalid duplicates removable without assigning them a position on the fixed spine.
-            var slot = module.Slot == BuilderSlot.Spine ? BuilderSlot.Analysis : module.Slot;
             Nodes.Add(new(module, row, slot, NextCell(slot), BuilderModuleCatalog.IsSystem(module.Alias)));
         }
         foreach (var module in BuilderModuleCatalog.Modules.Where(static module => module.IsHost && !module.Scheduled))
@@ -365,7 +364,7 @@ internal sealed class BuilderDraft
         if (source.Slot == BuilderSlot.Presentation && target.Slot != BuilderSlot.Presentation &&
             target.Module.Alias is not ("OverlayManifest" or "PresentationMaterializer") && !target.IsSplitter)
             return false;
-        if (source.IsSplitter && source.Row.DependsOn.FirstOrDefault() is { } producer && target.Row.DependsOn.Contains(producer))
+        if (source.IsSplitter && Resolve(source.Id, []).SingleOrDefault() is { } producer && target.Row.DependsOn.Contains(producer))
         {
             if (IsLockedEdge(target, producer))
                 return false;
@@ -465,10 +464,10 @@ internal sealed class BuilderDraft
         if (original is null || reorderedSlot && !node.Locked)
             order = SlotOrder(node.Slot) + node.Cell;
 
+        var options = StripLegacyEnabled(row.BuildOptions());
         if (original is not null && row.DependsOn.SetEquals(original.DependsOn ?? []) && row.DependsOn.SetEquals(resolved))
-            return original with { Order = order, Enabled = row.Enabled == (original.Enabled ?? true) ? original.Enabled : row.Enabled, Options = row.BuildOptions() };
+            return original with { Order = order, Enabled = row.Enabled == (original.Enabled ?? true) ? original.Enabled : row.Enabled, Options = options };
 
-        var options = row.BuildOptions();
         if (original is null && node.Module.Alias == "JpegEncoding" &&
             resolved is [var producer] && Find(producer)?.Module.Alias is "Preview" or "CalibratedPreview" or "CombinedPreview")
         {
@@ -479,9 +478,45 @@ internal sealed class BuilderDraft
         return new(node.Module.Alias, node.Id, order, options, resolved, row.Required, row.Enabled ? null : false, row.Publication);
     }
 
+    private static JsonElement? StripLegacyEnabled(JsonElement? options)
+    {
+        if (options is not { ValueKind: JsonValueKind.Object } value ||
+            !value.EnumerateObject().Any(static property => string.Equals(property.Name, "enabled", StringComparison.OrdinalIgnoreCase)))
+            return options;
+
+        var buffer = new ArrayBufferWriter<byte>();
+        var remaining = 0;
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var property in value.EnumerateObject())
+            {
+                if (string.Equals(property.Name, "enabled", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                property.WriteTo(writer);
+                remaining++;
+            }
+            writer.WriteEndObject();
+        }
+        if (remaining == 0)
+            return null;
+        using var document = JsonDocument.Parse(buffer.WrittenMemory);
+        return document.RootElement.Clone();
+    }
+
+    private static BuilderSlot InitialSlot(ProcessingGraphDraftModel.NodeRow row)
+    {
+        var module = BuilderModuleCatalog.Find(row.Type)!;
+        if (module.Alias == "RollingCombination" &&
+            row.OptionsDescriptor?.DescriptorId == RollingCombinationOptionDescriptors.MixedGain.DescriptorId)
+            return BuilderSlot.Pre;
+        // Keep invalid duplicates removable without assigning them a position on the fixed spine.
+        return module.Slot == BuilderSlot.Spine ? BuilderSlot.Analysis : module.Slot;
+    }
+
     private int OriginalCell(BuilderNode node) => _rows.Nodes
-        .Where(row => row.SourceStep is not null && (BuilderModuleCatalog.Find(row.Type)?.Slot == node.Slot || row == node.Row) &&
-            !BuilderModuleCatalog.Spine.Any(fixedNode => Matches(row, fixedNode)))
+        .Where(row => row.SourceStep is not null && InitialSlot(row) == node.Slot &&
+            !Nodes.Any(other => ReferenceEquals(other.Row, row) && other.Slot == BuilderSlot.Spine))
         .OrderBy(static row => row.SourceStep?.Order ?? int.MaxValue).ThenBy(static row => row.Id, StringComparer.Ordinal)
         .ToList().IndexOf(node.Row);
 

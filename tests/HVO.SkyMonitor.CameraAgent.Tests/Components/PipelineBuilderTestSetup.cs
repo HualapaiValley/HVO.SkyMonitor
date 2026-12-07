@@ -57,10 +57,12 @@ internal static class PipelineBuilderTestSetup
         return context.Render<ProcessingGraphEditorPage>();
     }
 
-    internal static void ValidateBuilder(this IRenderedComponent<ProcessingGraphEditorPage> cut)
+    internal static void ValidateBuilder(this IRenderedComponent<ProcessingGraphEditorPage> cut, bool expectEnabled = true)
     {
         var button = cut.Find("#builder-validate");
-        if (!button.HasAttribute("disabled"))
+        Assert.AreEqual(!expectEnabled, button.HasAttribute("disabled"),
+            expectEnabled ? "Expected Validate to be enabled." : "Expected Validate to be disabled.");
+        if (expectEnabled)
             button.Click();
     }
 }

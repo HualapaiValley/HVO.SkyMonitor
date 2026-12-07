@@ -115,7 +115,7 @@ else
                                     var cell = draft.Nodes.Where(node => node.Slot == band.Slot).Select(static node => node.Cell).DefaultIfEmpty(-1).Max() + 1;
                                     if (cell < band.Columns * band.Rows)
                                     {
-                                        <button type="button" class="drop-cell" style="@canvasLayout.DropStyle(band, cell)" aria-label="@($"Drop module in {BuilderModuleCatalog.SlotName(band.Slot)}")"
+                                        <button type="button" class="drop-cell" disabled="@_busy" style="@canvasLayout.DropStyle(band, cell)" aria-label="@($"Drop module in {BuilderModuleCatalog.SlotName(band.Slot)}")"
                                                 @ondragover:preventDefault @ondrop="() => Drop(band.Slot)" @onclick="() => Drop(band.Slot)">
                                             @(_placing is null ? "Drop module here" : $"Place {_placing.Title} here")
                                         </button>

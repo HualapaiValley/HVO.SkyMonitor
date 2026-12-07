@@ -124,7 +124,7 @@ public sealed class ConstellationOptionsEditorTests
         Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
 
         cut.Find("#node-options-0-constellationLineThickness").Change(value);
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
 
         Assert.AreEqual(code, cut.Find(".option-errors li").GetAttribute("data-reason-code"));
         Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
@@ -141,7 +141,7 @@ public sealed class ConstellationOptionsEditorTests
         foreach (var invalid in InvalidColours)
         {
             cut.Find("#node-options-0-constellationLineColor").Change(invalid);
-            cut.ValidateBuilder();
+            cut.ValidateBuilder(expectEnabled: false);
             Assert.AreEqual(ProcessingOptionReasonCodes.WrongType, cut.Find(".option-errors li").GetAttribute("data-reason-code"));
         }
         cut.Find("#node-options-0-constellationLineColor").Change("#ff0000");
@@ -281,7 +281,7 @@ public sealed class ConstellationOptionsEditorTests
         cut.ValidateBuilder();
         Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + member).Change(input);
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
         Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);

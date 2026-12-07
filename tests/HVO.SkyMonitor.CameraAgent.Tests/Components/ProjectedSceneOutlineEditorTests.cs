@@ -81,7 +81,7 @@ public sealed class ProjectedSceneOutlineEditorTests
         Assert.IsFalse(cut.Find(Save).HasAttribute("disabled"));
 
         cut.Find(selector).Change(value);
-        cut.ValidateBuilder();
+        cut.ValidateBuilder(expectEnabled: false);
 
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
         Assert.AreEqual(1, previews);
