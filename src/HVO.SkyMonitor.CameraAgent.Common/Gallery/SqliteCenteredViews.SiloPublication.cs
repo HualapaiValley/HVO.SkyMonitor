@@ -2,7 +2,6 @@ using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using HVO.SkyMonitor.LocalFiles;
-using Microsoft.Extensions.Logging;
 using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Gallery;
@@ -181,12 +180,6 @@ internal sealed partial class SqliteCenteredViews
 
     private static string DeferredSiloViewPath(long order) =>
         Path.Combine(DeferredSiloViewsDirectory, order.ToString(CultureInfo.InvariantCulture) + ".pending");
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Silo centered view {BaseId}/{RevisionId} is deferred with outcome {Outcome}")]
-    private static partial void LogDeferredSiloView(ILogger logger, string baseId, string revisionId, string outcome);
-
-    [LoggerMessage(Level = LogLevel.Error, Message = "Silo centered view change {Order} could not be published")]
-    private static partial void LogSiloViewFailure(ILogger logger, long order);
 
     private async ValueTask<bool> IsSiloViewVisibleAsync(string baseId, string revisionId, CancellationToken cancellationToken) =>
         silo is null || silo.BindingVerified &&

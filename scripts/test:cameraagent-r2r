@@ -11,7 +11,9 @@ import subprocess
 import tempfile
 import time
 import unittest
+from uuid import UUID
 import xml.etree.ElementTree as ET
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLISH = ROOT / 'scripts/release:cameraagent-publish'
@@ -307,7 +309,7 @@ class CameraAgentR2R(unittest.TestCase):
         self.assertIn('HVO_READY_TO_RUN=true', workflow)
         self.assertIn('release:check-cameraagent-publish', workflow)
         self.assertIn('--created "$CREATED"', workflow)
-        self.assertIn('diff -u', workflow)
+        self.assertIn('release:check-cameraagent-publish --compare "$evidence/trial-1" "$evidence/trial-2"', workflow)
         dockerfile = (ROOT / 'src/HVO.SkyMonitor.CameraAgent/Dockerfile').read_text()
         self.assertIn('ARG HVO_READY_TO_RUN=false', dockerfile)
         self.assertIn('FROM scratch AS cameraagent-publish', dockerfile)
@@ -316,6 +318,126 @@ class CameraAgentR2R(unittest.TestCase):
         self.assertIn('window.Blazor', dockerfile)
         for path in (ROOT / 'docker-compose.apps.yml', ROOT / '.devcontainer/devcontainer.json'):
             self.assertNotIn('HVO_READY_TO_RUN', path.read_text())
+
+
+def portable_pdb(documents, *, compress=False, wide=False, stamp=0):
+    """Build a standalone Portable PDB with Document and CustomDebugInformation rows."""
+    blobs = bytearray(b'\0')
+
+    def compressed_index(value):
+        if value < 0x80:
+            return bytes([value])
+        if value < 0x4000:
+            return struct.pack('>H', value | 0x8000)
+        return struct.pack('>I', value | 0xc0000000)
+
+    def add_blob(data):
+        index = len(blobs)
+        blobs.extend(compressed_index(len(data)) + data)
+        return index
+
+    if wide:
+        # A valid padding blob puts the real blob offsets beyond the 16-bit range.
+        add_blob(bytes(65536))
+
+    doc_rows, debug_rows = bytearray(), bytearray()
+    for number, (name, source) in enumerate(documents, 1):
+        part_indices = [add_blob(part.encode()) for part in name.split('/')]
+        name_index = add_blob(b'/' + b''.join(compressed_index(part) for part in part_indices))
+        if compress:
+            compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+            value = struct.pack('<I', len(source)) + compressor.compress(source) + compressor.flush()
+        else:
+            value = b'\0' * 4 + source
+        parent = (number << 5) | 22  # HasCustomDebugInformation(Document)
+        doc_rows.extend(struct.pack('<IHIH' if wide else '<4H', name_index, 0, 0, 0))
+        debug_rows.extend(struct.pack('<IHI' if wide else '<3H', parent, 1, add_blob(value)))
+
+    # A large external TypeDef table forces a four-byte HasCustomDebugInformation index.
+    external = struct.pack('<16xIIQ', stamp, 0, 1 << 2 if wide else 0)
+    if wide:
+        external += struct.pack('<I', 2048)
+    mask = (1 << 0x30) | (1 << 0x37)
+    tables = struct.pack('<IBBBBQQII', 0, 2, 0, 4 if wide else 0, 1, mask, 1 << 0x37,
+                         len(documents), len(documents)) + doc_rows + debug_rows
+    streams = {
+        b'#Pdb': external,
+        b'#~': tables,
+        b'#Blob': blobs,
+        b'#GUID': UUID('0e8a571b-6926-466e-b4ad-8ab04611f5fe').bytes_le,
+    }
+    version = b'PDB v1.0\0\0\0\0'
+    header = bytearray(struct.pack('<4sHHII', b'BSJB', 1, 1, 0, len(version)) +
+                       version + struct.pack('<HH', 0, len(streams)))
+    offset = len(header) + sum(8 + ((len(name) + 4) & ~3) for name in streams)
+    contents = bytearray()
+    for name, stream in streams.items():
+        header.extend(struct.pack('<II', offset + len(contents), len(stream)))
+        header.extend(name.ljust((len(name) + 4) & ~3, b'\0'))
+        contents.extend(stream)
+        contents.extend(bytes(-len(stream) % 4))
+    return bytes(header + contents)
+
+
+class PublishComparison(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.first, self.second = root / 'trial-1', root / 'trial-2'
+        for trial in (self.first, self.second):
+            trial.mkdir()
+        self.inventory = runpy.run_path(str(CHECK))['inventory']
+
+    def compare(self, first_pdb, second_pdb, *, dll_differs=False):
+        for number, (trial, pdb) in enumerate(((self.first, first_pdb), (self.second, second_pdb))):
+            (trial / 'app.dll').write_bytes(b'app' + bytes([number if dll_differs else 0]))
+            (trial / 'app.pdb').write_bytes(pdb)
+            trial.with_suffix('.files.json').write_text(json.dumps(self.inventory(trial), indent=2) + '\n')
+        return subprocess.run([str(CHECK), '--compare', str(self.first), str(self.second)], capture_output=True, text=True)
+
+    def test_identical_publish_passes_without_diagnostics(self):
+        pdb = portable_pdb([('Generator/LoggerMessage.g.cs', b'partial class Camera {}\n')], compress=True)
+        result = self.compare(pdb, pdb)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+
+    def test_publish_mismatch_reports_first_differing_source_and_line(self):
+        first_docs = [('AA.g.cs', b'unchanged\n'), ('Generator/LoggerMessage.g.cs', b'partial class Camera\nLogA();\n'),
+                      ('ZZ.g.cs', b'old\n')]
+        second_docs = [('ZZ.g.cs', b'new\n'), ('Generator/LoggerMessage.g.cs', b'partial class Camera\nLogB();\n'),
+                       ('AA.g.cs', b'unchanged\n')]
+        for dll_differs, wide in ((False, False), (True, True)):
+            with self.subTest(dll_differs=dll_differs, wide=wide):
+                result = self.compare(portable_pdb(first_docs, compress=True, wide=wide), portable_pdb(second_docs),
+                                      dll_differs=dll_differs)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('--- ' + str(self.first.with_suffix('.files.json')), result.stdout)
+                self.assertIn("'app.pdb': first differing embedded source is 'Generator/LoggerMessage.g.cs'", result.stdout)
+                self.assertIn('First differing line: 2', result.stdout)
+                self.assertIn("Trial 1: b'LogA();\\n'", result.stdout)
+                self.assertIn("Trial 2: b'LogB();\\n'", result.stdout)
+                self.assertNotIn('ZZ.g.cs', result.stdout)
+
+    def test_different_pdb_with_identical_source_still_fails(self):
+        docs = [('Generator/LoggerMessage.g.cs', b'partial class Camera {}\n')]
+        result = self.compare(portable_pdb(docs), portable_pdb(docs, compress=True, stamp=1), dll_differs=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("'app.pdb': no differing embedded source found", result.stdout)
+
+    def test_missing_source_is_reported(self):
+        docs = [('Generator/LoggerMessage.g.cs', b'partial class Camera {}\n')]
+        result = self.compare(portable_pdb(docs), portable_pdb([('ZZ.g.cs', b'other\n')]))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("'app.pdb': first differing embedded source is 'Generator/LoggerMessage.g.cs'", result.stdout)
+        self.assertIn('Embedded only in trial 1.', result.stdout)
+
+    def test_invalid_pdb_still_fails_with_the_inventory_diff(self):
+        pdb = portable_pdb([('Generated.cs', b'class Camera {}')])
+        result = self.compare(pdb, b'not a PDB')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('+++ ' + str(self.second.with_suffix('.files.json')), result.stdout)
+        self.assertIn('cannot compare Portable PDB embedded sources', result.stdout)
+        self.assertNotIn('Traceback', result.stderr)
 
 
 

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Check CameraAgent's release FDD/R2R layout and bundled time data, and retain every published-file hash."""
+"""Check CameraAgent's release publish layout or compare the file inventories from two trials."""
 import argparse
 from datetime import datetime
+from difflib import unified_diff
 from email.utils import format_datetime
 import hashlib
+from itertools import zip_longest
 import json
 from pathlib import Path
 import struct
 import sys
+from uuid import UUID
+import zlib
 
 # CoreCLR v10.0.0 pedecoder.h: native-image machine = PE machine XOR Linux (0x7b79).
 # https://github.com/dotnet/runtime/blob/v10.0.0/src/coreclr/inc/pedecoder.h
@@ -17,6 +21,194 @@ MACHINES = {'linux-x64': 0x8664 ^ 0x7B79, 'linux-arm64': 0xAA64 ^ 0x7B79}
 # https://github.com/dotnet/runtime/blob/v10.0.13/src/coreclr/pal/inc/pal.h
 # https://github.com/dotnet/runtime/blob/v10.0.13/src/coreclr/tools/aot/ILCompiler.ReadyToRun/Compiler/DependencyAnalysis/ReadyToRun/RuntimeFunctionsTableNode.cs
 RUNTIME_FUNCTION_SIZES = {'linux-x64': 12, 'linux-arm64': 8}
+
+# Portable PDB metadata layout (including HasCustomDebugInformation and EmbeddedSource):
+# https://github.com/dotnet/runtime/blob/v10.0.0/docs/design/specs/PortablePdb-Metadata.md
+EMBEDDED_SOURCE = UUID('0e8a571b-6926-466e-b4ad-8ab04611f5fe').bytes_le
+DOCUMENT_PARENT_TAG = 22
+DEBUG_PARENT_TABLES = (6, 4, 1, 2, 8, 9, 10, 0, 14, 23, 20, 17, 26, 27,
+                       32, 35, 38, 39, 40, 42, 44, 43, 48, 50, 51, 52, 53)
+
+
+def checked_slice(data, offset, size):
+    if offset < 0 or size < 0 or offset + size > len(data):
+        raise ValueError('truncated Portable PDB metadata')
+    return data[offset:offset + size]
+
+
+def portable_pdb_streams(data):
+    if data[:4] != b'BSJB':
+        raise ValueError('not a Portable PDB')
+    version_length, = struct.unpack_from('<I', data, 12)
+    offset = 16 + version_length
+    count, = struct.unpack_from('<H', data, offset + 2)
+    offset += 4
+    streams = {}
+    for _ in range(count):
+        start, size = struct.unpack_from('<II', data, offset)
+        end = data.index(b'\0', offset + 8, offset + 40)
+        name = data[offset + 8:end].decode('ascii')
+        streams[name] = checked_slice(data, start, size)
+        offset = (end + 4) & ~3
+    return streams
+
+
+def compressed_uint(data, offset):
+    first, = struct.unpack_from('B', data, offset)
+    if first < 0x80:
+        return first, offset + 1
+    if first < 0xc0:
+        value, = struct.unpack_from('>H', data, offset)
+        return value & 0x3fff, offset + 2
+    if first < 0xe0:
+        value, = struct.unpack_from('>I', data, offset)
+        return value & 0x1fffffff, offset + 4
+    raise ValueError('invalid compressed integer in Portable PDB')
+
+
+def row_counts(data, mask, start):
+    tables = [table for table in range(64) if mask & (1 << table)]
+    return dict(zip(tables, struct.unpack_from(f'<{len(tables)}I', data, start)))
+
+
+def embedded_sources(data):
+    streams = portable_pdb_streams(data)
+    tables = streams['#~']
+    heap_flags, valid_tables = struct.unpack_from('<BxQ', tables, 6)
+    rows = row_counts(tables, valid_tables, 24)
+    if not rows.keys() <= set(range(0x30, 0x38)):
+        raise ValueError('unexpected metadata tables in Portable PDB')
+    if not rows.get(0x37):
+        return {}
+    pdb = streams['#Pdb']
+    blob_heap = streams['#Blob']
+    guid_heap = streams['#GUID']
+    external_mask, = struct.unpack_from('<Q', pdb, 24)
+    all_rows = row_counts(pdb, external_mask, 32) | rows
+
+    def index_size(table):
+        return 4 if all_rows.get(table, 0) >= 1 << 16 else 2
+
+    def blob(index):
+        length, offset = compressed_uint(blob_heap, index)
+        return checked_slice(blob_heap, offset, length)
+
+    def document_name(index):
+        name = blob(index)
+        first, = struct.unpack_from('B', name)
+        separator_size = 1 if first < 0x80 else 2 if first < 0xe0 else 3 if first < 0xf0 else 4
+        separator = checked_slice(name, 0, separator_size).rstrip(b'\0')
+        parts = []
+        offset = separator_size
+        while offset < len(name):
+            part_index, offset = compressed_uint(name, offset)
+            parts.append(blob(part_index))
+        return separator.join(parts).decode('utf-8')
+
+    string_size = 4 if heap_flags & 1 else 2
+    guid_size = 4 if heap_flags & 2 else 2
+    blob_size = 4 if heap_flags & 4 else 2
+    parent_size = 4 if any(all_rows.get(table, 0) >= 1 << 11 for table in DEBUG_PARENT_TABLES) else 2
+    method_size = index_size(0x06)
+    import_scope_size = index_size(0x35)
+    row_sizes = {
+        0x30: 2 * (blob_size + guid_size),  # Document
+        0x31: index_size(0x30) + blob_size,  # MethodDebugInformation
+        0x32: method_size + import_scope_size + index_size(0x33) + index_size(0x34) + 8,  # LocalScope
+        0x33: 4 + string_size,  # LocalVariable
+        0x34: string_size + blob_size,  # LocalConstant
+        0x35: import_scope_size + blob_size,  # ImportScope
+        0x36: 2 * method_size,  # StateMachineMethod
+    }
+    documents = 24 + 4 * len(rows)
+    custom_debug_info = documents + sum(rows.get(table, 0) * size for table, size in row_sizes.items())
+    indices = {2: 'H', 4: 'I'}
+    debug_row = struct.Struct(f'<{indices[parent_size]}{indices[guid_size]}{indices[blob_size]}')
+    debug_rows = checked_slice(tables, custom_debug_info, rows[0x37] * debug_row.size)
+    sources = {}
+    for parent, kind, value in debug_row.iter_unpack(debug_rows):
+        if parent & 0x1f != DOCUMENT_PARENT_TAG or checked_slice(guid_heap, (kind - 1) * 16, 16) != EMBEDDED_SOURCE:
+            continue
+        document_row = parent >> 5
+        if not 1 <= document_row <= rows.get(0x30, 0):
+            raise ValueError('invalid EmbeddedSource document row')
+        offset = documents + (document_row - 1) * row_sizes[0x30]
+        name_index, = struct.unpack_from(f'<{indices[blob_size]}', tables, offset)
+        name = document_name(name_index)
+        embedded = blob(value)
+        size, = struct.unpack_from('<i', embedded)
+        if size < 0:
+            raise ValueError('negative EmbeddedSource length')
+        source = embedded[4:]
+        if size:
+            decompressor = zlib.decompressobj(wbits=-zlib.MAX_WBITS)
+            source = decompressor.decompress(source, size + 1)
+            if len(source) != size or not decompressor.eof or decompressor.unused_data:
+                raise ValueError('invalid compressed EmbeddedSource length or stream')
+        sources[name] = source
+    return sources
+
+
+def describe_source_difference(name, first_pdb, second_pdb):
+    try:
+        first = embedded_sources(first_pdb.read_bytes())
+        second = embedded_sources(second_pdb.read_bytes())
+    except (OSError, ValueError, KeyError, struct.error, zlib.error) as error:
+        print(f'{name!r}: cannot compare Portable PDB embedded sources ({error})')
+        return
+
+    for document in sorted(first.keys() | second.keys()):
+        left, right = first.get(document), second.get(document)
+        if left == right:
+            continue
+        print(f'{name!r}: first differing embedded source is {document!r}')
+        if left is None or right is None:
+            print(f'  Embedded only in {"trial 2" if left is None else "trial 1"}.')
+            return
+        for number, (before, after) in enumerate(zip_longest(left.splitlines(keepends=True),
+                                                           right.splitlines(keepends=True)), 1):
+            if before != after:
+                print(f'  First differing line: {number}')
+                for trial, line in enumerate((before, after), 1):
+                    excerpt = '<end of file>' if line is None else repr(line[:200]) + ('...' if len(line) > 200 else '')
+                    print(f'  Trial {trial}: {excerpt}')
+                return
+    print(f'{name!r}: no differing embedded source found')
+
+
+def compare_trials(first, second):
+    first_manifest, second_manifest = (trial.with_name(trial.name + '.files.json') for trial in (first, second))
+    before, after = first_manifest.read_bytes(), second_manifest.read_bytes()
+    if before == after:
+        return 0
+    sys.stdout.writelines(unified_diff(before.decode().splitlines(keepends=True), after.decode().splitlines(keepends=True),
+                                      fromfile=str(first_manifest), tofile=str(second_manifest)))
+    left = {record['path']: record for record in json.loads(before)}
+    right = {record['path']: record for record in json.loads(after)}
+    pdb_names = set()
+    for name in left.keys() | right.keys():
+        path = Path(name)
+        if left.get(name) == right.get(name) or path.suffix not in ('.dll', '.pdb'):
+            continue
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError(f'invalid publish inventory path: {name!r}')
+        pdb_names.add(path.with_suffix('.pdb').as_posix())
+    for name in sorted(pdb_names):
+        if name in left and name in right:
+            describe_source_difference(name, first / name, second / name)
+    return 1
+
+
+def compare_main(args):
+    parser = argparse.ArgumentParser(description='Compare two CameraAgent trials using their sibling .files.json manifests.')
+    parser.add_argument('first', type=Path)
+    parser.add_argument('second', type=Path)
+    trials = parser.parse_args(args)
+    try:
+        return compare_trials(trials.first, trials.second)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f'CameraAgent publish comparison failed: {error}', file=sys.stderr)
+        return 1
 
 
 def inspect_r2r(path, rid):
@@ -183,7 +375,9 @@ def check(root, rid, created=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ['--compare']:
+        return compare_main(sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog='To compare trials, use --compare FIRST SECOND.')
     parser.add_argument('publish', type=Path)
     parser.add_argument('--rid', required=True, choices=MACHINES)
     parser.add_argument('--created', required=True, help='Immutable UTC HVO_CREATED input used for this publish')
