@@ -79,6 +79,27 @@
       "required": true
     },
     {
+      "type": "Preview",
+      "id": "NightlyPreview",
+      "order": 55,
+      "options": {
+        "recipeVersion": "fixed-native-gamma-v1",
+        "outputVariant": "nightly-preview",
+        "fixedTransfer": {
+          "blackLevel": 64,
+          "whiteLevel": 4095,
+          "gamma": 2.2
+        }
+      },
+      "dependsOn": [
+        "$raw"
+      ],
+      "required": false,
+      "publication": {
+        "persistence": "durable-local"
+      }
+    },
+    {
       "type": "CloudAssessment",
       "id": "CloudAssessment",
       "order": 60,
@@ -152,7 +173,7 @@
           "RainState",
           "CloudCover"
         ],
-        "topLeftTemplate": "CAPTURE {{capture.sequence}}\n{{capture.width}} × {{capture.height}} PIXELS\nUTC {{time.captureLegacyUtc}}",
+        "topLeftTemplate": "CAPTURE {{capture.sequence}}\n{{capture.width}} \u00d7 {{capture.height}} PIXELS\nUTC {{time.captureLegacyUtc}}",
         "topRightTemplate": "ACQUISITION\nSCHEDULE {{acquisition.scheduleProfile}}\nEXPOSURE {{acquisition.exposureSeconds|fixed3}} S\nGAIN {{acquisition.gain|fixed3}}\nOFFSET {{acquisition.offset|fixed1}}\nSETPOINT {{acquisition.sensorSetpointC|fixed1}} C",
         "bottomLeftTemplate": "ENVIRONMENT\nAirTemperature {{environment.airTemperature}} C\nRelativeHumidity {{environment.relativeHumidity}} %\nAtmosphericPressure {{environment.atmosphericPressure}} Pa\nWindSpeed {{environment.windSpeed}} m/s\nRainState {{environment.rainState}} TRUE/FALSE\nCloudCover {{environment.cloudCover}} fraction [0,1]",
         "bottomRightTemplate": "LINEAGE\nCATALOG {{lineage.catalog.name}} {{lineage.catalog.version}}\nCALIBRATION {{lineage.calibration.version}} / {{lineage.calibration.shortHash}}\nSTACK {{stack.count}} {{stack.integrationSeconds|fixed3}} S\nPROFILE {{lineage.processing.version}} / {{lineage.processing.shortHash}}"

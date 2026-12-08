@@ -202,7 +202,8 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
             await fixture.StartHostAsync().ConfigureAwait(false);
             if (!requireOwnerPasswordReplacement)
             {
-                await CompleteOwnerBootstrapForExistingAcceptanceTestsAsync(fixture.Services).ConfigureAwait(false);
+                await CompleteOwnerBootstrapForExistingAcceptanceTestsAsync(fixture.Services, overrides["LocalIdentity:AdminEmail"]!)
+                    .ConfigureAwait(false);
             }
             await SeedNonOwnerAsync(fixture.Services).ConfigureAwait(false);
             return fixture;
@@ -380,11 +381,11 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         }
     }
 
-    private static async Task CompleteOwnerBootstrapForExistingAcceptanceTestsAsync(IServiceProvider services)
+    private static async Task CompleteOwnerBootstrapForExistingAcceptanceTestsAsync(IServiceProvider services, string ownerEmail)
     {
         using var scope = services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var owner = await users.FindByEmailAsync(OwnerEmail).ConfigureAwait(false)
+        var owner = await users.FindByEmailAsync(ownerEmail).ConfigureAwait(false)
             ?? throw new InvalidOperationException("The browser acceptance owner was not seeded.");
         owner.PasswordChangeRequired = false;
         var result = await users.UpdateAsync(owner).ConfigureAwait(false);

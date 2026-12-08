@@ -1,32 +1,24 @@
+using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Services;
 
-public enum ScheduledPipelineProduct { TimeLapse, Keogram, StarTrail }
-
-public sealed record ScheduledProductPin(ScheduledPipelineProduct Product, string? StillSourceNodeId = null)
+/// <summary>Reads the active graph's automation usage and checks draft still sources against the same contract.</summary>
+internal interface IScheduledProductPinProvider
 {
-    public string? NodeId => Product == ScheduledPipelineProduct.TimeLapse ? "$raw" : StillSourceNodeId;
+    ValueTask<CameraAgentAutomationGraphUsage> ReadGraphUsageAsync(CancellationToken cancellationToken);
+
+    ValueTask<IReadOnlyList<NightlyProductSourceChoice>?> ReadDraftSourcesAsync(
+        CapturePipelineConfig pipeline, CancellationToken cancellationToken);
 }
 
-/// <summary>Provides configured product sources for read-only pins on a processing graph.</summary>
-public interface IScheduledProductPinProvider
+internal sealed record ScheduledStillSource(
+    CameraAgentAutomationNodeUsage Usage, NightlyProductOptions Preset, bool PendingRestart)
 {
-    ValueTask<IReadOnlyList<ScheduledProductPin>> ReadAsync(CancellationToken cancellationToken);
-}
-
-internal static class ConfiguredScheduledProductPins
-{
-    public static IReadOnlyList<ScheduledProductPin> From(CameraAgentHostOptions? options)
-    {
-        var pins = new List<ScheduledProductPin>();
-        if (options?.TimeLapses.Enabled == true)
-            pins.Add(new(ScheduledPipelineProduct.TimeLapse));
-        if (options?.NightlyProducts is { Enabled: true, SourceNodeId: { Length: > 0 } source })
-        {
-            pins.Add(new(ScheduledPipelineProduct.Keogram, source));
-            pins.Add(new(ScheduledPipelineProduct.StarTrail, source));
-        }
-        return pins;
-    }
+    public static bool Matches(NightlyProductOptions preset, NightlyProductSourceChoice source)
+        => source.NodeId == preset.SourceNodeId &&
+           (preset.SourceOutputVariant is null || source.OutputVariant == preset.SourceOutputVariant) &&
+           string.Equals(source.RecipeIdentitySha256, preset.SourceRecipeIdentitySha256, StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(source.RigProfileSha256, preset.RigProfileSha256, StringComparison.OrdinalIgnoreCase);
 }

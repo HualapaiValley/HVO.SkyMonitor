@@ -1,14 +1,14 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
-using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
@@ -38,7 +38,10 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     private CapturePipelineConfig? _validatedPipeline;
     private IReadOnlyList<CaptureProcessingCatalogNode> _catalog = [];
     private IReadOnlyList<CaptureProcessingDisabledDependencyConflict> _conflicts = [];
-    private IReadOnlyList<ScheduledProductPin> _pins = [];
+    private CameraAgentAutomationGraphUsage _automationUsage = new(null, []);
+    private bool _automationUsageUnavailable;
+    private IReadOnlyList<NightlyProductSourceChoice>? _draftStillSources;
+    private long _checkedSourceGeneration = -1;
     private ProcessingGraphRevisionState? _saved;
     private readonly Stack<BuilderDraft.EditState> _undo = new();
     private readonly Stack<BuilderDraft.EditState> _redo = new();
@@ -114,12 +117,11 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
                     detail.State.RevisionId, detail.NodeVersions, GraphService.StepAliases);
                 catalog = detail.Plan?.NodeCatalog ?? [];
             }
-            var pins = Services.GetService<IScheduledProductPinProvider>() is { } provider
-                ? await provider.ReadAsync(token)
-                : ConfiguredScheduledProductPins.From(Services.GetService<IOptions<CameraAgentHostOptions>>()?.Value);
+            var usage = await ReadAutomationUsageAsync(token);
             if (generation != _generation)
                 return;
-            _pins = pins;
+            _automationUsage = usage ?? new(null, []);
+            _automationUsageUnavailable = usage is null;
             _loading = false;
             _initialFrom = routeSource;
             _loadedFromSection = fromSection;
@@ -136,6 +138,31 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
                 _loading = false;
         }
     }
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Automation usage is advisory and a failed read must leave the graph editor usable.")]
+    private async ValueTask<CameraAgentAutomationGraphUsage?> ReadAutomationUsageAsync(CancellationToken cancellationToken)
+    {
+        if (Services.GetService<IScheduledProductPinProvider>() is not { } provider)
+            return new CameraAgentAutomationGraphUsage(null, []);
+        try
+        {
+            return await provider.ReadGraphUsageAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            if (Services.GetService<ILogger<ProcessingGraphEditorPage>>() is { } logger)
+                LogAutomationUsageFailed(logger, exception.GetType().Name);
+            return null;
+        }
+    }
+
+    [LoggerMessage(LogLevel.Warning, "Pipeline builder automation usage is unavailable ({FailureType}).")]
+    private static partial void LogAutomationUsageFailed(ILogger logger, string failureType);
 
     private void OpenDraft(BuilderDraft draft)
     {
@@ -191,7 +218,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         {
             Select(_draft!.Nodes.FirstOrDefault(node => node.Module == module));
             if (_selected is null)
-                Message(module.Scheduled ? "Configure this product from Schedule." : "This built-in stage is supplied by centered profiles.", false);
+                Message(module.Scheduled ? "Configure this product in Automations." : "This built-in stage is supplied by centered profiles.", false);
             if (module.Scheduled)
                 _scheduledModule = module;
             return;
@@ -309,12 +336,50 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         => module.Title.Contains(_search.Trim(), StringComparison.OrdinalIgnoreCase) ||
             module.Alias.Contains(_search.Trim(), StringComparison.OrdinalIgnoreCase);
 
-    private static string PinLabel(ScheduledPipelineProduct product) => product switch
+    private IEnumerable<CameraAgentAutomationNodeUsage> UsagesFor(BuilderNode node)
+        => node.Id == BuilderModuleCatalog.Raw || node.IsStillSourceKind
+            ? _automationUsage.Usages.Where(usage => usage.NodeId == node.Id)
+            : [];
+
+    private string? StillSourceProblem(BuilderDraft draft, ScheduledStillSource binding)
     {
-        ScheduledPipelineProduct.TimeLapse => "Time-lapse",
-        ScheduledPipelineProduct.Keogram => "Keogram",
-        _ => "Star trail"
-    };
+        var node = draft.Find(binding.Usage.NodeId);
+        if (node is null || node.Id != binding.Usage.NodeId)
+            return "is missing";
+        if (!node.Row.Enabled)
+            return "is disabled";
+        if (!node.IsStillSourceKind || !draft.HasEnabledStillInput(node) ||
+            _draftStillSources?.Any(source => ScheduledStillSource.Matches(binding.Preset, source)) == false)
+            return "no longer produces the pinned still output";
+        return null;
+    }
+
+    private async Task CheckDraftStillSourcesAsync(BuilderDraft draft)
+    {
+        var generation = _generation;
+        if (_checkedSourceGeneration == generation || _automationUsage.StillSources.Count == 0 ||
+            Services.GetService<IScheduledProductPinProvider>() is not { } provider)
+            return;
+
+        _checkedSourceGeneration = generation;
+        if (!draft.TryCompile(out var pipeline, out _, requireAcknowledgement: false))
+            return;
+
+        var token = _lifetime.Token;
+        try
+        {
+            var sources = await provider.ReadDraftSourcesAsync(pipeline, token);
+            if (sources is not null && generation == _generation)
+            {
+                _draftStillSources = sources;
+                if (_automationUsage.StillSources.Any(binding => StillSourceProblem(draft, binding) is not null))
+                    StateHasChanged();
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+    }
 
     private void SelectFromCanvas(BuilderNode node)
     {
@@ -385,6 +450,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         _busy = false;
         _plan = null;
         _validatedPipeline = null;
+        _draftStillSources = null;
         _conflicts = [];
         _saved = null;
         _message = null;
@@ -616,7 +682,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (_draft is null || _loading)
+        if (_draft is not { } draft || _loading)
             return;
         if (_fitOnRender)
         {
@@ -630,6 +696,8 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         }
         if (_selected is { } node && BuilderOverlayPreview.For(node) is { } preview)
             await InvokeModuleAsync("drawOverlay", _overlay, preview);
+        if (ReferenceEquals(_draft, draft) && !_loading)
+            await CheckDraftStillSourcesAsync(draft);
     }
 
     internal static string NextRevisionLabel(string current)

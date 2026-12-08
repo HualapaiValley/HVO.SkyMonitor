@@ -2,6 +2,8 @@ using System.Text.Json;
 using Bunit;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
@@ -32,7 +34,7 @@ public sealed partial class ProcessingGraphEditorPageTests
         CollectionAssert.AreEqual(BuilderModuleCatalog.Spine.Select(static item => item.Id).ToArray(), fixedNodes);
         Assert.HasCount(39, cut.FindAll(".palette-module[data-module]"));
         Assert.HasCount(6, cut.FindAll(".canvas-band:not(.band-spine)"));
-        Assert.HasCount(19, cut.FindAll(".canvas-node:not([data-node-id='$raw'])"));
+        Assert.HasCount(20, cut.FindAll(".canvas-node:not([data-node-id='$raw'])"));
         Assert.DoesNotContain("Annotation", cut.FindAll(".palette-module").Select(static node => node.GetAttribute("data-module")));
         Assert.DoesNotContain("MeteorShowers", cut.FindAll(".palette-module").Select(static node => node.GetAttribute("data-module")));
         Assert.IsEmpty(cut.FindAll("input[aria-label*='exposure'],input[aria-label*='cadence']"));
@@ -85,15 +87,48 @@ public sealed partial class ProcessingGraphEditorPageTests
     }
 
     [TestMethod]
-    public void SchedulePinsUseTheirRealNodeIds()
+    public void SchedulePinsUseTheirRealNodeIdsAndOnlyEnabledDefinitionsWarn()
     {
         using var context = new BunitContext();
         context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins());
         var service = Configure(context);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.HasCount(1, cut.FindAll("[data-node-id='$raw'] .product-pin"));
-        Assert.HasCount(2, cut.FindAll("[data-node-id='CombinedPreview'] .product-pin"));
-        Assert.IsTrue(cut.FindAll(".product-pin").All(static pin => pin.GetAttribute("href") == "/operations/schedule"));
+        Assert.HasCount(2, cut.FindAll("[data-node-id='NightlyPreview'] .product-pin"));
+        Assert.HasCount(0, cut.FindAll("[data-node-id='CombinedPreview'] .product-pin"));
+        Assert.AreEqual("/operations/automations?definition=nightly-trails",
+            cut.Find(".disabled-pin").GetAttribute("href"));
+        StringAssert.Contains(cut.Find(".disabled-pin").GetAttribute("aria-label"), "Nightly trails (Star trail, disabled)", StringComparison.Ordinal);
+        Assert.IsEmpty(cut.FindAll(".automation-breaks"));
+
+        cut.Find("button[aria-label='Enable NightlyPreview']").Click();
+        var warning = cut.Find(".automation-breaks");
+        StringAssert.Contains(warning.TextContent, "NightlyPreview is disabled", StringComparison.Ordinal);
+        Assert.AreEqual("/operations/automations?definition=nightly-keogram", warning.QuerySelector("a")!.GetAttribute("href"));
+        Assert.IsFalse(warning.TextContent.Contains("Nightly trails", StringComparison.Ordinal));
+        cut.Find("#builder-save").Click();
+        Assert.AreEqual(false, service.Created.Single().Pipeline.Steps.Single(step => step.Id == "NightlyPreview").Enabled);
+
+        cut.Find("button[aria-label='Undo']").Click();
+        Assert.IsEmpty(cut.FindAll(".automation-breaks"));
+        cut.Find("[data-node-id='NightlyPreview'] .select-node").Click();
+        cut.FindAll(".builder-inspector button").Single(button => button.TextContent == "Remove").Click();
+        StringAssert.Contains(cut.Find(".automation-breaks").TextContent, "NightlyPreview is missing", StringComparison.Ordinal);
+        Assert.HasCount(1, cut.FindAll(".product-pin"));
+    }
+
+    [TestMethod]
+    public void UnavailableAutomationUsageLeavesDraftSavingAvailable()
+    {
+        using var context = new BunitContext();
+        context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins(unavailable: true));
+        var service = Configure(context);
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+
+        Assert.IsEmpty(cut.FindAll(".product-pin"));
+        StringAssert.Contains(cut.Find(".automation-breaks").TextContent, "Scheduled usage is unavailable", StringComparison.Ordinal);
+        cut.Find("#builder-save").Click();
+        Assert.HasCount(1, service.Created);
     }
 
     [TestMethod]
@@ -142,6 +177,7 @@ public sealed partial class ProcessingGraphEditorPageTests
 
         Assert.IsTrue(draft.TryCompile(out var pipeline, out var errors), string.Join(", ", errors));
         Assert.IsFalse(pipeline.Steps.Any(step => step.Type == "Splitter"));
+        Assert.IsNull(pipeline.Steps.Single(step => step.Id == first.Id).Publication);
         CollectionAssert.AreEqual(RawDependency, pipeline.Steps.Single(step => step.Id == first.Id).DependsOn!.ToArray());
         CollectionAssert.AreEqual(RawDependency, pipeline.Steps.Single(step => step.Id == second.Id).DependsOn!.ToArray());
         var exported = draft.Export(pipeline);
@@ -175,7 +211,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void InstallerStarterMatchesCanonicalFixtureAndAllGraphModulesHaveTypedDescriptors()
     {
-        var fixture = Path.Combine(FindRepoRoot(), "tests", "fixtures", "installer-configuration-defaults", "installer-defaults-4.camera-module.json");
+        var fixture = Path.Combine(FindRepoRoot(), "tests", "fixtures", "installer-configuration-defaults", "installer-defaults-5.camera-module.json");
         using var document = JsonDocument.Parse(File.ReadAllText(fixture));
         var expected = document.RootElement.GetProperty("pipeline").Deserialize<CapturePipelineConfig>(FixtureJson)!;
         var draft = BuilderDraft.Start(PipelineBuilderTestSetup.Aliases);
@@ -232,14 +268,28 @@ public sealed partial class ProcessingGraphEditorPageTests
         return service;
     }
 
-    private sealed class TestPins : IScheduledProductPinProvider
+    private sealed class TestPins(bool unavailable = false) : IScheduledProductPinProvider
     {
-        public ValueTask<IReadOnlyList<ScheduledProductPin>> ReadAsync(CancellationToken cancellationToken)
-            => ValueTask.FromResult<IReadOnlyList<ScheduledProductPin>>(
+        public ValueTask<CameraAgentAutomationGraphUsage> ReadGraphUsageAsync(CancellationToken cancellationToken)
+        {
+            if (unavailable)
+                return ValueTask.FromException<CameraAgentAutomationGraphUsage>(new IOException("The local automation store could not be read."));
+            var keogram = new CameraAgentAutomationNodeUsage("NightlyPreview", "nightly-keogram", "Nightly horizon", "Keogram",
+                true, "/operations/automations?definition=nightly-keogram");
+            var usage = new CameraAgentAutomationGraphUsage("rev-active",
             [
-                new(ScheduledPipelineProduct.TimeLapse, "ignored-still-selection"),
-                new(ScheduledPipelineProduct.Keogram, "CombinedPreview"),
-                new(ScheduledPipelineProduct.StarTrail, "CombinedPreview")
-            ]);
+                new("$raw", "hourly", "Hourly video", "Time-lapse", true, "/operations/automations?definition=hourly"),
+                keogram,
+                new("NightlyPreview", "nightly-trails", "Nightly trails", "Star trail", false, "/operations/automations?definition=nightly-trails")
+            ])
+            {
+                StillSources = [new(keogram, new NightlyProductOptions { SourceNodeId = "NightlyPreview" }, PendingRestart: false)]
+            };
+            return ValueTask.FromResult(usage);
+        }
+
+        public ValueTask<IReadOnlyList<NightlyProductSourceChoice>?> ReadDraftSourcesAsync(
+            CapturePipelineConfig pipeline, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<IReadOnlyList<NightlyProductSourceChoice>?>(null);
     }
 }

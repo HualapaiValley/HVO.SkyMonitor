@@ -251,13 +251,32 @@ public sealed class AutomationProductSettingsTests
         var options = new CameraAgentHostOptions { NightlyProducts = stills, TimeLapses = video };
         var usage = CameraAgentAutomationProducts.ProjectUsage(sources, state, options);
         Assert.HasCount(3, usage.Usages);
+        Assert.AreEqual(sources.GraphRevisionId, usage.GraphRevisionId);
         Assert.AreEqual("$raw", usage.Usages.Single(item => item.DefinitionId == "hourly").NodeId);
         Assert.AreEqual("/operations/automations?definition=trail", usage.Usages.Single(item => item.DefinitionId == "trail").Href);
         Assert.IsTrue(usage.Usages.Where(item => item.DefinitionId != "hourly").All(item => item.NodeId == Node));
+        Assert.HasCount(2, usage.StillSources);
+        Assert.IsTrue(usage.StillSources.All(item => !item.PendingRestart));
         graph.RevisionId = "graph-2";
         graph.Gamma = 1.8;
-        var changed = CameraAgentAutomationProducts.ProjectUsage(await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false), state, options);
+        var newSources = await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false);
+        var changed = CameraAgentAutomationProducts.ProjectUsage(newSources, state, options);
         Assert.AreEqual("$raw", changed.Usages.Single().NodeId);
+        Assert.IsTrue(changed.StillSources.All(binding => newSources.Sources.All(choice => !ScheduledStillSource.Matches(binding.Preset, choice))));
+
+        var pending = new NightlyProductOptions
+        {
+            Enabled = true, SourceNodeId = Node, SourceOutputVariant = Variant, RigProfileSha256 = source.RigProfileSha256,
+            SourceRecipeIdentitySha256 = newSources.Sources.Single().RecipeIdentitySha256
+        };
+        var pendingUsage = CameraAgentAutomationProducts.ProjectUsage(newSources, state with
+        {
+            Definitions = [Definition("pending", LocalAutomationTaskKind.StillImageGeneration, NightlyProductPreset.Target(NightlyProductKind.Keogram, pending))]
+        }, options, pending);
+        Assert.IsEmpty(pendingUsage.Usages);
+        var pendingBinding = Assert.ContainsSingle(pendingUsage.StillSources);
+        Assert.IsTrue(pendingBinding.PendingRestart);
+        Assert.AreEqual("/operations/automations?definition=pending", pendingBinding.Usage.Href);
     }
 
     [TestMethod]
