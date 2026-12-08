@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment;
 
@@ -54,7 +55,7 @@ internal static class CameraConfiguration
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentOutOfRangeException.ThrowIfLessThan(generation, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(generation, LatestGeneration);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(generation, CameraConfigurationDefaultsVersion.LatestGeneration);
         var schedule = CreateSchedule();
         var scheduleValidation = CaptureScheduleContract.Validate(schedule);
         if (!scheduleValidation.IsValid)
@@ -178,9 +179,6 @@ internal static class CameraConfiguration
             CameraPixelFormat.Mono16, 12, 16, FrameSamplePacking.ByteAligned,
             FrameStoredCodeTransform.RightAlignedV1, FrameLevelCodeSpace.NativeSample,
             64, 4095, 3872));
-
-    /// <summary>The newest generation <see cref="Generate(InstallRequest, Guid, int)"/> writes.</summary>
-    internal const int LatestGeneration = 5;
 
     private static string ReadHistoricalDependencyPolicy()
     {

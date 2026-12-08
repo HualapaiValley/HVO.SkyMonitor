@@ -74,7 +74,7 @@ else
                                     draggable="@(!module.IsHost && module.Slot != BuilderSlot.Spine && !BuilderModuleCatalog.IsSystem(module.Alias) ? "true" : "false")"
                                     @ondragstart="() => StartDrag(module)" @ondragend="EndDrag" @onclick="() => ChooseModule(module)">
                                 <strong>@module.Title</strong>
-                                <small>@module.Alias · @(module.Scheduled ? "Schedule" : BuilderModuleCatalog.SlotName(module.Slot))</small>
+                                <small>@module.Alias · @(module.Scheduled ? "Automations" : BuilderModuleCatalog.SlotName(module.Slot))</small>
                                 @if (count > 0) { <span class="palette-count">×@count</span> }
                             </button>
                         }

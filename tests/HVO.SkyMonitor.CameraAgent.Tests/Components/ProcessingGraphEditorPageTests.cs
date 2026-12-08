@@ -1,3 +1,5 @@
+extern alias InstallerRuntime;
+
 using System.Text.Json;
 using Bunit;
 using HVO.SkyMonitor.AgentCore;
@@ -7,8 +9,10 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.Deployment.Contracts;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
+using InstallerDefaults = InstallerRuntime::HVO.SkyMonitor.Deployment.CameraConfigurationDefaults;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -35,6 +39,8 @@ public sealed partial class ProcessingGraphEditorPageTests
         var fixedNodes = cut.FindAll(".canvas-node.locked").Take(10).Select(static node => node.GetAttribute("data-node-id")).ToArray();
         CollectionAssert.AreEqual(BuilderModuleCatalog.Spine.Select(static item => item.Id).ToArray(), fixedNodes);
         Assert.HasCount(39, cut.FindAll(".palette-module[data-module]"));
+        Assert.AreEqual("TimeLapse · Automations", cut.Find(".palette-module[data-module='TimeLapse'] small").TextContent);
+        Assert.AreEqual("NightlyProducts · Automations", cut.Find(".palette-module[data-module='NightlyProducts'] small").TextContent);
         Assert.HasCount(6, cut.FindAll(".canvas-band:not(.band-spine)"));
         Assert.HasCount(20, cut.FindAll(".canvas-node:not([data-node-id='$raw'])"));
         Assert.DoesNotContain("Annotation", cut.FindAll(".palette-module").Select(static node => node.GetAttribute("data-module")));
@@ -253,7 +259,9 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void InstallerStarterMatchesCanonicalFixtureAndAllGraphModulesHaveTypedDescriptors()
     {
-        var fixture = Path.Combine(FindRepoRoot(), "tests", "fixtures", "installer-configuration-defaults", "installer-defaults-5.camera-module.json");
+        var latestId = OperatingSystem.IsLinux() ? InstallerDefaults.Current.Id : CameraConfigurationDefaultsVersion.LatestId;
+        Assert.AreEqual(latestId, BuilderDraft.InstallerPipelineVersion);
+        var fixture = Path.Combine(FindRepoRoot(), "tests", "fixtures", "installer-configuration-defaults", $"{latestId}.camera-module.json");
         using var document = JsonDocument.Parse(File.ReadAllText(fixture));
         var expected = document.RootElement.GetProperty("pipeline").Deserialize<CapturePipelineConfig>(FixtureJson)!;
         var draft = BuilderDraft.Start(PipelineBuilderTestSetup.Aliases);
