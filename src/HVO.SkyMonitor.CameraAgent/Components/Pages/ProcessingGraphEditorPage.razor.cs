@@ -354,6 +354,8 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         return null;
     }
 
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Draft still-source checks are advisory and a failed check must leave the graph editor usable.")]
     private async Task CheckDraftStillSourcesAsync(BuilderDraft draft)
     {
         var generation = _generation;
@@ -362,12 +364,12 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
             return;
 
         _checkedSourceGeneration = generation;
-        if (!draft.TryCompile(out var pipeline, out _, requireAcknowledgement: false))
-            return;
-
         var token = _lifetime.Token;
         try
         {
+            if (!draft.TryCompile(out var pipeline, out _, requireAcknowledgement: false))
+                return;
+
             var sources = await provider.ReadDraftSourcesAsync(pipeline, token);
             if (sources is not null && generation == _generation)
             {
@@ -379,7 +381,15 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
+        catch (Exception exception)
+        {
+            if (Services.GetService<ILogger<ProcessingGraphEditorPage>>() is { } logger)
+                LogDraftStillSourcesFailed(logger, exception.GetType().Name);
+        }
     }
+
+    [LoggerMessage(LogLevel.Warning, "Pipeline builder draft still-source check failed ({FailureType}).")]
+    private static partial void LogDraftStillSourcesFailed(ILogger logger, string failureType);
 
     private void SelectFromCanvas(BuilderNode node)
     {

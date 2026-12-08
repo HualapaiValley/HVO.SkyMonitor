@@ -55,6 +55,46 @@ public sealed class AutomationProductSettingsTests
     }
 
     [TestMethod]
+    public async Task NightlyProductSourceCatalogueProjectsModifiedDraftAndRejectsInvalidGraph()
+    {
+        using var host = await CameraAgentSettingsHarness.CreateAsync(moduleType: "test").ConfigureAwait(false);
+        var configuration = new CameraAgentConfigurationAccessor();
+        configuration.SetConfiguration(host.CameraConfiguration);
+        using var services = new ServiceCollection()
+            .AddLogging()
+            .AddSiloTestInfrastructure(host.Configuration)
+            .BuildServiceProvider();
+        var catalogue = new NightlyProductSourceCatalogue(new Mock<IProcessingGraphOperations>(MockBehavior.Strict).Object,
+            configuration, services.GetRequiredService<ICaptureProcessingPipelineFactory>());
+
+        var storage = new CaptureProcessingStepConfig("Storage", DependsOn: [Node]);
+        var original = Preview(Variant, 2.2);
+        var modified = Preview("edited-nightly-preview", 1.8);
+        var originalSources = await catalogue.ReadDraftSourcesAsync(new([original, storage]), Token).ConfigureAwait(false);
+        var draftSources = await catalogue.ReadDraftSourcesAsync(new([modified, storage]), Token).ConfigureAwait(false);
+        Assert.IsNotNull(originalSources);
+        Assert.IsNotNull(draftSources);
+        var source = Assert.ContainsSingle(draftSources);
+        Assert.AreEqual(Node, source.NodeId);
+        Assert.AreEqual("edited-nightly-preview", source.OutputVariant);
+        Assert.AreNotEqual(Assert.ContainsSingle(originalSources).RecipeIdentitySha256, source.RecipeIdentitySha256);
+        Assert.AreEqual(RigProjectionContextFactory.CreateProfileHashSha256(host.CameraConfiguration.Rig), source.RigProfileSha256);
+        Assert.AreEqual(string.Empty, source.GraphRevisionId);
+
+        var invalid = modified with { DependsOn = ["missing-producer"] };
+        Assert.IsNull(await catalogue.ReadDraftSourcesAsync(new([invalid, storage]), Token).ConfigureAwait(false));
+
+        static CaptureProcessingStepConfig Preview(string variant, double gamma) => new("Preview", Node,
+            Options: JsonSerializer.SerializeToElement(new
+            {
+                recipeVersion = "fixed-native-gamma-v1",
+                outputVariant = variant,
+                fixedTransfer = new { blackLevel = 64, whiteLevel = 4095, gamma }
+            }),
+            DependsOn: ["$raw"], Publication: new(CaptureProcessingPersistenceMode.DurableLocal));
+    }
+
+    [TestMethod]
     public async Task CameraAgentSettingsServiceRefusesAWriteWhenTheCommandLineOverridesTheGeneratedRigPin()
     {
         const string rigPin = "CameraAgent:TimeLapses:RigProfileSha256";
@@ -151,8 +191,11 @@ public sealed class AutomationProductSettingsTests
             sourceCatalogue: graph.Create,
             runningStills: new NightlyProductOptions
             {
-                Enabled = true, SourceNodeId = Node, SourceRecipeIdentitySha256 = source.RecipeIdentitySha256,
-                SourceOutputVariant = source.OutputVariant, RigProfileSha256 = source.RigProfileSha256,
+                Enabled = true,
+                SourceNodeId = Node,
+                SourceRecipeIdentitySha256 = source.RecipeIdentitySha256,
+                SourceOutputVariant = source.OutputVariant,
+                RigProfileSha256 = source.RigProfileSha256,
                 SourceGraphRevisionId = source.GraphRevisionId
             },
             beforeSettingsFile: configuration => configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -266,7 +309,10 @@ public sealed class AutomationProductSettingsTests
 
         var pending = new NightlyProductOptions
         {
-            Enabled = true, SourceNodeId = Node, SourceOutputVariant = Variant, RigProfileSha256 = source.RigProfileSha256,
+            Enabled = true,
+            SourceNodeId = Node,
+            SourceOutputVariant = Variant,
+            RigProfileSha256 = source.RigProfileSha256,
             SourceRecipeIdentitySha256 = newSources.Sources.Single().RecipeIdentitySha256
         };
         var pendingUsage = CameraAgentAutomationProducts.ProjectUsage(newSources, state with

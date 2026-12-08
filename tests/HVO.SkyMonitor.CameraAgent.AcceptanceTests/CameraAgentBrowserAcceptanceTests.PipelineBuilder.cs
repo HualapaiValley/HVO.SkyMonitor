@@ -90,14 +90,13 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         Assert.IsTrue(JsonNode.DeepEquals(expectedPipeline, await JsonNode.ParseAsync(stream).ConfigureAwait(false)));
 
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
-        await using var browser = await playwright.Chromium.LaunchAsync(new()
-        {
-            Args = ["--disable-gpu", "--disable-lcd-text", "--force-color-profile=srgb"]
-        }).ConfigureAwait(false);
+        await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
         await using var host = await CameraAgentKestrelFixture.CreateAsync(
             prepareRoot: ConfigureBuilderPipelineAsync, scratchRoot: Path.GetTempPath(),
             settingsOverrides: new Dictionary<string, string?> { ["LocalIdentity:AdminEmail"] = ownerEmail }).ConfigureAwait(false);
         await ConfigureBuilderAutomationsAsync(host).ConfigureAwait(false);
+        await using var browser = await playwright.LaunchOrInconclusiveAsync(
+            ["--disable-gpu", "--disable-lcd-text", "--force-color-profile=srgb"]).ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new BrowserNewContextOptions
         {

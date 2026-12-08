@@ -102,7 +102,10 @@ internal static class PlaywrightChromium
     /// <summary>
     /// Launches the pinned headless Chromium, or ends the case as Inconclusive naming why it could not.
     /// </summary>
-    internal static async Task<IBrowser> LaunchOrInconclusiveAsync(this IPlaywright playwright)
+    internal static Task<IBrowser> LaunchOrInconclusiveAsync(this IPlaywright playwright)
+        => playwright.LaunchOrInconclusiveAsync(args: null);
+
+    internal static async Task<IBrowser> LaunchOrInconclusiveAsync(this IPlaywright playwright, IEnumerable<string>? args)
     {
         ArgumentNullException.ThrowIfNull(playwright);
 
@@ -110,6 +113,7 @@ internal static class PlaywrightChromium
         {
             return await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
             {
+                Args = args,
                 Headless = true,
                 Timeout = LaunchTimeoutMilliseconds
             }).ConfigureAwait(false);

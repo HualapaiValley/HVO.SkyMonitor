@@ -18,6 +18,8 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed partial class ProcessingGraphEditorPageTests
 {
     private static readonly string[] RawDependency = ["$raw"];
+    private static readonly NightlyProductSourceChoice PinnedStillSource = new(
+        "NightlyPreview", "rev-active", "nightly-preview", new string('A', 64), new string('B', 64));
     private static readonly JsonSerializerOptions FixtureJson = new(JsonSerializerDefaults.Web)
     {
         Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter<CaptureProcessingPersistenceMode>() }
@@ -115,6 +117,46 @@ public sealed partial class ProcessingGraphEditorPageTests
         cut.FindAll(".builder-inspector button").Single(button => button.TextContent == "Remove").Click();
         StringAssert.Contains(cut.Find(".automation-breaks").TextContent, "NightlyPreview is missing", StringComparison.Ordinal);
         Assert.HasCount(1, cut.FindAll(".product-pin"));
+    }
+
+    [TestMethod]
+    public void ChangedDraftOutputWarnsForThePinnedStillSourceUntilUndo()
+    {
+        using var context = new BunitContext();
+        context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins(readDraftSources: pipeline =>
+        {
+            var options = pipeline.Steps.Single(step => step.Id == PinnedStillSource.NodeId).Options!.Value;
+            var variant = options.GetProperty("outputVariant").GetString()!;
+            return ValueTask.FromResult<IReadOnlyList<NightlyProductSourceChoice>?>(
+                [PinnedStillSource with { OutputVariant = variant }]);
+        }));
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
+        Assert.IsEmpty(cut.FindAll(".automation-breaks"));
+
+        cut.Find("[data-node-id='NightlyPreview'] .select-node").Click();
+        cut.FindAll(".builder-inspector button").Single(button => button.TextContent == "Expand").Click();
+        cut.Find(".builder-inspector input[id$='-outputVariant']").Change("edited-nightly-preview");
+
+        var warning = cut.WaitForElement(".automation-breaks");
+        StringAssert.Contains(warning.TextContent, "NightlyPreview no longer produces the pinned still output", StringComparison.Ordinal);
+        Assert.AreEqual("/operations/automations?definition=nightly-keogram", warning.QuerySelector("a")!.GetAttribute("href"));
+        cut.Find("button[aria-label='Undo']").Click();
+        Assert.IsEmpty(cut.FindAll(".automation-breaks"));
+    }
+
+    [TestMethod]
+    public void FailedDraftSourceReadLeavesDraftSavingAvailable()
+    {
+        using var context = new BunitContext();
+        context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins(readDraftSources: _ =>
+            ValueTask.FromException<IReadOnlyList<NightlyProductSourceChoice>?>(new IOException("The draft sources could not be read."))));
+        var service = Configure(context);
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+
+        Assert.IsEmpty(cut.FindAll(".automation-breaks"));
+        Assert.IsNotNull(cut.Find("[data-node-id='NightlyPreview'] .product-pin"));
+        cut.Find("#builder-save").Click();
+        Assert.HasCount(1, service.Created);
     }
 
     [TestMethod]
@@ -268,7 +310,9 @@ public sealed partial class ProcessingGraphEditorPageTests
         return service;
     }
 
-    private sealed class TestPins(bool unavailable = false) : IScheduledProductPinProvider
+    private sealed class TestPins(bool unavailable = false,
+        Func<CapturePipelineConfig, ValueTask<IReadOnlyList<NightlyProductSourceChoice>?>>? readDraftSources = null)
+        : IScheduledProductPinProvider
     {
         public ValueTask<CameraAgentAutomationGraphUsage> ReadGraphUsageAsync(CancellationToken cancellationToken)
         {
@@ -283,13 +327,19 @@ public sealed partial class ProcessingGraphEditorPageTests
                 new("NightlyPreview", "nightly-trails", "Nightly trails", "Star trail", false, "/operations/automations?definition=nightly-trails")
             ])
             {
-                StillSources = [new(keogram, new NightlyProductOptions { SourceNodeId = "NightlyPreview" }, PendingRestart: false)]
+                StillSources = [new(keogram, new NightlyProductOptions
+                {
+                    SourceNodeId = PinnedStillSource.NodeId,
+                    SourceOutputVariant = PinnedStillSource.OutputVariant,
+                    SourceRecipeIdentitySha256 = PinnedStillSource.RecipeIdentitySha256,
+                    RigProfileSha256 = PinnedStillSource.RigProfileSha256
+                }, PendingRestart: false)]
             };
             return ValueTask.FromResult(usage);
         }
 
         public ValueTask<IReadOnlyList<NightlyProductSourceChoice>?> ReadDraftSourcesAsync(
             CapturePipelineConfig pipeline, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<IReadOnlyList<NightlyProductSourceChoice>?>(null);
+            readDraftSources?.Invoke(pipeline) ?? ValueTask.FromResult<IReadOnlyList<NightlyProductSourceChoice>?>(null);
     }
 }
