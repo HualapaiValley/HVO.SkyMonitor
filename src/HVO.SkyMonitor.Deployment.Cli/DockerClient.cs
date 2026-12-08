@@ -881,9 +881,40 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         }
     }
 
-    private Task<ProcessResult> ProbeContainerHttpAsync(string container, string path, CancellationToken cancellationToken)
+    internal async Task<bool> HasApplicationDiskPressureAsync(ContainerRuntimeIdentity container, CancellationToken cancellationToken)
+    {
+        if (!container.Running || container.ContainerId is not { Length: 64 } id || !id.All(char.IsAsciiHexDigit)) return false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(7));
+        try
+        {
+            // Read the report from the same container that was inspected, even if another process reuses its name.
+            var probe = await ProbeContainerHttpAsync(id, "/health", deadline.Token, includeBody: true).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            const string unavailable = "\n503";
+            if (probe.ExitCode != 0 || !probe.StandardOutput.EndsWith(unavailable, StringComparison.Ordinal)) return false;
+            using var report = JsonDocument.Parse(probe.StandardOutput[..^unavailable.Length]);
+            return CameraAgentHealthReport.UnhealthyChecks(report.RootElement)
+                .Contains(CameraAgentHealthReport.DiskPressureCheck, StringComparer.Ordinal);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception exception) when (exception is InstallerException or IOException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static readonly string[] ReadHealthBody = ["--max-filesize", "1048576"];
+    private static readonly string[] DiscardHealthBody = ["--output", "/dev/null"];
+
+    private Task<ProcessResult> ProbeContainerHttpAsync(
+        string container, string path, CancellationToken cancellationToken, bool includeBody = false)
         => RunDockerRawAsync(["exec", container, "curl", "--noproxy", "*", "--silent", "--show-error",
-            "--max-time", "5", "--output", "/dev/null", "--write-out", "%{http_code}", $"http://127.0.0.1:8080{path}"],
+            "--max-time", "5", .. includeBody ? ReadHealthBody : DiscardHealthBody,
+            "--write-out", includeBody ? "\\n%{http_code}" : "%{http_code}", $"http://127.0.0.1:8080{path}"],
             cancellationToken);
 
     public async Task EnsureNoInstanceReferencesAsync(

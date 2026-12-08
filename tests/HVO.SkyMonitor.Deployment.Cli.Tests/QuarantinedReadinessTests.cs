@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using HVO.SkyMonitor.Deployment;
 using HVO.SkyMonitor.Deployment.Contracts;
 
@@ -133,6 +134,33 @@ public sealed partial class QuarantinedReadinessTests
         Assert.AreEqual(cancellation.Token, canceled.CancellationToken);
         clock.Advance(pending, PollInterval);
         Assert.AreEqual(4, handler.RequestCount);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WaitForHealth_DiskPressureNamesFailingCheckAfterALongHealthReport(bool allowQuarantinedReadiness)
+    {
+        const string secret = "health-report-test-credential";
+        var report = JsonNode.Parse(Health(0, null, "disk-pressure"))!;
+        report["checks"]!.AsArray().Insert(0, JsonSerializer.SerializeToNode(new
+        {
+            name = $"broken\u001b[31m\t token=\"{secret}\"",
+            status = "Unhealthy"
+        }));
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
+        using var handler = Script(report.ToJsonString());
+        var wait = StartHealthWait(CreateClient(handler, clock), HealthTimeout, allowQuarantinedReadiness);
+
+        var deadline = await ExpectTimerAsync(clock, HealthTimeout);
+        await ExpectPollAsync(clock, handler, requests: 2);
+        clock.Advance(deadline, HealthTimeout);
+
+        var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() => wait.WaitAsync(TestWatchdog));
+        StringAssert.Contains(failure.Message, "Unhealthy checks: broken", StringComparison.Ordinal);
+        StringAssert.Contains(failure.Message, "disk-pressure", StringComparison.Ordinal);
+        Assert.IsFalse(failure.Message.Contains(secret, StringComparison.Ordinal), failure.Message);
+        Assert.IsFalse(failure.Message.Any(char.IsControl), failure.Message);
     }
 
     [TestMethod]

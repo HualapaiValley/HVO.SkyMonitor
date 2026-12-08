@@ -2325,6 +2325,7 @@ public sealed partial class LifecycleContractTests
         public string? ActiveImageId => activeImageId;
         private const string ContainerId = "d85cb80e3d384e70c173f8110f0c28d19d56341b3821c8c3c4884febafb1721d";
         public ProcessResult ApplicationHealth { get; set; } = new(0, "200", string.Empty);
+        public ProcessResult ApplicationHealthReport { get; set; } = new(0, "{}\n200", string.Empty);
         public int ApplicationHealthProbes { get; private set; }
         public bool Running => running;
         public Predicate<string>? RejectComposeUp { get; set; }
@@ -2528,6 +2529,8 @@ public sealed partial class LifecycleContractTests
             if (arguments.Count >= 2 && arguments[0] == "--host") arguments = arguments.Skip(2).ToArray();
             if (arguments is ["exec", ContainerId, "curl", .., "http://127.0.0.1:8080/health"])
             {
+                if (arguments.Contains("--max-filesize", StringComparer.Ordinal))
+                    return Task.FromResult(ApplicationHealthReport);
                 ApplicationHealthProbes++;
                 return Task.FromResult(ApplicationHealth);
             }

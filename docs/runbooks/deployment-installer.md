@@ -2089,6 +2089,16 @@ A snapshot whose manifest cannot be read, or that belongs to another instance, i
 
 ### Checkpoint and image recovery
 
+For a Silo installation, `upgrade --plan` and upgrade preflight check the running
+CameraAgent for an unhealthy `disk-pressure` check. They also measure the data and
+state filesystems and budget the small database checkpoint and recovery writes
+where they will land. The Silo release threshold includes the installer reserve
+(the larger of 10 GiB and 5% free), the catalog and cleanup reserves, and the
+1 GiB recovery margin. When the projected space is below the threshold, the
+refusal gives the shortfall in bytes. Free space or grow the indicated volume,
+wait for any active hold to clear, then rerun the original command if preflight
+refused before starting an operation.
+
 Before an upgrade or rollback, the installer pauses and drains capture, records the operation and
 its exact predecessor identities, and stops the writers. It checkpoints the small databases and
 protected deployment records without archiving bulk frames, catalogs or the Silo store. Provider
@@ -2100,6 +2110,20 @@ checkpoint and configuration, then starts and verifies the predecessor. Its diag
 journal identify the operation. If the process was interrupted, rerun the same command with
 `--resume`, keeping the exact instance and image inputs. After commit this settles the committed
 image, including the release record and capture resume.
+
+If disk pressure appears during the upgrade and the restarted predecessor still
+reports `disk-pressure`, exact rollback stays at the `Restoring` phase with
+capture held. The error and journal name the unhealthy checks. Free space or grow
+the affected volume and wait for CameraAgent's health to recover. Then repeat the
+original upgrade with `--resume` and the same instance, image source and other options.
+This command resumes an upgrade started from a downloaded release folder.
+
+```bash
+hvo-sky-install cameraagent upgrade --resume --instance-id <uuid> --release /path/to/release --no-download
+```
+
+Keep the lifecycle journal and the operation's checkpoint in place. The resume
+verifies the predecessor and rechecks space before taking the next checkpoint.
 
 To run the retained earlier build of the baseline contract, use
 `hvo-sky-install cameraagent rollback --instance-id <uuid>`. Inspect it first with `--plan`.

@@ -542,7 +542,11 @@ internal sealed partial class CameraAgentLifecycleManager
         // All baseline image changes take a small-store checkpoint for precommit failure recovery.
         // A requested rollback runs the retained image on the same live contract, preserving post-upgrade data.
         if (!operation.MutationStarted)
+        {
+            if (!rollback && manifest.Silo is { } silo)
+                EnsureSiloUpgradeStorage(paths, silo, request.ImageArchive);
             EnsureUpgradeStorage(paths, request.ImageArchive, snapshotRequired: true);
+        }
         if (operation.CandidateImage is not null && operation.CandidateImage != candidate)
             throw new InstallerException("The retained image operation has a different candidate identity.");
         operation = operation with
@@ -696,6 +700,19 @@ internal sealed partial class CameraAgentLifecycleManager
                 verificationToken, uid, gid, cancellationToken, expectedOwnerState, allowOwnerStateProgression,
                 allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
                 .ConfigureAwait(false);
+            if (!rollback && manifest.Silo is { } resumedSilo)
+            {
+                // Recovery needed the retained checkpoint. Recheck available space before starting another one.
+                try
+                {
+                    EnsureSiloUpgradeStorage(paths, resumedSilo, request.ImageArchive);
+                }
+                catch (InstallerException capacityFailure)
+                {
+                    throw InstallerException.Formatted(
+                        $"{CameraAgentStateDiagnostics.Failure(capacityFailure)} {ResumeImageCommand(request)}", capacityFailure);
+                }
+            }
             manifest = restored.ApplyLocationTo(manifest);
             var restoredOwnerState = restored.OwnerBootstrapState;
             if (restoredOwnerState != expectedOwnerState)
@@ -882,7 +899,7 @@ internal sealed partial class CameraAgentLifecycleManager
                     {
                         Phase = LifecycleOperationPhase.Restoring,
                         FailureCode = "lifecycle-failed",
-                        FailureMessage = Redaction.SafeDiagnostic(exception.Message)
+                        FailureMessage = JournalFailureMessage(exception)
                     }, recovery.Token)
                         .ConfigureAwait(false);
                     var diagnostics = new StringBuilder();
@@ -965,15 +982,39 @@ internal sealed partial class CameraAgentLifecycleManager
                 }
                 catch (Exception recoveryException)
                 {
-                    throw new InstallerException(
-                        $"Candidate failed and exact rollback also failed: {Redaction.SafeDiagnostic(recoveryException.Message)}", exception);
+                    var failure = InstallerException.Formatted(
+                        $"Candidate failed and exact rollback also failed. Candidate: {CameraAgentStateDiagnostics.Failure(exception)} " +
+                        $"Exact rollback: {CameraAgentStateDiagnostics.Failure(recoveryException)} {ResumeImageCommand(request)}", exception);
+                    // Restore can have recorded additional steps before it failed. Keep its latest durable state.
+                    try
+                    {
+                        var retained = await ReadOperationAsync(paths.LifecycleStatePath, CancellationToken.None).ConfigureAwait(false);
+                        if (retained is { Phase: LifecycleOperationPhase.Restoring } && retained.OperationId == operation.OperationId)
+                        {
+                            await RecordAsync(paths, retained with { FailureMessage = failure.Message }, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception journalFailure) when (journalFailure is IOException or UnauthorizedAccessException or InstallerException)
+                    {
+                        throw InstallerException.Formatted(
+                            $"{CameraAgentStateDiagnostics.Failure(failure)} The recovery diagnostic could not be written to the journal: " +
+                            CameraAgentStateDiagnostics.Failure(journalFailure), failure);
+                    }
+                    throw failure;
                 }
             }
             await FailAsync(paths, operation, exception, CancellationToken.None).ConfigureAwait(false);
             if (exception is OperationCanceledException) throw;
-            throw new InstallerException("The image lifecycle operation failed; the retained journal and diagnostics identify the recovery boundary.", exception);
+            throw InstallerException.Formatted(
+                $"The image lifecycle operation failed. {CameraAgentStateDiagnostics.Failure(exception)} " +
+                "The retained journal and diagnostics identify the recovery boundary.", exception);
         }
     }
+
+    private static string ResumeImageCommand(LifecycleRequest request)
+        => $"Rerun 'hvo-sky-install cameraagent {(request.Operation == LifecycleOperationKind.Rollback ? "rollback" : "upgrade")} " +
+           $"--resume --instance-id {request.InstanceId:D}' with the original options.";
 
     /// <summary>
     /// Puts an operation's own database snapshot back, after saying so, and records that it did before anything
@@ -1813,8 +1854,13 @@ internal sealed partial class CameraAgentLifecycleManager
             Status = InstallationStatus.Failed,
             UpdatedUtc = DateTimeOffset.UtcNow,
             FailureCode = "lifecycle-failed",
-            FailureMessage = Redaction.SafeDiagnostic(exception.Message)
+            FailureMessage = JournalFailureMessage(exception)
         }, cancellationToken).ConfigureAwait(false);
+
+    private static string JournalFailureMessage(Exception exception)
+        => exception is InstallerException { IsFormattedDiagnostic: true }
+            ? exception.Message
+            : Redaction.SafeDiagnostic(exception.Message);
 
     internal static bool IsRefused(LifecycleOperationState state)
         => state is { Status: InstallationStatus.Failed, FailureCode: RefusedFailureCode, MutationStarted: false };
@@ -1861,7 +1907,7 @@ internal sealed partial class CameraAgentLifecycleManager
             {
                 Status = InstallationStatus.Failed,
                 FailureCode = RefusedFailureCode,
-                FailureMessage = Redaction.SafeDiagnostic(exception.Message)
+                FailureMessage = JournalFailureMessage(exception)
             }, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception settlement) when (settlement is not OutOfMemoryException)
@@ -2759,16 +2805,16 @@ internal sealed partial class CameraAgentLifecycleManager
             ? checked(4 * databaseBytes + CameraAgentStateCounters.JournalRecordBytes(databaseBytes))
             : 0;
         var archiveBytes = imageArchive is null ? 0 : new FileInfo(imageArchive).Length;
-        var required = checked(snapshotBytes + archiveBytes + 256L * 1024 * 1024);
+        var required = checked(snapshotBytes + archiveBytes + ImageChangeHeadroomBytes);
         // The snapshot and staged archive land on the filesystem that holds the product root, which need not be '/'.
         var available = UpgradeStorageHostOverride.Value is { } host
             ? host.MeasureFileSystem(paths.ProductRoot).AvailableBytes
             : LinuxHostEnvironment.AvailableBytes(paths.ProductRoot);
         if (available < required)
         {
-            throw InstallerException.Refused(snapshotRequired
-                ? "Insufficient free space for the candidate image and the database snapshot."
-                : "Insufficient free space for the candidate image and headroom.");
+            var purpose = snapshotRequired ? "the candidate image and the database snapshot" : "the candidate image and headroom";
+            throw InstallerException.Refused(FormattableString.Invariant(
+                $"Insufficient free space for {purpose}. Short by {required - available} bytes ({available} available, {required} required)."));
         }
     }
 

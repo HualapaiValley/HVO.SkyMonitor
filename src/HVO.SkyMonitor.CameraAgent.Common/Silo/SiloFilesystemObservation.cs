@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
@@ -18,7 +19,8 @@ internal static class SiloFilesystemObservation
             StorageCapacity? state = dataRoot is null || string.Equals(stateRoot, dataRoot, StringComparison.Ordinal)
                 ? null : capacity.GetCapacity(stateRoot);
             return new(silo.TotalBytes, silo.AvailableBytes, StateCapacity: state);
-        }, captureReserve, SiloDiskBudget.GiB / 4, SiloDiskBudget.GiB / 4, SiloDiskBudget.GiB, exactAllocation,
+        }, captureReserve, SiloCapacityReserve.CatalogBytes, SiloCapacityReserve.CleanupBytes,
+            SiloCapacityReserve.RecoveryMarginBytes, exactAllocation,
             captureHourBytes, dataRoot is null ? null : () => ReadTrashBytes(dataRoot),
             OperatingSystem.IsLinux() ? () => ReadReclaimRoot(capacityRoot, dataRoot is not null) : null);
     }
