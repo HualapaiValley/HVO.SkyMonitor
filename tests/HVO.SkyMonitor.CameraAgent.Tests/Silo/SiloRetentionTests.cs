@@ -297,10 +297,14 @@ public sealed partial class SiloRetentionTests
         // First allow the durable fence. Then pause at the precheck or just before dispatch.
         var admissionChecks = 0;
         var gateChecks = 0;
+        SiloRetentionSweepDiagnostics? evaluation = null;
         Assert.AreEqual("not-deleted", await retention.SweepAsync(true, NoHolds, null, token,
             canIssue: () => !useCanIssue || ++admissionChecks < closeAt,
             enterMaintenance: () => useCanIssue || ++gateChecks <= closeAt
-                ? new CancellationTokenSource() : null).ConfigureAwait(false));
+                ? new CancellationTokenSource() : null,
+            reportEvaluation: item => evaluation = item).ConfigureAwait(false));
+        Assert.IsNotNull(evaluation);
+        Assert.AreEqual(1, evaluation.Skipped["maintenance-held"]);
         var records = silo.JournalRecords().OfType<SiloExpiryAttemptRecord>().ToArray();
         Assert.AreEqual(closeAt == 3, records.Any(record => record.Phase == "issued"));
         Assert.AreEqual(SiloExpiryOutcome.NotDeleted, records.Single(record => record.Phase == "observed").Outcome);

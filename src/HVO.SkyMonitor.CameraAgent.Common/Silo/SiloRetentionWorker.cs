@@ -27,6 +27,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 
     private CameraAgentSiloCapacity? _capacity;
 
+    private (bool UnderPressure, int Eligible, string Skipped, string Status)? _lastEvaluation;
+
     internal CameraAgentSiloCapacity? Capacity => Volatile.Read(ref _capacity);
 
     internal string Status => Volatile.Read(ref _status);
@@ -233,7 +235,19 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             enterMaintenance: maintenance.TryEnterIfInitialized,
             reclaimAuxiliary: reclaimSatelliteWork ? token => ReclaimSatelliteWorkAsync(root, controls, token) : null,
             storageLifecycle: StorageLifecycleLock.ForRoot(root),
-            readNoDetection: ReadDetectionExpiryEvidenceAsync);
+            readNoDetection: ReadDetectionExpiryEvidenceAsync, reportEvaluation: LogEvaluation);
+    }
+
+    private void LogEvaluation(SiloRetentionSweepDiagnostics diagnostics)
+    {
+        if (!logger.IsEnabled(LogLevel.Information)) return;
+        var summary = diagnostics.Skipped.Count == 0 ? "none" : string.Join(", ",
+            diagnostics.Skipped.OrderBy(static entry => entry.Key, StringComparer.Ordinal)
+                .Select(static entry => FormattableString.Invariant($"{entry.Key}={entry.Value}")));
+        var current = (diagnostics.UnderPressure, diagnostics.Eligible, summary, diagnostics.Status);
+        if (current == _lastEvaluation) return;
+        _lastEvaluation = current;
+        ReportEvaluation(logger, diagnostics.Status, diagnostics.AsOfUtc, diagnostics.UnderPressure, diagnostics.Eligible, summary);
     }
 
     private async ValueTask<SiloDetectionExpiryEvidence> ReadDetectionExpiryEvidenceAsync(IReadOnlyCollection<string> captureIds,
@@ -357,4 +371,9 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 
     [LoggerMessage(7400, LogLevel.Warning, "CameraAgent Silo retention is blocked because the catalog diverged from the journal")]
     private static partial void ReportCatalogDivergence(ILogger logger);
+
+    [LoggerMessage(7401, LogLevel.Information,
+        "CameraAgent Silo retention evaluation {Status} at {AsOfUtc:O} (underPressure={UnderPressure}, eligibleVersions={EligibleVersions}, skippedVersionsByReason={SkippedVersionsByReason})")]
+    private static partial void ReportEvaluation(ILogger logger, string status, DateTimeOffset asOfUtc, bool underPressure,
+        int eligibleVersions, string skippedVersionsByReason);
 }

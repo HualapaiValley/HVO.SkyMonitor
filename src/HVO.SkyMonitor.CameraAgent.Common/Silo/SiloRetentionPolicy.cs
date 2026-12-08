@@ -207,7 +207,11 @@ internal delegate ValueTask<SiloDetectionExpiryEvidence> SiloNoDetectionReader(
 internal sealed record SiloRetentionCandidate(SiloExactLocator Locator, IReadOnlyList<SiloRetentionReference> References,
     string Decision, bool AuthorizesRoleExpiry = false)
 {
+    internal string? SkipReason { get; init; }
     internal long? OrphanLength { get; init; }
     internal IReadOnlyList<string?>? CaptureProfiles { get; init; }
     internal IReadOnlyList<bool>? DetectionAccelerated { get; init; }
 }
+
+internal sealed record SiloRetentionSweepDiagnostics(DateTimeOffset AsOfUtc, bool UnderPressure, int Eligible,
+    IReadOnlyDictionary<string, int> Skipped, string Status);

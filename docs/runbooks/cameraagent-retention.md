@@ -40,6 +40,54 @@ Admission pauses when Silo cannot make progress within its physical space
 budget. Retention can resume pressure-paused admission after it observes
 sufficient available space. Installer and operator pause controls still apply.
 
+### Reclaim the oldest products under disk pressure
+
+1. In CameraAgent Operations, check Silo free space and the `disk-pressure`
+   alarm. Read the current policy and pins with `GET /` on the
+   [retention routes](cameraagent-silo-runtime.md#local-tier-retention).
+   Keep the original policy so you can restore it after reclamation.
+2. In `POST /preview`, submit the policy you intend to apply, a current UTC
+   `asOfUtc` and the observed pressure state as `underPressure`. Keep expiry
+   held while reviewing a reclamation policy. To keep an age floor under
+   pressure, use `maximumAge` and set `expireUnderPressure: false` for each
+   affected role. A true pressure flag can make even a new publication due
+   while admission is paused for disk pressure. Age-based expiry can also
+   run at normal headroom.
+3. Use the exact role names reported in the dry run. For these capture products, use
+   `AnnotatedPreview`, `Combined`, `Preview`, `Calibrated` and `raw`.
+   Review matching capture profiles because they override role rules. Set
+   `allowLastCopyExpiry: true` only for roles whose last usable copy you can
+   lose. Confirm that the proposed `expire-role` candidates are expendable
+   and that any `verify-survivor` candidates have an available archive.
+4. Submit the reviewed policy with `PUT /policy` and `expiryHeld: false`.
+   `GET /dry-run` reads the saved policy. Pass the same `asOfUtc` and
+   `underPressure` to compare it with your preview. The background sweep
+   uses the current UTC time and live admission pressure, then checks for
+   new holds, available custody and room in the physical reclamation budget
+   before deleting each exact version. Watch the retention state and
+   available filesystem space. When headroom recovers, restore the original
+   policy or apply the intended ongoing policy.
+
+The sweep's `CameraAgent Silo retention evaluation` log reports when the
+initial eligible count, pressure state, result or skip counts change. Each
+skipped version contributes one reason. Common reasons are `pin`,
+`metadata-hold`, `runtime-hold`, `last-copy`, `role-without-rule`, and
+`younger-than-maximum-age`. A version can count as initially eligible and
+then be skipped when the sweep checks it for deletion. Reasons such as
+`publication-busy`, `catalog-changed`, or `survivor-unavailable` identify
+that later check. A state such as `expiry-held` can stop the sweep before
+it enumerates versions. `awaiting-physical-reclamation` means the sweep
+needs to see more physical space reclaimed before issuing another delete.
+
+In #2451, the preview used a one-day `maximumAge` and the applied policy used
+`1.14:22:00`. At the same evaluation time, versions aged 24 hours up to
+38 hours 22 minutes can become ineligible under the applied policy.
+Both paths use the catalog publication time, including the latest recorded
+publication of a repeated artifact revision. Every reference to a shared
+version must be due. The earlier `no-eligible-versions` message also
+covered candidates deferred before deletion, so the result alone did not
+identify the blocker. [#2451](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2451)
+
 ## Startup and recovery
 
 Configure the installed local binding under `CameraAgent:Silo`. Add
