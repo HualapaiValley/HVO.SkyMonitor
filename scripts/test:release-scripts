@@ -21,7 +21,7 @@
 #   scripts/release:assets               refuses bad arguments, a version that is not the product's, and a release without
 #                                        its third-party notices, before it builds
 #                                        anything;
-#   scripts/test:release-install         leaves no container, image or temporary root behind, however far it gets;
+#   scripts/test:release-install         proves all three upgrade scenarios and checks that failures clean up;
 #   install.sh                           the release's entry point (src/HVO.SkyMonitor.Deployment.Cli/install.sh, #1311):
 #                                        scripts/test:install-sh runs it as curl | bash does, with fake commands.
 set -euo pipefail
@@ -1261,13 +1261,13 @@ fi
 grep -Fq "THIRD-PARTY-NOTICES.md, the release's third-party notices, is missing or empty" "$test_root/assets.err" ||
     { cat "$test_root/assets.err" >&2; fail "the asset script refused a release without its notices without saying so."; }
 
-# test:release-install leaves nothing behind, however far it gets: an install that fails after loading the release's
-# image, and a stand-in image that fails to be created or committed. A fake Docker keeps its images and containers as
-# files under $FAKE_DOCKER, and a fake installer loads the release's image the way the real one does before it can fail.
+# test:release-install exercises the default three scenarios and cleans up even after a partial install or upgrade.
+# Fake Docker, the installer and the CameraAgent HTTP responses share disposable state under $FAKE_DOCKER.
 (
 release_test_parent="$(mktemp -d /tmp/rXXX)"
 trap 'rmdir -- "$release_test_parent" 2>/dev/null || true' EXIT
-unset HVO_RELEASE_INSTALL_TMPDIR
+unset HVO_RELEASE_INSTALL_TMPDIR DOCKER_CONTEXT
+export DOCKER_HOST=unix:///tmp/mock-release-test.sock
 export FAKE_REAL_MKTEMP
 FAKE_REAL_MKTEMP="$(command -v mktemp)"
 cat >"$fake_bin/mktemp" <<'FAKE_MKTEMP'
@@ -1315,6 +1315,10 @@ image_file() {
     done
     return 1
 }
+refuse_first_removal() {
+    [[ "${FAKE_DOCKER_FAIL:-}" == "$1" && ! -e "$state/refused-removal" ]] || return 1
+    touch "$state/refused-removal"
+}
 case "$1 ${2:-}" in
     "image ls")
         root="$(cat "$state/root")"
@@ -1336,7 +1340,18 @@ case "$1 ${2:-}" in
         exit 0
         ;;
     "network rm")
-        exit 1
+        if refuse_first_removal cleanup-network; then exit 1; fi
+        shift 2
+        for name in "$@"; do rm -f "$state/networks/$name"; done
+        exit 0
+        ;;
+    "container ls")
+        ls "$state/containers"
+        exit 0
+        ;;
+    "network ls")
+        ls "$state/networks"
+        exit 0
         ;;
     "create --name")
         [[ "${FAKE_DOCKER_FAIL:-}" != create ]] || exit 1
@@ -1351,32 +1366,111 @@ case "$1 ${2:-}" in
         printf '%s\n%s\n' "$id" "$5" >"$state/images/${id#sha256:}"
         exit 0
         ;;
+    "restart "*)
+        [[ -e "$state/containers/$2" ]]
+        mv "$state/location-staged" "$state/location-active"
+        exit 0
+        ;;
+    "logs --tail")
+        [[ "$3" == 20 && -f "$state/containers/$4" ]] || exit 1
+        printf 'fixture startup log for %s\n' "$4"
+        root="$(cat "$state/root")"
+        if [[ -f "$root/scenario/replacement-password" ]]; then
+            printf 'fixture credentials: fake-temporary-password fake-temporary-passwordZ9! fake-verification fake-lifecycle-control\n' >&2
+        fi
+        exit 0
+        ;;
 esac
 if [[ "$1" == rm ]]; then
     shift
+    if [[ "$1" == --force ]] && refuse_first_removal cleanup-container; then exit 1; fi
     [[ "${1:-}" != --force ]] || shift
+    [[ "${1:-}" != --volumes ]] || shift
     for name in "$@"; do rm -f "$state/containers/$name"; done
     exit 0
 fi
 printf 'fake docker: unexpected %s\n' "$*" >&2
 exit 90
 FAKE_DOCKER
-chmod +x "$fake_bin/docker" "$fake_bin/findmnt" "$fake_bin/mktemp"
+
+cat >"$fake_bin/curl" <<'FAKE_CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+state="$FAKE_DOCKER"
+url="${!#}"
+[[ "$url" == http://127.0.0.1:55420/* ]] || exit 90
+case "$url" in
+    */Account/Login|*/Account/ReplaceTemporaryPassword)
+        if [[ "$url" == */Account/ReplaceTemporaryPassword ]]; then
+            form=replace
+        elif [[ -e "$state/password-replaced" ]]; then
+            form=settings
+        else
+            form=login
+        fi
+        if [[ " $* " == *' --data-urlencode '* ]]; then
+            [[ " $* " == *"__RequestVerificationToken=fake-$form-token "* ]] || exit 90
+            if [[ "$form" == replace ]]; then touch "$state/password-replaced"; fi
+            printf '302'
+        else
+            if [[ "${FAKE_HTTP:-}" == "missing-$form-token" ]]; then exit 0; fi
+            if [[ "${FAKE_HTTP:-}" == "failed-$form-fetch" ]]; then
+                printf 'fixture curl transport failure\n' >&2
+                exit 7
+            fi
+            printf '<input name="__RequestVerificationToken" type="hidden" value="fake-%s-token">\n' "$form"
+            printf '<input name="__RequestVerificationToken" type="hidden" value="another-form-token">\n'
+        fi
+        ;;
+    */api/v1/operations/settings/location)
+        if [[ " $* " == *' --request PUT '* ]]; then
+            [[ " $* " == *'RequestVerificationToken: fake-settings-token '* && " $* " == *'Idempotency-Key: release-install-'* ]] || exit 90
+            args=("$@")
+            for ((i = 0; i < $#; i++)); do
+                if [[ "${args[i]}" == --data-binary ]]; then
+                    jq -e '.expectedVersion == "1.0" and .values["location.latitudeDegrees"] == 34' "${args[i+1]#@}" >/dev/null
+                fi
+            done
+            touch "$state/location-staged"
+            printf '{"status":"PendingRestart","group":{"settings":[{"key":"location.latitudeDegrees","pendingValue":34}]}}\n'
+        else
+            printf '{"version":"1.0","settings":[{"key":"location.latitudeDegrees","value":35}]}\n'
+        fi
+        ;;
+    */api/internal/owner-bootstrap/installation-verification)
+        read -r header
+        [[ "$header" == 'X-HVO-Installation-Token: fake-verification' && -e "$state/location-active" ]] || exit 90
+        [[ " $* " == *' --retry-max-time 300 '* ]] || exit 90
+        version=2
+        if [[ "${FAKE_HTTP:-}" == location-not-advanced ]]; then version=1; fi
+        while [[ "$1" != --output ]]; do shift; done
+        printf '{"deploymentLocationId":"location","deploymentLocationVersion":%s,"deploymentLocationSha256":"%s"}\n' \
+            "$version" "${FAKE_LOCATION_HASH^^}" >"$2"
+        ;;
+    *) exit 90 ;;
+esac
+FAKE_CURL
+chmod +x "$fake_bin/docker" "$fake_bin/findmnt" "$fake_bin/mktemp" "$fake_bin/curl"
 
 release_version=1.2.0-dev.3
 index_id="sha256:$(printf 'index' | sha256sum | cut -d ' ' -f 1)"
 manifest_id="sha256:$(printf 'manifest' | sha256sum | cut -d ' ' -f 1)"
 config_id="sha256:$(printf 'config' | sha256sum | cut -d ' ' -f 1)"
+silo_id="sha256:$(printf 'silo' | sha256sum | cut -d ' ' -f 1)"
+new_hash="$(printf 'changed location' | sha256sum | cut -d ' ' -f 1)"
 unrelated_id="sha256:$(printf 'unrelated' | sha256sum | cut -d ' ' -f 1)"
 fake_release="$test_root/fake-release"
 mkdir -p "$fake_release" "$test_root/catalog/hyg-test.bundle"
 jq -n --arg version "$release_version" --arg commit "$commit" --arg index "$index_id" --arg manifest "$manifest_id" \
-    --arg config "$config_id" '{
+    --arg config "$config_id" --arg silo "$silo_id" '{
         version: $version, commit: $commit,
         images: {cameraAgent: {repository: "ghcr.io/hualapaivalley/skymonitor-cameraagent", digest: $index,
             offlineArchives: [
                 {platform: "linux/amd64", manifestDigest: $manifest, configDigest: $config},
-                {platform: "linux/arm64", manifestDigest: $manifest, configDigest: $config}]}},
+                {platform: "linux/arm64", manifestDigest: $manifest, configDigest: $config}]},
+            silo: {repository: "docker.io/pgsty/silo", digest: $silo, platforms: [
+                {platform: "linux/amd64", manifestDigest: $silo, configDigest: $silo},
+                {platform: "linux/arm64", manifestDigest: $silo, configDigest: $silo}]}},
         assets: [{name: "hyg-test.bundle.tar.gz", kind: "catalog"}]}' >"$fake_release/release.json"
 tar -czf "$fake_release/hyg-test.bundle.tar.gz" -C "$test_root/catalog" hyg-test.bundle
 cat >"$fake_release/hvo-sky-install-linux-x64" <<'FAKE_INSTALLER'
@@ -1387,34 +1481,134 @@ if [[ "$1" == --version ]]; then
     exit 0
 fi
 command=("$1" "${2:-}")
-instance="" product=""
+instance="" product="" source="" image="" from_release=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --instance-id) instance="$2"; shift 2 ;;
         --product-root) product="$2"; shift 2 ;;
+        --image-source) source="$2"; shift 2 ;;
+        --image-ref) image="$2"; shift 2 ;;
+        --release) from_release=true; shift 2 ;;
         *) shift ;;
     esac
 done
+state="$FAKE_DOCKER"
+instance_root="$product/cameraagents/$instance"
+record="$instance_root/state/deployment/image-distribution.json"
+manifest="$instance_root/instance-manifest.json"
+password="$instance_root/config/owner-bootstrap/temporary-password"
+container="hvo-skymonitor-${instance//-/}"
+printf '%s %s %s\n' "${command[0]}" "${command[1]}" "$instance" >>"$state/installer.log"
+
+record_release() {
+    printf '{"releaseVersion":"%s","source":"%s"}\n' "$FAKE_VERSION" "$source" >"$record"
+}
+
+record_location() {
+    printf '{"deploymentLocationId":"location","deploymentLocationVersion":%s,"deploymentLocationSha256":"%s"}\n' "$1" "$2" >"$manifest"
+}
+
+complete_operation() {
+    local kind="$1" id="$2" status=Completed
+    if [[ "${FAKE_INSTALL:-}" == upgrade-incomplete && "$id" == release-upgrade ]]; then
+        status=Running
+    fi
+    mkdir -p "$product/operations"
+    printf '{"kind":"%s","instanceId":"%s","operationId":"%s","phase":"Completed","status":"%s","mutationStarted":false}\n' \
+        "$kind" "$instance" "$id" "$status" >"$product/operations/cameraagent-$instance.lifecycle.json"
+}
+
 case "${command[0]} ${command[1]}" in
     "cameraagent install")
-        # The real installer loads the release's image before anything can still fail.
+        # The real installer loads the images before anything can still fail.
         printf '%s\n%s\n' "$FAKE_IMAGE_ID" "ghcr.io/hualapaivalley/skymonitor-cameraagent:$FAKE_VERSION" \
-            >"$FAKE_DOCKER/images/${FAKE_IMAGE_ID#sha256:}"
+            >"$state/images/${FAKE_IMAGE_ID#sha256:}"
+        printf '%s\ndocker.io/pgsty/silo@%s\n' "$FAKE_SILO_ID" "$FAKE_SILO_ID" >"$state/images/${FAKE_SILO_ID#sha256:}"
+        [[ ! -e "$product" && -z "$(ls "$state/containers")" && -z "$(ls "$state/networks")" ]] || exit 90
+        rm -f "$state/location-active" "$state/location-staged" "$state/resumed" "$state/capture-paused" "$state/password-replaced"
+        touch "$state/containers/$container" "$state/containers/$container-silo" "$state/networks/${container}_default" "$state/networks/${container}_silo"
         if [[ "${FAKE_INSTALL:-}" == fail ]]; then
             printf '{"schemaVersion":1,"errorCode":"installation-failed","message":"injected"}\n' >&2
             exit 1
         fi
-        mkdir -p "$product/cameraagents/$instance/state/deployment"
-        printf '{"releaseVersion":"%s","source":"archive"}\n' "$FAKE_VERSION" \
-            >"$product/cameraagents/$instance/state/deployment/image-distribution.json"
-        printf '%s' "$FAKE_IMAGE_ID" >"$FAKE_DOCKER/active"
-        printf '{"image":{"imageId":"%s","source":"archive"},"healthy":true}\n' "$FAKE_IMAGE_ID"
+        mkdir -p "$(dirname "$record")" "$(dirname "$password")" \
+            "$instance_root/config/installation-verification" "$instance_root/config/lifecycle-control"
+        record_release
+        record_location 1 "$FAKE_OLD_HASH"
+        printf 'fake-temporary-password\n' >"$password"
+        printf 'fake-verification\n' >"$instance_root/config/installation-verification/token"
+        printf 'fake-lifecycle-control\n' >"$instance_root/config/lifecycle-control/token"
+        printf '%s' "$FAKE_IMAGE_ID" >"$state/active"
+        printf '{"image":{"imageId":"%s","source":"%s"},"healthy":true,"passwordFile":"%s"}\n' "$FAKE_IMAGE_ID" "$source" "$password"
         ;;
     "status --instance-id")
         printf '{"outcome":"status","image":{"imageId":"%s"},"running":true,"healthy":true}\n' "$(cat "$FAKE_DOCKER/active")"
         ;;
     "cameraagent first-resume")
-        exit 0
+        touch "$state/resumed"
+        outcome=resumed
+        if [[ "${FAKE_INSTALL:-}" == resume-wrong-outcome ]]; then outcome=already-resumed; fi
+        if [[ "${FAKE_INSTALL:-}" == resume-stays-paused ]]; then touch "$state/capture-paused"; fi
+        printf '{"outcome":"%s"}\n' "$outcome"
+        ;;
+    "cameraagent silo-verify")
+        if [[ -e "$state/resumed" ]]; then
+            capture=running
+            if [[ -e "$state/capture-paused" ]]; then capture=paused; fi
+            printf '{"firstBootPauseInForce":false,"firstResumeAccepted":true,"captureState":"%s"}\n' "$capture"
+        else
+            printf '{"firstBootPauseInForce":true,"firstResumeAccepted":false,"captureState":"paused"}\n'
+        fi
+        ;;
+    "cameraagent backup")
+        [[ ! -e "$state/resumed" ]] || exit 90
+        if [[ "${FAKE_INSTALL:-}" == backup-conflict ]]; then
+            printf 'CameraAgent rejected the lifecycle resume command with status 409.\n' >&2
+            exit 1
+        fi
+        mkdir -p "$product/backups"
+        archive="$product/backups/throwaway.tar.gz"
+        printf 'committed archive\n' >"$archive"
+        checksum="$(sha256sum <"$archive")"
+        if [[ "${FAKE_INSTALL:-}" == backup-bad-checksum ]]; then printf 'corruption\n' >>"$archive"; fi
+        if [[ "${FAKE_INSTALL:-}" == backup-resumed ]]; then touch "$state/resumed"; fi
+        complete_operation Backup backup
+        printf '{"outcome":"completed","operationId":"backup","backup":{"path":"%s","archiveSha256":"%s"}}\n' "$archive" "${checksum%% *}"
+        ;;
+    "cameraagent upgrade")
+        if [[ "$from_release" == true ]]; then
+            if [[ -e "$record" ]]; then
+                if [[ "${FAKE_INSTALL:-}" == repeat-stays-paused ]]; then touch "$state/capture-paused"; fi
+                printf 'the release is already active\n' >&2
+                exit 3
+            fi
+            if [[ -e "$state/location-active" ]]; then
+                if [[ "${FAKE_INSTALL:-}" == location-refused ]]; then
+                    printf 'CameraAgent reported installation identities that differ from the installer manifest. fixture token: fake-verification\n' >&2
+                    exit 3
+                fi
+                hash="$FAKE_LOCATION_HASH"
+                [[ "${FAKE_INSTALL:-}" != location-stale-hash ]] || hash="$FAKE_OLD_HASH"
+                record_location 2 "$hash"
+            fi
+            [[ "${FAKE_INSTALL:-}" != upgrade-resumed ]] || touch "$state/resumed"
+            if [[ "${FAKE_INSTALL:-}" == upgrade-stays-paused && -e "$state/resumed" ]]; then touch "$state/capture-paused"; fi
+            image="$FAKE_IMAGE_ID"
+            record_release
+            operation=release-upgrade
+            printf '{"event":"upgrade-notes","upgradeNotes":{"targetVersion":"%s"}}\n' "$FAKE_VERSION" >&2
+        else
+            [[ -n "$image" && ! -e "$state/location-active" ]] || exit 90
+            rm "$record"
+            operation=baseline-upgrade
+        fi
+        complete_operation Upgrade "$operation"
+        printf '%s' "$image" >"$state/active"
+        printf '{"outcome":"completed","image":{"imageId":"%s","source":"%s"},"operationId":"%s"}\n' "$image" "$source" "$operation"
+        ;;
+    "cameraagent uninstall")
+        # Leave the resources for the harness to remove, as it must after a preserve-state uninstall or failure.
+        printf '{"outcome":"completed"}\n'
         ;;
     *)
         exit 1
@@ -1425,27 +1619,33 @@ chmod +x "$fake_release/hvo-sky-install-linux-x64"
 cp "$fake_release/hvo-sky-install-linux-x64" "$fake_release/hvo-sky-install-linux-arm64"
 (cd "$fake_release" && sha256sum release.json hyg-test.bundle.tar.gz hvo-sky-install-linux-x64 hvo-sky-install-linux-arm64 >SHA256SUMS)
 export FAKE_RELEASE_IDENTITY="$release_version+$commit" FAKE_VERSION="$release_version" FAKE_IMAGE_ID="$config_id"
+export FAKE_SILO_ID="$silo_id" FAKE_LOCATION_HASH="$new_hash" FAKE_OLD_HASH="${unrelated_id#sha256:}"
 
-# Runs test:release-install against the fake release and requires it to fail with Docker and the temp root cleaned up.
-# Pass "held" to start with the release's image already in Docker, which the run must then leave there.
+# Require the expected outcome and resource cleanup. Pass "held" to start with a pre-existing release image.
+checked_installs=0
 expect_install_cleanup() {
-    local label="$1" expected_parent="$2" held="${3:-}" before root
+    local label="$1" expected_parent="$2" held="${3:-}" expected="${4:-failure}" before root
+    shift "$(( $# < 4 ? $# : 4 ))"
     export FAKE_DOCKER="$test_root/docker-$label"
-    mkdir -p "$FAKE_DOCKER/images" "$FAKE_DOCKER/containers"
+    mkdir -p "$FAKE_DOCKER/images" "$FAKE_DOCKER/containers" "$FAKE_DOCKER/networks"
     printf '%s\n' "$unrelated_id" >"$FAKE_DOCKER/images/${unrelated_id#sha256:}"
     if [[ "$held" == held ]]; then
         printf '%s\n' "$config_id" >"$FAKE_DOCKER/images/${config_id#sha256:}"
     fi
     before="$(ls "$FAKE_DOCKER/images")"
-    if "$repo_root/scripts/test:release-install" --release "$fake_release" --upgrade-source archive \
+    if "$repo_root/scripts/test:release-install" --release "$fake_release" --upgrade-source archive "$@" \
         >"$test_root/install-$label.out" 2>"$test_root/install-$label.err"; then
-        fail "test:release-install passed although $label."
+        [[ "$expected" == success ]] || fail "test:release-install passed although $label."
+    elif [[ "$expected" == success ]]; then
+        cat "$test_root/install-$label.err" >&2
+        fail "test:release-install unexpectedly failed for $label."
     fi
     [[ "$(ls "$FAKE_DOCKER/images")" == "$before" ]] || {
         cat "$FAKE_DOCKER/calls.log" >&2
         fail "test:release-install left Docker's images changed after $label: $(ls "$FAKE_DOCKER/images" | tr '\n' ' ')"
     }
     [[ -z "$(ls "$FAKE_DOCKER/containers")" ]] || fail "test:release-install left a container after $label."
+    [[ -z "$(ls "$FAKE_DOCKER/networks")" ]] || fail "test:release-install left a network after $label."
     if [[ -z "$expected_parent" ]]; then
         [[ ! -e "$FAKE_DOCKER/root" && ! -e "$FAKE_DOCKER/calls.log" ]] ||
             fail "test:release-install made a root or contacted Docker after $label."
@@ -1455,6 +1655,7 @@ expect_install_cleanup() {
         [[ "$root" == "$expected_parent"/hvo-ri.* && ! -e "$root" ]] ||
             fail "test:release-install chose the wrong parent or left its temporary root after $label: $root"
     fi
+    checked_installs=$((checked_installs + 1))
 }
 export TMPDIR="$release_test_parent"
 FAKE_INSTALL=fail expect_install_cleanup install "$TMPDIR"
@@ -1492,7 +1693,75 @@ ln -s "$release_test_parent" "$test_root/release-parent"
 HVO_RELEASE_INSTALL_TMPDIR="$test_root/release-parent" FAKE_INSTALL=fail expect_install_cleanup override-link "$release_test_parent"
 rmdir -- "$release_test_parent"
 HVO_RELEASE_INSTALL_TMPDIR="$release_test_parent" FAKE_INSTALL=fail expect_install_cleanup override-create "$release_test_parent"
-rm -f -- "$fake_bin/findmnt" "$fake_bin/mktemp"
+
+expect_install_cleanup all-scenarios "$TMPDIR" "" success
+for scenario in fresh location-changed first-boot-paused; do
+    grep -Fq "[$scenario] Release " "$test_root/install-all-scenarios.out" || fail "the default run skipped $scenario."
+done
+mapfile -t instances < <(awk '$1 == "cameraagent" && $2 == "install" {print $3}' "$FAKE_DOCKER/installer.log")
+[[ ${#instances[@]} == 3 && "$(printf '%s\n' "${instances[@]}" | sort -u | wc -l)" == 3 ]] ||
+    fail "the default run did not provision three distinct instances."
+[[ "$(awk '$1 == "cameraagent" && $2 == "first-resume" {print $3}' "$FAKE_DOCKER/installer.log")" == \
+    "$(printf '%s\n' "${instances[@]:0:2}")" ]] || fail "the fresh and location-changed instances alone must first resume."
+grep -Fxq "cameraagent backup ${instances[2]}" "$FAKE_DOCKER/installer.log" || fail "the never-resumed instance was not backed up."
+
+expect_scenario_failure() {
+    local label="$1" scenario="$2" diagnostic="$3"
+    expect_install_cleanup "$label" "$TMPDIR" "" failure --scenario "$scenario"
+    grep -Fq -- "$diagnostic" "$test_root/install-$label.err" ||
+        fail "$label did not report '$diagnostic'."
+}
+
+FAKE_INSTALL=resume-wrong-outcome expect_scenario_failure resume-wrong-outcome fresh 'first-resume did not report outcome resumed.'
+FAKE_INSTALL=resume-stays-paused expect_scenario_failure resume-stays-paused fresh 'first-resume: capture is not running after first resume.'
+for scenario in fresh location-changed; do
+    FAKE_INSTALL=upgrade-stays-paused expect_scenario_failure "$scenario-upgrade-paused" "$scenario" 'upgrade: capture is not running after first resume.'
+    FAKE_INSTALL=repeat-stays-paused expect_scenario_failure "$scenario-repeat-paused" "$scenario" 'repeat: capture is not running after first resume.'
+done
+
+FAKE_HTTP=missing-login-token expect_scenario_failure missing-login-token location-changed 'the owner login page did not supply an antiforgery token.'
+FAKE_HTTP=missing-replace-token expect_scenario_failure missing-replace-token location-changed 'the password replacement page did not supply an antiforgery token.'
+FAKE_HTTP=missing-settings-token expect_scenario_failure missing-settings-token location-changed 'the owner session did not supply a Settings antiforgery token.'
+FAKE_HTTP=failed-login-fetch expect_scenario_failure failed-login-fetch location-changed 'fixture curl transport failure'
+grep -Fq '(exit 7)' "$test_root/install-failed-login-fetch.err" || fail "the antiforgery pipeline hid the curl exit status."
+FAKE_HTTP=location-not-advanced expect_scenario_failure location-not-advanced location-changed 'the active location did not advance beyond the installer manifest.'
+[[ "$(awk '$1 == "cameraagent" && $2 == "upgrade" {count++} END {print count+0}' "$FAKE_DOCKER/installer.log")" == 1 ]] ||
+    fail "the release upgrade ran before the location was verified."
+
+FAKE_INSTALL=location-refused expect_install_cleanup location-refused "$TMPDIR" "" failure --scenario location-changed
+diagnostics="$test_root/install-location-refused.err"
+grep -Fq 'location-changed failed at "Upgrading from the release (archive)"' "$diagnostics" ||
+    fail "the changed-location refusal did not fail at the release upgrade."
+grep -Fq 'installation identities that differ' "$diagnostics" || fail "the upgrade failure was hidden."
+grep -Fxq 'changed-location.json' "$diagnostics" &&
+    grep -Fq '"deploymentLocationVersion":2' "$diagnostics" &&
+    [[ "$(grep -cF 'fixture startup log for ' "$diagnostics")" == 2 ]] ||
+    fail "failure diagnostics did not report scenario JSON and container logs before cleanup."
+grep -Fq 'fixture credentials: [redacted] [redacted] [redacted] [redacted]' "$diagnostics" &&
+    ! grep -Eq 'fake-temporary-password|fake-verification|fake-lifecycle-control' "$diagnostics" ||
+    fail "failure diagnostics did not redact the fixture credentials."
+FAKE_INSTALL=location-stale-hash expect_install_cleanup location-stale-hash "$TMPDIR" "" failure --scenario location-changed
+grep -Fq 'upgraded manifest did not retain the changed location version and hash' "$test_root/install-location-stale-hash.err" ||
+    fail "an upgrade that recorded a stale location hash was not caught."
+FAKE_INSTALL=backup-conflict expect_install_cleanup backup-conflict "$TMPDIR" "" failure --scenario first-boot-paused
+grep -Fq 'first-boot-paused failed at "Backing up with the first-boot pause in force"' "$test_root/install-backup-conflict.err" ||
+    fail "the backup resume conflict did not fail the never-resumed scenario."
+FAKE_INSTALL=backup-bad-checksum expect_scenario_failure backup-bad-checksum first-boot-paused 'the committed backup archive does not match its reported checksum.'
+FAKE_INSTALL=backup-resumed expect_scenario_failure backup-resumed first-boot-paused 'backup: capture is no longer held by the original first-boot pause.'
+FAKE_INSTALL=upgrade-resumed expect_install_cleanup upgrade-resumed "$TMPDIR" "" failure --scenario first-boot-paused
+grep -Fq 'upgrade: capture is no longer held by the original first-boot pause' "$test_root/install-upgrade-resumed.err" ||
+    fail "an upgrade that resumed capture passed the paused-state check."
+FAKE_INSTALL=upgrade-incomplete expect_install_cleanup upgrade-incomplete "$TMPDIR" "" failure --scenario first-boot-paused
+grep -Fq 'Upgrade left an incomplete lifecycle journal' "$test_root/install-upgrade-incomplete.err" ||
+    fail "an upgrade that left an incomplete journal passed."
+
+for resource in container network; do
+    FAKE_DOCKER_FAIL="cleanup-$resource" expect_scenario_failure "cleanup-$resource" fresh \
+        "could not remove the temporary instance's containers, networks, or files."
+done
+
+printf 'Release install harness: %d fixture cases passed.\n' "$checked_installs"
+rm -f -- "$fake_bin/findmnt" "$fake_bin/mktemp" "$fake_bin/curl"
 )
 
 # The release workflow's shape (#1310), which actionlint does not check: CI qualifies the commit before anything is built,
@@ -1506,14 +1775,15 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 release = (root / ".github/workflows/release.yml").read_text()
+prerelease = (root / ".github/workflows/prerelease.yml").read_text()
 ci = (root / ".github/workflows/ci.yml").read_text()
 errors = []
 
 
-def job(name):
-    match = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", release, re.M | re.S)
+def job(name, workflow=release, filename="release.yml"):
+    match = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow, re.M | re.S)
     if not match:
-        errors.append(f"release.yml has no {name} job")
+        errors.append(f"{filename} has no {name} job")
         return ""
     return match.group(1)
 
@@ -1544,18 +1814,28 @@ require("uses: ./.github/workflows/ci.yml" in job("ci-fallback"), "the fallback 
 for arch in ("amd64", "arm64"):
     require("needs: [gate, ci]" in job(f"build-{arch}"), "the image build does not wait for CI")
 require("needs: [gate, build-amd64, build-arm64]" in job("build"), "packaging does not wait for both native images")
-install = job("install-test")
-require("platform: linux-x64" in install and "platform: linux-arm64" in install and "fail-fast: false" in install,
-        "the install test does not run on linux-x64 and linux-arm64 alike")
-require("needs: [gate, draft]" in install and "./scripts/test:release-install --release" in install,
-        "the install test does not install from the draft")
-require("matrix.runner" not in install and "runner:" not in install and
-        "fromJSON(matrix.platform == 'linux-arm64'" in install and
-        '["self-hosted", "linux", "ARM64", "hvo-skymonitor-arm64"]' in install and
-        '"ubuntu-24.04"' in install,
-        "install runner labels derive only from matrix.platform, keeping JSON out of job labels")
+for filename, workflow in (("release.yml", release), ("prerelease.yml", prerelease)):
+    install = job("install-test", workflow, filename)
+    require("platform: linux-x64" in install and "platform: linux-arm64" in install and "fail-fast: false" in install,
+            f"{filename} does not test installs on linux-x64 and linux-arm64 alike")
+    require(re.search(r"^    timeout-minutes: 150$", install, re.M) is not None,
+            f"{filename}'s install test must have a 150-minute timeout")
+    require("needs: [gate, draft]" in install and
+            './scripts/test:release-install --release "$RELEASE" --upgrade-source registry' in install and
+            "--scenario" not in install and "continue-on-error" not in install,
+            f"{filename} does not require all install scenarios using the draft and registry upgrade")
+    require("matrix.runner" not in install and "runner:" not in install and
+            "fromJSON(matrix.platform == 'linux-arm64'" in install and
+            '["self-hosted", "linux", "ARM64", "hvo-skymonitor-arm64"]' in install and
+            '"ubuntu-24.04"' in install,
+            f"{filename}'s install runner labels must derive from matrix.platform")
+    require("needs: [gate, draft, install-test]" in job("publish", workflow, filename),
+            f"{filename}'s publish job does not wait for both install tests")
+prerelease_publish = job("publish", prerelease, "prerelease.yml")
+require(re.search(r"^    if:", prerelease_publish, re.M) is None,
+        "prerelease.yml Publish must use GitHub's default success check for all dependencies")
 publish = job("publish")
-require("needs: [gate, draft, install-test]" in publish, "the publish job does not wait for both install tests")
+require("needs.install-test.result == 'success'" in publish, "release.yml does not require install success before publishing")
 check = publish.find("./scripts/release:check-environment production-release")
 published = publish.find("./scripts/release:publish ")
 require(0 <= check < published, "the publish job does not check the environment's approval rule before publishing")
