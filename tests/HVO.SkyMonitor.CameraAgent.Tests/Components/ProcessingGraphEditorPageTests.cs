@@ -9,6 +9,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.Deployment.Contracts;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
 using InstallerDefaults = InstallerRuntime::HVO.SkyMonitor.Deployment.CameraConfigurationDefaults;
@@ -258,7 +259,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void InstallerStarterMatchesCanonicalFixtureAndAllGraphModulesHaveTypedDescriptors()
     {
-        var latestId = InstallerDefaults.Current.Id;
+        var latestId = OperatingSystem.IsLinux() ? InstallerDefaults.Current.Id : CameraConfigurationDefaultsVersion.LatestId;
         Assert.AreEqual(latestId, BuilderDraft.InstallerPipelineVersion);
         var fixture = Path.Combine(FindRepoRoot(), "tests", "fixtures", "installer-configuration-defaults", $"{latestId}.camera-module.json");
         using var document = JsonDocument.Parse(File.ReadAllText(fixture));
