@@ -3,9 +3,8 @@
 # Build with scripts/build:cameraagent-image (commit time and BuildKit timestamp rewriting).
 # A raw docker build must supply the same SOURCE_DATE_EPOCH and exporter options for repeatability.
 
-# Base images. The digests are pinned on the dotnet-sdk and dotnet-aspnet FROM lines because Dependabot updates
-# only FROM lines (#1321). The stages below select those aliases by default; the ARM64 advisory build passes its
-# resolved native image references through these arguments instead.
+# The dotnet-sdk and dotnet-aspnet FROM lines pin the base image digests.
+# These arguments select the aliases by default and accept native image references from the ARM64 advisory build.
 ARG DOTNET_SDK_IMAGE=dotnet-sdk
 ARG DOTNET_ASPNET_IMAGE=dotnet-aspnet
 # Build identity. The release script passes the release's version, which Directory.Build.targets requires to be the

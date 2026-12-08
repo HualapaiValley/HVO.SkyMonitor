@@ -16,6 +16,7 @@ public sealed partial class ProcessingNodeOptionsEditor : ComponentBase
     [Parameter] public EventCallback Changed { get; set; }
     [Parameter] public bool? NodeEnabled { get; set; }
     [Parameter] public EventCallback<bool> NodeEnabledChanged { get; set; }
+    [Parameter] public IReadOnlySet<string>? Fields { get; set; }
     [Parameter] public bool ShowResetToDefaults { get; set; }
     [Parameter] public string? DeepSkyAnchorId { get; set; }
 
@@ -24,7 +25,9 @@ public sealed partial class ProcessingNodeOptionsEditor : ComponentBase
     private static readonly HashSet<string> SceneStyleManagedKeys = new(StringComparer.Ordinal)
         { "enabled", "maximumLabelMagnitude", "constellationIds" };
 
-    private HashSet<string> ExcludedKeys => Form.Descriptor.StepAlias switch
+    private IReadOnlySet<string> ExcludedKeys => ResetExcludedKeys(Form.Descriptor.StepAlias);
+
+    internal static IReadOnlySet<string> ResetExcludedKeys(string stepAlias) => stepAlias switch
     {
         "ProjectedScene" => ProjectedSceneManagedKeys,
         SceneStylePresentation.StepAlias => SceneStyleManagedKeys,
@@ -34,7 +37,7 @@ public sealed partial class ProcessingNodeOptionsEditor : ComponentBase
     private bool CanResetToDefaults
         => Form.HasNonDefaultValuesExcluding(ExcludedKeys);
 
-    // Preserves the node's enabled/disabled state across both v2 (NodeEnabled) and retained legacy v1 (options.enabled) graphs.
+    // Preserve the node's enabled state and values owned by Scene settings.
     private async Task ResetAllToDefaultsAsync()
     {
         Form.ResetAllToDefaultsExcluding(ExcludedKeys);
@@ -49,7 +52,6 @@ public sealed partial class ProcessingNodeOptionsEditor : ComponentBase
             {
                 await NodeEnabledChanged.InvokeAsync(value).ConfigureAwait(false);
             }
-            await Changed.InvokeAsync().ConfigureAwait(false);
         }
         else
         {

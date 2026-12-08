@@ -51,7 +51,7 @@ controller's verified Stop and idle-only redeploy, and CameraAgent's capture pau
 - The default branch is protected. It has required status checks, merge commits only, and branches are deleted on
   merge.
 - Release tags (`v*`) are protected by a ruleset.
-- GitHub Actions are pinned by commit SHA. Dockerfile base images are pinned by digest, and Dependabot updates both.
+- GitHub Actions are pinned by commit SHA. Dockerfile base images are pinned by digest. Update these pins in reviewed pull requests.
 - CI runs a secret scan over history and a documentation link check.
 
 ## 3. Cutting a release

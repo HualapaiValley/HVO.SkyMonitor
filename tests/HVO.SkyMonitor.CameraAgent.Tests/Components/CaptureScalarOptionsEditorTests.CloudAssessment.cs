@@ -14,7 +14,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var service = Configure(context, "CloudAssessment", """{ "GridColumns":16, "ClearReferenceManifestPath":"retained/clear.manifest.json", "future":[1e+02], "imageCircle":{"keep":17} }""");
         var source = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=cloud-assessment#cloud-assessment");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.IsNotNull(cut.Find("#cloud-assessment[aria-label='Cloud assessment']"));
         foreach (var field in new[] { "enabled", "outputVariant", "gridColumns", "gridRows", "transmissionThresholdMillionths",
             "minimumReferenceSignal", "minimumSamplesPerTile", "maximumSaturatedFractionMillionths", "includeMask" })
@@ -38,8 +38,8 @@ public sealed partial class CaptureScalarOptionsEditorTests
         cut.Find("#node-options-0-maximumSaturatedFractionMillionths").Change("200000");
         cut.Find("#node-options-0-includeMask").Change(false);
         cut.Find("#node-options-0-outputVariant").Change("cloud-custom");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var options = service.Created.Single().Pipeline.Steps[0].Options!.Value;
         Assert.AreEqual(2, options.GetProperty("GridColumns").GetInt32());
         Assert.AreEqual(1, options.GetProperty("gridRows").GetInt32());
@@ -70,14 +70,14 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, "CloudAssessment", null);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-gridRows").Change("4");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + field).Change(value);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
 
@@ -86,15 +86,15 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, "CloudAssessment", """{ "future": [1e+02], "ClearReferenceManifestPath": "retained/clear.manifest.json" }""");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-gridRows").Change("1");
         cut.Find("#node-options-0-gridRows").Change("12");
         cut.Find("#node-options-0-includeMask").Change(false);
         cut.Find("#node-options-0-includeMask").Change(true);
         cut.Find("#node-options-0-outputVariant").Change("cloud-custom");
         cut.Find("#node-options-0-outputVariant").Change("cloud-assessment-v1");
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
 }

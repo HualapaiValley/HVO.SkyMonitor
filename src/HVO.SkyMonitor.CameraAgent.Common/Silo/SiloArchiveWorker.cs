@@ -17,6 +17,9 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private const int DiscoverLimit = 64;
     private const int PrefixLimit = 16;
     private const int VerifyLimit = 4;
+    private const int IdlePollSeconds = 2;
+    // Leave room in the 30-second receipt lookup window for verification and a replica retry.
+    private const int MaxFaultPollSeconds = 8;
     private static readonly TimeSpan AttemptLimit = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan ReadLimit = TimeSpan.FromMinutes(2);
     private int _downloadInProgress;
@@ -32,20 +35,19 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var consecutiveFaults = 0;
+        var pollSeconds = IdlePollSeconds;
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
                 var (result, continuePromptly) = await RunBatchAsync(stoppingToken).ConfigureAwait(false);
-                consecutiveFaults = result.State is "blocked" or "failed" ? Math.Min(consecutiveFaults + 1, 5) : 0;
+                pollSeconds = result.State is "blocked" or "failed" ? Math.Min(2 * pollSeconds, MaxFaultPollSeconds) : IdlePollSeconds;
                 if (continuePromptly)
                 {
                     await Task.Yield();
                     continue;
                 }
-                await Task.Delay(TimeSpan.FromSeconds(consecutiveFaults == 0 ? 2 : 2 << consecutiveFaults), clock, stoppingToken)
-                    .ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(pollSeconds), clock, stoppingToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -78,6 +80,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             {
                 Volatile.Write(ref _index, null);
                 _prefixRetry = null;
+                ResetArchiveGauges();
                 return (Publish(new("disabled", null)), false);
             }
             var marker = SiloArchiveStore.ReadMarker(settings);
@@ -89,6 +92,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             if (!enabled)
             {
                 _prefixRetry = null;
+                ResetArchiveGauges();
                 if (bound)
                     index = await TryOpenIndexAsync(source!, marker, create: false, stoppingToken).ConfigureAwait(false);
                 var disabled = index is null ? null : await index.ReadBacklogAsync(stoppingToken).ConfigureAwait(false);
@@ -159,16 +163,15 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         try
         {
             if (index is not null)
-                backlog = await index.ReadBacklogAsync(stoppingToken, SiloOperationsTelemetry.MeasureOldestDueReceipt ? now : null)
-                    .ConfigureAwait(false);
-            if (SiloOperationsTelemetry.MeasureArchivePrefixLag && source is not null && writerHead is { } writer && writer >= verifiedPrefix)
-                SiloOperationsTelemetry.RecordArchivePrefixLag(await source.State.CountSegmentsBetweenAsync(verifiedPrefix, writer, stoppingToken)
-                    .ConfigureAwait(false));
+                backlog = await index.ReadBacklogAsync(stoppingToken).ConfigureAwait(false);
         }
         catch (Exception) when (!stoppingToken.IsCancellationRequested)
         {
             return (Publish(Status with { State = "failed", Reason = "archive-work-index-unavailable" }), false);
         }
+
+        if (enabled)
+            await UpdateArchiveGaugesAsync(index, source?.State, verifiedPrefix, writerHead, now, stoppingToken).ConfigureAwait(false);
 
         state = state is "blocked" or "failed" ? state
             : backlog?.Failed > 0 ? "failed"
@@ -179,6 +182,34 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         return (Publish(new(state, reason, storeId, bucket, enabled, backlog?.Count ?? 0, backlog?.Bytes ?? 0,
             backlog?.Oldest is { } oldest ? Math.Max(0, (long)(now - oldest).TotalSeconds) : null,
             backlog?.Cutoff, backlog?.Latest)), continuePromptly);
+    }
+
+    private static void ResetArchiveGauges()
+    {
+        SiloOperationsTelemetry.SetOldestDueReceiptAge(TimeSpan.Zero);
+        SiloOperationsTelemetry.SetArchivePrefixLag(0);
+    }
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Read failures in optional metrics must preserve archive worker status and scheduling.")]
+    private async ValueTask UpdateArchiveGaugesAsync(SiloArchiveIndex? index, SiloPublicationState? publicationState,
+        SiloJournalPosition prefix, SiloJournalPosition? writer, DateTimeOffset now, CancellationToken stoppingToken)
+    {
+        try
+        {
+            if (SiloOperationsTelemetry.MeasureOldestDueReceipt)
+                SiloOperationsTelemetry.SetOldestDueReceiptAge(index is null ? TimeSpan.Zero
+                    : await index.ReadOldestDueReceiptAgeAsync(now, stoppingToken).ConfigureAwait(false));
+            if (SiloOperationsTelemetry.MeasureArchivePrefixLag)
+                SiloOperationsTelemetry.SetArchivePrefixLag(publicationState is not null && writer is { } head && head >= prefix
+                    ? await publicationState.CountSegmentsBetweenAsync(prefix, head, stoppingToken).ConfigureAwait(false) : 0);
+        }
+        catch (Exception)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            ReportArchiveGaugeReadUnavailable(logger);
+        }
+        stoppingToken.ThrowIfCancellationRequested();
     }
 
     private static bool HasArchiveConfiguration(IConfigurationSection settings) =>
@@ -610,4 +641,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
 
     [LoggerMessage(7395, LogLevel.Information, "CameraAgent Silo archive {State} ({Reason})")]
     private static partial void ReportState(ILogger logger, string state, string? reason);
+
+    [LoggerMessage(7394, LogLevel.Debug, "CameraAgent Silo archive gauges could not be refreshed")]
+    private static partial void ReportArchiveGaugeReadUnavailable(ILogger logger);
 }

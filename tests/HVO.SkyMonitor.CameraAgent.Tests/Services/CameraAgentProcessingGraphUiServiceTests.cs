@@ -56,6 +56,28 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
         factory.VerifyNoOtherCalls();
     }
 
+    [TestMethod]
+    public async Task BuilderPreviewPreservesStructuredDisabledDependencies()
+    {
+        var pipeline = new CapturePipelineConfig(
+        [
+            new("Preview", "producer", DependsOn: ["$raw"], Enabled: false),
+            new("JpegEncoding", "consumer", DependsOn: ["producer"])
+        ]);
+        var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
+        var factory = new Mock<ICaptureProcessingPipelineFactory>(MockBehavior.Strict);
+        IReadOnlyList<CaptureProcessingDisabledDependencyConflict> conflicts = [new("producer", ["consumer"])];
+        factory.Setup(value => value.PreviewPlan(It.IsAny<CameraModuleConfig>()))
+            .Throws(new CaptureProcessingDisabledDependencyException(CapturePipelineDependencyPolicy.RejectEnabledHardDependent, conflicts));
+        var service = CreateService(operations.Object, authorized: true, factory.Object);
+
+        var preview = await service.PreviewBuilderAsync(pipeline, null, CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(OperatorUiResultKind.Invalid, preview.Result.Kind);
+        Assert.AreSame(conflicts, preview.Conflicts);
+        Assert.AreEqual("consumer", preview.Conflicts.Single().BlockingDependents.Single());
+        operations.VerifyNoOtherCalls();
+    }
+
     private static readonly DateTimeOffset Now = ProcessingExecutionPagesTests.Now;
 
     [TestMethod]

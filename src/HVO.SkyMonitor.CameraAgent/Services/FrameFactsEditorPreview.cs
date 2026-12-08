@@ -37,6 +37,73 @@ internal static class FrameFactsEditorPreview
         return snapshot;
     }
 
+    private static readonly Lazy<FrameFactsSnapshotV1> Sample = new(CreateSampleSnapshot);
+
+    internal static IReadOnlyList<FrameFactsSampleCorner> SampleCorners(ProcessingNodeOptionsForm form)
+    {
+        if (!form.TryBuild(out var json, out _))
+            return [];
+        try
+        {
+            var options = (json ?? JsonSerializer.SerializeToElement(new { })).Deserialize<FrameFactsPresentationOptions>(JsonOptions)!;
+            var snapshot = Sample.Value;
+            var payload = FrameFactsPresentation.Create(snapshot.IdentitySha256, snapshot, options);
+            return payload.RichText!.Corners.Select(corner => new FrameFactsSampleCorner(corner.Anchor.ToString(), corner.Font.ToString(),
+                FormattableString.Invariant($"rgb({corner.Color.Red},{corner.Color.Green},{corner.Color.Blue})"),
+                Math.Clamp(corner.SizeMilliPixels / 1000d * 560 / options.WidthPixels, 6, 24),
+                corner.Lines.Select(static line => string.Concat(line.Runs.Select(static run => run.Text))).ToArray())).ToArray();
+        }
+        catch (ArgumentException)
+        {
+            // Invalid draft controls are reported by the inspector; leave the sample sky available.
+            return [];
+        }
+    }
+
+    private static FrameFactsSnapshotV1 CreateSampleSnapshot()
+    {
+        var timestamp = new DateTimeOffset(2026, 10, 14, 4, 28, 31, TimeSpan.Zero);
+        var facts = FrameFactsRetainedCatalog.Entries.OrderBy(static entry => entry.Definition.Key, StringComparer.Ordinal).Select(entry =>
+        {
+            var key = entry.Definition.Key;
+            var kind = entry.Definition.Kind;
+            string? text = kind == FrameFactsValueKind.Text ? key switch
+            {
+                "time.captureLegacyUtc" => "2026-10-14T04:28:31.000Z",
+                "acquisition.scheduleProfile" => "night",
+                "lineage.catalog.name" => "Sample sky",
+                "environment.rainState" => "FALSE",
+                _ => "sample"
+            } : null;
+            long? whole = kind == FrameFactsValueKind.WholeNumber ? key switch
+            {
+                "capture.sequence" => 1284,
+                "capture.width" => 1936,
+                "capture.height" => 1216,
+                "stack.count" => 5,
+                _ => 1
+            } : null;
+            double? number = kind == FrameFactsValueKind.Number ? key switch
+            {
+                "acquisition.exposureSeconds" => 8.42,
+                "acquisition.gain" => 84,
+                "acquisition.offset" => 10,
+                "acquisition.sensorSetpointC" => -5,
+                "stack.integrationSeconds" => 42.1,
+                "environment.airTemperature" => 12.6,
+                "environment.relativeHumidity" => 28,
+                "environment.atmosphericPressure" => 92_400,
+                "environment.windSpeed" => 2.2,
+                _ => 0.17
+            } : null;
+            return new FrameFactsScalarV1(key, FrameFactsAvailability.Available, kind, text, whole, number,
+                kind == FrameFactsValueKind.Timestamp ? timestamp : null,
+                new("builder-synthetic-sky", "sample", "Sample preview value"));
+        }).ToArray();
+        var snapshot = new FrameFactsSnapshotV1(FrameFactsSnapshotV1.CurrentVersion, "", facts);
+        return snapshot with { IdentitySha256 = snapshot.ComputeIdentity() };
+    }
+
     internal static (string Image, PresentationLayerPayloadV1 Payload) Render(ProcessingNodeOptionsForm form, FrameFactsSnapshotV1 snapshot)
     {
         if (!form.TryBuild(out var json, out var diagnostics))
@@ -49,3 +116,5 @@ internal static class FrameFactsEditorPreview
         return ("data:image/jpeg;base64," + Convert.ToBase64String(JpegImageCodec.EncodeToJpeg(raster.Layout, raster.Pixels, 95)), payload);
     }
 }
+
+internal sealed record FrameFactsSampleCorner(string Anchor, string Font, string Color, double Size, IReadOnlyList<string> Lines);

@@ -285,6 +285,7 @@ internal sealed class CliHarness : IDisposable
             },
             IsInteractive = Interactive,
             ReadAllInput = () => StandardInput,
+            OpenStandardInput = () => new MemoryStream(Encoding.UTF8.GetBytes(StandardInput)),
             PollInterval = PollInterval,
             UserId = UserId,
             Time = Time,

@@ -2,17 +2,18 @@
 
 <div class="node-options">
     <div class="node-options-header">
-        <p class="node-options-help">@Form.Descriptor.Help</p>
+        @if (Fields is null) { <p class="node-options-help">@Form.Descriptor.Help</p> }
         @if (ShowResetToDefaults)
         {
             <button id="@($"{IdPrefix}-reset-defaults")" type="button" class="btn btn-sm btn-outline-secondary" disabled="@(!CanResetToDefaults)" @onclick="ResetAllToDefaultsAsync">Reset to code defaults</button>
         }
     </div>
-    @if (ExcludedKeys.Count > 1)
+    @if (Fields is null && ExcludedKeys.Count > 1)
     {
         <p><a href="/operations/pipeline/scene-settings">Scene settings</a> controls depth and constellation selection.</p>
     }
-    @foreach (var option in Form.Descriptor.Options.Where(option => option.Key == "enabled" || !ExcludedKeys.Contains(option.Key)))
+    @foreach (var option in Form.Descriptor.Options.Where(option =>
+        (Fields is null || Fields.Contains(option.Key)) && (option.Key == "enabled" || !ExcludedKeys.Contains(option.Key))))
     {
         var inputId = $"{IdPrefix}-{option.Key}";
         @if (option.Key == "includeDeepSkyLayer" && !string.IsNullOrWhiteSpace(DeepSkyAnchorId))
@@ -133,7 +134,7 @@
             <p id="@(inputId + "-help")">@option.Help @Bounds(option) Default: @Form.DefaultDisplay(option.Key).</p>
         </div>
     }
-    @if (Form.Diagnostics.Count > 0)
+    @if (Fields is null && Form.Diagnostics.Count > 0)
     {
         <ul class="option-errors" role="alert">
             @foreach (var diagnostic in Form.Diagnostics)

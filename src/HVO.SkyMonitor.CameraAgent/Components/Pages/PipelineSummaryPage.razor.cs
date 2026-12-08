@@ -121,7 +121,7 @@ public sealed partial class PipelineSummaryPage : ComponentBase, IAsyncDisposabl
     private string? NodeConfigHref(CaptureProcessingPlanNode node)
         => !_showDraft && _registry?.ConfiguredBasicRevisionId is { Length: > 0 } revisionId &&
             ProcessingNodeOptionsForm.DescriptorFor(node.Alias, node.Options) is not null
-            ? ProcessingNodeConfigPage.NodeConfigHref(revisionId, node.Id)
+            ? ProcessingGraphEditorPage.NodeHref(revisionId, node.Id)
             : null;
 
     protected override Task OnInitializedAsync() => LoadAsync();

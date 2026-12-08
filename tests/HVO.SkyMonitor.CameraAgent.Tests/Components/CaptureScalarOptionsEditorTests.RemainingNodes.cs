@@ -13,11 +13,11 @@ public sealed partial class CaptureScalarOptionsEditorTests
         const string selector = "#node-options-0-hideObjectLabels";
         using var context = new BunitContext();
         var service = Configure(context, "CaptureSatelliteTracks", """{ "catalogNumbers": ["25544"] }""");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.IsFalse(cut.Find(selector).HasAttribute("checked"));
         cut.Find(selector).Change(true);
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var saved = service.Created.Single();
         var options = saved.Pipeline.Steps[0].Options!.Value;
         Assert.IsTrue(options.GetProperty("hideObjectLabels").GetBoolean());
@@ -25,7 +25,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.IsEmpty(service.Commands);
         using var reloaded = new BunitContext();
         Configure(reloaded, "CaptureSatelliteTracks", options.GetRawText());
-        Assert.IsTrue(reloaded.Render<ProcessingGraphEditorPage>().Find(selector).HasAttribute("checked"));
+        Assert.IsTrue(PipelineBuilderTestSetup.RenderBuilder(reloaded).Find(selector).HasAttribute("checked"));
     }
 
     [TestMethod]
@@ -39,21 +39,21 @@ public sealed partial class CaptureScalarOptionsEditorTests
         const string source = """{ "future": [1e+02] }""";
         using var context = new BunitContext();
         var service = Configure(context, alias, source);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var selector = "#node-options-0-" + key;
         Assert.IsNotEmpty(cut.Find("label[for='node-options-0-" + key + "']").TextContent);
         Assert.AreEqual("node-options-0-" + key + "-help", cut.Find(selector).GetAttribute("aria-describedby"));
         cut.Find(selector).Change(edited);
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find(selector).Change(invalid);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
         cut.Find(selector).Change(edited);
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var saved = service.Created.Single();
         Assert.AreEqual("2", saved.Revision);
         Assert.AreEqual("[1e+02]", saved.Pipeline.Steps[0].Options!.Value.GetProperty("future").GetRawText());
@@ -62,9 +62,9 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var reloaded = new BunitContext();
         var persisted = JsonSerializer.Deserialize<CapturePipelineConfig>(JsonSerializer.Serialize(saved.Pipeline))!;
         Configure(reloaded, alias, persisted.Steps[0].Options!.Value.GetRawText());
-        var restored = reloaded.Render<ProcessingGraphEditorPage>();
+        var restored = PipelineBuilderTestSetup.RenderBuilder(reloaded);
         Assert.AreEqual(edited, restored.Find(selector).GetAttribute("value"));
-        restored.Find("form").Submit();
-        Assert.IsTrue(restored.Find("button.btn-primary").HasAttribute("disabled"));
+        restored.ValidateBuilder();
+        Assert.IsTrue(restored.Find("#builder-save").HasAttribute("disabled"));
     }
 }

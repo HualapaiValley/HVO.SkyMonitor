@@ -902,8 +902,10 @@ public sealed class ProcessingExecutionPagesTests
         public ProcessingGraphRegistryState? Registry { get; set; }
         public Func<CapturePipelineConfig, OperatorUiResult<CaptureProcessingPlanPreview>>? Preview { get; set; }
         public Func<CapturePipelineConfig, CancellationToken, ValueTask<OperatorUiResult<CaptureProcessingPlanPreview>>>? PreviewHandler { get; set; }
+        public Func<CapturePipelineConfig, string?, CancellationToken, ValueTask<BuilderGraphPreview>>? BuilderPreviewHandler { get; set; }
         public Task<OperatorUiResult<CaptureProcessingPlanPreview>>? PendingPreview { get; set; }
         public Func<(string Name, string Revision, CapturePipelineConfig Pipeline, string Key, string? Reason), OperatorUiResult<ProcessingGraphRevisionState>>? Create { get; set; }
+        public Task<OperatorUiResult<ProcessingGraphRevisionState>>? PendingCreate { get; set; }
         public List<(string Name, string Revision, CapturePipelineConfig Pipeline, string Key, string? Reason)> Created { get; } = [];
         public OperatorUiResult<ProcessingGraphRegistryState>? RegistryFailure { get; set; }
         public CameraAgentProcessingGraphRevisionDetail? RevisionDetail { get; set; }
@@ -911,6 +913,7 @@ public sealed class ProcessingExecutionPagesTests
         public OperatorUiResult<CameraAgentProcessingGraphRevisionDetail>? RevisionDetailFailure { get; set; }
         public Func<string, OperatorUiResult<ProcessingGraphRegistryState>>? RegistryMutation { get; set; }
         public Func<string, OperatorUiResult<ProcessingGraphRevisionState>>? RevisionMutation { get; set; }
+        public Task<OperatorUiResult<ProcessingGraphRevisionState>>? PendingValidation { get; set; }
         public List<(string Action, string RevisionId, long? ExpectedVersion, string Key, string? Reason)> Commands { get; } = [];
 
         public ValueTask<OperatorUiResult<ProcessingGraphRegistryState>> GetRegistryAsync(CancellationToken cancellationToken)
@@ -926,6 +929,11 @@ public sealed class ProcessingExecutionPagesTests
                 : PendingPreview is { } pending ? await pending.ConfigureAwait(false)
                 : Preview?.Invoke(pipeline) ?? throw new NotSupportedException();
 
+        public async ValueTask<BuilderGraphPreview> PreviewBuilderAsync(CapturePipelineConfig pipeline, string? sourceRevisionId, CancellationToken cancellationToken)
+            => BuilderPreviewHandler is { } handler
+                ? await handler(pipeline, sourceRevisionId, cancellationToken).ConfigureAwait(false)
+                : new(await PreviewAsync(pipeline, cancellationToken).ConfigureAwait(false), []);
+
         public ValueTask<OperatorUiResult<ProcessingGraphRegistryState>> ActivateAsync(string revisionId, long expectedVersion, string idempotencyKey, string? reason, CancellationToken cancellationToken)
             => RegistryCommand("activate", revisionId, expectedVersion, idempotencyKey, reason);
 
@@ -938,12 +946,16 @@ public sealed class ProcessingExecutionPagesTests
         public ValueTask<OperatorUiResult<ProcessingGraphRevisionState>> ValidateAsync(string revisionId, string idempotencyKey, string? reason, CancellationToken cancellationToken)
         {
             Commands.Add(("validate", revisionId, null, idempotencyKey, reason));
+            if (PendingValidation is { } pending)
+                return new(pending);
             return ValueTask.FromResult(RevisionMutation?.Invoke(revisionId) ?? OperatorUiResult<ProcessingGraphRevisionState>.Success(Registry!.Revisions.Single(revision => revision.RevisionId == revisionId)));
         }
 
         public ValueTask<OperatorUiResult<ProcessingGraphRevisionState>> CreateRevisionAsync(string name, string revision, CapturePipelineConfig pipeline, string idempotencyKey, string? reason, CancellationToken cancellationToken)
         {
             Created.Add((name, revision, pipeline, idempotencyKey, reason));
+            if (PendingCreate is { } pending)
+                return new(pending);
             return ValueTask.FromResult(Create?.Invoke((name, revision, pipeline, idempotencyKey, reason)) ?? throw new NotSupportedException());
         }
 

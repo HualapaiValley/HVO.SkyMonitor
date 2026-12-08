@@ -351,6 +351,26 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             : await EnsureConfiguredBasicAsync(profile, cancellationToken).ConfigureAwait(false);
     }
 
+    public async ValueTask<CaptureProcessingPlanPreview?> ReadConfiguredPlanAsync(CancellationToken cancellationToken)
+    {
+        var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false);
+        return profile is null ? null : _pipelineFactory.PreviewRetainedPlan(ExpandConfiguredProfile(profile));
+    }
+
+    public async ValueTask<CaptureProcessingPlanPreview> PreviewRevisionAsync(
+        CapturePipelineConfig pipeline, CancellationToken cancellationToken)
+    {
+        EnsureExplicitPipeline(pipeline);
+        var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("A camera configuration must be initialized before previewing graph revisions.");
+        cancellationToken.ThrowIfCancellationRequested();
+        var authored = PrepareNamedDraft(profile, pipeline);
+        CaptureStoragePolicy.EnsureMatchesProfile(authored.Pipeline, profile.Pipeline);
+        var preview = _pipelineFactory.PreviewPlan(authored);
+        cancellationToken.ThrowIfCancellationRequested();
+        return preview;
+    }
+
     internal async ValueTask<string?> FindActiveStoragePolicyMismatchAsync(CancellationToken cancellationToken)
     {
         var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false);
@@ -511,8 +531,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         ValidateRevisionName(revision, nameof(revision));
         EnsureExplicitPipeline(pipeline);
         var profile = await ReadCurrentProfileAsync(baseConfiguration, cancellationToken).ConfigureAwait(false) ?? baseConfiguration;
-        var authored = IProcessingGraphOperations.PrepareAuthoredDraft(profile with { Pipeline = pipeline });
-        EnsureMeasurementProfile(authored.Pipeline, profile);
+        var authored = PrepareNamedDraft(profile, pipeline);
         var snapshot = CreateRevisionSnapshot(authored, name, revision, _timeProvider.GetUtcNow());
         sourceVersions?.EnsureRetainedProducers(snapshot.ReadNodeVersions());
         return await _store.InsertNamedRevisionAsync(snapshot, idempotencyKey, actor, reason, cancellationToken,
@@ -702,6 +721,16 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         CancellationToken cancellationToken)
         => (await FindRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false))?.Pipeline;
 
+    public async ValueTask<ProcessingGraphRevisionDefinition?> ReadRevisionDefinitionAsync(
+        string revisionId, CancellationToken cancellationToken)
+    {
+        var snapshot = await FindRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false);
+        if (snapshot is null) return null;
+
+        using var definition = JsonDocument.Parse(snapshot.DefinitionJson);
+        return new(snapshot.State, snapshot.Pipeline, definition.RootElement.Clone());
+    }
+
     private async ValueTask<ProcessingGraphRevisionSnapshot?> FindRevisionAsync(string revisionId, CancellationToken cancellationToken)
     {
         try
@@ -841,6 +870,13 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             projection.HeightPixels is < minimumDimension or > ProjectedSceneJson.MaximumDimensionPixels ||
             (long)projection.WidthPixels * projection.HeightPixels > StellarDetector.MaximumSupportedPixels)
             throw new InvalidOperationException("The configured readout dimensions fall outside the measured astrometry recipe bounds.");
+    }
+
+    private CameraModuleConfig PrepareNamedDraft(CameraModuleConfig profile, CapturePipelineConfig pipeline)
+    {
+        var authored = IProcessingGraphOperations.PrepareAuthoredDraft(profile with { Pipeline = pipeline });
+        EnsureMeasurementProfile(authored.Pipeline, profile);
+        return authored;
     }
 
     private void EnsureMeasurementProfile(CapturePipelineConfig pipeline, CameraModuleConfig configuration)
