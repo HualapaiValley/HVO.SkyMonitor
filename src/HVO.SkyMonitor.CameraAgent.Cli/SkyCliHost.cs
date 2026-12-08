@@ -37,6 +37,9 @@ internal sealed class SkyCliHost
     /// <summary>Reads the whole of standard input, for a file given as <c>-</c>.</summary>
     public Func<string> ReadAllInput { get; init; } = static () => Console.In.ReadToEnd();
 
+    /// <summary>Opens redirected standard input for byte-limited document reads.</summary>
+    public Func<Stream> OpenStandardInput { get; init; } = Console.OpenStandardInput;
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
     /// <summary>

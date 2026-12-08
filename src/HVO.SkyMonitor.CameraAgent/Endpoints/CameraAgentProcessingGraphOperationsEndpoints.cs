@@ -1,6 +1,8 @@
 using System.Diagnostics.CodeAnalysis;
 using System.ComponentModel.DataAnnotations;
 using System.Security.Claims;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -13,8 +15,10 @@ using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Endpoints;
 
-internal static class CameraAgentProcessingGraphOperationsEndpoints
+internal static partial class CameraAgentProcessingGraphOperationsEndpoints
 {
+    private const int MaximumGraphRequestBytes = 1024 * 1024;
+
     internal static IEndpointRouteBuilder MapCameraAgentProcessingGraphOperationsEndpoints(
         this IEndpointRouteBuilder endpoints)
     {
@@ -23,10 +27,33 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         graphs.MapGet("/", GetRegistryAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithName("GetCameraAgentProcessingGraphRegistry");
+        graphs.MapGet("/revisions/{revisionId}", ReadRevisionAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("GetCameraAgentProcessingGraphRevision")
+            .Produces<ProcessingGraphRevisionDefinition>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+        graphs.MapGet("/catalog", ReadCatalogAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("GetCameraAgentProcessingGraphCatalog")
+            .Produces<ProcessingGraphCatalogResponse>();
+        graphs.MapPost("/preview", PreviewRevisionAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithMetadata(new RequestSizeLimitAttribute(MaximumGraphRequestBytes))
+            .WithName("PreviewCameraAgentProcessingGraphRevision")
+            .Produces<ProcessingGraphPreviewResponse>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .Produces(StatusCodes.Status413PayloadTooLarge)
+            .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
         graphs.MapPost("/revisions", CreateRevisionAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
-            .WithMetadata(RequiredAntiforgeryMetadata.Instance)
-            .WithName("CreateCameraAgentProcessingGraphRevision");
+            .WithMetadata(RequiredAntiforgeryMetadata.Instance, new RequestSizeLimitAttribute(MaximumGraphRequestBytes))
+            .WithName("CreateCameraAgentProcessingGraphRevision")
+            .Produces<ProcessingGraphRevisionState>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .Produces(StatusCodes.Status413PayloadTooLarge)
+            .ProducesProblem(StatusCodes.Status422UnprocessableEntity);
         graphs.MapPost("/revisions/reference-astrometry", CreateReferenceAstrometryRevisionAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
@@ -130,11 +157,13 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         [FromBody] ProcessingGraphRevisionRequest request,
         IProcessingGraphOperations operations,
         CancellationToken cancellationToken)
-        => ExecuteMutationAsync(
-            context,
-            (key, actor, token) => operations.CreateRevisionAsync(
-                request.Name, request.Revision, request.Pipeline, key, actor, request.Reason, token),
-            cancellationToken);
+        => IsInvalidBuilderLayout(request.BuilderLayout)
+            ? Task.FromResult(InvalidBuilderLayout())
+            : ExecuteMutationAsync(
+                context,
+                (key, actor, token) => operations.CreateRevisionAsync(
+                    request.Name, request.Revision, ProcessingGraphAuthoring.Normalize(request.Pipeline), key, actor, request.Reason, token),
+                cancellationToken);
 
     private static Task<IResult> CreateReferenceAstrometryRevisionAsync(
         HttpContext context,
@@ -395,7 +424,12 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         {
             return CameraAgentPipelineOperationsEndpoints.DisabledDependencyProblem(exception);
         }
-        catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException)
+        catch (ProcessingGraphRoutingException exception)
+        {
+            return Problem(StatusCodes.Status422UnprocessableEntity, exception.Message);
+        }
+        catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException
+            or JsonException or ValidationException or OptionsValidationException)
         {
             return Problem(StatusCodes.Status422UnprocessableEntity, "The processing graph or replay input is not usable.");
         }
@@ -416,7 +450,8 @@ internal static class CameraAgentProcessingGraphOperationsEndpoints
         string Name,
         string Revision,
         CapturePipelineConfig Pipeline,
-        string? Reason = null);
+        string? Reason = null,
+        [property: JsonPropertyName("x-builderLayout")] JsonElement? BuilderLayout = null);
 
     private sealed record ProcessingGraphLifecycleRequest(long? ExpectedVersion = null, string? Reason = null);
 
