@@ -14,7 +14,7 @@ namespace HVO.SkyMonitor.CameraAgent.Settings;
 /// <remarks>
 /// Deployment settings (paths, listeners, credentials) are not here: the installer owns them.
 /// </remarks>
-internal static class CameraAgentSettingsCatalogue
+internal static partial class CameraAgentSettingsCatalogue
 {
     public const string SiteGroup = "site";
     public const string LocationGroup = "location";
@@ -248,7 +248,10 @@ internal static class CameraAgentSettingsCatalogue
         new(TimeDataRefreshGroup, "Time-data refresh", TimeDataRefreshEnabled.Description,
             SettingsFileStore, [TimeDataRefreshEnabled]),
         new(SpaceWeatherGroup, "Space weather", SpaceWeatherEnabled.Description,
-            SettingsFileStore, [SpaceWeatherEnabled])
+            SettingsFileStore, [SpaceWeatherEnabled]),
+        CreateTimeLapseGroup(),
+        CreateNightlyProductsGroup(),
+        CreateTransientDetectionGroup()
     ];
 
     public static IReadOnlyList<CameraAgentSettingDefinition> All { get; } = [.. Groups.SelectMany(group => group.Settings)];

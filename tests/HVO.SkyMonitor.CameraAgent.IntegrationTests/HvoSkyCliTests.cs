@@ -22,7 +22,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 public sealed class HvoSkyCliTests
 {
     private const string Url = "http://localhost/";
-    private static readonly string[] GroupOrder = ["site", "location", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather"];
+    private static readonly string[] GroupOrder = ["site", "location", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather", "timeLapses", "nightlyProducts", "transientDetection"];
 
     [TestMethod]
     [DoNotParallelize]
@@ -150,6 +150,20 @@ public sealed class HvoSkyCliTests
             // change is refused by the client itself, as the catalogue marks it read-only for that key, so the change
             // sent is a schedule stage, which CameraAgent's authorization refuses before it reads the profile.
             environment[SkyCredentialStore.ApiKeyVariable] = read;
+            var products = await RunAsync("automation", "products", "--json").ConfigureAwait(false);
+            Assert.AreEqual(0, products.Code, products.Out + products.Error);
+            using (var json = JsonDocument.Parse(products.Out))
+            {
+                Assert.AreEqual(JsonValueKind.Array, json.RootElement.GetProperty("stillSources").GetProperty("sources").ValueKind);
+            }
+
+            var usage = await RunAsync("automation", "usage", "--json").ConfigureAwait(false);
+            Assert.AreEqual(0, usage.Code, usage.Out + usage.Error);
+            using (var json = JsonDocument.Parse(usage.Out))
+            {
+                Assert.AreEqual(JsonValueKind.Array, json.RootElement.GetProperty("usages").ValueKind);
+            }
+
             var profile = Path.Combine(home, "profile.json");
             await File.WriteAllTextAsync(profile, """{"name": "operator"}""").ConfigureAwait(false);
             var forbidden = await RunAsync("schedule", "stage", profile, "--json").ConfigureAwait(false);

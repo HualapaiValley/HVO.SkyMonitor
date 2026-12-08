@@ -59,9 +59,9 @@ public sealed class CameraAgentSettingsEndpointsTests
             .ConfigureAwait(false);
 
         Assert.AreEqual(StatusCodes.Status200OK, catalogue.Status);
-        Assert.AreEqual(11, JsonDocumentLength(catalogue.Body, "groups"));
+        Assert.AreEqual(CameraAgentSettingsCatalogue.Groups.Count, JsonDocumentLength(catalogue.Body, "groups"));
         Assert.AreEqual(StatusCodes.Status200OK, values.Status);
-        Assert.AreEqual(11, JsonDocumentLength(values.Body, "groups"));
+        Assert.AreEqual(CameraAgentSettingsCatalogue.Groups.Count, JsonDocumentLength(values.Body, "groups"));
         Assert.AreEqual(StatusCodes.Status404NotFound, unknown.Status);
     }
 
@@ -209,6 +209,32 @@ public sealed class CameraAgentSettingsEndpointsTests
     {
         using var document = JsonDocument.Parse(body);
         return document.RootElement.GetProperty(property).GetArrayLength();
+    }
+
+    [TestMethod]
+    public async Task AutomationSettingsPreviewUsesTheVersionedSettingsContractWithoutWriting()
+    {
+        using var harness = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        var app = CreateApp(harness);
+        await using var appDispose = app.ConfigureAwait(false);
+        const string endpointName = "PreviewCameraAgentAutomationSettings";
+        Assert.AreEqual(CameraAgentAuthorizationPolicyNames.OperationsReadV1,
+            FindEndpoint(app, endpointName).Metadata.GetMetadata<IAuthorizeData>()?.Policy);
+        var group = await harness.GroupAsync("transientDetection").ConfigureAwait(false);
+        var request = JsonSerializer.Serialize(new
+        {
+            expectedVersion = group.Version,
+            values = new Dictionary<string, string>
+            {
+                ["transientDetection.mode"] = "Edge"
+            }
+        });
+        var response = await InvokeAsync(app, endpointName, Credential.ReadKey, "transientDetection", request).ConfigureAwait(false);
+        Assert.AreEqual(StatusCodes.Status200OK, response.Status);
+        using var document = JsonDocument.Parse(response.Body);
+        Assert.AreEqual("transientDetection", document.RootElement.GetProperty("group").GetProperty("group").GetString());
+        Assert.AreEqual(JsonValueKind.Null, document.RootElement.GetProperty("problem").ValueKind);
+        Assert.AreEqual(string.Empty, harness.ReadSettingsFile());
     }
 
     private static WebApplication CreateApp(CameraAgentSettingsHarness harness)

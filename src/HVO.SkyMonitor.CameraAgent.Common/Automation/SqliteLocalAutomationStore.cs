@@ -770,7 +770,12 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
                 connection, transaction, LocalAutomationCommandStatus.Invalid, invalid.ReasonCode,
                 invalid.FieldPath, observedCaptureSequence, cancellationToken).ConfigureAwait(false);
         }
-        if (_registry.Validate(definition) is { } unregistered)
+        // An obsolete preset can still be switched off. This exception never enables or edits its task binding.
+        var disablingRetainedPreset = !definition.Enabled &&
+            (definition.TaskKind == LocalAutomationTaskKind.TimeLapseGeneration && TimeLapseOptions.IsPresetTarget(definition.TaskTarget) ||
+             definition.TaskKind == LocalAutomationTaskKind.StillImageGeneration && NightlyProducts.NightlyProductPreset.TryParseTarget(definition.TaskTarget, out _)) &&
+            existing?.Definition is { } retained && definition == retained with { Enabled = false };
+        if (!disablingRetainedPreset && _registry.Validate(definition) is { } unregistered)
         {
             return await RejectAsync(
                 connection, transaction, LocalAutomationCommandStatus.Invalid, unregistered.ReasonCode,

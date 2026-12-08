@@ -3,6 +3,8 @@ using HVO.SkyMonitor.CameraAgent.Common.Deployment;
 using System.Text;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
@@ -114,6 +116,8 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     private readonly CaptureRuntimeState? _captureRuntimeState;
     private readonly CaptureMaintenanceGate? _maintenance;
     private readonly bool _pauseFreshOnStartup;
+    private readonly TransientOperatingMode _transientMode;
+    private readonly IConfiguration? _configuration;
     private readonly SemaphoreSlim _initializeGate = new(1, 1);
     private readonly SemaphoreSlim _commandGate = new(1, 1);
     private readonly object _drainGate = new();
@@ -144,7 +148,8 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         CaptureControlTelemetry telemetry,
         CaptureRuntimeState? captureRuntimeState = null,
         CaptureMaintenanceGate? maintenanceGate = null,
-        CameraAgentControlStore? lifecycleControls = null)
+        CameraAgentControlStore? lifecycleControls = null,
+        IConfiguration? configuration = null)
     {
         ArgumentNullException.ThrowIfNull(rawCaptureIngress);
         ArgumentNullException.ThrowIfNull(options);
@@ -156,6 +161,8 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         _maintenance = maintenanceGate;
         _lifecycleControls = lifecycleControls;
         var configured = options.Value;
+        _transientMode = configured.TransientDetection.Mode;
+        _configuration = configuration;
         _pauseFreshOnStartup = configured.ProvisioningStartupGate.Enabled;
         _firstBootPause = configured.FirstBootPause.Identity;
         _store = new SqliteCaptureControlStore(
@@ -228,6 +235,41 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     /// Enters one destructive maintenance pass (retention, derived-product or projected-scene stage cleanup), or
     /// returns <see langword="null"/> when capture admission is not running and maintenance deletions are held.
     /// </summary>
+    public const string MeteorModeConfigurationKey = "CameraAgent:TransientDetection:Mode";
+
+    /// <summary>Holds the capture command gate across a meteor-lane deactivation check and its settings write.</summary>
+    public async Task<T> DuringMeteorDrainAsync<T>(Func<string?, CancellationToken, Task<T>> action, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var blocked = await ReadMeteorDrainBlockAsync(cancellationToken).ConfigureAwait(false);
+            return await action(blocked, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
+    }
+
+    public async ValueTask<string?> ReadMeteorDrainBlockAsync(CancellationToken cancellationToken)
+    {
+        if (_transientMode != TransientOperatingMode.Edge)
+            return null;
+        if (Snapshot is not { IsInitialized: true, State: CaptureAdmissionState.Paused })
+            return "Pause capture on the Control page before turning the meteor lane off.";
+
+        var lane = _rawCaptureIngress is ICaptureLaneStore lanes
+            ? (await lanes.ReadBacklogsAsync(cancellationToken).ConfigureAwait(false)).SingleOrDefault(static backlog => backlog.Lane == "transient")
+            : null;
+        if (lane is null)
+            return "The durable meteor-lane backlog could not be verified.";
+        return lane is { PendingCount: 0, LeasedCount: 0, RetryCount: 0, QuarantineCount: 0 }
+            ? null
+            : "The meteor lane has pending or unresolved durable work. Resolve quarantined work and let the lane drain before turning it off.";
+    }
+
     /// <remarks>
     /// A pass holds the lease for everything it might delete, including any lock it waits for. A pause closes the
     /// admission gate before it is made durable, so no new lease is granted after that, and it waits for every
@@ -376,6 +418,15 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         ThrowIfLifecycleAdmissionHeld();
+        ThrowIfMeteorRestartPending();
+    }
+
+    private void ThrowIfMeteorRestartPending()
+    {
+        if (_transientMode == TransientOperatingMode.Edge &&
+            Enum.TryParse<TransientOperatingMode>(_configuration?[MeteorModeConfigurationKey], true, out var staged) &&
+            staged == TransientOperatingMode.Off)
+            throw new CaptureControlConflictException("Restart to apply the staged meteor mode or cancel it before resuming capture.");
     }
 
     private void ThrowIfLifecycleAdmissionHeld()
@@ -447,7 +498,11 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
                 throw new CaptureAdmissionUnavailableException();
             if (kind != CaptureBoundaryKind.Configuration && _focusHold != motorOperation)
                 throw new CaptureControlConflictException("A motorized focus session has exclusive capture admission.");
-            if (requireLifecycleAdmission) ThrowIfLifecycleAdmissionHeld();
+            if (requireLifecycleAdmission)
+            {
+                ThrowIfLifecycleAdmissionHeld();
+                ThrowIfMeteorRestartPending();
+            }
             Interlocked.Exchange(ref _failedPublicationDuringDrain, 0);
             CloseGate();
             await WaitForDrainAsync(cancellationToken).ConfigureAwait(false);
@@ -459,7 +514,11 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
             }
             // A lifecycle claim may arrive while scheduled exposures finish draining. This is the admission boundary;
             // once the action starts, the existing command gate lets a later pause wait for it without cancelling it.
-            if (requireLifecycleAdmission) ThrowIfLifecycleAdmissionHeld();
+            if (requireLifecycleAdmission)
+            {
+                ThrowIfLifecycleAdmissionHeld();
+                ThrowIfMeteorRestartPending();
+            }
             return await action(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -498,6 +557,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
             {
                 throw new CaptureAdmissionUnavailableException("Capture admission requires verified restart recovery.");
             }
+            if (target == CaptureControlTarget.Running) ThrowIfMeteorRestartPending();
             if (target == CaptureControlTarget.Running && _lifecycleControls is not null)
             {
                 var authority = await _lifecycleControls.ReadResumeAuthorityAsync(actor, cancellationToken).ConfigureAwait(false);

@@ -202,6 +202,18 @@ internal sealed partial class NightlyProductGenerator : IDisposable
                     cancellationToken).ConfigureAwait(false);
             }
 
+            if (context.Options.SourceOutputVariant is { } variant)
+            {
+                var matching = candidates.Where(candidate => string.Equals(candidate.Variant, variant, StringComparison.Ordinal)).ToArray();
+                var excluded = candidates.Count - matching.Length;
+                if (excluded > 0)
+                {
+                    const string reason = NightlyProductContract.ExcludedUnsupportedSourceReasonCode;
+                    unsupported[reason] = unsupported.GetValueOrDefault(reason) + excluded;
+                }
+                candidates = matching;
+            }
+
             var admission = NightlyProductAdmission.Admit(
                 candidates,
                 context.RigProfileSha256,

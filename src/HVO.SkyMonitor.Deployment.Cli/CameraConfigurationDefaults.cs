@@ -62,7 +62,10 @@ internal static class CameraConfigurationDefaults
         new(3, "presentation: replaces the scene and environment layers with Scene Style and Frame Facts", true,
             static (request, identity) => CameraConfiguration.Generate(request, identity, 3)),
         new(4, "processing graph: optional inputs can be disabled independently", true,
-            static (request, identity) => CameraConfiguration.Generate(request, identity, 4))
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 4)),
+        // Preview and durable publication already exist in the supported base images.
+        new(5, "pipeline: 13 → 14 steps (adds NightlyPreview)", false,
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 5))
     ];
 
     private static readonly AsyncLocal<IReadOnlyList<CameraConfigurationGeneration>?> Substitute = new();

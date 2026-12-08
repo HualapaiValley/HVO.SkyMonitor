@@ -1,0 +1,8 @@
+.automation-product-settings { margin-block: 1rem; }
+.automation-product-settings details { padding: .75rem 1rem; border-top: 1px solid var(--hvo-border, #293345); }
+.automation-product-settings summary { cursor: pointer; font-weight: 600; }
+.automation-product-settings summary .state-chip { margin-inline-start: .5rem; }
+.preset-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: .75rem; margin-block: 1rem; }
+.preset-fields small { font-weight: normal; }
+.preset-provenance dd { overflow-wrap: anywhere; }
+.preset-review { margin-block: 1rem; padding: .75rem; border: 1px solid var(--hvo-border, #293345); }

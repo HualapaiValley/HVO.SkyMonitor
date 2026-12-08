@@ -17,13 +17,13 @@ internal sealed class NightlyProductAutomationTaskRegistry(
         LocalAutomationProducerPreset[] presets = enabled ?
         [
             new(NightlyProductPreset.Target(NightlyProductKind.Keogram, preset), "Keogram",
-                [new("Source node", preset.SourceNodeId!),
+                [.. SourceParameters(preset),
                  new("Column width", preset.KeogramColumnSeconds.ToString(CultureInfo.InvariantCulture) + " seconds"),
                  new("Maximum gap between frames", preset.KeogramMaximumGapSeconds.ToString(CultureInfo.InvariantCulture) + " seconds")]),
             new(NightlyProductPreset.Target(NightlyProductKind.StarTrail, preset), "Star trail",
-                [new("Source node", preset.SourceNodeId!), new("Dark-night threshold", "−18° geometric solar altitude")]),
+                [.. SourceParameters(preset), new("Dark-night threshold", "−18° geometric solar altitude")]),
             new(NightlyProductPreset.Target(NightlyProductKind.DailySummary, preset), "Daily summary",
-                [new("Source node", preset.SourceNodeId!)])
+                SourceParameters(preset))
         ] : [];
         return new(LocalAutomationTaskKind.StillImageGeneration,
             "Generates a planned-window keogram, a dark-night star trail, or a sunrise-day summary from fixed-transfer sources.",
@@ -35,6 +35,15 @@ internal sealed class NightlyProductAutomationTaskRegistry(
             ProducerPresets = presets
         };
     }
+
+    private static LocalAutomationPresetParameter[] SourceParameters(NightlyProductOptions preset) =>
+    [
+        new("Source node", preset.SourceNodeId!),
+        new("Output variant", preset.SourceOutputVariant ?? "Recorded preview"),
+        new("Graph revision at binding", preset.SourceGraphRevisionId ?? "Legacy preset"),
+        new("Source recipe SHA-256", preset.SourceRecipeIdentitySha256!),
+        new("Rig profile SHA-256", preset.RigProfileSha256!)
+    ];
 
     public LocalAutomationRegistryRejection? Validate(LocalAutomationDefinition definition)
     {

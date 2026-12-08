@@ -17,6 +17,11 @@ internal sealed class FixedPreviewRecipe : IProcessingRecipe
         return ProcessingRecipeSupport.Normalize(parsed);
     }
 
+    /// <summary>Computes the identity a fixed preview will publish for the configured input selector and Bayer phase.</summary>
+    internal ProcessingRecipeIdentity DescribeExecution(JsonElement options, ProcessingInputSelector selector, BayerPattern? phase)
+        => ProcessingIdentity.CreateRecipeIdentity(Definition,
+            ProcessingIdentity.BindExecutionInputs(NormalizeOptions(options), selector, annotation: null, deliveredCfaPhase: phase));
+
     public ValueTask<ProcessingOutcome> ExecuteAsync(ProcessingExecutionRequest request, ProcessingRecipeIdentity identity,
         CancellationToken cancellationToken)
     {

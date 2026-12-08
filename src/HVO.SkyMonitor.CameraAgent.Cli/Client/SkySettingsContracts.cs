@@ -24,6 +24,8 @@ internal static class SkySettingsContract
     public const string EnumType = "Enum";
 
     public const string CaptureGeometrySafety = "CaptureGeometry";
+
+    public static bool IsAutomationGroup(string group) => group is "timeLapses" or "nightlyProducts" or "transientDetection";
 }
 
 internal sealed record SkySettingChoice(string Value, string Label, string? Description);
@@ -82,3 +84,7 @@ internal sealed record SkySettingsValues(int SchemaVersion, IReadOnlyList<SkySet
 internal sealed record SkySettingsUpdateRequest(string ExpectedVersion, IReadOnlyDictionary<string, JsonElement> Values, string? Reason);
 
 internal sealed record SkySettingsWriteResponse(string Status, SkySettingsGroupState Group, IReadOnlyList<string> Recorded);
+
+internal sealed record SkyAutomationPresetImpact(string DefinitionId, string Name, string Product, bool Enabled, string Href);
+
+internal sealed record SkyAutomationSettingsPreview(IReadOnlyList<SkyAutomationPresetImpact> AffectedDefinitions, string? Problem, JsonElement? StillSource);

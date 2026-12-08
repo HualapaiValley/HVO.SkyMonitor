@@ -1,4 +1,6 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -50,6 +52,7 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
     public ISceneObjectBound SceneObjectBound { get; private set; } = default!;
     public CurrentSkyRefreshSetting CurrentSkyRefresh { get; private set; } = default!;
     public CameraAgentSettingsService Service { get; private set; } = default!;
+    public CameraAgentAutomationProducts? Products { get; private set; }
     public string SettingsPath => SettingsFile.FilePath;
 
     /// <param name="moduleType">The active camera's module, <c>VirtualSky</c> unless a test needs a physical one.</param>
@@ -65,7 +68,12 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
         Action<ConfigurationManager>? configureOverrides = null,
         bool orbitalInitiallyEnabled = false,
         bool spaceWeatherInitiallyEnabled = false,
-        string? illuminationMode = null)
+        string? illuminationMode = null,
+        NightlyProductOptions? runningStills = null,
+        TimeLapseOptions? runningVideo = null,
+        TransientDetectionOptions? runningMeteor = null,
+        Func<ICameraAgentConfigurationAccessor, NightlyProductSourceCatalogue>? sourceCatalogue = null,
+        ILocalAutomationStore? automations = null)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var root = Path.Combine(Path.GetTempPath(), "hvo-settings-harness", Guid.NewGuid().ToString("N"));
@@ -93,7 +101,10 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
                 RawIngressRoot = root,
                 DisplayName = InstalledName,
                 OrbitalElements = new() { Enabled = orbitalInitiallyEnabled },
-                SpaceWeather = new() { Enabled = spaceWeatherInitiallyEnabled }
+                SpaceWeather = new() { Enabled = spaceWeatherInitiallyEnabled },
+                NightlyProducts = runningStills ?? new(),
+                TimeLapses = runningVideo ?? new(),
+                TransientDetection = runningMeteor ?? new()
             });
             var site = harness.Own(new SettingsFileSiteProfileStore(
                 hostOptions, NullLogger<SettingsFileSiteProfileStore>.Instance, settingsFile));
@@ -145,6 +156,10 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
             harness.CameraConfiguration = camera;
             harness.SceneObjectBound = sceneObjects;
             harness.CurrentSkyRefresh = new CurrentSkyRefreshSetting(configuration);
+            var accessor = new FixedConfigurationAccessor(configured ? camera : null);
+            var catalogue = sourceCatalogue?.Invoke(accessor);
+            if (catalogue is not null && automations is not null)
+                harness.Products = new(catalogue, hostOptions, automations, admission, configuration);
             harness.Service = new CameraAgentSettingsService(
                 new CameraAgentSettingSources(configuration, local.IsSettingsFileProvider),
                 sceneObjects,
@@ -153,10 +168,10 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
                 harness.LocationStore,
                 named,
                 runtime,
-                new FixedConfigurationAccessor(configured ? camera : null),
+                accessor,
                 harness.Own(new CameraAgentOperatorTelemetry()),
                 logger ?? NullLogger<CameraAgentSettingsService>.Instance,
-                settingsFile, hostOptions)
+                settingsFile, hostOptions, catalogue, automations, admission)
             {
                 BeforeStoreWriteAsync = beforeStoreWrite
             };

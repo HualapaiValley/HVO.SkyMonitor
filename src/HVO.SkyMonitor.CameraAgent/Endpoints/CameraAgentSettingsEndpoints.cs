@@ -40,6 +40,12 @@ internal static class CameraAgentSettingsEndpoints
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
 
+        settings.MapPost("/{group}/preview", PreviewAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("PreviewCameraAgentAutomationSettings")
+            .Produces<AutomationSettingsPreview>()
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
         settings.MapPut("/{group}", PutAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
@@ -65,6 +71,12 @@ internal static class CameraAgentSettingsEndpoints
         => await service.GetGroupAsync(group, cancellationToken).ConfigureAwait(false) is { } state
             ? Results.Ok(state)
             : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No settings group has this name.");
+
+    private static async Task<IResult> PreviewAsync(string group, CameraAgentSettingsUpdateRequest request,
+        CameraAgentSettingsService service, CancellationToken cancellationToken)
+        => await service.PreviewAutomationSettingsAsync(group, request, cancellationToken).ConfigureAwait(false) is { } preview
+            ? Results.Ok(preview)
+            : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No automation settings group has this name.");
 
     private static async Task<IResult> PutAsync(
         string group,

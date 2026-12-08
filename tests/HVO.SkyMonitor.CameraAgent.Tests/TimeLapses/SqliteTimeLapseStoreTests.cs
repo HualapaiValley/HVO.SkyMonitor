@@ -572,12 +572,24 @@ public sealed class SqliteTimeLapseStoreTests
                     await store.FreezePlanAsync(jobId, new([], new Dictionary<string, int>()), CancellationToken.None));
                 Assert.HasCount(1, (await store.GetDayAsync(NightlyProductFixture.ObservingDate, CancellationToken.None)).Jobs);
             }
-            using var reopened = new SqliteTimeLapseStore(options, clock);
+            var replacement = Microsoft.Extensions.Options.Options.Create(new CameraAgentHostOptions
+            {
+                RawIngressRoot = options.Value.RawIngressRoot,
+                TimeLapses = new TimeLapseOptions
+                {
+                    Enabled = true,
+                    RigProfileSha256 = NightlyProductFixture.RigProfileSha256,
+                    MaximumDimension = 640
+                }
+            });
+            using var reopened = new SqliteTimeLapseStore(replacement, clock);
             using var recoveredLease = await reopened.AcquireWorkerAsync(CancellationToken.None);
             var recovered = await reopened.ClaimAsync(CancellationToken.None);
             Assert.IsNotNull(recovered);
             Assert.AreEqual(jobId, recovered.JobId);
             Assert.AreEqual(request, recovered.Occurrence);
+            Assert.AreEqual(options.Value.TimeLapses.MaximumDimension, recovered.Preset.MaximumDimension);
+            Assert.AreNotEqual(replacement.Value.TimeLapses.Target, recovered.Occurrence.Definition.TaskTarget);
             Assert.AreEqual(2, (await reopened.GetPlanAsync(jobId, CancellationToken.None))!.Exclusions["timelapse.solar-excluded"]);
             await reopened.CompleteAsync(jobId, CameraAgentTimeLapseState.NoSources, "timelapse.no-admitted-sources", null, CancellationToken.None);
             Assert.IsNull(await reopened.ClaimAsync(CancellationToken.None));

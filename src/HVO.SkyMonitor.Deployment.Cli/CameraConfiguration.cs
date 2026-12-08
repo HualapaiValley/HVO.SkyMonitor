@@ -180,7 +180,7 @@ internal static class CameraConfiguration
             64, 4095, 3872));
 
     /// <summary>The newest generation <see cref="Generate(InstallRequest, Guid, int)"/> writes.</summary>
-    internal const int LatestGeneration = 4;
+    internal const int LatestGeneration = 5;
 
     private static string ReadHistoricalDependencyPolicy()
     {
@@ -196,6 +196,7 @@ internal static class CameraConfiguration
     /// The processing pipeline of <paramref name="generation"/>. Generation 2 (Refs #1722) adds the cloud assessment and its
     /// presentation layer. Generation 3 (Refs #2399) replaces the scene and environment layer kinds.
     /// Generation 4 (Refs #2397) writes the hard-dependent policy for the same steps.
+    /// Generation 5 (Refs #2400) publishes a fixed-transfer preview for nightly products.
     /// </summary>
     private static List<CaptureProcessingStepConfig> CreateProcessingSteps(int generation, CameraAgentStorageLayout storageLayout)
     {
@@ -228,6 +229,15 @@ internal static class CameraConfiguration
                 asinhStrength = 8.0
             }, RollingDependency)
         };
+        if (generation >= 5)
+        {
+            steps.Add(Step("NightlyPreview", "Preview", 55, new
+            {
+                recipeVersion = "fixed-native-gamma-v1",
+                outputVariant = "nightly-preview",
+                fixedTransfer = new { blackLevel = 64, whiteLevel = 4095, gamma = 2.2 }
+            }, RawDependency, durable: true, required: false));
+        }
         if (cloud)
         {
             steps.Add(Step("CloudAssessment", "CloudAssessment", 60, new
