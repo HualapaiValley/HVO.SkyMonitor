@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.Deployment.Contracts;
 using HVO.SkyMonitor.Processing;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
@@ -46,6 +47,7 @@ internal sealed class BuilderDraft
     private static readonly Lazy<CapturePipelineConfig> InstallerPipeline = new(ReadInstallerPipeline);
     private const int MaximumCell = 255;
     internal const int MaximumImportBytes = 1024 * 1024;
+    internal static string InstallerPipelineVersion => CameraConfigurationDefaultsVersion.LatestId;
     private readonly ProcessingGraphDraftModel _rows;
     private readonly CapturePipelineConfig _loadedPipeline;
     private readonly HashSet<string> _registered;
@@ -669,7 +671,7 @@ internal sealed class BuilderDraft
     private static CapturePipelineConfig ReadInstallerPipeline()
     {
         using var stream = typeof(BuilderDraft).Assembly.GetManifestResourceStream(
-            "HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder.installer-defaults-5.pipeline.json")!;
+            $"HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder.{InstallerPipelineVersion}.pipeline.json")!;
         return JsonSerializer.Deserialize<CapturePipelineConfig>(stream, Json)!;
     }
 }

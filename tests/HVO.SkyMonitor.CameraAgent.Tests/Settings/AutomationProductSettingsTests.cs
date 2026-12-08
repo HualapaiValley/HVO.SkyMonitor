@@ -246,6 +246,77 @@ public sealed class AutomationProductSettingsTests
     }
 
     [TestMethod]
+    public async Task RevertingNightlyProductsToDisabledDefaultsAppliesAndClearsStagedPins()
+    {
+        const string enabled = "nightlyProducts.enabled";
+        const string section = CameraAgentSettingsCatalogue.NightlySection;
+        var graph = new ActiveGraph();
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var source = Assert.ContainsSingle((await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false)).Sources);
+        var current = await host.GroupAsync(Stills).ConfigureAwait(false);
+        var staged = await host.WriteAsync(Stills, current.Version, new Dictionary<string, object?>
+        {
+            [enabled] = "true",
+            [Source] = Node
+        }).ConfigureAwait(false);
+
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, staged.Outcome, staged.Message);
+        Assert.AreEqual(source.RecipeIdentitySha256, host.Configuration[section + ":SourceRecipeIdentitySha256"]);
+        Assert.AreEqual(source.RigProfileSha256, host.Configuration[section + ":RigProfileSha256"]);
+        Assert.AreEqual(source.OutputVariant, host.Configuration[section + ":SourceOutputVariant"]);
+        Assert.AreEqual(source.GraphRevisionId, host.Configuration[section + ":SourceGraphRevisionId"]);
+
+        var reverted = await host.WriteAsync(Stills, staged.Group!.Version, new Dictionary<string, object?>
+        {
+            [enabled] = "false",
+            [Source] = null
+        }).ConfigureAwait(false);
+
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Applied, reverted.Outcome, reverted.Message);
+        Assert.IsTrue(reverted.Group!.Settings.All(static field => field.PendingValue is null));
+        Assert.AreEqual("false", host.Configuration[section + ":Enabled"]);
+        Assert.IsNull(host.Configuration[section + ":SourceNodeId"]);
+        Assert.IsNull(host.Configuration[section + ":SourceRecipeIdentitySha256"]);
+        Assert.IsNull(host.Configuration[section + ":RigProfileSha256"]);
+        Assert.IsNull(host.Configuration[section + ":SourceOutputVariant"]);
+        Assert.IsNull(host.Configuration[section + ":SourceGraphRevisionId"]);
+    }
+
+    [TestMethod]
+    public async Task RevertingTimeLapseDimensionToRunningValueAppliesAndRetainsRigPin()
+    {
+        const string dimension = "timeLapses.maximumDimension";
+        const string section = CameraAgentSettingsCatalogue.VideoSection;
+        using var baseline = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        var pin = RigProjectionContextFactory.CreateProfileHashSha256(baseline.CameraConfiguration.Rig);
+        var running = new TimeLapseOptions { Enabled = true, RigProfileSha256 = pin };
+        using var host = await CameraAgentSettingsHarness.CreateAsync(
+            runningVideo: running,
+            beforeSettingsFile: configuration => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [section + ":Enabled"] = "true",
+                [section + ":RigProfileSha256"] = pin
+            })).ConfigureAwait(false);
+        var current = await host.GroupAsync(Video).ConfigureAwait(false);
+        var staged = await host.WriteAsync(Video, current.Version, new Dictionary<string, object?> { [dimension] = 640 })
+            .ConfigureAwait(false);
+
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, staged.Outcome, staged.Message);
+        Assert.AreEqual(640, staged.Group!.Settings.Single(field => field.Key == dimension).PendingValue!.Value.GetInt32());
+        Assert.AreEqual(pin, host.Configuration[section + ":RigProfileSha256"]);
+
+        var reverted = await host.WriteAsync(Video, staged.Group.Version,
+            new Dictionary<string, object?> { [dimension] = running.MaximumDimension }).ConfigureAwait(false);
+
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Applied, reverted.Outcome, reverted.Message);
+        Assert.IsTrue(reverted.Group!.Settings.All(static field => field.PendingValue is null));
+        var configured = host.Configuration.GetSection(section).Get<TimeLapseOptions>()!;
+        Assert.IsTrue(configured.Enabled);
+        Assert.AreEqual(running.MaximumDimension, configured.MaximumDimension);
+        Assert.AreEqual(pin, configured.RigProfileSha256);
+    }
+
+    [TestMethod]
     public async Task SharedStillPreviewNamesKeogramStarTrailAndDailySummaryAndUsageUsesOnlyActiveSources()
     {
         var graph = new ActiveGraph();

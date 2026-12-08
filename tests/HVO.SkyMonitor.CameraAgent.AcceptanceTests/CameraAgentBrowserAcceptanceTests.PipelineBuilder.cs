@@ -111,6 +111,10 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var page = await context.NewPageAsync().ConfigureAwait(false);
         await LoginAsync(page, ownerEmail, CameraAgentKestrelFixture.OwnerPassword).ConfigureAwait(false);
         await OpenBuilderAsync(page).ConfigureAwait(false);
+        await Assertions.Expect(page.Locator(".palette-module[data-module='TimeLapse'] small"))
+            .ToHaveTextAsync("TimeLapse · Automations").ConfigureAwait(false);
+        await Assertions.Expect(page.Locator(".palette-module[data-module='NightlyProducts'] small"))
+            .ToHaveTextAsync("NightlyProducts · Automations").ConfigureAwait(false);
 
         var apiResponse = await page.APIRequest.GetAsync("/api/v1/operations/automations/usage").ConfigureAwait(false);
         Assert.IsTrue(apiResponse.Ok, await apiResponse.TextAsync().ConfigureAwait(false));

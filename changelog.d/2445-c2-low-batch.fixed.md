@@ -1,0 +1,1 @@
+- The Pipeline Builder palette now identifies time-lapse, keogram, and star trail as Automations and takes its starting graph version from the installer defaults. (#2445)

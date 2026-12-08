@@ -273,20 +273,40 @@ public sealed class CameraAgentLifecycleClientTests
     [TestMethod]
     public async Task Resume_RetriesUnavailableUntilTheDrainBudgetExpires()
     {
+        var watchdog = TimeSpan.FromSeconds(10);
+        var clock = new ManualTimerTimeProvider(watchdog);
         var budgets = FastBudgets with
         {
-            DrainDeadline = TimeSpan.FromMilliseconds(80),
+            DrainDeadline = TimeSpan.FromMilliseconds(25),
             DrainPollInterval = TimeSpan.FromMilliseconds(10)
         };
-        using var handler = new ScriptedHandler((_, _, _) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
-        var client = new CameraAgentLifecycleClient(BaseAddress, handler, budgets);
+        using var handler = new ScriptedHandler((_, sequence, _) =>
+        {
+            Assert.IsLessThanOrEqualTo(3, sequence, "The drain budget allows only three attempts.");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        });
+        var client = new CameraAgentLifecycleClient(BaseAddress, handler, budgets, clock);
+        var resume = client.ResumeAsync(Guid.NewGuid(), "lifecycle-token", CancellationToken.None);
+
+        var deadline = clock.GetUtcNow() + budgets.DrainDeadline;
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            var requestTimeout = await clock.NextTimerAsync();
+            Assert.AreEqual(deadline, requestTimeout.Due);
+            var retry = await clock.NextTimerAsync();
+            Assert.AreEqual(attempt, handler.RequestCount);
+            Assert.IsFalse(resume.IsCompleted);
+            var delay = attempt < 3 ? budgets.DrainPollInterval : TimeSpan.FromMilliseconds(5);
+            Assert.AreEqual(delay, retry.Due - clock.GetUtcNow());
+            clock.Advance(retry, delay);
+        }
 
         var exception = await Assert.ThrowsExactlyAsync<InstallerException>(
-            () => client.ResumeAsync(Guid.NewGuid(), "lifecycle-token", CancellationToken.None));
+            () => resume.WaitAsync(watchdog));
 
         StringAssert.Contains(exception.Message, "within its budget", StringComparison.Ordinal);
-        Assert.IsTrue(handler.RequestCount > 1, $"expected bounded retries, saw {handler.RequestCount} request(s)");
+        Assert.AreEqual(deadline, clock.GetUtcNow());
+        Assert.AreEqual(3, handler.RequestCount);
     }
 
     [TestMethod]
