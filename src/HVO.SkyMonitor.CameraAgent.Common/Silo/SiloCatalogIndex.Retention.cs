@@ -50,6 +50,8 @@ internal sealed partial class SiloCatalogIndex
         CancellationToken cancellationToken, SiloExactLocator? only = null, bool includeCapturePolicy = false)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        // Drive the final join from the selected versions so SQLite seeks each exact locator
+        // instead of rescanning the materialized physical CTE for every locator in the bucket.
         using var command = CreateCommand(connection, null, """
             WITH physical AS (
                 SELECT DISTINCT key, version_id FROM locators
@@ -90,7 +92,7 @@ internal sealed partial class SiloCatalogIndex
                 m.media_type, p.group_kind,
                 json_extract(raw.manifest_json, '$.provenance.captureCondition.windowId'),
                 json_extract(raw.manifest_json, '$.provenance.captureCondition.skyCondition'), m.variant, raw.group_id, raw.from_utc_ticks
-            FROM physical picked JOIN locators source USING(key, version_id)
+            FROM physical picked CROSS JOIN locators source USING(key, version_id)
                 JOIN roles r USING(kind, id, revision)
                 JOIN locators target USING(kind, id, revision)
                 LEFT JOIN member_facts m ON r.kind = 'member' AND m.artifact_id = r.id AND m.artifact_revision = r.revision
