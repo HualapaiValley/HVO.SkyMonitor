@@ -67,8 +67,9 @@ The workflow defaults to `contents: read`. Each job asks only for what it needs:
 | Publish | GitHub-hosted | `contents: write`, `attestations: read` | `scripts/release:prerelease-check draft` checks that exactly one release has the tag and that it is still a draft pre-release. The job checks the draft still holds exactly the files that were tested, and that each file's attestation names this workflow, tag and commit. `scripts/release:prerelease-check attested` checks that the image has an attestation of this repository on record: a record counts only when its `repository_id` is this repository's and its `bundle_url` is an absolute HTTPS URL with a host and a path (GitHub's answer carries a null inline bundle beside it), so an empty or malformed record does not, and an answer with inline bundles only stops publication. Then `scripts/release:publish-prerelease` publishes the draft as a pre-release with `--latest=false` and checks `releases/latest` did not move. Every read is strict: only GitHub's own 404 counts as there being no latest release, and a read that fails, is cut short, or is empty, repeated or malformed stops before publishing, or fails the job after it |
 
 The self-hosted runner never holds a token that can write. It runs only after the gate has admitted a commit that is
-already on `development/v1`. The install test uses its own instance ID, container, network and port (55420), and a
-temporary product root. It removes the images it added and leaves alone the ones that were there before.
+already on `development/v1`. On each architecture the install test runs three isolated scenarios with separate
+instance IDs, containers, networks and temporary product roots. The scenarios reuse loopback port 55420 in
+sequence. The test removes the images it added and preserves pre-existing images.
 
 ### Native build timing and first-run validation
 
@@ -274,9 +275,11 @@ By default, `scripts/test:release-install` runs all three scenarios in sequence.
 throwaway instance from the platform's offline archive, moves it to a stand-in image, upgrades it from the
 draft, checks that a repeat upgrade is refused, and uninstalls. The location scenario changes latitude through
 the Settings API, restarts CameraAgent, and compares the upgraded installer manifest with the version and hash
-CameraAgent reported before upgrade. The first-boot scenario backs up and upgrades without a first resume,
-checking that capture stays paused and both lifecycle journals are completed. Each scenario removes its
-containers, networks, and product root. The test removes the images it added after the run.
+CameraAgent reported before upgrade. The fresh and location-changed scenarios verify capture is running after
+first resume, after the upgrade, and after the repeat refusal. The first-boot scenario backs up and upgrades without
+a first resume, checking that capture stays paused and both lifecycle journals are completed. Each scenario removes its
+containers, networks, and product root. On failure the test logs redacted scenario results and container log
+tails before cleanup. It removes the images it added after the run.
 
 Use `--scenario fresh`, `--scenario location-changed`, or `--scenario first-boot-paused` to reproduce one case.
 Set `HVO_RELEASE_INSTALL_TMPDIR` to a short, writable parent on executable local ext4 to choose where the test

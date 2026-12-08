@@ -400,6 +400,8 @@ jobs:
           mkdir -m 700 "$DOCKER_CONFIG"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GH_TOKEN
+          # The harness prints redacted failure diagnostics before removing the disposable instance.
           ./scripts/test:release-install --release "$RELEASE" --upgrade-source registry
       - name: Remove the draft's files
         if: always()

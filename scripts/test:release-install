@@ -126,7 +126,7 @@ trap 'remove_tree "$root"' EXIT
 trap 'exit 130' INT TERM
 chmod 700 "$root"
 umask 077
-scenario="" phase="" container=""
+scenario="" phase="" container="" instance_root=""
 product="$root/product"
 run="$root/scenario"
 standin_container="hvo-release-test-standin-$$"
@@ -149,10 +149,55 @@ cleanup_scenario() {
     remove_tree "$product" "$run"
 }
 
+redact_diagnostics() {
+    local line secret
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        for secret in "$@"; do
+            line="${line//"$secret"/[redacted]}"
+        done
+        printf '  %.2000s\n' "$line"
+    done
+}
+
+failure_diagnostics() {
+    [[ -n "$container" ]] || return 0
+    local file secret name config="$instance_root/config"
+    local -a secrets=()
+    # The installer and Settings commands use credentials from these private files.
+    # Read the values for redaction only, and never emit the files or a container's environment.
+    for file in "$run/replacement-password" "$run/temporary-password" "$config/owner-bootstrap/temporary-password" \
+        "$config/installation-verification/token" "$config/lifecycle-control/token" "$config/silo-root/root-password" \
+        "$config/secrets/CameraAgent__Silo__SecretKey"; do
+        [[ -f "$file" && -r "$file" ]] || continue
+        secret="$(<"$file")"
+        [[ -z "$secret" ]] || secrets+=("$secret")
+    done
+
+    for file in "$run"/*.json "$run"/*.stderr "$instance_root/instance-manifest.json" \
+        "$product/operations/cameraagent-$instance_id.lifecycle.json"; do
+        [[ -s "$file" ]] || continue
+        printf '%s\n' "${file##*/}"
+        if [[ "$file" == *.json ]]; then
+            if ! jq -c 'walk(if type == "object" then with_entries(
+                if .key | test("(password|token|secretkey)$"; "i") then .value = "[redacted]" else . end
+            ) else . end)' "$file" 2>/dev/null | redact_diagnostics "${secrets[@]}"; then
+                printf '  Invalid JSON\n'
+            fi
+        else
+            tail -n 10 "$file" | redact_diagnostics "${secrets[@]}"
+        fi
+    done
+    for name in "$container" "$container-silo" "$container-replay" "$standin_container"; do
+        printf 'Docker logs (last 20 lines) for %s\n' "$name"
+        docker logs --tail 20 "$name" 2>&1 | redact_diagnostics "${secrets[@]}" || true
+    done
+}
+
 cleanup() {
     local result=$? image resolved
     if (( result != 0 )); then
         printf 'test:release-install: %s failed at "%s" (exit %d).\n' "${scenario:-release setup}" "$phase" "$result" >&2
+        failure_diagnostics >&2 || true
         cleanup_scenario || printf 'test:release-install: could not clean up the temporary instance.\n' >&2
     fi
     docker rm --force --volumes "$standin_container" >/dev/null 2>&1 || true
@@ -213,12 +258,15 @@ is_release_image() {
 }
 
 instance_command() {
-    "$installer" "$@" --instance-id "$instance_id" --product-root "$product" --json
+    local label="$1"
+    shift
+    "$installer" "$@" --instance-id "$instance_id" --product-root "$product" --json \
+        >"$run/$label.json" 2>"$run/$label.stderr"
 }
 
 assert_running() {
     local expected="$1" label="$2"
-    instance_command status >"$run/$label.json"
+    instance_command "$label" status
     [[ "$(jq -er '.outcome' "$run/$label.json")" == status ]] || fail "$label: the instance has drifted."
     [[ "$(jq -er '.image.imageId' "$run/$label.json")" == "$expected" ]] || fail "$label: the instance does not run $expected."
     jq -e '.running == true and .healthy == true' "$run/$label.json" >/dev/null ||
@@ -230,7 +278,8 @@ owner_email="release-test@example.test"
 url="http://127.0.0.1:$port"
 
 antiforgery_token() {
-    grep -oE 'name="__RequestVerificationToken"[^>]*value="[A-Za-z0-9_-]+"' | sed -nE '1s/.*value="([^"]+)"/\1/p'
+    { grep -oE 'name="__RequestVerificationToken"[^>]*value="[A-Za-z0-9_-]+"' || [[ $? -eq 1 ]]; } |
+        sed -nE '1s/.*value="([^"]+)"/\1/p'
 }
 
 change_location() {
@@ -273,7 +322,6 @@ change_location() {
     if ! "${owner_http[@]}" --no-fail --fail-with-body --request PUT --header "RequestVerificationToken: $token" \
         --header "Idempotency-Key: release-install-$instance_id" --header 'Content-Type: application/json' \
         --data-binary "@$run/location-request.json" "$settings" >"$run/location-response.json"; then
-        jq -r '.title // empty' "$run/location-response.json" >&2 || true
         fail "the Settings location PUT request failed."
     fi
     jq -e --slurpfile request "$run/location-request.json" '
@@ -289,7 +337,7 @@ read_changed_location() {
     docker restart "$container" >/dev/null
     [[ -s "$verification_token" ]] || fail "the installation verification token is missing."
     printf 'X-HVO-Installation-Token: %s\n' "$(<"$verification_token")" |
-        "${http[@]}" --retry 60 --retry-all-errors --retry-delay 2 --retry-max-time 120 --header @- \
+        "${http[@]}" --retry 150 --retry-all-errors --retry-delay 2 --retry-max-time 300 --header @- \
             --output "$run/changed-location.json" "$url/api/internal/owner-bootstrap/installation-verification"
     # CameraAgent reports the canonical hash in uppercase hex. Compare the digest regardless of hex case.
     jq -e --slurpfile installed "$instance_manifest" '
@@ -303,9 +351,16 @@ read_changed_location() {
 
 assert_first_boot_pause() {
     local label="$1"
-    instance_command cameraagent silo-verify >"$run/$label-pause.json"
+    instance_command "$label-pause" cameraagent silo-verify
     jq -e '.firstBootPauseInForce == true and .firstResumeAccepted == false and .captureState == "paused"' \
         "$run/$label-pause.json" >/dev/null || fail "$label: capture is no longer held by the original first-boot pause."
+}
+
+assert_capture_running() {
+    local label="$1"
+    instance_command "$label-capture" cameraagent silo-verify
+    jq -e '.firstResumeAccepted == true and .captureState == "running"' "$run/$label-capture.json" >/dev/null ||
+        fail "$label: capture is not running after first resume."
 }
 
 assert_lifecycle_completed() {
@@ -328,9 +383,9 @@ run_scenario() {
     mkdir "$run"
 
     step "Installing from the release ($install_source)"
-    instance_command cameraagent install --friendly-name "Release Test Camera" --owner-email "$owner_email" \
+    instance_command install cameraagent install --friendly-name "Release Test Camera" --owner-email "$owner_email" \
         --bind-address 127.0.0.1 --port "$port" --catalog-bundle "$catalog_bundle" --release "$release" \
-        --image-source "$install_source" --generate-password >"$run/install.json"
+        --image-source "$install_source" --generate-password
     release_image="$(jq -er '.image.imageId' "$run/install.json")"
     is_release_image "$release_image" || fail "the install runs $release_image, which the release does not name."
     [[ "$(jq -er '.image.source' "$run/install.json")" == "$install_source" ]] || fail "the install did not use the $install_source."
@@ -341,7 +396,7 @@ run_scenario() {
     if [[ "$scenario" == first-boot-paused ]]; then
         step "Backing up with the first-boot pause in force"
         assert_first_boot_pause install
-        instance_command cameraagent backup >"$run/backup.json"
+        instance_command backup cameraagent backup
         [[ "$(jq -er '.outcome' "$run/backup.json")" == completed ]] || fail "the backup did not complete."
         archive="$(jq -er '.backup.path' "$run/backup.json")"
         [[ "${archive%/*}" == "$product/backups" && -f "$archive" && -s "$archive" ]] ||
@@ -353,7 +408,10 @@ run_scenario() {
         assert_first_boot_pause backup
     else
         step "Resuming capture for the first time"
-        instance_command cameraagent first-resume >"$run/first-resume.json"
+        instance_command first-resume cameraagent first-resume
+        jq -e '.outcome == "resumed"' "$run/first-resume.json" >/dev/null ||
+            fail "first-resume did not report outcome resumed."
+        assert_capture_running first-resume
     fi
 
     step "Moving the instance to a stand-in image"
@@ -364,7 +422,7 @@ run_scenario() {
         docker rm --volumes "$standin_container" >/dev/null
         baseline_image="$(docker image inspect --format '{{.Id}}' "$baseline_tag")"
     fi
-    instance_command cameraagent upgrade --image-ref "$baseline_image" --no-download >"$run/baseline.json"
+    instance_command baseline cameraagent upgrade --image-ref "$baseline_image" --no-download
     [[ "$(jq -er '.outcome' "$run/baseline.json")" == completed ]] || fail "the move to the stand-in image did not complete."
     [[ ! -e "$record" ]] || fail "the release record survived a move to an image no release names."
     assert_running "$baseline_image" baseline-status
@@ -383,19 +441,19 @@ run_scenario() {
     esac
 
     step "Upgrading from the release ($upgrade_source)"
-    if ! instance_command cameraagent upgrade --release "$release" --image-source "$upgrade_source" \
-        >"$run/upgrade.json" 2>"$run/upgrade-events.jsonl"; then
-        cat "$run/upgrade-events.jsonl" >&2
+    instance_command upgrade cameraagent upgrade --release "$release" --image-source "$upgrade_source" ||
         fail "the release upgrade command failed."
-    fi
     upgraded_image="$(jq -er '.image.imageId' "$run/upgrade.json")"
     [[ "$(jq -er '.outcome' "$run/upgrade.json")" == completed ]] || fail "the upgrade from the release did not complete."
     is_release_image "$upgraded_image" || fail "the upgrade runs $upgraded_image, which the release does not name."
     [[ "$(jq -er '.image.source' "$run/upgrade.json")" == "$upgrade_source" ]] || fail "the upgrade did not use the $upgrade_source."
-    [[ "$(head -n 1 "$run/upgrade-events.jsonl" | jq -er '.event + " " + .upgradeNotes.targetVersion')" == "upgrade-notes $version" ]] ||
+    [[ "$(head -n 1 "$run/upgrade.stderr" | jq -er '.event + " " + .upgradeNotes.targetVersion')" == "upgrade-notes $version" ]] ||
         fail "the upgrade did not show the release's upgrade notes before it started."
     [[ "$(jq -er '.releaseVersion + " " + .source' "$record")" == "$version $upgrade_source" ]] || fail "the upgrade did not record the release."
     assert_running "$upgraded_image" upgrade-status
+    if [[ "$scenario" != first-boot-paused ]]; then
+        assert_capture_running upgrade
+    fi
 
     case "$scenario" in
         location-changed)
@@ -412,15 +470,17 @@ run_scenario() {
     esac
 
     step "Upgrading again to the same release"
-    if instance_command cameraagent upgrade --release "$release" --image-source "$upgrade_source" \
-        >"$run/repeat.json" 2>"$run/repeat-error.jsonl"; then
+    if instance_command repeat cameraagent upgrade --release "$release" --image-source "$upgrade_source"; then
         fail "an upgrade to the release the instance already runs was not refused."
     fi
-    grep -Fq 'already active' "$run/repeat-error.jsonl" || fail "the repeated upgrade was refused for another reason."
+    grep -Fq 'already active' "$run/repeat.stderr" || fail "the repeated upgrade was refused for another reason."
     assert_running "$upgraded_image" repeat-status
+    if [[ "$scenario" != first-boot-paused ]]; then
+        assert_capture_running repeat
+    fi
 
     step "Uninstalling"
-    instance_command cameraagent uninstall >"$run/uninstall.json"
+    instance_command uninstall cameraagent uninstall
     [[ "$(jq -er '.outcome' "$run/uninstall.json")" == completed ]] || fail "the uninstall did not complete."
     step "Cleaning up the instance"
     cleanup_scenario || fail "could not remove the temporary instance's containers, networks, or files."

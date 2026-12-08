@@ -813,10 +813,10 @@ The defaults report `2000000000 4294967296 256`.
 
 > `linux/arm64` installation is qualified natively: the `open(2)` flag defect
 > ([#603](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/603)) is fixed,
-> and the advisory arm64 workflow runs this CLI's Unit suite. Every integration
-> pre-release is installed from its arm64 offline archive and upgraded by digest
-> from GHCR on the dedicated arm64 runner before it is published
-> ([prereleases.md](prereleases.md)).
+> and the advisory arm64 workflow runs this CLI's Unit suite. The pre-release
+> gate runs three install and upgrade scenarios on both `linux-x64` and
+> `linux-arm64`, installing from the platform's offline archive and upgrading by
+> digest from GHCR before publication ([scenarios and local reproduction](prereleases.md#building-a-release-locally)).
 
 `--release <folder>` installs or upgrades from a release's files downloaded into one folder (install contract
 section 4). The folder needs `release.json`, `SHA256SUMS` and, unless the image is pulled, the offline archive for the
@@ -960,12 +960,12 @@ hvo-sky-install cameraagent upgrade \
   --image-source registry
 ```
 
-`scripts/test:release-install --release <folder>` proves a release folder against the real Docker daemon of the host
-it runs on. It installs a throwaway instance from the offline archive and moves it to a stand-in image. It then
-upgrades it from the release and checks that the upgrade showed the release's notes and recorded the release. Finally
-it checks that a second upgrade to the same release is refused, and removes everything it added. The pre-release
-workflow runs it on the arm64 runner; [prereleases.md](prereleases.md#building-a-release-locally) shows how to build a
-release folder to run it against.
+`scripts/test:release-install --release <folder>` runs the fresh, location-changed, and first-boot-paused scenarios
+against the host's local Docker daemon. Each installs a separate disposable instance from the offline archive,
+moves it to a stand-in image, and upgrades it by release digest. The test checks the upgrade notes and recorded
+release, verifies a repeat upgrade is refused, and cleans up each instance. Both release workflows run all three
+scenarios on `linux-x64` and `linux-arm64` before publication. The [local reproduction guide](prereleases.md#building-a-release-locally)
+shows how to build a release folder and select a single scenario.
 
 The test creates its private root on writable, executable local ext4. Set `HVO_RELEASE_INSTALL_TMPDIR` to a
 short parent directory on that filesystem. Without the override, the test probes `$TMPDIR` (default `/tmp`),
@@ -2542,18 +2542,14 @@ architecture, and every archive loaded by the harness must report that native
 platform. An emulated image or an ARM host driving an x64 Docker server is not
 native qualification evidence.
 
-### Published ARM64 release smoke
+### Release install and upgrade smoke
 
-Every integration pre-release runs the published-release path on native ARM64
-before it is published: the workflow's arm64 job installs a throwaway instance
-from the draft's arm64 offline archive on a native ARM64 runner and upgrades it
-by digest from GHCR ([prereleases.md](prereleases.md#what-the-workflow-does)).
-To repeat it by hand on a qualified ARM64 host, download the files as shown in
-[Installing a pre-release](prereleases.md#installing-a-pre-release) and run `scripts/test:release-install --release <folder>`.
-Never use a production CameraAgent host for it. Betas, release candidates, and
-final releases run the same test from their drafts on both linux-x64 (a
-GitHub-hosted runner) and linux-arm64 before the owner can approve publication
-([releases.md](releases.md#what-the-workflow-does)).
+Integration pre-releases, betas, release candidates, and final releases run all
+three scenarios from the draft's files on native `linux-x64` and `linux-arm64`
+runners before publication. To repeat the gate on a qualified disposable host,
+download the files for that platform and run `scripts/test:release-install --release <folder>`.
+See [the scenarios and local reproduction steps](prereleases.md#building-a-release-locally)
+and [the release approval flow](releases.md#what-the-workflow-does).
 
 ## Build Evidence
 
