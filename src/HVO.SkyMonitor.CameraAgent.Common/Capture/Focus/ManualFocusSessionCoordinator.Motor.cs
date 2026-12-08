@@ -1,6 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.AgentCore;
-using Microsoft.Extensions.Logging;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Focus;
 
@@ -234,10 +233,6 @@ public sealed partial class ManualFocusSessionCoordinator
                 "The motor operation exceeded its preview deadline.");
         }
     }
-
-    [LoggerMessage(EventId = 4705, Level = LogLevel.Warning,
-        Message = "Focus session {SessionId} could not verify the starting position. Capture admission is closed.")]
-    private static partial void LogRestorationUnverified(ILogger logger, string sessionId);
 
     private async Task AbortMotorAsync(IMotorizedFocuser motor)
     {

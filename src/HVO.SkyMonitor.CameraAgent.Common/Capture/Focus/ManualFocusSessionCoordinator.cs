@@ -754,6 +754,10 @@ public sealed partial class ManualFocusSessionCoordinator : IHostedService, IDis
         Message = "Manual focus session {SessionId} loop failed unexpectedly.")]
     private static partial void LogLoopFailed(ILogger logger, Exception exception, string sessionId);
 
+    [LoggerMessage(EventId = 4705, Level = LogLevel.Warning,
+        Message = "Focus session {SessionId} could not verify the starting position. Capture admission is closed.")]
+    private static partial void LogRestorationUnverified(ILogger logger, string sessionId);
+
     public void Dispose()
     {
         lock (_sync)

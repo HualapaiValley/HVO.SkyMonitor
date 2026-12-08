@@ -1,0 +1,1 @@
+- CameraAgent arm64 release images now keep generated logging code reproducible across clean ReadyToRun builds. (#2443)

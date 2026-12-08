@@ -47,6 +47,12 @@ internal sealed partial class SqliteCenteredViews(
     [LoggerMessage(Level = LogLevel.Warning, Message = "A centered view subscriber failed after publication committed.")]
     private static partial void LogSubscriberFailure(ILogger logger, Exception exception);
 
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Silo centered view {BaseId}/{RevisionId} is deferred with outcome {Outcome}")]
+    private static partial void LogDeferredSiloView(ILogger logger, string baseId, string revisionId, string outcome);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Silo centered view change {Order} could not be published")]
+    private static partial void LogSiloViewFailure(ILogger logger, long order);
+
     private static SqliteTransaction BeginWrite(SqliteConnection connection)
     {
 #pragma warning disable CA1849 // SQLite requires its synchronous overload to acquire the write transaction up front.
