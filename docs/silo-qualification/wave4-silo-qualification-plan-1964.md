@@ -447,10 +447,16 @@ separate from the lab. Use the selected Silo-only `cameraagent-silo-state-v1`
 release, new UUID, empty history and separate backup custody. Verify HYG 4.4 and
 all configured catalog pins. [Canary runbook and identity sheet](../runbooks/cameraagent-silo-canary-cutover.md#private-identity-sheet)
 
+Set `RELEASE` to the approved lab version or tag. With `--release` omitted the
+runner uses the checkout's product version. The sheet's `release` and
+`releaseProof.tag` must agree with the selection. Alternate releases in a dry
+run or simulation produce a blocked synthetic canary manifest. The live Wave 4
+evidence schema still requires the release named in [Decision gates](#decision-gates).
+
 ```bash
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --dry-run --output "$LAB_PLAN"
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --simulate --output "$LAB_SIMULATION"
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --driver "$LAB_DRIVER" --output "$LAB_REHEARSAL"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --dry-run --output "$LAB_PLAN"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --simulate --output "$LAB_SIMULATION"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --driver "$LAB_DRIVER" --output "$LAB_REHEARSAL"
 ```
 
 Run the following on only the authorized target. The lab driver performs the
@@ -489,7 +495,7 @@ archive state in Operations alongside process liveness.
 
 1. **Abort before resume.** Fault only the held candidate. If the journal,
    spool and publication evidence all prove zero admissions, fix forward on
-   `v0.10.0-beta.1`, then reverify held readiness. Unknown or positive admission
+   the selected release, then reverify held readiness. Unknown or positive admission
    requires preservation and new-layout recovery under fence.
 2. **First admission fault.** Arm the independent latch before explicitly
    resuming the sole writer. Fault the candidate immediately after the first

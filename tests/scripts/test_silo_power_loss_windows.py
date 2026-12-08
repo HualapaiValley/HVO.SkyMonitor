@@ -139,7 +139,8 @@ class BundleTests(unittest.TestCase):
 
         release = manifest["release"]
         self.assert_properties(release, DEFS["release"])
-        for key in DEFS["release"]["required"]:
+        self.assertEqual(release["tag"], "v0.10.0-beta.1")
+        for key in ("stateContract", "stockSiloIndexDigest"):
             self.assertEqual(release[key], DEFS["release"]["properties"][key]["const"])
         evidence = track["results"]["evidence"]
         paths = [entry["path"] for entry in manifest["artifacts"]]

@@ -38,7 +38,7 @@ _GATE_LABELS = {
 _REVIEW_DECISION = "ready-for-cutover-review"
 _REVIEW_NOTICE = "Human sign-off is required for cutover."
 # Update with the committed qualification schema when its contract changes.
-_CANONICAL_SCHEMA_SHA256 = "eb4421657be7e197a737edeed276795a7ab95972d20cee43f06e917a313f5ea2"
+_CANONICAL_SCHEMA_SHA256 = "05c632c8696cf970b0a51a4132b10a93e5cc4aa99fc0b191b8d1269f3377f083"
 
 
 class InputError(ValueError):
