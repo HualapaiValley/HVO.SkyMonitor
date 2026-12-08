@@ -300,9 +300,11 @@ def _evidence_gates(verified, bundle, canonical):
         and _nonblank_text(power_loss.get("ownerAuthorizationRef"))
         and power_loss.get("disposableNonProduction") is True
     )
+    # The first root allOf rule pins the release outside synthetic canary rehearsals.
     release_verified = (
         live and release.get("checksumsVerified") is True and release.get("provenanceVerified") is True
         and _matches_canonical(canonical, release, canonical.definitions["release"], ("release",))
+        and _matches_canonical(canonical, bundle, canonical.schema["allOf"][0], ())
         and all(_nonblank_text(release.get(field)) for field in (
             "tag", "stateContract", "stockSiloIndexDigest", "sourceCommit", "cameraAgentImageDigest",
             "checksumsSha256", "ownerReleaseCutRef", "verificationEvidence",
