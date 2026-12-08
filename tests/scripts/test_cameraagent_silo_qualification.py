@@ -34,7 +34,9 @@ from cameraagent_silo_evidence import (BUDGETS, CADENCE, FORMAT, POWER_LOSS_WIND
                                       Witness, admissions, fixture, report, verify_publication, witness_lines)
 from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
 from cameraagent_silo_runtime import CHILDREN, Docker, PIN, QualificationError, S3, check_silo, create_file, digest
+from wave4_release import BASELINE_TAG
 
+BASELINE_VERSION = BASELINE_TAG[1:]
 DEV_VERSION = "0.10.0-dev.3"
 PRE_BETA = {"githubProvenance": "unattested-pre-beta", "qualificationMode": "pre-beta-unattested",
             "canarySignOffEligible": False}
@@ -166,7 +168,7 @@ class EvidenceTests(unittest.TestCase):
 
 
 class AggregateEvidenceTests(unittest.TestCase):
-    source = {"version": qualification.VERSION, "commit": "a" * 40, "imageIndexDigest": "sha256:" + "b" * 64,
+    source = {"version": BASELINE_VERSION, "commit": "a" * 40, "imageIndexDigest": "sha256:" + "b" * 64,
               "checksumsSha256": "c" * 64, "githubProvenance": "verified"}
     passing_budgets = {name: limit for name, (_, limit) in BUDGETS.items()}
 
@@ -272,7 +274,7 @@ class AggregateEvidenceTests(unittest.TestCase):
             self.assertEqual(value, data["source"][key])
         self.assertIn("MUST NOT be counted toward #1975 canary sign-off", stderr.getvalue())
         markdown = (output / "report.md").read_text()
-        self.assertIn("v0.10.0-beta.1", markdown.split("## Scenario results")[0])
+        self.assertIn("attested Wave 4 release approved for qualification", markdown.split("## Scenario results")[0])
         self.assertNotIn("## Site decision", markdown)
 
     def test_pre_beta_reports_require_matching_opt_in_and_cannot_be_exported(self):
@@ -787,7 +789,7 @@ class StartupTests(unittest.TestCase):
                 self.assertFalse(captured_password_files[0].exists())
                 return {"revisionId": "profile-00000002", "profileSha256": "b" * 64, "alreadyActive": False}
 
-            args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
+            args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False, release_tag=BASELINE_TAG,
                                    archive_profile=None, phase="campaign", camera_config=str(root / "camera.json"))
             with patch.multiple(
                 qualification,
@@ -3130,18 +3132,18 @@ class ReleaseTests(unittest.TestCase):
         (stage / "SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in sorted(stage.iterdir())
                                                  if path.name != "SHA256SUMS"))
 
-    def acquire(self, stage, *, pre_beta=False, name="run"):
+    def acquire(self, stage, *, pre_beta=False, name="run", release_tag=BASELINE_TAG):
         work = self.root / name
         work.mkdir()
-        return verified_release(stage, self.runner, "amd64", work, pre_beta_unattested=pre_beta)
+        return verified_release(stage, self.runner, "amd64", work, pre_beta_unattested=pre_beta, release_tag=release_tag)
 
     def test_default_requires_the_exact_prerelease_and_all_asset_and_oci_attestations(self):
         stage, _ = self.write_release(self.root / "dev")
-        with self.assertRaisesRegex(QualificationError, "exact 0.10.0-beta.1 prerelease"):
+        with self.assertRaisesRegex(QualificationError, "exact v0.10.0-beta.1 prerelease"):
             self.acquire(stage, name="refused-development")
         self.runner.run.assert_not_called()
 
-        stage, manifest = self.write_release(self.root / "beta", qualification.VERSION)
+        stage, manifest = self.write_release(self.root / "beta", BASELINE_VERSION)
         self.runner.run.side_effect = QualificationError("attestation unavailable")
         with self.assertRaisesRegex(QualificationError, "attestation unavailable"):
             self.acquire(stage, name="unattested-beta")
@@ -3160,6 +3162,32 @@ class ReleaseTests(unittest.TestCase):
                      "--bundle-from-oci", *attestation], seconds=180)], self.runner.run.call_args_list)
         self.assertEqual("verified", source["githubProvenance"])
         self.assertNotIn("qualificationMode", source)
+
+    def test_selected_beta_binds_all_asset_attestations_and_the_native_identity(self):
+        common = ["--root", "run", "--output", "out", "--release-dir", "assets", "--camera-config", "fixture"]
+        for version in ("0.10.0-beta.3", "0.10.0-beta.4"):
+            with self.subTest(version=version):
+                tag = f"v{version}"
+                args = arguments([*common, "--release-version", version])
+                self.assertEqual(args.release_tag, tag)
+                stage, manifest = self.write_release(self.root / version, version)
+                self.runner.run.reset_mock()
+                with self.assertRaisesRegex(QualificationError, "exact v0.10.0-beta.1"):
+                    self.acquire(stage, name=f"{version}-mismatch")
+                self.runner.run.assert_not_called()
+                _, staged, _, source = self.acquire(stage, name=f"{version}-run", release_tag=tag)
+                self.assertEqual(source["version"], version)
+                self.assertEqual(source["checksumsSha256"], digest(staged / "SHA256SUMS"))
+                self.assertEqual(source["githubProvenance"], "verified")
+                self.assertEqual(len(self.runner.run.call_args_list), len(list(staged.iterdir())) + 1)
+                for request in self.runner.run.call_args_list:
+                    command = request.args[0]
+                    self.assertEqual(command[command.index("--source-ref") + 1], f"refs/tags/{tag}")
+                    self.assertEqual(command[command.index("--source-digest") + 1], manifest["commit"])
+        for invalid in (["--release-tag", "v0.10.0-rc.4"],
+                        ["--release", "0.10.0-beta.3", "--release-version", "0.10.0-beta.4"]):
+            with self.assertRaisesRegex(QualificationError, "Wave 4 release"):
+                arguments([*common, *invalid])
 
     def test_pre_beta_acquires_pinned_release_without_attestation_and_isolates_catalog(self):
         stage, manifest = self.write_release(self.root, tar_members=(("release", tarfile.DIRTYPE),
@@ -3300,7 +3328,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(QualificationError, "qualification mode differs from arm"):
             qualification.main(verify_args)
         state["source"] = {**{key: value for key, value in original_source.items() if key not in PRE_BETA},
-                           "githubProvenance": "verified", "version": qualification.VERSION}
+                           "githubProvenance": "verified", "version": BASELINE_VERSION}
         state_path.write_text(json.dumps(state))
         with redirect_stderr(io.StringIO()), self.assertRaisesRegex(QualificationError, "qualification mode differs from arm"):
             qualification.main([*verify_args, flag])
@@ -3375,7 +3403,7 @@ class Wave4EvidenceTests(unittest.TestCase):
         self.addCleanup(parent.cleanup)
         self.root = Path(parent.name)
         self.addCleanup(os.umask, os.umask(0o077))
-        self.source = {"version": evidence.VERSION, "commit": "a" * 40, "checksumsSha256": "b" * 64,
+        self.source = {"version": BASELINE_VERSION, "commit": "a" * 40, "checksumsSha256": "b" * 64,
                        "githubProvenance": "verified", "imageIndexDigest": "sha256:" + "c" * 64}
 
     def installed_source(self, arch, pixel):
@@ -3401,10 +3429,10 @@ class Wave4EvidenceTests(unittest.TestCase):
         evidence.report(destination, mode, arch, {**source, **overrides}, observations, scenarios)
         return destination / "report.json"
 
-    def export(self, paths, *, name="bundle"):
+    def export(self, paths, *, name="bundle", release_args=()):
         output = self.root / name
         with patch.object(qualification, "Docker") as docker:
-            self.assertEqual(0, qualification.main(["export-populated", "--output", str(output), *map(str, paths)]))
+            self.assertEqual(0, qualification.main(["export-populated", "--output", str(output), *release_args, *map(str, paths)]))
         docker.assert_not_called()
         bundle = json.loads((output / "manifest.json").read_text())
         self.assertEqual({"manifest.json", *(entry["path"] for entry in bundle["artifacts"])},
@@ -3415,6 +3443,21 @@ class Wave4EvidenceTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), copy.read_bytes())
             self.assertEqual(0o600, copy.stat().st_mode & 0o777)
         return bundle
+
+    def test_export_selects_or_infers_the_same_release_from_paired_native_reports(self):
+        for version in ("0.10.0-beta.3", "0.10.0-beta.4"):
+            reports = [self.native_report(arch, {}, {}, version=version) for arch in CHILDREN]
+            tag = f"v{version}"
+            with self.subTest(tag=tag):
+                for name, release_args in (("implicit", ()), ("explicit", ("--release-tag", tag))):
+                    bundle = self.export(reports, name=f"{version}-{name}", release_args=release_args)
+                    self.assertEqual(bundle["release"]["tag"], tag)
+                with self.assertRaisesRegex(QualificationError, "selected Wave 4 release"):
+                    self.export(reports, name="mismatch", release_args=("--release-tag", BASELINE_TAG))
+                mixed = [reports[0], self.native_report("arm64", {}, {}, version=BASELINE_VERSION)]
+                self.assert_export_refused(mixed, "different releases")
+        invalid = self.native_report("amd64", {}, {}, version="0.10.0-beta.04")
+        self.assert_export_refused([invalid], "attested release")
 
     def assert_export_refused(self, paths, message):
         name = "refused-" + paths[0].parent.name
@@ -3639,7 +3682,7 @@ class Wave4EvidenceTests(unittest.TestCase):
         payload["source"]["installation"]["silo"]["manifestDigest"] = CHILDREN["amd64"][0]
         wrong_runtime.write_text(json.dumps(payload))
         for paths, message in (
-                ([self.native_report("amd64", {}, {}, version="0.10.0-beta.2")], "expected Wave 4"),
+                ([self.native_report("amd64", {}, {}, version="0.10.0-rc.2")], "attested release"),
                 ([good, self.native_report("arm64", {}, {}, checksumsSha256="8" * 64)], "different releases"),
                 ([good, good], "duplicate report"),
                 ([wrong_runtime], "reported Silo runtime"),
@@ -5098,7 +5141,7 @@ class FixtureActivationTests(unittest.TestCase):
                     with log.open("a") as output:
                         output.write(f"command:{args[0]}\n")
 
-                args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
+                args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False, release_tag=BASELINE_TAG,
                                        archive_profile=None, phase="campaign", camera_config=str(camera_path))
                 with patch.multiple(
                     qualification,
@@ -6045,7 +6088,7 @@ class FixtureActivationTests(unittest.TestCase):
                 agent.sample.return_value = []
                 agent.ready.return_value = {"inForce": True, "resumed": False}
                 args = SimpleNamespace(
-                    release_dir=str(root / "release"), pre_beta_unattested=False,
+                    release_dir=str(root / "release"), pre_beta_unattested=False, release_tag=BASELINE_TAG,
                     archive_profile=None, phase="campaign", camera_config=str(camera_path),
                 )
 
@@ -6108,7 +6151,7 @@ class FixtureActivationTests(unittest.TestCase):
             agent.sample.return_value = []
             agent.ready.return_value = {"inForce": True, "resumed": False}
             args = SimpleNamespace(
-                release_dir=str(root / "release"), pre_beta_unattested=False,
+                release_dir=str(root / "release"), pre_beta_unattested=False, release_tag=BASELINE_TAG,
                 archive_profile=None, phase="campaign", camera_config=str(camera_path),
             )
 
@@ -6232,7 +6275,7 @@ class FixtureActivationTests(unittest.TestCase):
             docker.inspect.return_value = {"State": {"Running": True, "Health": {"Status": "healthy"}}}
             docker.run.return_value = ""
             args = SimpleNamespace(
-                release_dir=str(root / "release"), pre_beta_unattested=False,
+                release_dir=str(root / "release"), pre_beta_unattested=False, release_tag=BASELINE_TAG,
                 archive_profile=None, phase="campaign", camera_config=str(camera_path),
             )
 

@@ -38,7 +38,7 @@ _GATE_LABELS = {
 _REVIEW_DECISION = "ready-for-cutover-review"
 _REVIEW_NOTICE = "Human sign-off is required for cutover."
 # Update with the committed qualification schema when its contract changes.
-_CANONICAL_SCHEMA_SHA256 = "05c632c8696cf970b0a51a4132b10a93e5cc4aa99fc0b191b8d1269f3377f083"
+_CANONICAL_SCHEMA_SHA256 = "324d3080adf4e6a5f263ed0103022e6e5617a0dc737b8dcfa84790fdab7ff9dc"
 
 
 class InputError(ValueError):
@@ -300,15 +300,11 @@ def _evidence_gates(verified, bundle, canonical):
         and _nonblank_text(power_loss.get("ownerAuthorizationRef"))
         and power_loss.get("disposableNonProduction") is True
     )
-    # The first root allOf rule pins the release outside synthetic canary rehearsals.
     release_verified = (
-        live and release.get("checksumsVerified") is True and release.get("provenanceVerified") is True
+        live
         and _matches_canonical(canonical, release, canonical.definitions["release"], ("release",))
-        and _matches_canonical(canonical, bundle, canonical.schema["allOf"][0], ())
-        and all(_nonblank_text(release.get(field)) for field in (
-            "tag", "stateContract", "stockSiloIndexDigest", "sourceCommit", "cameraAgentImageDigest",
-            "checksumsSha256", "ownerReleaseCutRef", "verificationEvidence",
-        ))
+        and _matches_canonical(canonical, release, canonical.definitions["wave4ReleaseTag"], ("release",))
+        and _matches_canonical(canonical, release, canonical.definitions["verifiedRelease"], ("release",))
     )
     if not live:
         release_detail = f"executionMode is {verified.execution_mode}. A live installed exact-release run is required."

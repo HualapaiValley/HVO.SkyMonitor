@@ -118,21 +118,21 @@ class CanaryTests(baseline.CanaryTests):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("unexpected release", run.stderr)
 
-    def test_cli_accepts_beta3_version_and_tag_in_both_planning_modes(self):
-        release = "0.10.0-beta.3"
-        sheet = baseline.make_sheet(self.root, release)
-        path = self.write_json("beta3-sheet", sheet)
-        for identifier in (release, f"v{release}"):
-            for flag, status, count in (("--dry-run", "planned", 0), ("--simulate", "passed", 9)):
-                with self.subTest(identifier=identifier, mode=flag):
-                    _, summary, manifest = self.wave4_cli_bundle(flag, path, "--release", identifier)
-                    self.assertEqual((summary["status"], len(summary["observations"])), (status, count))
-                    self.assertEqual(summary["sheetSha256"], canary.checksum(sheet))
-                    self.assertEqual(manifest["release"]["tag"], f"v{release}")
-                    if count:
-                        for step in ("install-held", "fix-forward-held", "recover-new-layout"):
-                            row = summary["observations"][step]
-                            self.assertEqual((row["release"], row["releaseProof"]), (release, sheet["releaseProof"]))
+    def test_cli_accepts_beta_versions_and_tags_in_both_planning_modes(self):
+        for release in ("0.10.0-beta.3", "0.10.0-beta.4"):
+            sheet = baseline.make_sheet(self.root, release)
+            path = self.write_json(f"{release}-sheet", sheet)
+            for identifier in (release, f"v{release}"):
+                for flag, status, count in (("--dry-run", "planned", 0), ("--simulate", "passed", 9)):
+                    with self.subTest(identifier=identifier, mode=flag):
+                        _, summary, manifest = self.wave4_cli_bundle(flag, path, "--release", identifier)
+                        self.assertEqual((summary["status"], len(summary["observations"])), (status, count))
+                        self.assertEqual(summary["sheetSha256"], canary.checksum(sheet))
+                        self.assertEqual(manifest["release"]["tag"], f"v{release}")
+                        if count:
+                            for step in ("install-held", "fix-forward-held", "recover-new-layout"):
+                                row = summary["observations"][step]
+                                self.assertEqual((row["release"], row["releaseProof"]), (release, sheet["releaseProof"]))
 
     def test_cli_rejects_malformed_or_empty_release_even_with_a_valid_sheet(self):
         path = self.write_json("sheet", self.sheet)
@@ -243,11 +243,13 @@ class CanaryTests(baseline.CanaryTests):
         _, _, simulated = self.wave4_cli_bundle("--simulate", sheet_path, "--release", self.sheet["release"])
         validator.validate(planned)
         validator.validate(simulated)
-        with self.assertRaisesRegex(ValidationError, r"v0\.10\.0-beta\.1"):
-            validator.validate(dict(simulated, executionMode="live"))
-        tracks = dict(simulated["tracks"], populated={"verdict": "blocked", "note": "pending"})
-        with self.assertRaisesRegex(ValidationError, r"v0\.10\.0-beta\.1"):
-            validator.validate(dict(simulated, tracks=tracks))
+        rc = dict(simulated, release=dict(simulated["release"], tag="v0.10.0-rc.1"))
+        validator.validate(rc)
+        with self.assertRaises(ValidationError):
+            validator.validate(dict(rc, executionMode="live"))
+        tracks = dict(rc["tracks"], populated={"verdict": "blocked", "note": "pending"})
+        with self.assertRaises(ValidationError):
+            validator.validate(dict(rc, tracks=tracks))
         rehearsal = simulated["tracks"]["canary"]["results"]["rehearsal"]
         rehearsal_validator.validate(rehearsal)
 

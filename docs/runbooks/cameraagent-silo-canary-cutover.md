@@ -61,7 +61,7 @@ On the controller, set `SHEET` to the filled private sheet. Each output director
 
 Set `RELEASE` to the selected release version or tag, for example `0.10.0-beta.3` or `v0.10.0-beta.3`. The command accepts `X.Y.Z`, `X.Y.Z-beta.N` and `X.Y.Z-rc.N` with an optional `v`. Omitting `--release` uses `scripts/release:version` to read the checkout's `VersionPrefix` from `Directory.Build.props` without a network lookup. Pass the exact tag explicitly for a beta or RC. The sheet's `release` and `releaseProof.tag` must both match the selection before any driver step runs. For an older rehearsal sheet, populate `releaseProof.tag` from its verified release evidence and use the same format in the driver observations.
 
-Decommission closeout (`verify:cameraagent-silo-decommission`) and live Wave 4 adoption bundles require `0.10.0-beta.1` until their release selection is generalized separately.
+For a live Wave 4 adoption bundle, use the attested `v0.10.0-beta.N` tag approved under Decision 2 and match it to both prerequisite tracks and the release proof. Decommission closeout (`verify:cameraagent-silo-decommission`) still uses its original `0.10.0-beta.1` baseline.
 
 ```bash
 ./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$SHEET" --dry-run --output "$PLAN"

@@ -8,6 +8,7 @@ The campaign's release and powerLoss sections use the manifest fields, omitting
 faultWindows and evidence. release.verificationEvidence is a {path, sha256}
 receipt for the sanitized release proof. Every window has a fixed receipt path
 receipts/<window-id>.json and three distinct {path, sha256} proof references.
+If a window receipt declares a releaseTag, it must agree with the campaign tag.
 
 In the witness and verification summaries, admission IDs identify exact
 capture/sequence receipts. Publication IDs are (groupId, revisionId) pairs.
@@ -43,12 +44,12 @@ if __name__ == "__main__":
 
 from cameraagent_silo_evidence import BASELINE, POWER_LOSS_WINDOWS, SAFE_ID
 from cameraagent_silo_runtime import PIN, sync_directory
+from wave4_release import BASELINE_TAG, WAVE4_TAG, add_release_arguments, check_release_artifact, check_release_claims, select_release
 
 
 SYNTHETIC = "synthetic-example"
 MANIFEST = "manifest.json"
-RELEASE = {
-    "tag": "v0.10.0-beta.1",
+RELEASE_CONTRACT = {
     "stateContract": "cameraagent-silo-state-v1",
     "stockSiloIndexDigest": PIN,
 }
@@ -66,7 +67,7 @@ DECISION_NOTES = (
     "mount identities, fixture profiles, archive/controller and independent witness/backup storage to the lab allocation. "
     "Keep real identities and credentials in the private evidence store.",
     "Decision 2 pending. Roy approves release cut timing after the release dependencies are satisfied. Record the "
-    "approved source commit and release authorization. Verify the complete published v0.10.0-beta.1 assets and "
+    "approved tag, source commit and release authorization. Verify the selected release's published assets and "
     "attestations before installed trials.",
 )
 NANOSECOND = 1_000_000_000
@@ -284,7 +285,7 @@ class BundleFiles:
         if inventory:
             self.digests[path] = digest.hexdigest()
 
-    def copy_proof(self, root, record):
+    def copy_proof(self, root, record, *, release=None, decision2=False):
         path, expected = proof_reference(record)
         if path in self.digests:
             raise UnsafeInput(f"proof files must be distinct: {path!r}")
@@ -295,6 +296,9 @@ class BundleFiles:
             raise MissingEvidence(f"missing proof {path!r}") from error
         require(self.digests[path] != hashlib.sha256(b"").hexdigest(), f"empty proof {path!r}")
         require(self.digests[path] == expected, f"proof SHA-256 mismatch for {path!r}")
+        if release is not None:
+            with (self.root / path).open("rb") as source:
+                check_release_artifact(source, release, path, lambda stream: read_json(stream.read()), decision2=decision2)
         return path
 
     def inventory(self):
@@ -307,11 +311,13 @@ def read_campaign(path):
         return read_json(source.read())
 
 
-def release_gate(record):
+def release_gate(record, expected_release):
     fields(record, "release")
+    if "tag" in record and record["tag"] != expected_release["tag"]:
+        raise UnsafeInput("unexpected release tag in campaign sheet")
     extra_fields = ("sourceCommit", "cameraAgentImageDigest", "checksumsSha256", "checksumsVerified",
                     "provenanceVerified", "ownerReleaseCutRef", "verificationEvidence")
-    for key, expected in RELEASE.items():
+    for key, expected in expected_release.items():
         if key in record:
             require(record[key] == expected, f"unexpected release {key}")
     for key, pattern in (("sourceCommit", COMMIT), ("cameraAgentImageDigest", IMAGE_DIGEST), ("checksumsSha256", SHA256)):
@@ -324,7 +330,7 @@ def release_gate(record):
     for key in ("checksumsVerified", "provenanceVerified"):
         if key in record:
             require(type(record[key]) is bool, f"{key} must be a boolean")
-    fields(record, "release", (*RELEASE, *extra_fields))
+    fields(record, "release", (*expected_release, *extra_fields))
     for key in ("checksumsVerified", "provenanceVerified"):
         if not record[key]:
             raise MissingEvidence(f"{key} is pending")
@@ -354,7 +360,7 @@ def authorization_gate(record):
     return {**record, "authorizedFromUtc": start_utc, "authorizedUntilUtc": end_utc}
 
 
-def campaign_header(sheet, assessment, *, mode=None):
+def campaign_header(sheet, assessment, expected_release, *, mode=None):
     fields(sheet, "campaign", ("executionMode", "recordedAt"), optional=("release", "powerLoss"))
     if sheet["executionMode"] not in ("live", SYNTHETIC) or mode and sheet["executionMode"] != mode:
         raise UnsafeInput("campaign executionMode does not match the requested mode")
@@ -363,7 +369,7 @@ def campaign_header(sheet, assessment, *, mode=None):
     with assessment.check("Decision 1"):
         authorization = authorization_gate(sheet.get("powerLoss", {}))
     with assessment.check("Decision 2"):
-        release = release_gate(sheet.get("release", {}))
+        release = release_gate(sheet.get("release", {}), expected_release)
     return recorded_at, release, authorization
 
 
@@ -470,8 +476,10 @@ def preserved_identity(verified, release):
 def verify_window(window, row, release, authorization, mode):
     fields(row, "window receipt", ("windowId", "executionMode", "cutUtc", "checkpointUtc",
                                    "recoveryCompletedUtc", "elapsedFromCutSeconds", "bootIdBefore", "bootIdAfter",
-                                   "equipment", "witness", "verification", "proof"))
+                                   "equipment", "witness", "verification", "proof"), optional=("releaseTag",))
     require(row["windowId"] == window and row["executionMode"] == mode, "window or execution mode does not match")
+    if release:
+        check_release_claims(row, release, window)
     cut, cut_utc = utc(row["cutUtc"], "cutUtc")
     checkpoint, checkpoint_utc = utc(row["checkpointUtc"], "checkpointUtc")
     recovered, _ = utc(row["recoveryCompletedUtc"], "recoveryCompletedUtc")
@@ -551,13 +559,14 @@ def make_manifest(mode, verdict, recorded_at, release, results, note, files):
             "release": release, "tracks": {"powerLoss": track}, "artifacts": files.inventory()}
 
 
-def collect(sheet, source, files, mode):
+def collect(sheet, source, files, mode, expected_release):
     assessment = Assessment()
-    recorded_at, release, authorization = campaign_header(sheet, assessment, mode=mode)
-    published_release = RELEASE.copy()
+    recorded_at, release, authorization = campaign_header(sheet, assessment, expected_release, mode=mode)
+    published_release = expected_release
     if release:
         with assessment.check("Decision 2 release proof"):
-            proof = files.copy_proof(source, release["verificationEvidence"])
+            proof = files.copy_proof(source, release["verificationEvidence"],
+                                     release=release if mode == "live" else None, decision2=True)
             published_release = {**release, "verificationEvidence": proof}
 
     windows = {}
@@ -577,7 +586,7 @@ def collect(sheet, source, files, mode):
             proofs = fields(row.get("proof", {}), "window proof", PROOF_ROLES)
             for role in PROOF_ROLES:
                 with assessment.check(f"{window} {role} proof"):
-                    files.copy_proof(source, proofs[role])
+                    files.copy_proof(source, proofs[role], release=release if mode == "live" else None)
         with assessment.check(window):
             windows[window] = verify_window(window, row, release, authorization, mode)
 
@@ -597,7 +606,7 @@ def collect(sheet, source, files, mode):
         results.update(authorization)
         results["faultWindows"] = {name: {"verdict": "pass", **window.result} for name, window in windows.items()}
     if mode == SYNTHETIC:
-        published_release = RELEASE.copy()
+        published_release = expected_release
     return make_manifest(mode, verdict, recorded_at, published_release, results, note, files)
 
 
@@ -630,26 +639,29 @@ def write_bundle(output, build):
             shutil.rmtree(stage)
 
 
-def dry_run(sheet_path=None, output=None):
+def dry_run(sheet_path=None, output=None, *, release_tag=BASELINE_TAG):
     """Publish deterministic planning evidence and report invalid sheet fields."""
+    token(release_tag, "Wave 4 release tag", WAVE4_TAG)
+    expected_release = {"tag": release_tag, **RELEASE_CONTRACT}
     sheet = read_campaign(sheet_path) if sheet_path is not None else {
-        "executionMode": SYNTHETIC, "recordedAt": "2026-12-01T00:00:00Z", "release": RELEASE,
+        "executionMode": SYNTHETIC, "recordedAt": "2026-12-01T00:00:00Z", "release": expected_release,
     }
     assessment = Assessment()
-    recorded_at, _, _ = campaign_header(sheet, assessment)
+    recorded_at, _, _ = campaign_header(sheet, assessment, expected_release)
     report = {"decisionGates": list(DECISION_NOTES), "invalid": assessment.failed, "missing": assessment.blocked,
               "windowIds": list(POWER_LOSS_WINDOWS)}
 
     def build(files):
         files.write("checks.json", (json_bytes(report),))
-        return make_manifest(SYNTHETIC, "blocked", recorded_at, RELEASE.copy(), {"evidence": ["checks.json"]},
+        return make_manifest(SYNTHETIC, "blocked", recorded_at, expected_release, {"evidence": ["checks.json"]},
                              " ".join(DECISION_NOTES), files)
 
     return write_bundle(output, build), bool(assessment.failed)
 
 
-def package(sheet_path, receipts, output):
+def package(sheet_path, receipts, output, *, release_tag=BASELINE_TAG):
     """Publish live evidence from an operator's sanitized local inputs."""
+    token(release_tag, "Wave 4 release tag", WAVE4_TAG)
     source = argument_path(receipts)
     source_info = source.lstat()
     if not stat.S_ISDIR(source_info.st_mode):
@@ -661,11 +673,13 @@ def package(sheet_path, receipts, output):
     ):
         raise UnsafeInput("output must be outside the receipts directory")
     sheet = read_campaign(sheet_path)
-    return write_bundle(output, lambda files: collect(sheet, source, files, "live"))
+    expected_release = {"tag": release_tag, **RELEASE_CONTRACT}
+    return write_bundle(output, lambda files: collect(sheet, source, files, "live", expected_release))
 
 
-def rehearsal_inputs():
+def rehearsal_inputs(release_tag=BASELINE_TAG):
     """Generate only synthetic observations with deterministic times and digests."""
+    token(release_tag, "Wave 4 release tag", WAVE4_TAG)
     artifacts = {}
 
     def proof(path, label):
@@ -680,7 +694,8 @@ def rehearsal_inputs():
         "executionMode": SYNTHETIC, "recordedAt": "2026-12-01T00:05:00Z",
         "powerLoss": {**auth, **TARGET, "authorizedFromUtc": "2026-12-01T00:00:00Z",
                       "authorizedUntilUtc": "2026-12-01T00:05:00Z", "recoveryLimitSeconds": 30},
-        "release": {**RELEASE, "sourceCommit": "a" * 40, "cameraAgentImageDigest": "sha256:" + "b" * 64,
+        "release": {"tag": release_tag, **RELEASE_CONTRACT,
+                    "sourceCommit": "a" * 40, "cameraAgentImageDigest": "sha256:" + "b" * 64,
                     "checksumsSha256": "c" * 64, "checksumsVerified": True, "provenanceVerified": True,
                     "ownerReleaseCutRef": "example-release-decision",
                     "verificationEvidence": proof("proof/release.json", "simulated release verification")},
@@ -701,7 +716,8 @@ def rehearsal_inputs():
         hidden = {"groupId": f"{window}-hidden", "revisionId": "raw-1"}
         boundary = "staging" if window == "admission" else window
         receipts[window] = {
-            "executionMode": SYNTHETIC, "windowId": window, "cutUtc": cut, "checkpointUtc": checkpoint,
+            "executionMode": SYNTHETIC, "releaseTag": release_tag, "windowId": window,
+            "cutUtc": cut, "checkpointUtc": checkpoint,
             "recoveryCompletedUtc": prefix + "15.000000002Z", "elapsedFromCutSeconds": 10.000000001,
             "bootIdBefore": f"00000000-0000-4000-8000-{minute:012x}",
             "bootIdAfter": f"00000000-0000-4000-8000-{minute + 1:012x}",
@@ -728,8 +744,9 @@ def rehearsal_inputs():
     return sheet, receipts, artifacts
 
 
-def simulate(output=None):
-    sheet, receipts, artifacts = rehearsal_inputs()
+def simulate(output=None, *, release_tag=BASELINE_TAG):
+    sheet, receipts, artifacts = rehearsal_inputs(release_tag)
+    expected_release = {"tag": release_tag, **RELEASE_CONTRACT}
     with tempfile.TemporaryDirectory(prefix=".wave4-input-") as directory:
         source = Path(directory)
         for path, contents in artifacts.items():
@@ -742,19 +759,21 @@ def simulate(output=None):
 
         def build(files):
             files.write("campaign.json", (json_bytes(sheet),))
-            return collect(sheet, source, files, SYNTHETIC)
+            return collect(sheet, source, files, SYNTHETIC, expected_release)
 
         return write_bundle(output, build)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False,
                                      epilog="Exit 0 for live pass or a valid rehearsal/plan, 1 for failed evidence, "
                                             "2 for invalid input, and 3 for a blocked live bundle.")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--dry-run", action="store_true", help="validate a planning sheet with both decisions held")
     modes.add_argument("--simulate", action="store_true", help="run the built-in synthetic four-window rehearsal")
     modes.add_argument("--package", action="store_true", help="package already collected live window receipts")
+    add_release_arguments(parser, default_help=f"default: {BASELINE_TAG}")
     parser.add_argument("--sheet", type=Path, help="campaign JSON (optional for --dry-run)")
     parser.add_argument("--receipts", type=Path, help="root of frozen sanitized receipts and proof files")
     parser.add_argument("--output", type=Path, help="new bundle directory (synthetic modes print the manifest without it)")
@@ -765,12 +784,13 @@ def main(argv=None):
         parser.error("--sheet is for --package or --dry-run, and --receipts is for --package")
     invalid_plan = False
     try:
+        release_tag = select_release(args)
         if args.package:
-            manifest = package(args.sheet, args.receipts, args.output)
+            manifest = package(args.sheet, args.receipts, args.output, release_tag=release_tag)
         elif args.simulate:
-            manifest = simulate(args.output)
+            manifest = simulate(args.output, release_tag=release_tag)
         else:
-            manifest, invalid_plan = dry_run(args.sheet, args.output)
+            manifest, invalid_plan = dry_run(args.sheet, args.output, release_tag=release_tag)
     except (OSError, ValueError, RecursionError) as error:
         print(f"Cannot package Wave 4 evidence: {error}", file=sys.stderr)
         return 2

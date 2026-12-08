@@ -1488,7 +1488,10 @@ scene seed for each generated row. Its observations are for the local build.
 
 ### Exact release trials
 
-Stage the complete `v0.10.0-beta.1` release asset folder. The qualifier copies
+Stage the complete asset folder in `RELEASE` and set `RELEASE_TAG` to the
+Decision 2 tag. The qualifier accepts `v0.10.0-beta.N` for positive `N` with
+no leading zeros. The default is the initial `v0.10.0-beta.1` baseline. The
+qualifier copies
 the assets into private scratch, verifies every entry in `SHA256SUMS`, and
 requires GitHub build provenance for the checksum list, each asset and the
 CameraAgent OCI index digest. The release workflow, source commit and tag
@@ -1502,11 +1505,11 @@ Run the same commands on both architectures, with fresh output names for each
 sensor and archive profile.
 
 ```bash
-./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --replacement-restore \
   --root "$QUAL_PARENT/local" --output "$EVIDENCE_PARENT/local"
 
-./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --archive-profile "$ARCHIVE_PROFILE" --same-route-tcp \
   --root "$QUAL_PARENT/archive" --output "$EVIDENCE_PARENT/archive"
 ```
@@ -1533,16 +1536,16 @@ archive-only disconnect or cap, then write the corresponding owner-only
 `disconnect-archive-observed` or `fill-archive-observed` control file.
 
 ```bash
-./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --pressure disabled --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/disabled" --output "$EVIDENCE_PARENT/disabled"
 
-./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --archive-profile "$ARCHIVE_PROFILE" \
   --pressure unreachable --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/unreachable" --output "$EVIDENCE_PARENT/unreachable"
 
-./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --archive-profile "$ARCHIVE_PROFILE" \
   --pressure full --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/full" --output "$EVIDENCE_PARENT/full"
@@ -1566,7 +1569,7 @@ own storage. Keep one fresh run and witness per fault window. Atlas records
 the actual cut time in UTC and controls the physical test equipment separately.
 
 ```bash
-./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --phase arm --fault-window "$FAULT_WINDOW" \
   --witness "$EXTERNAL_WITNESS" --root "$QUAL_PARENT/power-loss" \
   --output "$EVIDENCE_PARENT/arm" --max-seconds 1800
@@ -1588,7 +1591,7 @@ and release, the retained witness, and the independently observed UTC cut
 time.
 
 ```bash
-./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
   --phase verify --fault-utc "$CUT_UTC" \
   --witness "$EXTERNAL_WITNESS" --root "$QUAL_PARENT/power-loss" \
   --output "$EVIDENCE_PARENT/verify" --max-seconds 1800
@@ -1615,7 +1618,7 @@ exact-release reports for both architectures with
 report format for independently measured cases.
 
 To stage Wave 4 Track 1 evidence offline, run
-`./scripts/qualify:cameraagent-silo export-populated --output "$BUNDLE" "$AMD64_REPORT" "$ARM64_REPORT"`
+`./scripts/qualify:cameraagent-silo export-populated --release-tag "$RELEASE_TAG" --output "$BUNDLE" "$AMD64_REPORT" "$ARM64_REPORT"`
 with the native `report.json` files for the same attested release. Supply
 absolute paths to owner-only files and a fresh output path under an owner-only
 directory. Include additional native reports as needed. The export writes
@@ -1632,7 +1635,7 @@ gives the explicit site go-ahead and operations executes production work.
 ### Pre-beta unattested power-loss qualification
 
 **Pre-beta unattested runs MUST NOT count toward #1975 canary sign-off. Re-confirm
-the power-loss results on the final attested `v0.10.0-beta.1` release.**
+the power-loss results on the attested Wave 4 release approved for qualification.**
 
 For an authorized disposable trial, build the release assets from a clean
 checkout at the approved `development/v1` commit. Set `RELEASE_COMMIT` to the

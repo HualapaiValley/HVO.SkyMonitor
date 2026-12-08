@@ -433,16 +433,36 @@ class Wave4ReleaseVerifierTests(unittest.TestCase):
         self.assertIn(STATE_LABEL, self.reject("--installed-cameraagent-label", "cameraagent-lifecycle-v1")["error"])
         self.assertEqual(self.gh_requests(), [])
 
-    def test_alternate_tag_verifies_matching_version_but_cannot_attest_wave4_evidence(self):
-        tag = "v0.10.0-beta.2"
-        self.manifest.update(tag=tag, version=tag[1:])
-        self.write_manifest()
-        self.reject("--tag", tag, "--version", TAG[1:])
+    def test_selected_beta_tags_get_attested_receipts(self):
+        for number, option in ((3, "--release-tag"), (4, "--release-version"), (12, "--release")):
+            tag = f"v0.10.0-beta.{number}"
+            with self.subTest(tag=tag, option=option):
+                self.manifest.update(tag=tag, version=tag[1:])
+                self.write_manifest()
+                self.gh_log.unlink(missing_ok=True)
+                self.reject()
+                self.reject("--tag", tag, "--version", TAG[1:])
+                self.assertEqual(self.gh_requests(), [])
+                selection = tag[1:] if option == "--release-version" else tag
+                receipt = self.invoke(option, selection)
+                self.assertEqual(receipt["release"]["tag"], tag)
+                self.assertIs(receipt["release"]["provenanceVerified"], True)
+                self.assertEqual(receipt["release"]["checksumsSha256"], sha256(self.checksums.read_bytes()))
+                tag_ref = f"refs/tags/{tag}"
+                self.assertTrue(self.gh_requests())
+                for request in self.gh_requests():
+                    self.assertIn(tag_ref, request["args"])
+                    self.assertIn(f"https://github.com/{wave4_release_verifier.REPOSITORY}/.github/workflows/release.yml@{tag_ref}",
+                                  request["args"])
+
+    def test_invalid_or_conflicting_release_selectors_never_attest(self):
+        for tag in ("v0.10.0-beta.0", "v0.10.0-beta.04", "v0.10.0-beta.4\n", "v0.10.0",
+                    "v0.10.0-rc.4", "v0.11.0-beta.4", "0.10.0-beta.4"):
+            with self.subTest(tag=tag):
+                self.assertIn("--release-tag", self.reject("--release-tag", tag)["error"])
+        self.assertIn("same Wave 4 release",
+                      self.reject("--release-tag", TAG, "--release-tag", "v0.10.0-beta.4")["error"])
         self.assertEqual(self.gh_requests(), [])
-        receipt = self.invoke("--tag", tag, "--version", tag[1:], code=2, verdict="blocked", with_evidence=False)
-        self.assertIs(receipt["attestationsVerified"], True)
-        for request in self.gh_requests():
-            self.assertIn(f"refs/tags/{tag}", request["args"])
 
     def test_pass_requires_real_evidence_references_with_schema_safe_values(self):
         self.assertIn("--owner-release-cut-ref", self.reject(with_evidence=False)["error"])

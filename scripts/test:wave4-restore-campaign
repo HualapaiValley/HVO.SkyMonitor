@@ -1304,6 +1304,37 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("unrecognized arguments: --pin-min", result.stderr)
 
+    def test_restore_slice_records_the_selected_release_without_claiming_attestation(self):
+        for number, option in ((1, None), (3, "--release-version"), (4, "--release-tag")):
+            tag = f"v0.10.0-beta.{number}"
+            with self.subTest(tag=tag):
+                self.output = self.root / f"release-{number}"
+                self.fixture.restarted = False
+                report = self.qualify(options=replace(self.options, release_tag=tag))
+                self.assertEqual(report["releaseTag"], tag)
+                release = self.assert_manifest("blocked")["release"]
+                self.assertEqual(release["tag"], tag)
+                self.assertNotIn("provenanceVerified", release)
+                if option:
+                    cli = ["--base-url", self.options.base_url, "--owner-headers", str(self.header_file),
+                           "--output", str(self.output), "--to-utc", END, option,
+                           tag[1:] if option == "--release-version" else tag]
+                    with patch("wave4_restore_campaign.run_campaign",
+                               return_value={"verdict": "passed", "reasons": []}) as run, patch("builtins.print"):
+                        self.assertEqual(main(cli), 0)
+                        self.assertEqual(run.call_args.args[0].release_tag, tag)
+
+    def test_invalid_release_selection_is_refused_before_restore_requests(self):
+        common = [str(SCRIPTS / "run:wave4-restore-campaign"), "--base-url", self.options.base_url,
+                  "--output", str(self.output), "--to-utc", END]
+        for selectors in (("--release-tag", "v0.10.0-beta.04"),
+                          ("--release-tag", "v0.10.0-beta.3", "--release-version", "0.10.0-beta.4")):
+            result = subprocess.run([*common, *selectors], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Wave 4 release", result.stderr)
+            self.assertFalse(self.output.exists())
+            self.assertEqual(self.fixture.requests, [])
+
     def test_cli_exit_status_permissions_and_private_output(self):
         # Drive a large pinned transfer over loopback with the CLI's real clock.
         self.fixture.archive_payload = b"R" * (48 * 1024 * 1024)
