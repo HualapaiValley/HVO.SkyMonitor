@@ -74,10 +74,14 @@
                                 {
                                     <input id="@id" type="number" min="@field.Minimum" max="@field.Maximum"
                                            step="@(field.Type == CameraAgentSettingType.Integer ? "1" : "any")" required disabled="@disabled"
-                                           value="@Display(Draft(field.Key))" @onchange="args => Edit(field, args.Value)" />
+                                           value="@Display(Draft(field.Key))" @oninput="args => Edit(field, args.Value)" />
                                 }
                             }
                             <small>Effective @Display(item.Value)@if (item.PendingValue is { } pending) { <span> · Pending @Display(pending)</span> }</small>
+                            @if (item.Problem is { } problem)
+                            {
+                                <small>@problem</small>
+                            }
                             @if (item.ReadOnlyReason is { } fieldReason && fieldReason != state.ReadOnlyReason)
                             {
                                 <small>@fieldReason</small>

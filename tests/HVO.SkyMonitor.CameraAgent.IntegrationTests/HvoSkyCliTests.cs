@@ -22,7 +22,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 public sealed class HvoSkyCliTests
 {
     private const string Url = "http://localhost/";
-    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather", "timeLapses", "nightlyProducts", "transientDetection"];
+    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather", "timeLapses", "nightlyProducts", "transientDetection", "environmentalAcquisition", "artifactRead", "processingGraphs"];
 
     [TestMethod]
     [DoNotParallelize]

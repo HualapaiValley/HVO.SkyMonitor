@@ -518,7 +518,10 @@ public sealed partial class ProcessingGraphEditorPageTests
         save.SetResult(new(new(CameraAgentSettingsWriteStatus.PendingRestart, saved.Group!, []), null, false));
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
         await cut.Find("button[data-module='ReplayRunner']").ClickAsync(new()).ConfigureAwait(false);
-        await cut.WaitForElement($"[id='host-setting-{setting}']").ChangeAsync(new() { Value = "240" }).ConfigureAwait(false);
+        var input = cut.WaitForElement($"[id='host-setting-{setting}']");
+        Assert.IsTrue(cut.Find(".builder-inspector button[type=submit]").HasAttribute("disabled"));
+        await input.InputAsync(new() { Value = "240" }).ConfigureAwait(false);
+        Assert.IsFalse(cut.Find(".builder-inspector button[type=submit]").HasAttribute("disabled"));
         await cut.Find(".builder-inspector form").SubmitAsync(new()).ConfigureAwait(false);
         cut.WaitForAssertion(() => StringAssert.Contains(cut.Find(".builder-inspector").TextContent,
             "Restart CameraAgent to apply saved settings", StringComparison.Ordinal));
@@ -531,7 +534,7 @@ public sealed partial class ProcessingGraphEditorPageTests
         module.Setup<SettingsEditorSaveResult>("saveGroup", invocation =>
             ((CameraAgentSettingsUpdateRequest)invocation.Arguments[1]!).ExpectedVersion == saved.Group!.Version)
             .SetResult(new(null, "The settings group changed since it was read.", true));
-        await cut.Find($"[id='host-setting-{setting}']").ChangeAsync(new() { Value = "250" }).ConfigureAwait(false);
+        await cut.Find($"[id='host-setting-{setting}']").InputAsync(new() { Value = "250" }).ConfigureAwait(false);
         await cut.Find(".builder-inspector form").SubmitAsync(new()).ConfigureAwait(false);
         Assert.IsNotNull(cut.Find(".builder-inspector [role=alert]"));
         Assert.IsTrue(cut.Find(".builder-inspector button[type=submit]").HasAttribute("disabled"));

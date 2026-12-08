@@ -34,8 +34,8 @@ internal sealed class CameraAgentAutomationProducts(
         var pending = configuration.GetSection(CameraAgentSettingsCatalogue.NightlySection).Get<NightlyProductOptions>() ?? new();
         var pinChanged = options.SourceRecipeIdentitySha256 != pending.SourceRecipeIdentitySha256 ||
             options.SourceOutputVariant != pending.SourceOutputVariant || options.RigProfileSha256 != pending.RigProfileSha256;
-        var required = configuration.GetValue<bool>("CameraAgent:TransientDetection:Required");
-        var drainBlock = required ? "The host requires the meteor lane in Edge mode."
+        var required = bool.TryParse(configuration["CameraAgent:TransientDetection:Required"], out var value) && value;
+        var drainBlock = required ? CameraAgentSettingsService.MeteorRequiredGuidance
             : await capture.ReadMeteorDrainBlockAsync(cancellationToken).ConfigureAwait(false);
         return new(sourceState, problem, pinChanged, drainBlock);
     }

@@ -337,6 +337,7 @@ public sealed class AutomationProductSettingsTests
             new Dictionary<string, object?> { [mode] = "Off" }).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSettingsWriteOutcome.Invalid, blocked.Outcome);
         StringAssert.Contains(blocked.Message, "required only in Edge mode", StringComparison.Ordinal);
+        StringAssert.Contains(blocked.Message, "Pipeline Builder’s Meteor detection lane inspector", StringComparison.Ordinal);
         Assert.AreEqual(string.Empty, required.ReadSettingsFile());
     }
 

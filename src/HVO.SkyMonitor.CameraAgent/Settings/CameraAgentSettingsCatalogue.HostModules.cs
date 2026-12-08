@@ -8,6 +8,8 @@ internal static partial class CameraAgentSettingsCatalogue
     public const string ArtifactReadGroup = "artifactRead";
     public const string ProcessingGraphsGroup = "processingGraphs";
     public const string MeteorModeKey = TransientDetectionGroup + ".mode";
+    public const string MeteorRequiredKey = TransientDetectionGroup + ".required";
+    public const string MeteorCandidateTimeoutMinutesKey = TransientDetectionGroup + ".candidateTimeoutMinutes";
 
     private const string EnvironmentalSection = "CameraAgent:EnvironmentalAcquisition";
     private const string ArtifactReadSection = "CameraAgent:ArtifactRead";

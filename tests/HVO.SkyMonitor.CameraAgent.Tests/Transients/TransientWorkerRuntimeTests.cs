@@ -4699,7 +4699,8 @@ public sealed partial class TransientWorkerRuntimeTests
         bool exposureIntegratedStarMask = false, bool causalSatellites = false, bool required = false,
         int? optionalMaximumPendingCount = null,
         long? optionalMaximumPendingBytes = null,
-        Action<IServiceCollection>? configureServices = null, TimeLapseOptions? timeLapses = null)
+        Action<IServiceCollection>? configureServices = null, TimeLapseOptions? timeLapses = null,
+        int? candidateTimeoutMinutes = null)
     {
         var values = new Dictionary<string, string?>
         {
@@ -4714,6 +4715,11 @@ public sealed partial class TransientWorkerRuntimeTests
         {
             values["CameraAgent:TransientDetection:MaximumAdjacentStartIntervalSeconds"] =
                 maximumAdjacentStartIntervalSeconds.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        if (candidateTimeoutMinutes.HasValue)
+        {
+            values["CameraAgent:TransientDetection:CandidateTimeoutMinutes"] =
+                candidateTimeoutMinutes.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         if (optionalMaximumPendingCount.HasValue)
         {

@@ -31,9 +31,10 @@ internal sealed partial class CameraAgentSettingsService
             var value = section.GetProperty(key[(key.LastIndexOf(':') + 1)..]);
             if (value.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 value = JsonSerializer.SerializeToElement(Text(value.GetBoolean()));
-            var desired = ReadDesiredHostSetting(field);
+            var (desired, problem) = ReadDesiredHostSetting(field);
             return new CameraAgentSettingState(field.Key, value, source.Source != CameraAgentSettingSource.Default,
-                source.Source, null, fieldReason is null, fieldReason, JsonElement.DeepEquals(value, desired) ? null : desired, null, null);
+                source.Source, null, fieldReason is null, fieldReason,
+                desired is { } configured && !JsonElement.DeepEquals(value, configured) ? configured : null, problem, null);
         }).ToArray();
         var canWrite = fields.Any(static field => field.CanWrite);
         return new(group.Name, snapshot?.Version ?? UnavailableVersion, canWrite,
@@ -80,23 +81,38 @@ internal sealed partial class CameraAgentSettingsService
         _ => throw new InvalidOperationException("The settings group has no host options.")
     };
 
-    private JsonElement ReadDesiredHostSetting(CameraAgentSettingDefinition field)
+    private (JsonElement? Value, string? Problem) ReadDesiredHostSetting(CameraAgentSettingDefinition field)
     {
         var key = field.ConfigurationKey!;
         if (field.Type == CameraAgentSettingType.StringList)
-            return JsonSerializer.SerializeToElement(SpaceWeatherOptions.ReadConfiguredProducts(sources.Configuration, sources.IsSettingsFileProvider), HostSettingJson);
+        {
+            try
+            {
+                var products = SpaceWeatherOptions.ReadConfiguredProducts(sources.Configuration, sources.IsSettingsFileProvider);
+                return (JsonSerializer.SerializeToElement(products, HostSettingJson), null);
+            }
+            catch (InvalidOperationException)
+            {
+                return (null, "The configured value must be a list of approved SWPC products.");
+            }
+        }
 
         if (sources.Configuration[key] is not { } text)
-            return CameraAgentSettingDefinition.ToJson(field.Default)!.Value;
+            return (CameraAgentSettingDefinition.ToJson(field.Default), null);
 
-        return field.Type switch
+        JsonElement? desired = field.Type switch
         {
-            CameraAgentSettingType.Integer => JsonSerializer.SerializeToElement(int.Parse(text, CultureInfo.InvariantCulture)),
-            CameraAgentSettingType.Number => JsonSerializer.SerializeToElement(double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture)),
-            CameraAgentSettingType.Enum when field.Default is "true" or "false" => JsonSerializer.SerializeToElement(Text(bool.Parse(text))),
-            CameraAgentSettingType.Enum => JsonSerializer.SerializeToElement(Enum.Parse<TransientOperatingMode>(text, ignoreCase: true), HostSettingJson),
-            _ => throw new InvalidOperationException("The host setting has no configuration conversion.")
+            CameraAgentSettingType.Integer when int.TryParse(text, CultureInfo.InvariantCulture, out var integer)
+                => JsonSerializer.SerializeToElement(integer),
+            CameraAgentSettingType.Number when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number)
+                => JsonSerializer.SerializeToElement(number),
+            CameraAgentSettingType.Enum when field.Default is "true" or "false"
+                => bool.TryParse(text, out var enabled) ? JsonSerializer.SerializeToElement(Text(enabled)) : null,
+            CameraAgentSettingType.Enum when Enum.TryParse<TransientOperatingMode>(text, ignoreCase: true, out var mode) && Enum.IsDefined(mode)
+                => JsonSerializer.SerializeToElement(mode, HostSettingJson),
+            _ => null
         };
+        return (desired, desired is null ? $"The configured value for {field.Title} is invalid." : null);
     }
 
     private async Task<CameraAgentSettingsWriteResult> WriteHostSettingsAsync(CameraAgentSettingsGroup group,

@@ -970,7 +970,7 @@ internal sealed partial class SqliteRawCaptureJournal(
     internal async Task<bool> HasActiveMeteorDrainWorkAsync(CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        return await HasActiveTransientWorkAsync(connection, null, allowHistoryRetirement: true, cancellationToken)
+        return await HasActiveTransientWorkAsync(connection, null, allowIdleHistory: true, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -978,12 +978,12 @@ internal sealed partial class SqliteRawCaptureJournal(
     private static async Task<bool> HasActiveTransientWorkAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
-        bool allowHistoryRetirement,
+        bool allowIdleHistory,
         CancellationToken cancellationToken)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        var historyExclusion = allowHistoryRetirement &&
+        var historyExclusion = allowIdleHistory &&
             await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false) == TransientLanePressure.WithHistory
                 ? "AND NOT EXISTS (SELECT 1 FROM transient_worker_frames f WHERE f.raw_capture_row_id = work.raw_capture_row_id AND f.state = 'history')"
                 : string.Empty;
@@ -1041,8 +1041,10 @@ internal sealed partial class SqliteRawCaptureJournal(
                 await legacy.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
                 System.Globalization.CultureInfo.InvariantCulture) == 1;
         }
-        var retireHistory = persistedMode == "edge" && desiredMode == "off";
-        var active = await HasActiveTransientWorkAsync(connection, transaction, retireHistory, cancellationToken)
+        // Match the operator drain check for an established Edge lane. Its idle causal history can stay
+        // available across an Edge policy change. An Off transition retires that history below.
+        var allowIdleHistory = persistedMode == "edge";
+        var active = await HasActiveTransientWorkAsync(connection, transaction, allowIdleHistory, cancellationToken)
             .ConfigureAwait(false);
         if (persistedMode is null && legacyLaneExists && active)
         {
@@ -1056,9 +1058,9 @@ internal sealed partial class SqliteRawCaptureJournal(
                  persistedTimeoutMinutes != _transientOptions.CandidateTimeoutMinutes)))
         {
             throw new InvalidOperationException(
-                "Transient operating mode or required policy cannot change while durable transient state is active.");
+                "Transient operating mode, required policy, or candidate timeout cannot change while durable transient state is active.");
         }
-        if (retireHistory)
+        if (allowIdleHistory && desiredMode == "off")
         {
             await TransientLanePressure.RetireDrainedHistoryAsync(connection, transaction, _utcNow(), cancellationToken)
                 .ConfigureAwait(false);

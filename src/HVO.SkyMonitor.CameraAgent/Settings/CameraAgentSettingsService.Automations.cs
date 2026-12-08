@@ -20,6 +20,8 @@ internal sealed record AutomationSettingsPreview(
 internal sealed partial class CameraAgentSettingsService
 {
     private const string TransientSection = "CameraAgent:TransientDetection";
+    internal const string MeteorRequiredGuidance =
+        "Disable Require meteor detection in Pipeline Builder’s Meteor detection lane inspector before selecting Off.";
     private const string VideoRigPin = CameraAgentSettingsCatalogue.VideoSection + ":RigProfileSha256";
     private const string StillRecipePin = CameraAgentSettingsCatalogue.NightlySection + ":SourceRecipeIdentitySha256";
     private const string StillRigPin = CameraAgentSettingsCatalogue.NightlySection + ":RigProfileSha256";
@@ -138,7 +140,8 @@ internal sealed partial class CameraAgentSettingsService
             var after = await ReadGroupAsync(group, token).ConfigureAwait(false);
             return result.Status switch
             {
-                OperatorSettingsWriteStatus.Applied => new(CameraAgentSettingsWriteOutcome.PendingRestart, after, plan.Message),
+                OperatorSettingsWriteStatus.Applied => new(after.Settings.Any(static field => field.PendingValue is not null)
+                    ? CameraAgentSettingsWriteOutcome.PendingRestart : CameraAgentSettingsWriteOutcome.Applied, after, plan.Message),
                 OperatorSettingsWriteStatus.Unchanged => new(CameraAgentSettingsWriteOutcome.Unchanged, after),
                 OperatorSettingsWriteStatus.Conflict => Conflict(after),
                 _ => new(CameraAgentSettingsWriteOutcome.ReadOnly, after, after.ReadOnlyReason ?? result.Snapshot.Problem)
@@ -167,9 +170,18 @@ internal sealed partial class CameraAgentSettingsService
         {
             case CameraAgentSettingsCatalogue.TransientDetectionGroup:
                 var detector = BindSettingsSection<TransientDetectionOptions>(TransientSection, writes);
-                var requiresDrain = running.TransientDetection.Mode == TransientOperatingMode.Edge &&
+                var runningMeteor = running.TransientDetection;
+                var turningOff = values.ContainsKey(CameraAgentSettingsCatalogue.MeteorModeKey) &&
                     detector.Mode == TransientOperatingMode.Off;
-                return new(writes, [], ValidationProblem(detector), RequiresMeteorDrain: requiresDrain);
+                var changesRequiredOrTimeout = (values.ContainsKey(CameraAgentSettingsCatalogue.MeteorRequiredKey) &&
+                        detector.Required != runningMeteor.Required) ||
+                    (values.ContainsKey(CameraAgentSettingsCatalogue.MeteorCandidateTimeoutMinutesKey) &&
+                        detector.CandidateTimeoutMinutes != runningMeteor.CandidateTimeoutMinutes);
+                var requiresDrain = runningMeteor.Mode == TransientOperatingMode.Edge && (turningOff || changesRequiredOrTimeout);
+                var detectorProblem = ValidationProblem(detector);
+                if (turningOff && detector.Required)
+                    detectorProblem += " " + MeteorRequiredGuidance;
+                return new(writes, [], detectorProblem, RequiresMeteorDrain: requiresDrain);
 
             case CameraAgentSettingsCatalogue.TimeLapsesGroup:
                 const string videoSection = CameraAgentSettingsCatalogue.VideoSection;

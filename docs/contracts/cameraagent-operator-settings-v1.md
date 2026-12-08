@@ -35,7 +35,10 @@ Use fully qualified keys in writes, such as `processingGraphs.replayDeadlineSeco
 Switches use the `Enum` wire strings `"false"` and `"true"`. The catalogue supplies current bounds and defaults.
 `spaceWeather.products` takes a nonempty JSON array of distinct approved product names. A saved list replaces
 lower-priority entries. A higher-priority setting for the list or any of its entries makes the field read-only.
-Meteor mode changes retain the Automations drain check when turning the running lane off.
+While the meteor lane is running in `Edge` mode, pause capture and drain active meteor work before staging
+`mode: Off` or changing `required` or `candidateTimeoutMinutes`. Restart CameraAgent to apply the staged
+meteor policy before resuming capture, or revert the staged changes to their running values. Idle frame history
+is preserved when the lane stays in `Edge` mode.
 
 The builder's host inspectors and its shared scene settings editor use these endpoints. Host and scene values
 apply across graph revisions. Meteor mode has its GUI control in Automations, linked from the builder.

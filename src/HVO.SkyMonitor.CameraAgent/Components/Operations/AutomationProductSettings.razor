@@ -66,6 +66,10 @@
                                 <input id="@fieldId" type="number" value="@draft" min="@field.Minimum" max="@field.Maximum" disabled="@disabled" @onchange="eventArgs => Change(editor, field.Key, eventArgs.Value)" />
                             }
                             <small>Effective @Display(state.Value)@if (state.PendingValue is { } pending) { <span> · Pending @Display(pending)</span> }</small>
+                            @if (state.Problem is { } fieldProblem)
+                            {
+                                <small>@fieldProblem</small>
+                            }
                             @if (state.ReadOnlyReason is { } readOnlyField && readOnlyField != editor.State.ReadOnlyReason)
                             {
                                 <small>@readOnlyField</small>

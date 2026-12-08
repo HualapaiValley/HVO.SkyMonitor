@@ -121,7 +121,8 @@ public sealed partial class BuilderHostInspector : IAsyncDisposable
 
     private void Change(string key, JsonElement value)
     {
-        if (Saved(key) is { } saved && JsonElement.DeepEquals(saved, value))
+        var field = _state?.Settings.Single(setting => setting.Key == key);
+        if (field is { Problem: null } && (field.PendingValue ?? field.Value) is { } saved && JsonElement.DeepEquals(saved, value))
             _changes.Remove(key);
         else
             _changes[key] = value;

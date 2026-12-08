@@ -52,6 +52,7 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
     public ISceneObjectBound SceneObjectBound { get; private set; } = default!;
     public CurrentSkyRefreshSetting CurrentSkyRefresh { get; private set; } = default!;
     public CameraAgentSettingsService Service { get; private set; } = default!;
+    public CaptureAdmissionCoordinator MeteorAdmission { get; private set; } = default!;
     public CameraAgentAutomationProducts? Products { get; private set; }
     public string SettingsPath => SettingsFile.FilePath;
 
@@ -75,7 +76,8 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
         Func<ICameraAgentConfigurationAccessor, NightlyProductSourceCatalogue>? sourceCatalogue = null,
         ILocalAutomationStore? automations = null,
         bool withSceneContent = false,
-        Action<ConfigurationManager>? beforeSettingsFile = null)
+        Action<ConfigurationManager>? beforeSettingsFile = null,
+        Func<ConfigurationManager, CaptureAdmissionCoordinator>? createMeteorAdmission = null)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var root = Path.Combine(Path.GetTempPath(), "hvo-settings-harness", Guid.NewGuid().ToString("N"));
@@ -161,8 +163,10 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
             harness.CurrentSkyRefresh = new CurrentSkyRefreshSetting(configuration);
             var accessor = new FixedConfigurationAccessor(configured ? camera : null);
             var catalogue = sourceCatalogue?.Invoke(accessor);
+            var meteorAdmission = createMeteorAdmission is null ? admission : harness.Own(createMeteorAdmission(configuration));
+            harness.MeteorAdmission = meteorAdmission;
             if (catalogue is not null && automations is not null)
-                harness.Products = new(catalogue, hostOptions, automations, admission, configuration);
+                harness.Products = new(catalogue, hostOptions, automations, meteorAdmission, configuration);
             harness.Service = new CameraAgentSettingsService(
                 new CameraAgentSettingSources(configuration, local.IsSettingsFileProvider),
                 sceneObjects,
@@ -174,7 +178,7 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
                 accessor,
                 harness.Own(new CameraAgentOperatorTelemetry()),
                 logger ?? NullLogger<CameraAgentSettingsService>.Instance,
-                settingsFile, hostOptions, catalogue, automations, admission,
+                settingsFile, hostOptions, catalogue, automations, meteorAdmission,
                 sceneContent: withSceneContent ? new SceneContentSettings(configuration) : null)
             {
                 BeforeStoreWriteAsync = beforeStoreWrite

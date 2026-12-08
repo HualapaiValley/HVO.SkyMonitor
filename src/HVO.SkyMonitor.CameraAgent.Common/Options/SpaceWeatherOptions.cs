@@ -45,6 +45,8 @@ public sealed class SpaceWeatherOptions : IValidatableObject
                 var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                 foreach (var provider in providers)
                 {
+                    if (provider.TryGet(key, out var rootValue))
+                        values[key] = rootValue;
                     foreach (var child in provider.GetChildKeys([], key))
                     {
                         var path = key + ":" + child;
@@ -65,7 +67,12 @@ public sealed class SpaceWeatherOptions : IValidatableObject
             : Enum.GetValues<SwpcProduct>();
 
         static SwpcProduct[] Bind(IConfigurationSection section)
-            => section.Get<SwpcProduct[]>(static binder => binder.ErrorOnUnknownConfiguration = true) ?? [];
+        {
+            if (section.Value is not null)
+                throw new InvalidOperationException("SpaceWeather products must be configured as a list.");
+
+            return section.Get<SwpcProduct[]>(static binder => binder.ErrorOnUnknownConfiguration = true) ?? [];
+        }
     }
 
     /// <inheritdoc />
