@@ -19,7 +19,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 public sealed class OperatorSettingsApiKeyTests
 {
     private const string SettingsPath = "/api/v1/operations/settings";
-    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather", "timeLapses", "nightlyProducts", "transientDetection"];
+    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather", "timeLapses", "nightlyProducts", "transientDetection", "environmentalAcquisition", "artifactRead", "processingGraphs"];
 
     [TestMethod]
     [DoNotParallelize]

@@ -1,26 +1,104 @@
-@inject IConfiguration Configuration
+@using HVO.SkyMonitor.CameraAgent.Settings
 
 @if (BuilderModuleCatalog.Find(Alias) is { } module)
 {
     <p class="inspector-kind">@(module.Scheduled ? "Scheduled product" : "Instance settings")</p>
     <h2>@module.Title</h2>
     <p>@module.Hint</p>
-    <details class="inspector-section" open>
-        <summary>Configured settings</summary>
-        <dl class="host-settings">
-            @foreach (var field in FieldsFor(Alias))
-            {
-                <dt>@field.Label</dt><dd>@(Configuration[$"CameraAgent:{field.Key}"] ?? "Default")</dd>
-            }
-        </dl>
-    </details>
     @if (module.Scheduled)
     {
-        <a href="/operations/schedule">Open Schedule</a>
+        <a href="/operations/automations">Open Automations</a>
     }
     else
     {
-        <p>Read-only instance settings in this release.</p>
-        <button type="button" title="@($"PUT /api/v1/operations/settings/{module.SettingsGroup}")" disabled>Save instance settings</button>
+        @if (_error is not null)
+        {
+            <p role="alert">@_error</p>
+        }
+        @if (_notice is not null)
+        {
+            <p role="status">@_notice</p>
+        }
+        @if (_state is { } state && Settings is { } settings)
+        {
+            @if (state.Settings.Any(static field => field.PendingValue is not null))
+            {
+                <p role="status">Restart CameraAgent to apply saved settings. <a href="/operations/control">Open Control</a></p>
+            }
+            @if (state.ReadOnlyReason is { } reason)
+            {
+                <p>@reason</p>
+            }
+            <details class="inspector-section" open>
+                <summary>Configured settings</summary>
+                <form @onsubmit="SaveAsync" @onsubmit:preventDefault>
+                    @foreach (var field in settings.Settings)
+                    {
+                        var item = state.Settings.Single(setting => setting.Key == field.Key);
+                        var id = "host-setting-" + field.Key;
+                        var disabled = _busy || _reloadRequired || !state.CanWrite || !item.CanWrite;
+                        <div @key="field.Key" class="host-field">
+                            @if (field.Key == CameraAgentSettingsCatalogue.MeteorModeKey)
+                            {
+                                <strong>@field.Title</strong>
+                                <p><a href="/operations/automations#transientDetection">Change mode in Automations</a></p>
+                            }
+                            else if (field.Type == CameraAgentSettingType.StringList && field.AllowedValues is { } products)
+                            {
+                                <fieldset disabled="@disabled">
+                                    <legend>@field.Title</legend>
+                                    @foreach (var choice in products)
+                                    {
+                                        <label class="host-choice">
+                                            <input type="checkbox" value="@choice.Value" checked="@ListContains(field.Key, choice.Value)"
+                                                   @onchange="args => ToggleList(field.Key, choice.Value, args.Value is true)" />
+                                            @choice.Label
+                                        </label>
+                                    }
+                                </fieldset>
+                            }
+                            else
+                            {
+                                <label for="@id">@field.Title @if (field.Unit is not null) { <span>(@field.Unit)</span> }</label>
+                                @if (field.AllowedValues is { } choices)
+                                {
+                                    <select id="@id" disabled="@disabled" value="@Display(Draft(field.Key))"
+                                            @onchange="args => Edit(field, args.Value)">
+                                        @foreach (var choice in choices)
+                                        {
+                                            <option value="@choice.Value">@choice.Label</option>
+                                        }
+                                    </select>
+                                }
+                                else
+                                {
+                                    <input id="@id" type="number" min="@field.Minimum" max="@field.Maximum"
+                                           step="@(field.Type == CameraAgentSettingType.Integer ? "1" : "any")" required disabled="@disabled"
+                                           value="@Display(Draft(field.Key))" @oninput="args => Edit(field, args.Value)" />
+                                }
+                            }
+                            <small>Effective @Display(item.Value)@if (item.PendingValue is { } pending) { <span> · Pending @Display(pending)</span> }</small>
+                            @if (item.Problem is { } problem)
+                            {
+                                <small>@problem</small>
+                            }
+                            @if (item.ReadOnlyReason is { } fieldReason && fieldReason != state.ReadOnlyReason)
+                            {
+                                <small>@fieldReason</small>
+                            }
+                        </div>
+                    }
+                    <button type="submit" disabled="@(_busy || _reloadRequired || !state.CanWrite || _changes.Count == 0)">Save instance settings</button>
+                </form>
+            </details>
+        }
+        else if (_error is null)
+        {
+            <p role="status">Loading instance settings.</p>
+        }
+        @if (_reloadRequired)
+        {
+            <button type="button" disabled="@_busy" @onclick="ReloadAsync">Reload settings</button>
+        }
     }
 }

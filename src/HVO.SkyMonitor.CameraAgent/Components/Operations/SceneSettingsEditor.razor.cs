@@ -6,9 +6,9 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.JSInterop;
 using static HVO.SkyMonitor.CameraAgent.Settings.CameraAgentSettingsCatalogue;
 
-namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
+namespace HVO.SkyMonitor.CameraAgent.Components.Operations;
 
-public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
+public sealed partial class SceneSettingsEditor : ComponentBase, IAsyncDisposable
 {
     private static readonly CameraAgentSettingsGroup Group = FindGroup(SceneContentGroup)!;
     private static readonly CameraAgentSettingDefinition[] DepthFields = Group.Settings.Skip(1).Take(7).ToArray();
@@ -29,6 +29,9 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
     private string _constellations = string.Empty;
     private string _presentationIds = string.Empty;
     private int _previewVersion;
+
+    [Parameter] public bool Embedded { get; set; }
+    [Parameter] public bool Disabled { get; set; }
 
     [Inject] private IJSRuntime JavaScript { get; set; } = default!;
 
@@ -55,7 +58,7 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
         if (!firstRender || _disposed) return;
         try
         {
-            var module = await JavaScript.InvokeAsync<IJSObjectReference>("import", _lifetime.Token, "./Components/Pages/SceneSettingsPage.razor.js");
+            var module = await JavaScript.InvokeAsync<IJSObjectReference>("import", _lifetime.Token, "./Components/Operations/SceneSettingsEditor.razor.js");
             if (_disposed)
             {
                 await DisposeModuleAsync(module);
@@ -64,8 +67,8 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
             _module = module;
             var state = await module.InvokeAsync<CameraAgentSettingsGroupState>("load", _lifetime.Token);
             if (_disposed) return;
-            if (state.SceneContent is null)
-                _error = state.ReadOnlyReason ?? "Scene settings are unavailable.";
+            if (state?.SceneContent is null)
+                _error = state?.ReadOnlyReason ?? "Scene settings are unavailable.";
             else
             {
                 Seed(state);
@@ -213,13 +216,13 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     private async Task SaveAsync()
     {
-        if (_disposed || _module is null || _group is not { CanWrite: true } || _saving || !TryDraft(out var values)) return;
+        if (_disposed || _module is null || _group is not { CanWrite: true } || _saving || Disabled || !TryDraft(out var values)) return;
         _saving = true;
         _error = null;
         _notice = null;
         try
         {
-            var result = await _module.InvokeAsync<SaveResult>("save", _lifetime.Token, new CameraAgentSettingsUpdateRequest(_group.Version, values));
+            var result = await _module.InvokeAsync<SettingsEditorSaveResult>("save", _lifetime.Token, new CameraAgentSettingsUpdateRequest(_group.Version, values));
             if (_disposed) return;
             if (result.Receipt is { } receipt)
             {
@@ -277,6 +280,6 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     private static bool IsInteropTermination(Exception exception)
         => exception is JSDisconnectedException or OperationCanceledException or ObjectDisposedException;
-
-    private sealed record SaveResult(CameraAgentSettingsWriteResponse? Receipt, string? Message, bool Reload);
 }
+
+internal sealed record SettingsEditorSaveResult(CameraAgentSettingsWriteResponse? Receipt, string? Message, bool Reload);

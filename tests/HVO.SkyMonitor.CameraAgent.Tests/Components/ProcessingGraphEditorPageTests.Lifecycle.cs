@@ -300,6 +300,8 @@ public sealed partial class ProcessingGraphEditorPageTests
         {
             if (identifier != "import")
                 return default!;
+            if (args is [string path] && path.EndsWith("SceneSettingsEditor.razor.js", StringComparison.Ordinal))
+                return (TValue)(object)new BuilderJsModule();
             ImportCalls++;
             ImportToken = cancellationToken;
             return (TValue)(object)await Import.Task.ConfigureAwait(false);

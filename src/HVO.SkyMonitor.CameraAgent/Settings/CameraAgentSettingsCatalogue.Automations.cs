@@ -9,7 +9,6 @@ internal static partial class CameraAgentSettingsCatalogue
     public const string NightlyProductsGroup = "nightlyProducts";
     public const string TransientDetectionGroup = "transientDetection";
     public const string StillSourceKey = NightlyProductsGroup + ".sourceNodeId";
-    public const string MeteorModeKey = TransientDetectionGroup + ".mode";
     public const string NightlySection = "CameraAgent:NightlyProducts";
     public const string VideoSection = "CameraAgent:TimeLapses";
 
@@ -45,13 +44,6 @@ internal static partial class CameraAgentSettingsCatalogue
             AutomationInteger(NightlyProductsGroup, NightlySection, "MaximumSegmentSources", "Sources per segment", 1, NightlyProductLimits.MaximumRecipeSources, 32),
             AutomationInteger(NightlyProductsGroup, NightlySection, "MaximumSegmentsPerRun", "Maximum segments per run", 1, 256, 256),
             AutomationInteger(NightlyProductsGroup, NightlySection, "RenditionJpegQuality", "Rendition JPEG quality", 1, 100, 90)
-        ]);
-
-    private static CameraAgentSettingsGroup CreateTransientDetectionGroup() => new(TransientDetectionGroup, "Meteor lane",
-        "Select the on-camera meteor detector mode at the next CameraAgent start.", SettingsFileStore,
-        [
-            AutomationChoice(TransientDetectionGroup, "CameraAgent:TransientDetection", "Mode", "Meteor-lane mode", "Off",
-                [new("Off", "Off", "Stop admitting work to the meteor lane."), new("Edge", "Edge", "Detect meteor candidates on this CameraAgent.")])
         ]);
 
     private static CameraAgentSettingDefinition AutomationSwitch(string group, string section, string title)

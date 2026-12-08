@@ -29,7 +29,7 @@ internal sealed class CameraAgentSettingSources
         _isSettingsFile = isSettingsFile ?? throw new ArgumentNullException(nameof(isSettingsFile));
     }
 
-    public CameraAgentConfigurationSource Find(string key)
+    public CameraAgentConfigurationSource Find(string key, bool includeChildren = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         if (_configuration is null)
@@ -41,7 +41,8 @@ internal sealed class CameraAgentSettingSources
         var settingsFile = providers.FindIndex(provider => _isSettingsFile(provider));
         for (var index = providers.Count - 1; index >= 0; index--)
         {
-            if (providers[index].TryGet(key, out _))
+            if (providers[index].TryGet(key, out _) ||
+                (includeChildren && providers[index].GetChildKeys([], key).Any()))
             {
                 return new(Classify(providers[index]), settingsFile >= 0 && index > settingsFile);
             }
@@ -51,6 +52,8 @@ internal sealed class CameraAgentSettingSources
     }
 
     internal IConfiguration Configuration { get; }
+
+    internal bool IsSettingsFileProvider(IConfigurationProvider provider) => _isSettingsFile(provider);
 
     internal bool Boolean(string key) => bool.TryParse(_configuration?[key], out var value) && value;
 

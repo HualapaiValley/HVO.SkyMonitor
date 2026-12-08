@@ -201,7 +201,6 @@
 .connection, .inspector-actions { display: flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
 .connection { justify-content: space-between; margin: .25rem 0; }
 .inspector-node-link { display: block; width: 100%; text-align: left; margin-bottom: .25rem; }
-.builder-inspector ::deep .host-settings { display: grid; grid-template-columns: 1fr auto; margin: .4rem 0; }
 @media (max-width: 1050px) {
     .builder-palette { width: 11rem; }
     .builder-inspector { width: min(22rem, 38%); }

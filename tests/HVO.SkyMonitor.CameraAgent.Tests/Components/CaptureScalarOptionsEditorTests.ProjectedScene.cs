@@ -1,4 +1,5 @@
 using Bunit;
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.Processing;
 using Microsoft.AspNetCore.Components;
@@ -32,7 +33,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     }
 
     [TestMethod]
-    public void ProjectedScenePanelLinksManagedDepthAndEditsEndpointInclusion()
+    public void ProjectedSceneInspectorLinksSharedSettingsAndEditsEndpointInclusion()
     {
         using var context = new BunitContext();
         var service = Configure(context, "pRoJeCtEdScEnE", """{ "MaximumMagnitude":6.50, "maximumResults":2000, "includeConstellationEndpointStars":false, "OutputVariant":"retained-scene", "AstronomyAlgorithmVersion":"retained-v1", "ConstellationIds":[ "ORI" ], "SolarSystemBodies":[ "Mars" ], "CuratedAnnotations":null, "future":[1e+02] }""");
@@ -40,9 +41,11 @@ public sealed partial class CaptureScalarOptionsEditorTests
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=projected-scene#projected-scene");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var panel = cut.Find("#projected-scene[aria-label='Projected scene query']");
-        const string measuredKey = "assessMeasuredDeepSky";
-        Assert.IsNotNull(panel.QuerySelector("a[href='/operations/pipeline/scene-settings']"));
+        const string sceneSettingsLink = "a[href='/operations/pipeline/scene-settings']";
+        Assert.HasCount(1, cut.FindComponent<SceneSettingsEditor>().FindAll(sceneSettingsLink));
+        Assert.IsEmpty(panel.QuerySelectorAll(sceneSettingsLink));
         Assert.IsEmpty(panel.QuerySelectorAll("#node-options-0-maximumMagnitude, #node-options-0-maximumResults"));
+        const string measuredKey = "assessMeasuredDeepSky";
         foreach (var field in new[] { "includeConstellationEndpointStars", measuredKey })
         {
             var id = "node-options-0-" + field;

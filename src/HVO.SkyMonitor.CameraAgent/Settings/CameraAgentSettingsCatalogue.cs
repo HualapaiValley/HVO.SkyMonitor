@@ -244,17 +244,18 @@ internal static partial class CameraAgentSettingsCatalogue
         new(CurrentSkyGroup, "Current sky",
             "How the Current Sky page follows new captures. It changes only what the page shows.",
             SettingsFileStore, [MinimumRefreshInterval]),
-        new(OrbitalElementsGroup, "Orbital refresh", OrbitalRefreshEnabled.Description,
-            SettingsFileStore, [OrbitalRefreshEnabled]),
+        CreateOrbitalElementsGroup(),
         new(SatellitePlanningGroup, "Satellite planning", SatellitePlanningEnabled.Description,
             SettingsFileStore, [SatellitePlanningEnabled]),
         new(TimeDataRefreshGroup, "Time-data refresh", TimeDataRefreshEnabled.Description,
             SettingsFileStore, [TimeDataRefreshEnabled]),
-        new(SpaceWeatherGroup, "Space weather", SpaceWeatherEnabled.Description,
-            SettingsFileStore, [SpaceWeatherEnabled]),
+        CreateSpaceWeatherGroup(),
         CreateTimeLapseGroup(),
         CreateNightlyProductsGroup(),
-        CreateTransientDetectionGroup()
+        CreateTransientDetectionGroup(),
+        CreateEnvironmentalAcquisitionGroup(),
+        CreateArtifactReadGroup(),
+        CreateProcessingGraphsGroup()
     ];
 
     public static IReadOnlyList<CameraAgentSettingDefinition> All { get; } = [.. Groups.SelectMany(group => group.Settings)];

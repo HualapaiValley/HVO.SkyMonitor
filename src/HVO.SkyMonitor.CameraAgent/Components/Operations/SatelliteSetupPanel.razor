@@ -5,8 +5,8 @@
         <header class="ops-panel-heading"><div><h2 id="satellite-setup-heading">Orbital refresh &amp; satellite setup</h2><p>These switches use the same settings catalogue as <code>hvo-sky config</code>.</p></div></header>
         @foreach (var group in view.Groups)
         {
-            var definition = CameraAgentSettingsCatalogue.FindGroup(group.Group)!.Settings.Single();
-            var state = group.Settings.Single();
+            var definition = CameraAgentSettingsCatalogue.Find(group.Group + ".enabled")!;
+            var state = group.Settings.Single(setting => setting.Key == definition.Key);
             <div id="@(group.Group + "-switch")" class="feature-switch">
                 <label class="ops-field" for="@(group.Group + "-enabled")">@definition.Title
                     <select id="@(group.Group + "-enabled")" value="@(state.PendingValue?.GetString() ?? state.Value?.GetString())"

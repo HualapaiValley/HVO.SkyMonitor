@@ -3,6 +3,7 @@
 @using System.Globalization
 @using HVO.SkyMonitor.CameraAgent.Authorization
 @using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing
+@using HVO.SkyMonitor.CameraAgent.Components.Operations
 @using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder
 @using HVO.SkyMonitor.CameraAgent.Services
 @using HVO.SkyMonitor.Processing
@@ -252,7 +253,7 @@ else
                     }
                     else if ((_selected?.Module.IsHost == true ? _selected.Module : _scheduledModule) is { } host)
                     {
-                        <BuilderHostInspector Alias="@host.Alias" />
+                        <BuilderHostInspector Alias="@host.Alias" @key="host.Alias" />
                     }
                     else if (_selected is { } node)
                     {
@@ -281,6 +282,13 @@ else
                         }
                         else if (node.Row.OptionsForm is { } form)
                         {
+                            @if (form.Descriptor.StepAlias is "ProjectedScene" or SceneStylePresentation.StepAlias)
+                            {
+                                <details class="inspector-section" open @key="node">
+                                    <summary>Star-field depth and constellation set</summary>
+                                    <SceneSettingsEditor Embedded="true" Disabled="@_busy" />
+                                </details>
+                            }
                             <fieldset disabled="@_busy" class="inspector-options" id="@(form.Descriptor.StepAlias == FrameFactsPresentation.StepAlias || ProcessingNodeSectionRegistry.IsSceneAlias(form.Descriptor.StepAlias) ? null : ProcessingNodeSectionRegistry.SectionForAlias(form.Descriptor.StepAlias))" aria-label="@form.Descriptor.Title">
                                 <BuilderOptionsInspector Form="form" IdPrefix="@("node-options-" + draft.StepIndex(node))"
                                                          SelectedSection="@_openSection" Changed="Changed" @key="node"

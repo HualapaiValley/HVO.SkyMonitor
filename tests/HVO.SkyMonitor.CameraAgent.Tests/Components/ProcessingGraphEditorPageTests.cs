@@ -85,21 +85,15 @@ public sealed partial class ProcessingGraphEditorPageTests
     }
 
     [TestMethod]
-    public void SchedulePinsAndReadOnlyHostSettingsUseTheirRealNodeIds()
+    public void SchedulePinsUseTheirRealNodeIds()
     {
         using var context = new BunitContext();
         context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins());
-        context.Services.AddSingleton<Microsoft.Extensions.Configuration.IConfiguration>(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
         var service = Configure(context);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.HasCount(1, cut.FindAll("[data-node-id='$raw'] .product-pin"));
         Assert.HasCount(2, cut.FindAll("[data-node-id='CombinedPreview'] .product-pin"));
         Assert.IsTrue(cut.FindAll(".product-pin").All(static pin => pin.GetAttribute("href") == "/operations/schedule"));
-        cut.Find("button[data-module='EnvironmentalAcquisition']").Click();
-        StringAssert.Contains(cut.Find(".builder-inspector").TextContent, "Supplies environmental observations", StringComparison.Ordinal);
-        Assert.IsTrue(cut.FindAll(".builder-inspector button").Single(button => button.TextContent == "Save instance settings").HasAttribute("disabled"));
-        cut.Find("button[data-module='NightlyProducts']").Click();
-        Assert.IsNotNull(cut.Find(".builder-inspector a[href='/operations/schedule']"));
     }
 
     [TestMethod]

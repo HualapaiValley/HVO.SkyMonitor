@@ -445,7 +445,8 @@ public class Program
             .ValidateDataAnnotations()
             .ValidateOnStart();
         builder.Services.AddInstalledCelestialCatalog();
-        builder.Services.AddCameraAgentInfrastructure(builder.Configuration);
+        builder.Services.AddCameraAgentInfrastructure(builder.Configuration,
+            localSettings is null ? null : localSettings.IsSettingsFileProvider);
         builder.Services.AddCameraAgentSatellitePlanning(builder.Configuration);
         builder.Services.AddCameraAgentTimeDataRefresh();
         builder.Services.AddCameraAgentSatellitePlanningUi();

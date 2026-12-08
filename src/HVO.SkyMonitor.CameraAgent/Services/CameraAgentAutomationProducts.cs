@@ -32,13 +32,17 @@ internal sealed class CameraAgentAutomationProducts(
             ? "The running still preset differs from the active graph or rig. Select a compatible source and review the new pin."
             : null;
         var pending = configuration.GetSection(CameraAgentSettingsCatalogue.NightlySection).Get<NightlyProductOptions>() ?? new();
-        var pinChanged = options.SourceRecipeIdentitySha256 != pending.SourceRecipeIdentitySha256 ||
-            options.SourceOutputVariant != pending.SourceOutputVariant || options.RigProfileSha256 != pending.RigProfileSha256;
-        var required = configuration.GetValue<bool>("CameraAgent:TransientDetection:Required");
-        var drainBlock = required ? "The host requires the meteor lane in Edge mode."
+        var required = bool.TryParse(configuration["CameraAgent:TransientDetection:Required"], out var value) && value;
+        var drainBlock = required ? CameraAgentSettingsService.MeteorRequiredGuidance
             : await capture.ReadMeteorDrainBlockAsync(cancellationToken).ConfigureAwait(false);
-        return new(sourceState, problem, pinChanged, drainBlock);
+        return new(sourceState, problem, StillSourcePinsChanged(options, pending), drainBlock);
     }
+
+    internal static bool StillSourcePinsChanged(NightlyProductOptions running, NightlyProductOptions configured)
+        => running.SourceRecipeIdentitySha256 != configured.SourceRecipeIdentitySha256 ||
+            running.SourceOutputVariant != configured.SourceOutputVariant ||
+            running.RigProfileSha256 != configured.RigProfileSha256 ||
+            running.SourceGraphRevisionId != configured.SourceGraphRevisionId;
 
     public async ValueTask<CameraAgentAutomationGraphUsage> ReadGraphUsageAsync(CancellationToken cancellationToken)
     {

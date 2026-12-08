@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Security.Claims;
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
@@ -9,7 +10,9 @@ using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
@@ -138,6 +141,68 @@ public sealed class AutomationProductSettingsTests
     }
 
     [TestMethod]
+    public async Task RebindingRunningStillSourceToNewGraphRevisionRequiresRestart()
+    {
+        const string section = CameraAgentSettingsCatalogue.NightlySection;
+        var graph = new ActiveGraph();
+        using var baseline = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var source = Assert.ContainsSingle((await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false)).Sources);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(
+            sourceCatalogue: graph.Create,
+            runningStills: new NightlyProductOptions
+            {
+                Enabled = true, SourceNodeId = Node, SourceRecipeIdentitySha256 = source.RecipeIdentitySha256,
+                SourceOutputVariant = source.OutputVariant, RigProfileSha256 = source.RigProfileSha256,
+                SourceGraphRevisionId = source.GraphRevisionId
+            },
+            beforeSettingsFile: configuration => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [section + ":Enabled"] = "true",
+                [section + ":SourceNodeId"] = Node,
+                [section + ":SourceRecipeIdentitySha256"] = source.RecipeIdentitySha256,
+                [section + ":SourceOutputVariant"] = source.OutputVariant,
+                [section + ":RigProfileSha256"] = source.RigProfileSha256,
+                [section + ":SourceGraphRevisionId"] = source.GraphRevisionId
+            })).ConfigureAwait(false);
+
+        graph.RevisionId = "graph-2";
+        var current = await host.GroupAsync(Stills).ConfigureAwait(false);
+        var result = await host.WriteAsync(Stills, current.Version, new Dictionary<string, object?> { [Source] = Node })
+            .ConfigureAwait(false);
+
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, result.Outcome, result.Message);
+        Assert.IsTrue(result.Group!.Settings.All(static field => field.PendingValue is null));
+        Assert.AreEqual("graph-2", host.Configuration[section + ":SourceGraphRevisionId"]);
+        Assert.AreEqual(source.RecipeIdentitySha256, host.Configuration[section + ":SourceRecipeIdentitySha256"]);
+    }
+
+    [TestMethod]
+    public async Task RebindingRunningTimeLapseToNewRigRequiresRestart()
+    {
+        const string section = CameraAgentSettingsCatalogue.VideoSection;
+        using var baseline = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        var rig = baseline.CameraConfiguration.Rig;
+        var previousPin = RigProjectionContextFactory.CreateProfileHashSha256(
+            rig with { Orientation = rig.Orientation with { RollAdjustmentDegrees = 10 } });
+        using var host = await CameraAgentSettingsHarness.CreateAsync(
+            runningVideo: new TimeLapseOptions { Enabled = true, RigProfileSha256 = previousPin },
+            beforeSettingsFile: configuration => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [section + ":Enabled"] = "true",
+                [section + ":RigProfileSha256"] = previousPin
+            })).ConfigureAwait(false);
+        var activePin = RigProjectionContextFactory.CreateProfileHashSha256(host.CameraConfiguration.Rig);
+        Assert.AreNotEqual(previousPin, activePin);
+        var current = await host.GroupAsync(Video).ConfigureAwait(false);
+        var result = await host.WriteAsync(Video, current.Version, new Dictionary<string, object?> { ["timeLapses.enabled"] = "true" })
+            .ConfigureAwait(false);
+
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, result.Outcome, result.Message);
+        Assert.IsTrue(result.Group!.Settings.All(static field => field.PendingValue is null));
+        Assert.AreEqual(activePin, host.Configuration[section + ":RigProfileSha256"]);
+    }
+
+    [TestMethod]
     public async Task SharedStillPreviewNamesKeogramStarTrailAndDailySummaryAndUsageUsesOnlyActiveSources()
     {
         var graph = new ActiveGraph();
@@ -219,6 +284,38 @@ public sealed class AutomationProductSettingsTests
         await save.ClickAsync(new()).ConfigureAwait(false);
         cut.WaitForAssertion(() => Assert.Contains("Pending restart", cut.Find("#nightlyProducts summary").TextContent, StringComparison.Ordinal));
         Assert.IsTrue(host.Configuration.GetValue<bool>("CameraAgent:NightlyProducts:Enabled"));
+    }
+
+    [TestMethod]
+    public async Task RevertingStagedMeteorModeShowsSuccessWithoutPendingRestart()
+    {
+        var store = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(
+            runningMeteor: new TransientDetectionOptions { Mode = TransientOperatingMode.Edge },
+            sourceCatalogue: new ActiveGraph().Create, automations: store.Object).ConfigureAwait(false);
+        var staged = await host.SettingsFile.WriteAsync((await host.SettingsFile.ReadAsync(Token).ConfigureAwait(false)).Version,
+            new Dictionary<string, JsonNode?>
+            {
+                [CaptureAdmissionCoordinator.MeteorModeConfigurationKey] = "Off"
+            }, "owner", Token).ConfigureAwait(false);
+        Assert.AreEqual(OperatorSettingsWriteStatus.Applied, staged.Status);
+        using var context = CreateEditorContext(host);
+        var cut = context.Render<AutomationProductSettings>();
+        cut.WaitForAssertion(() =>
+            Assert.Contains("Pending restart", cut.Find("#transientDetection summary").TextContent, StringComparison.Ordinal));
+
+        await cut.Find("#automation-preset-transientDetection\\.mode")
+            .ChangeAsync(new ChangeEventArgs { Value = "Edge" }).ConfigureAwait(false);
+        await cut.Find("#transientDetection button").ClickAsync(new()).ConfigureAwait(false);
+        await cut.Find(".preset-review button.primary").ClickAsync(new()).ConfigureAwait(false);
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.AreEqual("Preset matches the running settings. No restart is required.",
+                cut.Find(".automation-product-settings > [role=status]").TextContent);
+            Assert.IsEmpty(cut.FindAll("[role=alert]"));
+            Assert.DoesNotContain("Pending restart", cut.Find("#transientDetection").TextContent, StringComparison.Ordinal);
+        });
     }
 
     [TestMethod]
@@ -323,8 +420,10 @@ public sealed class AutomationProductSettingsTests
         var mode = CameraAgentSettingsCatalogue.MeteorModeKey;
         var saved = await fresh.WriteAsync(Meteor, state.Version, new Dictionary<string, object?> { [mode] = "Edge" }).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, saved.Outcome, saved.Message);
-        Assert.AreEqual("Off", saved.Group!.Settings.Single().Value!.Value.GetString());
-        Assert.AreEqual("Edge", saved.Group.Settings.Single().PendingValue!.Value.GetString());
+        var field = saved.Group!.Settings.Single(setting => setting.Key == mode);
+        Assert.AreEqual("Off", field.Value!.Value.GetString());
+        Assert.AreEqual("Edge", field.PendingValue!.Value.GetString());
+        Assert.IsTrue(saved.Group.Settings.Where(setting => setting.Key != mode).All(setting => setting.PendingValue is null));
 
         using var required = await CameraAgentSettingsHarness.CreateAsync(
             runningMeteor: new TransientDetectionOptions { Mode = TransientOperatingMode.Edge, Required = true },
@@ -335,6 +434,7 @@ public sealed class AutomationProductSettingsTests
             new Dictionary<string, object?> { [mode] = "Off" }).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSettingsWriteOutcome.Invalid, blocked.Outcome);
         StringAssert.Contains(blocked.Message, "required only in Edge mode", StringComparison.Ordinal);
+        StringAssert.Contains(blocked.Message, "Pipeline Builder’s Meteor detection lane inspector", StringComparison.Ordinal);
         Assert.AreEqual(string.Empty, required.ReadSettingsFile());
     }
 

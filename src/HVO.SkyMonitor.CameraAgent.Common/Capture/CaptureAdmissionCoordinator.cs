@@ -115,7 +115,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     private readonly CaptureRuntimeState? _captureRuntimeState;
     private readonly CaptureMaintenanceGate? _maintenance;
     private readonly bool _pauseFreshOnStartup;
-    private readonly TransientOperatingMode _transientMode;
+    private readonly TransientDetectionOptions _transientOptions;
     private readonly IConfiguration? _configuration;
     private readonly SemaphoreSlim _initializeGate = new(1, 1);
     private readonly SemaphoreSlim _commandGate = new(1, 1);
@@ -160,7 +160,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         _maintenance = maintenanceGate;
         _lifecycleControls = lifecycleControls;
         var configured = options.Value;
-        _transientMode = configured.TransientDetection.Mode;
+        _transientOptions = configured.TransientDetection;
         _configuration = configuration;
         _pauseFreshOnStartup = configured.ProvisioningStartupGate.Enabled;
         _firstBootPause = configured.FirstBootPause.Identity;
@@ -231,8 +231,10 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     }
 
     public const string MeteorModeConfigurationKey = "CameraAgent:TransientDetection:Mode";
+    private const string MeteorRequiredConfigurationKey = "CameraAgent:TransientDetection:Required";
+    private const string MeteorTimeoutConfigurationKey = "CameraAgent:TransientDetection:CandidateTimeoutMinutes";
 
-    /// <summary>Holds the capture command gate across a meteor-lane deactivation check and its settings write.</summary>
+    /// <summary>Holds the capture command gate across a meteor policy drain check and its settings write.</summary>
     public async Task<T> DuringMeteorDrainAsync<T>(Func<string?, CancellationToken, Task<T>> action, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(action);
@@ -250,15 +252,15 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
 
     public async ValueTask<string?> ReadMeteorDrainBlockAsync(CancellationToken cancellationToken)
     {
-        if (_transientMode != TransientOperatingMode.Edge)
+        if (_transientOptions.Mode != TransientOperatingMode.Edge)
             return null;
         if (Snapshot is not { IsInitialized: true, State: CaptureAdmissionState.Paused })
-            return "Pause capture on the Control page before turning the meteor lane off.";
+            return "Pause capture on the Control page before turning the meteor lane off or changing its Required or Candidate timeout setting.";
 
         if (_rawCaptureIngress is not RawCaptureIngress ingress)
             return "The durable meteor-lane backlog could not be verified.";
         return await ingress.HasActiveMeteorDrainWorkAsync(cancellationToken).ConfigureAwait(false)
-            ? "The meteor lane has pending or unresolved durable work. Resolve quarantined work and let the lane drain before turning it off."
+            ? "The meteor lane has pending or unresolved durable work. Resolve quarantined work and let the lane drain before changing its policy."
             : null;
     }
 
@@ -419,10 +421,17 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
 
     private void ThrowIfMeteorRestartPending()
     {
-        if (_transientMode == TransientOperatingMode.Edge &&
-            Enum.TryParse<TransientOperatingMode>(_configuration?[MeteorModeConfigurationKey], true, out var staged) &&
-            staged == TransientOperatingMode.Off)
-            throw new CaptureControlConflictException("Restart to apply the staged meteor mode or cancel it before resuming capture.");
+        if (_transientOptions.Mode != TransientOperatingMode.Edge)
+            return;
+
+        if ((Enum.TryParse<TransientOperatingMode>(_configuration?[MeteorModeConfigurationKey], true, out var mode) &&
+                mode == TransientOperatingMode.Off) ||
+            (bool.TryParse(_configuration?[MeteorRequiredConfigurationKey], out var required) && required != _transientOptions.Required) ||
+            (int.TryParse(_configuration?[MeteorTimeoutConfigurationKey], System.Globalization.CultureInfo.InvariantCulture, out var timeout) &&
+                timeout != _transientOptions.CandidateTimeoutMinutes))
+        {
+            throw new CaptureControlConflictException("Restart to apply the staged meteor policy or revert the change before resuming capture.");
+        }
     }
 
     private void ThrowIfLifecycleAdmissionHeld()
