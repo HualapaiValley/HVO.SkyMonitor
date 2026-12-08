@@ -145,12 +145,12 @@
       "id": "CloudPresentation",
       "order": 71,
       "options": {
-        "widthPixels": 1936,
-        "heightPixels": 1216,
+        "previewVariant": "combined-preview",
         "requireQuantifiedAssessment": true
       },
       "dependsOn": [
-        "CloudAssessment"
+        "CloudAssessment",
+        "CombinedPreview"
       ],
       "required": false,
       "publication": {
@@ -162,8 +162,6 @@
       "id": "EnvironmentPresentation",
       "order": 72,
       "options": {
-        "widthPixels": 1936,
-        "heightPixels": 1216,
         "stackPreviewVariant": "combined-preview",
         "environmentalKinds": [
           "AirTemperature",

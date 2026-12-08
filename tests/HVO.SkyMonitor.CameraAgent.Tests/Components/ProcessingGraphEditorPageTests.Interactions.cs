@@ -21,7 +21,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 public sealed partial class ProcessingGraphEditorPageTests
 {
-    private static readonly string[] CloudAssessmentDependency = ["CloudAssessment"];
+    private static readonly string[] CloudPresentationDependencies = ["CloudAssessment", "CombinedPreview"];
 
     [TestMethod]
     public void InspectorToggleShowsBlockingDependentAndOneUndoRestoresEnabledNode()
@@ -35,7 +35,7 @@ public sealed partial class ProcessingGraphEditorPageTests
             Assert.AreEqual(false, pipeline.Steps.Single(step => step.Id == "CloudAssessment").Enabled);
             var layer = pipeline.Steps.Single(step => step.Id == "CloudPresentation");
             Assert.AreNotEqual(false, layer.Enabled);
-            CollectionAssert.AreEqual(CloudAssessmentDependency, layer.DependsOn!.ToArray());
+            CollectionAssert.AreEqual(CloudPresentationDependencies, layer.DependsOn!.ToArray());
             return ValueTask.FromResult(new BuilderGraphPreview(
                 OperatorUiResult<CaptureProcessingPlanPreview>.Failure(OperatorUiResultKind.Invalid, "Enabled processing nodes require disabled inputs."),
                 [new("CloudAssessment", ["CloudPresentation"])]));

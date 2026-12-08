@@ -52,8 +52,19 @@ public sealed partial class ProcessingGraphOperationsTests
                 Assert.AreEqual(option.MinimumWholeNumber, Convert.ToInt64(range.Minimum, CultureInfo.InvariantCulture));
                 Assert.AreEqual(option.MaximumWholeNumber, Convert.ToInt64(range.Maximum, CultureInfo.InvariantCulture));
             }
-            var missingDimensions = config.Pipeline with { Steps = config.Pipeline.Steps.Select(step => step.Id == "layer" ? step with { Options = null } : step).ToArray() };
-            Assert.ThrowsExactly<ValidationException>(() => factory.PreviewPlan(config with { Pipeline = missingDimensions }));
+            var missingDimensions = config.Pipeline with
+            {
+                Steps = config.Pipeline.Steps.Select(step => step.Id == "layer" ? step with { Options = null } : step).ToArray()
+            };
+            Assert.ThrowsExactly<InvalidOperationException>(() => factory.PreviewPlan(config with { Pipeline = missingDimensions }));
+            var previewSized = missingDimensions with
+            {
+                Steps = missingDimensions.Steps.Select(step => step.Id == "layer"
+                    ? step with { DependsOn = ["assessment", "preview"] }
+                    : step).ToArray()
+            };
+            var previewSizedLayer = factory.PreviewPlan(config with { Pipeline = previewSized }).EffectiveNodes.Single(node => node.Id == "layer");
+            CollectionAssert.Contains(previewSizedLayer.Dependencies!.ToArray(), "preview");
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var initial = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
             var storedSource = (await operations.ReadRevisionPipelineAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false))!.Steps[^1].Options!.Value.GetRawText();

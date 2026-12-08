@@ -104,18 +104,25 @@ internal sealed class CloudPresentationLayerCaptureProcessingStep(
         new(OutputRole, Options.LabelOutputVariant, RecipeName, OutputSchemaVersion, SharedLayerRecipe,
             MediaType: OutputMediaType)
     ];
-    public IReadOnlySet<FrameArtifactRole> AcceptedInputRoles { get; } = new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata };
-    public IReadOnlyList<CaptureProcessingDependencyRequirement> DependencyRequirements =>
-    [
+    public IReadOnlySet<FrameArtifactRole> AcceptedInputRoles { get; } = options.BindsPreview
+        ? new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata, FrameArtifactRole.Preview }
+        : new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata };
+    private static readonly CaptureProcessingDependencyRequirement AssessmentRequirement =
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
             new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.CloudAssessment },
-            new HashSet<string>(StringComparer.Ordinal) { CloudAssessmentV1.CurrentSchemaVersion })
-    ];
+            new HashSet<string>(StringComparer.Ordinal) { CloudAssessmentV1.CurrentSchemaVersion });
+    public IReadOnlyList<CaptureProcessingDependencyRequirement> DependencyRequirements { get; } =
+        options.BindsPreview
+            ? [AssessmentRequirement, new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Preview },
+                new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.EncodedPreview },
+                Variant: options.PreviewVariant, Required: options.UsesPreviewGeometry)]
+            : [AssessmentRequirement];
 
     public override ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var assessmentProduct = context.GetDependencyProducts().Single();
+        var products = context.GetDependencyProducts();
+        var assessmentProduct = products.Single(product => product.SchemaVersion == CloudAssessmentV1.CurrentSchemaVersion);
         var assessment = CloudAssessmentJson.Parse(assessmentProduct.Payload).Assessment
             ?? throw new InvalidDataException("The cloud-assessment dependency is invalid.");
         if (Options.RequireQuantifiedAssessment && assessment.Status != CloudAssessmentStatus.Quantified)
@@ -124,12 +131,24 @@ internal sealed class CloudPresentationLayerCaptureProcessingStep(
             return ValueTask.CompletedTask;
         }
         var source = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, assessmentProduct);
+        var width = Options.WidthPixels.GetValueOrDefault();
+        var height = Options.HeightPixels.GetValueOrDefault();
+        ProcessingArtifact[] sources = [source];
+        if (Options.UsesPreviewGeometry)
+        {
+            var preview = products.Single(product => product.Role == FrameArtifactRole.Preview &&
+                (Options.PreviewVariant is null || product.Variant == Options.PreviewVariant));
+            var layout = preview.Layout ?? throw new InvalidDataException("The cloud presentation preview has no pixel layout.");
+            width = Options.WidthPixels ?? layout.Width;
+            height = Options.HeightPixels ?? layout.Height;
+            sources = [source, CameraAgentRecipeExecutionAdapter.CreateArtifact(context, preview)];
+        }
         var payloads = PresentationLayerProducers.FromCloudAssessmentGroups(
-            assessment, Options.WidthPixels, Options.HeightPixels, Options.DrawLabels, Options.LineThickness);
+            assessment, width, height, Options.DrawLabels, Options.LineThickness);
         var mask = PresentationProcessingProducts.CreateLayerProduct(
-            payloads.Mask, Options.MaskOutputVariant, [source], PresentationLayerProducers.CloudProducerVersion);
+            payloads.Mask, Options.MaskOutputVariant, sources, PresentationLayerProducers.CloudProducerVersion);
         var labels = PresentationProcessingProducts.CreateLayerProduct(
-            payloads.Labels, Options.LabelOutputVariant, [source], PresentationLayerProducers.CloudProducerVersion);
+            payloads.Labels, Options.LabelOutputVariant, sources, PresentationLayerProducers.CloudProducerVersion);
         LayeredPresentationCaptureProcessing.Add(context, mask, labels);
         return ValueTask.CompletedTask;
     }
@@ -378,8 +397,11 @@ internal sealed class CloudPresentationLayerProcessingStepOptions
 
     [Required, MaxLength(128)] public string MaskOutputVariant { get; init; } = "cloud-mask-layer-v1";
     [Required, MaxLength(128)] public string LabelOutputVariant { get; init; } = "cloud-label-layer-v1";
-    [Range(1, 65536)] public int WidthPixels { get; init; }
-    [Range(1, 65536)] public int HeightPixels { get; init; }
+    [Range(1, 65536), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? WidthPixels { get; init; }
+    [Range(1, 65536), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? HeightPixels { get; init; }
+    [MinLength(1), MaxLength(128), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? PreviewVariant { get; init; }
+    internal bool UsesPreviewGeometry => WidthPixels is null || HeightPixels is null;
+    internal bool BindsPreview => UsesPreviewGeometry || PreviewVariant is not null;
     [Range(1, 8)] public int LineThickness { get; init; } = 1;
     public bool DrawLabels { get; init; } = true;
 }

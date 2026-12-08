@@ -113,6 +113,56 @@ public static class PresentationRichText
         return new(translated.Detach(), new(panelX, panelY, panelX + panelWidth, panelY + panelHeight));
     }
 
+    /// <summary>Fits a corner to one quadrant using the packaged glyphs and the supported font floor.</summary>
+    public static bool TryFitCorner(PresentationRichCornerV1 corner, double scale, int width, int height,
+        out PresentationRichCornerV1 fitted)
+    {
+        ArgumentNullException.ThrowIfNull(corner);
+        fitted = Scale(scale);
+        if (Fits(fitted))
+            return true;
+
+        // Text scales while the compositor keeps its fixed panel padding.
+        fitted = Scale(0);
+        if (!Fits(fitted))
+            return false;
+
+        var lower = 0d;
+        for (var iteration = 0; iteration < 10; iteration++)
+        {
+            var mid = (lower + scale) / 2;
+            var candidate = Scale(mid);
+            if (Fits(candidate))
+            {
+                lower = mid;
+                fitted = candidate;
+            }
+            else
+                scale = mid;
+        }
+        return true;
+
+        PresentationRichCornerV1 Scale(double factor) => corner with
+        {
+            SizeMilliPixels = Math.Max(4_000, (int)Math.Floor(corner.SizeMilliPixels * factor)),
+            Inset = (int)Math.Floor(corner.Inset * factor),
+            LineSpacing = (int)Math.Floor(corner.LineSpacing * factor)
+        };
+
+        bool Fits(PresentationRichCornerV1 scaled)
+        {
+            try
+            {
+                using var layout = Layout(scaled, width, height);
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+        }
+    }
+
     public static PresentationRichTextV1 Freeze(PresentationRichTextV1 rich)
     {
         ArgumentNullException.ThrowIfNull(rich);
