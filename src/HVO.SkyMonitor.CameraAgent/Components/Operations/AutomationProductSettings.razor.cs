@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Authorization;
@@ -35,16 +36,21 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
 
     private int _seenRefreshVersion = -1;
 
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Store and runtime failures must not escape the component lifecycle.")]
     private async Task LoadAsync()
     {
-        if (Services.GetService<CameraAgentSettingsService>() is not { } settings ||
-            Services.GetService<CameraAgentAutomationProducts>() is not { } products)
+        if (_lifetime.IsCancellationRequested)
             return;
 
         var token = _lifetime.Token;
         var groups = new List<PresetEditor>();
         try
         {
+            if (Services.GetService<CameraAgentSettingsService>() is not { } settings ||
+                Services.GetService<CameraAgentAutomationProducts>() is not { } products)
+                return;
+
             var principal = (await Services.GetRequiredService<AuthenticationStateProvider>().GetAuthenticationStateAsync()).User;
             CanMutate = (await Services.GetRequiredService<IAuthorizationService>()
                 .AuthorizeAsync(principal, resource: null, CameraAgentAuthorizationPolicyNames.OperationsMutateV1)).Succeeded &&
@@ -61,10 +67,10 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
         {
             return;
         }
-        catch (InvalidOperationException)
+        catch (Exception exception)
         {
-            _message = "The active product source or meteor drain status could not be read.";
-            _error = true;
+            _products = null;
+            ShowUnavailable("The active product source or meteor drain status could not be read.", exception);
         }
         _groups = groups;
     }
@@ -97,9 +103,11 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
         _message = null;
     }
 
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Store and runtime failures must not escape the circuit event handler.")]
     private async Task ReviewAsync(PresetEditor editor)
     {
-        if (_busy || !CanMutate || Services.GetService<CameraAgentSettingsService>() is not { } settings)
+        if (_busy || !CanMutate || _lifetime.IsCancellationRequested)
             return;
 
         var values = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -122,13 +130,25 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
             }
         }
         var request = new CameraAgentSettingsUpdateRequest(editor.State.Version, values);
+        var token = _lifetime.Token;
         _busy = true;
+        _review = null;
         try
         {
-            var preview = await settings.PreviewAutomationSettingsAsync(editor.Definition.Name, request, _lifetime.Token);
+            if (Services.GetService<CameraAgentSettingsService>() is not { } settings)
+                return;
+
+            var preview = await settings.PreviewAutomationSettingsAsync(editor.Definition.Name, request, token);
             _message = preview?.Problem;
             _error = _message is not null;
             _review = preview is { Problem: null } valid ? new(editor, request, valid) : null;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            ShowUnavailable("The preset change could not be reviewed.", exception);
         }
         finally
         {
@@ -136,15 +156,20 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
         }
     }
 
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Store and runtime failures must not escape the circuit event handler.")]
     private async Task SaveAsync()
     {
-        if (_busy || !CanMutate || _review is not { } review ||
-            Services.GetService<CameraAgentSettingsService>() is not { } settings)
+        if (_busy || !CanMutate || _review is not { } review || _lifetime.IsCancellationRequested)
             return;
 
+        var token = _lifetime.Token;
         _busy = true;
         try
         {
+            if (Services.GetService<CameraAgentSettingsService>() is not { } settings)
+                return;
+
             var principal = (await Services.GetRequiredService<AuthenticationStateProvider>().GetAuthenticationStateAsync()).User;
             var authorization = await Services.GetRequiredService<IAuthorizationService>()
                 .AuthorizeAsync(principal, resource: null, CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
@@ -156,17 +181,33 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
             }
 
             var outcome = await settings.WriteAsync(review.Editor.Definition.Name, review.Request,
-                CameraAgentCredentialAccess.GetOwnerId(principal)!, null, _lifetime.Token);
+                CameraAgentCredentialAccess.GetOwnerId(principal)!, null, token);
             _error = outcome.Outcome is not (CameraAgentSettingsWriteOutcome.PendingRestart or CameraAgentSettingsWriteOutcome.Unchanged);
             _message = outcome.Message ?? (outcome.Outcome == CameraAgentSettingsWriteOutcome.Unchanged
                 ? "The preset already has these values." : "Preset saved for the next CameraAgent start.");
             _review = null;
             await LoadAsync();
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            _review = null;
+            ShowUnavailable("The preset change could not be saved.", exception);
+        }
         finally
         {
             _busy = false;
         }
+    }
+
+    private void ShowUnavailable(string message, Exception exception)
+    {
+        Services.GetService<ILogger<AutomationProductSettings>>()?
+            .LogWarning("Automation product settings failed ({FailureType}).", exception.GetType().Name);
+        _message = message;
+        _error = true;
     }
 
     public void Dispose()

@@ -28,14 +28,16 @@ internal static class CameraAgentAutomationOperationsEndpoints
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
 
-        group.MapGet("/products", static async ([FromServices] CameraAgentAutomationProducts products, CancellationToken token) =>
-                Results.Ok(await products.ReadAsync(token).ConfigureAwait(false)))
+        group.MapGet("/products", GetProductsAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
-            .WithName("GetCameraAgentAutomationProducts");
-        group.MapGet("/usage", static async ([FromServices] CameraAgentAutomationProducts products, CancellationToken token) =>
-                Results.Ok(await products.ReadGraphUsageAsync(token).ConfigureAwait(false)))
+            .WithName("GetCameraAgentAutomationProducts")
+            .Produces<CameraAgentAutomationProductsState>()
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+        group.MapGet("/usage", GetUsageAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
-            .WithName("GetCameraAgentAutomationGraphUsage");
+            .WithName("GetCameraAgentAutomationGraphUsage")
+            .Produces<CameraAgentAutomationGraphUsage>()
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
         group.MapPost("/preview", PreviewAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithName("PreviewCameraAgentAutomation");
@@ -118,16 +120,32 @@ internal static class CameraAgentAutomationOperationsEndpoints
             new(definitionId, body.RunKey, version, actor), cancellationToken), cancellationToken);
     }
 
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "The authenticated operator boundary returns only fixed failure details.")]
-    private static async Task<IResult> GetAsync(
+    private static Task<IResult> GetAsync(
         ILocalAutomationStore store,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
+        => ReadAsync(store.GetStateAsync, loggerFactory, cancellationToken);
+
+    private static Task<IResult> GetProductsAsync(
+        [FromServices] CameraAgentAutomationProducts products,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+        => ReadAsync(products.ReadAsync, loggerFactory, cancellationToken);
+
+    private static Task<IResult> GetUsageAsync(
+        [FromServices] CameraAgentAutomationProducts products,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+        => ReadAsync(products.ReadGraphUsageAsync, loggerFactory, cancellationToken);
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "The authenticated operator boundary returns only fixed failure details.")]
+    private static async Task<IResult> ReadAsync<T>(
+        Func<CancellationToken, ValueTask<T>> read, ILoggerFactory loggerFactory, CancellationToken cancellationToken)
     {
         try
         {
-            return Results.Ok(await store.GetStateAsync(cancellationToken).ConfigureAwait(false));
+            return Results.Ok(await read(cancellationToken).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

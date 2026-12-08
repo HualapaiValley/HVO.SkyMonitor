@@ -163,16 +163,7 @@ public sealed class AutomationProductSettingsTests
         store.Setup(value => value.GetStateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(LocalAutomationOperatorState.Empty);
         using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create, automations: store.Object)
             .ConfigureAwait(false);
-        using var context = new BunitContext();
-        var principal = new ClaimsPrincipal(new ClaimsIdentity(
-            [new(ClaimTypes.NameIdentifier, "owner"), new(CanonicalCredentialClaims.AccountTypeClaim, CanonicalCredentialClaims.UserAccountType)],
-            IdentityConstants.ApplicationScheme));
-        var authorization = new Mock<IAuthorizationService>();
-        authorization.Setup(service => service.AuthorizeAsync(principal, null, It.IsAny<string>())).ReturnsAsync(AuthorizationResult.Success());
-        context.Services.AddSingleton<AuthenticationStateProvider>(new OwnerAuthentication(principal));
-        context.Services.AddSingleton(authorization.Object);
-        context.Services.AddSingleton(host.Service);
-        context.Services.AddSingleton(host.Products!);
+        using var context = CreateEditorContext(host);
         var cut = context.Render<AutomationProductSettings>();
         cut.WaitForElement("#nightlyProducts");
         var source = cut.Find("#automation-preset-nightlyProducts\\.sourceNodeId");
@@ -188,6 +179,95 @@ public sealed class AutomationProductSettingsTests
         await save.ClickAsync(new()).ConfigureAwait(false);
         cut.WaitForAssertion(() => Assert.Contains("Pending restart", cut.Find("#nightlyProducts summary").TextContent, StringComparison.Ordinal));
         Assert.IsTrue(host.Configuration.GetValue<bool>("CameraAgent:NightlyProducts:Enabled"));
+    }
+
+    [TestMethod]
+    [DataRow("load", "The active product source or meteor drain status could not be read.")]
+    [DataRow("review", "The preset change could not be reviewed.")]
+    [DataRow("save", "The preset change could not be saved.")]
+    public async Task ProductEditorSurfacesSanitizedFailuresAndRemainsUsable(string operation, string message)
+    {
+        const string privatePath = "/secret/automation/state.db";
+        var fail = operation == "load";
+        var graph = new ActiveGraph();
+        if (fail)
+            graph.ReadFailure = new IOException(privatePath);
+        var store = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        store.Setup(value => value.GetStateAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => fail && operation == "review"
+                ? throw new Microsoft.Data.Sqlite.SqliteException(privatePath, 10) : LocalAutomationOperatorState.Empty);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create, automations: store.Object)
+            .ConfigureAwait(false);
+        using var context = CreateEditorContext(host, () => fail && operation == "save"
+            ? throw new IOException(privatePath) : AuthorizationResult.Success());
+        var cut = context.Render<AutomationProductSettings>();
+        if (operation != "load")
+        {
+            cut.WaitForElement("#timeLapses");
+            await cut.Find("#automation-preset-timeLapses\\.enabled")
+                .ChangeAsync(new ChangeEventArgs { Value = "true" }).ConfigureAwait(false);
+            fail = operation == "review";
+            await cut.Find("#timeLapses button").ClickAsync(new()).ConfigureAwait(false);
+            if (operation == "save")
+            {
+                fail = true;
+                await cut.Find(".preset-review button.primary").ClickAsync(new()).ConfigureAwait(false);
+            }
+        }
+        Assert.AreEqual(message, cut.WaitForElement("[role=alert]").TextContent);
+        Assert.DoesNotContain(privatePath, cut.Markup, StringComparison.Ordinal);
+        Assert.IsEmpty(cut.FindAll(".preset-review"));
+        Assert.AreEqual(string.Empty, host.ReadSettingsFile());
+
+        fail = false;
+        graph.ReadFailure = null;
+        cut.Render(parameters => parameters.Add(editor => editor.RefreshVersion, 1));
+        await cut.Find("#automation-preset-timeLapses\\.enabled")
+            .ChangeAsync(new ChangeEventArgs { Value = "true" }).ConfigureAwait(false);
+        await cut.Find("#timeLapses button").ClickAsync(new()).ConfigureAwait(false);
+        cut.WaitForElement(".preset-review");
+    }
+
+    [TestMethod]
+    public async Task DisposingProductEditorCancelsInFlightReview()
+    {
+        var store = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.Setup(value => value.GetStateAsync(It.IsAny<CancellationToken>()))
+            .Returns(async (CancellationToken cancellationToken) =>
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+                return LocalAutomationOperatorState.Empty;
+            });
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: new ActiveGraph().Create,
+            automations: store.Object).ConfigureAwait(false);
+        using var context = CreateEditorContext(host);
+        var cut = context.Render<AutomationProductSettings>();
+        cut.WaitForElement("#timeLapses");
+        await cut.Find("#automation-preset-timeLapses\\.enabled")
+            .ChangeAsync(new ChangeEventArgs { Value = "true" }).ConfigureAwait(false);
+        var review = cut.Find("#timeLapses button").ClickAsync(new());
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        await review.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        Assert.AreEqual(string.Empty, host.ReadSettingsFile());
+    }
+
+    private static BunitContext CreateEditorContext(CameraAgentSettingsHarness host, Func<AuthorizationResult>? authorize = null)
+    {
+        var context = new BunitContext();
+        var principal = new ClaimsPrincipal(new ClaimsIdentity(
+            [new(ClaimTypes.NameIdentifier, "owner"), new(CanonicalCredentialClaims.AccountTypeClaim, CanonicalCredentialClaims.UserAccountType)],
+            IdentityConstants.ApplicationScheme));
+        var authorization = new Mock<IAuthorizationService>();
+        authorization.Setup(service => service.AuthorizeAsync(principal, null, It.IsAny<string>()))
+            .ReturnsAsync(() => authorize?.Invoke() ?? AuthorizationResult.Success());
+        context.Services.AddSingleton<AuthenticationStateProvider>(new OwnerAuthentication(principal));
+        context.Services.AddSingleton(authorization.Object);
+        context.Services.AddSingleton(host.Service);
+        context.Services.AddSingleton(host.Products!);
+        return context;
     }
 
     private sealed class OwnerAuthentication(ClaimsPrincipal principal) : AuthenticationStateProvider
@@ -226,13 +306,15 @@ public sealed class AutomationProductSettingsTests
     {
         public string RevisionId { get; set; } = "graph-1";
         public double Gamma { get; set; } = 2.2;
+        public Exception? ReadFailure { get; set; }
         public NightlyProductSourceCatalogue? Catalogue { get; private set; }
 
         public NightlyProductSourceCatalogue Create(ICameraAgentConfigurationAccessor configurationAccessor)
         {
             var graphs = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
             graphs.Setup(value => value.GetRegistryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
-                new ProcessingGraphRegistryState(ProcessingGraphRegistryMode.Named, RevisionId, "basic", 1, []));
+                ReadFailure is { } failure ? throw failure
+                    : new ProcessingGraphRegistryState(ProcessingGraphRegistryMode.Named, RevisionId, "basic", 1, []));
             graphs.Setup(value => value.ReadRevisionDefinitionAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() => new ProcessingGraphRevisionDefinition(
                     new(RevisionId, "Test", "1", ProcessingGraphRevisionLifecycle.Active, "", "", "",

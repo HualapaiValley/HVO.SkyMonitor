@@ -967,6 +967,43 @@ internal sealed partial class SqliteRawCaptureJournal(
             System.Globalization.CultureInfo.InvariantCulture) == 1;
     }
 
+    internal async Task<bool> HasActiveMeteorDrainWorkAsync(CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await HasActiveTransientWorkAsync(connection, null, allowHistoryRetirement: true, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The schema probe selects between two fixed pending-work predicates.")]
+    private static async Task<bool> HasActiveTransientWorkAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        bool allowHistoryRetirement,
+        CancellationToken cancellationToken)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        var historyExclusion = allowHistoryRetirement &&
+            await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false) == TransientLanePressure.WithHistory
+                ? "AND NOT EXISTS (SELECT 1 FROM transient_worker_frames f WHERE f.raw_capture_row_id = work.raw_capture_row_id AND f.state = 'history')"
+                : string.Empty;
+        // The other predicates protect history with unresolved dispatch, candidate or abandonment state.
+        command.CommandText = SqliteCaptureLaneStore.ValidTransientAbandonmentsCteSql + "\n" + $"""
+            SELECT EXISTS (SELECT 1 FROM capture_lane_work
+                           WHERE lane_name = 'transient' AND state NOT IN ('completed', 'abandoned'))
+                OR EXISTS (SELECT 1 FROM transient_capture_work work
+                           WHERE state IN ('candidate_persisted', 'quarantined')
+                              OR (state = 'pending' {historyExclusion})
+                              OR (state = 'abandoned' AND NOT EXISTS (SELECT 1 FROM valid_abandonments operation
+                                  WHERE operation.raw_capture_row_id = work.raw_capture_row_id
+                                    AND operation.lane_work_id = work.lane_work_id
+                                    AND operation.completed_unix_ms = work.updated_unix_ms)))
+                OR EXISTS (SELECT 1 FROM transient_candidates WHERE source_hold_released = 0 OR phase = 'quarantined')
+                OR EXISTS (SELECT 1 FROM transient_candidate_conflicts);
+            """;
+        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! != 0;
+    }
+
     private async Task SynchronizeTransientPolicyAsync(
         SqliteConnection connection,
         IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
@@ -1004,28 +1041,15 @@ internal sealed partial class SqliteRawCaptureJournal(
                 await legacy.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
                 System.Globalization.CultureInfo.InvariantCulture) == 1;
         }
-        long active;
-        using (var activeCommand = connection.CreateCommand())
-        {
-            activeCommand.Transaction = transaction;
-            activeCommand.CommandText = """
-                SELECT
-                    (SELECT COUNT(*) FROM capture_lane_work
-                     WHERE lane_name = 'transient' AND state NOT IN ('completed', 'abandoned')) +
-                    (SELECT COUNT(*) FROM transient_capture_work WHERE state IN ('pending', 'quarantined')) +
-                    (SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0) +
-                    (SELECT COUNT(*) FROM transient_candidate_conflicts);
-                """;
-            active = Convert.ToInt64(
-                await activeCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-                System.Globalization.CultureInfo.InvariantCulture);
-        }
-        if (persistedMode is null && legacyLaneExists && active > 0)
+        var retireHistory = persistedMode == "edge" && desiredMode == "off";
+        var active = await HasActiveTransientWorkAsync(connection, transaction, retireHistory, cancellationToken)
+            .ConfigureAwait(false);
+        if (persistedMode is null && legacyLaneExists && active)
         {
             throw new InvalidOperationException(
                 "Legacy custom 'transient' lane has unfinished work and cannot be adopted automatically.");
         }
-        if (active > 0 &&
+        if (active &&
             (desiredLane is null || persistedMode is not null &&
                 (!string.Equals(persistedMode, desiredMode, StringComparison.Ordinal) ||
                  persistedRequired != _transientOptions.Required ||
@@ -1033,6 +1057,11 @@ internal sealed partial class SqliteRawCaptureJournal(
         {
             throw new InvalidOperationException(
                 "Transient operating mode or required policy cannot change while durable transient state is active.");
+        }
+        if (retireHistory)
+        {
+            await TransientLanePressure.RetireDrainedHistoryAsync(connection, transaction, _utcNow(), cancellationToken)
+                .ConfigureAwait(false);
         }
         using var upsert = connection.CreateCommand();
         upsert.Transaction = transaction;

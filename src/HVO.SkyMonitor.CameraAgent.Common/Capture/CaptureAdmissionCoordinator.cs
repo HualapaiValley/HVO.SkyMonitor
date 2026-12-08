@@ -4,7 +4,6 @@ using System.Text;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
-using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
@@ -231,10 +230,6 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         }
     }
 
-    /// <summary>
-    /// Enters one destructive maintenance pass (retention, derived-product or projected-scene stage cleanup), or
-    /// returns <see langword="null"/> when capture admission is not running and maintenance deletions are held.
-    /// </summary>
     public const string MeteorModeConfigurationKey = "CameraAgent:TransientDetection:Mode";
 
     /// <summary>Holds the capture command gate across a meteor-lane deactivation check and its settings write.</summary>
@@ -260,16 +255,17 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         if (Snapshot is not { IsInitialized: true, State: CaptureAdmissionState.Paused })
             return "Pause capture on the Control page before turning the meteor lane off.";
 
-        var lane = _rawCaptureIngress is ICaptureLaneStore lanes
-            ? (await lanes.ReadBacklogsAsync(cancellationToken).ConfigureAwait(false)).SingleOrDefault(static backlog => backlog.Lane == "transient")
-            : null;
-        if (lane is null)
+        if (_rawCaptureIngress is not RawCaptureIngress ingress)
             return "The durable meteor-lane backlog could not be verified.";
-        return lane is { PendingCount: 0, LeasedCount: 0, RetryCount: 0, QuarantineCount: 0 }
-            ? null
-            : "The meteor lane has pending or unresolved durable work. Resolve quarantined work and let the lane drain before turning it off.";
+        return await ingress.HasActiveMeteorDrainWorkAsync(cancellationToken).ConfigureAwait(false)
+            ? "The meteor lane has pending or unresolved durable work. Resolve quarantined work and let the lane drain before turning it off."
+            : null;
     }
 
+    /// <summary>
+    /// Enters one destructive maintenance pass (retention, derived-product or projected-scene stage cleanup), or
+    /// returns <see langword="null"/> when capture admission is not running and maintenance deletions are held.
+    /// </summary>
     /// <remarks>
     /// A pass holds the lease for everything it might delete, including any lock it waits for. A pause closes the
     /// admission gate before it is made durable, so no new lease is granted after that, and it waits for every

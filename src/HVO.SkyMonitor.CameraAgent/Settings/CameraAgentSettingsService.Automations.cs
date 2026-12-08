@@ -20,6 +20,12 @@ internal sealed record AutomationSettingsPreview(
 internal sealed partial class CameraAgentSettingsService
 {
     private const string TransientSection = "CameraAgent:TransientDetection";
+    private const string VideoRigPin = CameraAgentSettingsCatalogue.VideoSection + ":RigProfileSha256";
+    private const string StillRecipePin = CameraAgentSettingsCatalogue.NightlySection + ":SourceRecipeIdentitySha256";
+    private const string StillRigPin = CameraAgentSettingsCatalogue.NightlySection + ":RigProfileSha256";
+    private const string StillVariantPin = CameraAgentSettingsCatalogue.NightlySection + ":SourceOutputVariant";
+    private const string StillRevisionPin = CameraAgentSettingsCatalogue.NightlySection + ":SourceGraphRevisionId";
+    private static readonly string[] StillProvenanceKeys = [StillRecipePin, StillRigPin, StillVariantPin, StillRevisionPin];
 
     internal async Task<AutomationSettingsPreview?> PreviewAutomationSettingsAsync(
         string name, CameraAgentSettingsUpdateRequest request, CancellationToken cancellationToken)
@@ -28,7 +34,8 @@ internal sealed partial class CameraAgentSettingsService
             CameraAgentSettingsCatalogue.FindGroup(name) is not { } group)
             return null;
 
-        var current = await ReadGroupAsync(group, cancellationToken).ConfigureAwait(false);
+        // Let the caller report store failures as unavailable instead of interpreting the fallback version as a conflict.
+        var current = await ReadAutomationSettingsAsync(group, cancellationToken).ConfigureAwait(false);
         if (!string.Equals(request.ExpectedVersion, current.Version, StringComparison.Ordinal))
             return new(current, [], "Settings or the active source changed. Reload and review the change.");
         if (request.Values is not { Count: > 0 })
@@ -42,9 +49,13 @@ internal sealed partial class CameraAgentSettingsService
             return new(current, [], readOnly.ReadOnlyReason ?? "This setting is read-only.");
 
         var plan = await PlanAutomationSettingsAsync(group, values, current.Version, cancellationToken).ConfigureAwait(false);
-        var problem = plan.Problem;
-        if (problem is null && plan.RequiresMeteorDrain && captureAdmission is not null)
-            problem = await captureAdmission.ReadMeteorDrainBlockAsync(cancellationToken).ConfigureAwait(false);
+        var problem = plan.Problem ?? FindShadowedAutomationWrite(plan.Values.Keys);
+        if (problem is null && plan.RequiresMeteorDrain)
+        {
+            problem = captureAdmission is null
+                ? "The meteor-lane drain could not be verified."
+                : await captureAdmission.ReadMeteorDrainBlockAsync(cancellationToken).ConfigureAwait(false);
+        }
         return new(current, plan.Impact, problem, plan.StillSource);
     }
 
@@ -73,6 +84,8 @@ internal sealed partial class CameraAgentSettingsService
             var configurationKey = setting.ConfigurationKey!;
             var source = sources.Find(configurationKey);
             var fieldReason = reason ?? (source.Overridden ? OverriddenReason(source.Source) : null);
+            if (fieldReason is null && setting.Key == CameraAgentSettingsCatalogue.StillSourceKey)
+                fieldReason = FindShadowedAutomationWrite(StillProvenanceKeys);
             var node = active;
             foreach (var part in configurationKey.Split(':').Skip(2))
                 node = node?[part];
@@ -118,6 +131,8 @@ internal sealed partial class CameraAgentSettingsService
         {
             if (blocked is not null)
                 return new(CameraAgentSettingsWriteOutcome.Conflict, current, blocked);
+            if (FindShadowedAutomationWrite(plan.Values.Keys) is { } readOnly)
+                return new(CameraAgentSettingsWriteOutcome.ReadOnly, current, readOnly);
 
             var result = await settingsFile!.WriteAsync(current.Version.Split('/')[0], plan.Values, actor, token)
                 .ConfigureAwait(false);
@@ -130,6 +145,17 @@ internal sealed partial class CameraAgentSettingsService
                 _ => new(CameraAgentSettingsWriteOutcome.ReadOnly, after, after.ReadOnlyReason ?? result.Snapshot.Problem)
             };
         }
+    }
+
+    private string? FindShadowedAutomationWrite(IEnumerable<string> keys)
+    {
+        foreach (var key in keys)
+        {
+            var source = sources.Find(key);
+            if (source.Overridden)
+                return $"{key} is read-only. {OverriddenReason(source.Source)}";
+        }
+        return null;
     }
 
     private async Task<AutomationSettingsPlan> PlanAutomationSettingsAsync(CameraAgentSettingsGroup group,
@@ -151,7 +177,7 @@ internal sealed partial class CameraAgentSettingsService
                 if (Bind<TimeLapseOptions>(videoSection).Enabled && configurationAccessor.IsConfigured)
                 {
                     var profile = await configurationAccessor.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
-                    writes[videoSection + ":RigProfileSha256"] = JsonValue.Create(RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig));
+                    writes[VideoRigPin] = JsonValue.Create(RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig));
                 }
                 var video = Bind<TimeLapseOptions>(videoSection);
                 var videoProblem = video.Enabled && !configurationAccessor.IsConfigured
@@ -170,18 +196,16 @@ internal sealed partial class CameraAgentSettingsService
                     return new(writes, [], "Select a published fixed-transfer preview from the active graph.");
                 if (source is not null && (selected || (still.Enabled && still.SourceRecipeIdentitySha256 is null)))
                 {
-                    writes[stillSection + ":SourceRecipeIdentitySha256"] = JsonValue.Create(source.RecipeIdentitySha256);
-                    writes[stillSection + ":RigProfileSha256"] = JsonValue.Create(source.RigProfileSha256);
-                    writes[stillSection + ":SourceOutputVariant"] = JsonValue.Create(source.OutputVariant);
-                    writes[stillSection + ":SourceGraphRevisionId"] = JsonValue.Create(source.GraphRevisionId);
+                    writes[StillRecipePin] = JsonValue.Create(source.RecipeIdentitySha256);
+                    writes[StillRigPin] = JsonValue.Create(source.RigProfileSha256);
+                    writes[StillVariantPin] = JsonValue.Create(source.OutputVariant);
+                    writes[StillRevisionPin] = JsonValue.Create(source.GraphRevisionId);
                     still = Bind<NightlyProductOptions>(stillSection);
                 }
                 if (selected && still.SourceNodeId is null)
                 {
-                    writes[stillSection + ":SourceRecipeIdentitySha256"] = null;
-                    writes[stillSection + ":RigProfileSha256"] = null;
-                    writes[stillSection + ":SourceOutputVariant"] = null;
-                    writes[stillSection + ":SourceGraphRevisionId"] = null;
+                    foreach (var key in StillProvenanceKeys)
+                        writes[key] = null;
                     still = Bind<NightlyProductOptions>(stillSection);
                 }
                 if (still.Enabled && source is not null &&

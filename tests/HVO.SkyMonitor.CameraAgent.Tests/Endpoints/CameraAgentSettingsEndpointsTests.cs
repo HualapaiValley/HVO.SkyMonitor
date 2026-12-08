@@ -3,6 +3,9 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Settings;
 using HVO.SkyMonitor.CameraAgent.Tests.Settings;
@@ -15,6 +18,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Endpoints;
 
@@ -24,6 +28,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Endpoints;
 public sealed class CameraAgentSettingsEndpointsTests
 {
     private const string Put = "UpdateCameraAgentSettingsGroup";
+    private const string Preview = "PreviewCameraAgentAutomationSettings";
 
     [TestMethod]
     public async Task Endpoints_ReadWithTheReadPolicyAndWriteWithTheMutatePolicyAndAntiforgeryAsync()
@@ -194,6 +199,35 @@ public sealed class CameraAgentSettingsEndpointsTests
         Assert.IsEmpty(harness.Location.Requests);
     }
 
+    [TestMethod]
+    [DataRow("GetCameraAgentAutomationProducts")]
+    [DataRow("GetCameraAgentAutomationGraphUsage")]
+    [DataRow(Preview)]
+    public async Task AutomationReadsReturnSanitizedUnavailableWhenTheGraphStoreFails(string endpoint)
+    {
+        const string privatePath = "/secret/automation/graph.db";
+        var graphs = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
+        graphs.Setup(store => store.GetRegistryAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Microsoft.Data.Sqlite.SqliteException(privatePath, 10));
+        var automation = Mock.Of<ILocalAutomationStore>();
+        using var harness = await CameraAgentSettingsHarness.CreateAsync(automations: automation,
+            sourceCatalogue: accessor => new NightlyProductSourceCatalogue(
+                graphs.Object, accessor, Mock.Of<ICaptureProcessingPipelineFactory>())).ConfigureAwait(false);
+        using var app = CreateApp(harness, automation);
+
+        var response = endpoint == Preview
+            ? await InvokeAsync(app, endpoint, Credential.ReadKey, group: CameraAgentSettingsCatalogue.NightlyProductsGroup,
+                json: """{"expectedVersion":"previous","values":{"nightlyProducts.sourceNodeId":"NightlyPreview"}}""").ConfigureAwait(false)
+            : await InvokeAsync(app, endpoint, Credential.ReadKey).ConfigureAwait(false);
+
+        Assert.AreEqual(StatusCodes.Status503ServiceUnavailable, response.Status);
+        using var problem = JsonDocument.Parse(response.Body);
+        Assert.AreEqual(endpoint == Preview ? "The settings preview could not be completed." : "Local automation state is unavailable.",
+            problem.RootElement.GetProperty("title").GetString());
+        Assert.DoesNotContain(privatePath, response.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("SqliteException", response.Body, StringComparison.Ordinal);
+    }
+
     private enum Credential
     {
         None,
@@ -237,12 +271,19 @@ public sealed class CameraAgentSettingsEndpointsTests
         Assert.AreEqual(string.Empty, harness.ReadSettingsFile());
     }
 
-    private static WebApplication CreateApp(CameraAgentSettingsHarness harness)
+    private static WebApplication CreateApp(CameraAgentSettingsHarness harness, ILocalAutomationStore? automation = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddSingleton(harness.Service);
+        if (automation is not null)
+        {
+            builder.Services.AddSingleton(automation);
+            builder.Services.AddSingleton(harness.Products!);
+        }
         var app = builder.Build();
         app.MapCameraAgentSettingsEndpoints();
+        if (automation is not null)
+            app.MapCameraAgentAutomationOperationsEndpoints();
         return app;
     }
 
@@ -266,7 +307,7 @@ public sealed class CameraAgentSettingsEndpointsTests
             RequestServices = app.Services,
             User = Principal(credential)
         };
-        context.Request.Method = json is null ? HttpMethods.Get : HttpMethods.Put;
+        context.Request.Method = json is null ? HttpMethods.Get : name == Preview ? HttpMethods.Post : HttpMethods.Put;
         if (group is not null)
         {
             context.Request.RouteValues["group"] = group;

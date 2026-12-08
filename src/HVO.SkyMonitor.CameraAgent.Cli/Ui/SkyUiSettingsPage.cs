@@ -332,6 +332,11 @@ internal static class SkyUiSettingChange
                 new($"{field.Setting.Title} → {SkySettingText.Describe(value)}"),
                 new("Applies at the next CameraAgent start.", HvoTone.Info)
             };
+            if (preview.StillSource is { ValueKind: JsonValueKind.Object } source)
+            {
+                lines.Add(new($"Graph revision {source.GetProperty("graphRevisionId").GetString()}", HvoTone.Muted));
+                lines.Add(new($"Source recipe SHA-256 {source.GetProperty("recipeIdentitySha256").GetString()}", HvoTone.Muted));
+            }
             if (preview.AffectedDefinitions.Count > 0)
             {
                 lines.Add(new("Rebind these definitions after restart:", HvoTone.Warning));

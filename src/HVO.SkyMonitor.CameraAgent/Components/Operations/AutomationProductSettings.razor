@@ -1,6 +1,6 @@
 @using HVO.SkyMonitor.CameraAgent.Settings
 
-@if (_groups.Count > 0)
+@if (_groups.Count > 0 || _message is not null)
 {
     <section class="ops-panel automation-product-settings" aria-labelledby="automation-products-heading">
         <header class="ops-panel-heading">

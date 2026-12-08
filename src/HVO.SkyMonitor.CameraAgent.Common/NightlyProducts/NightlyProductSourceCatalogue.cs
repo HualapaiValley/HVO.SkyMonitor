@@ -63,8 +63,8 @@ public sealed class NightlyProductSourceCatalogue(
                 ? ProcessingInputSelector.Raw("source")
                 : nodes.GetValueOrDefault(input) switch
                 {
-                    { OutputRole: FrameArtifactRole.Calibrated, OutputVariant: { } source } => ProcessingInputSelector.Calibrated(source),
-                    { OutputRole: FrameArtifactRole.Combined, OutputVariant: { } source } => ProcessingInputSelector.Combined(source),
+                    { Enabled: true, OutputRole: FrameArtifactRole.Calibrated, OutputVariant: { } source } => ProcessingInputSelector.Calibrated(source),
+                    { Enabled: true, OutputRole: FrameArtifactRole.Combined, OutputVariant: { } source } => ProcessingInputSelector.Combined(source),
                     _ => null
                 };
             if (selector is null)

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Antiforgery;
@@ -44,7 +45,8 @@ internal static class CameraAgentSettingsEndpoints
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithName("PreviewCameraAgentAutomationSettings")
             .Produces<AutomationSettingsPreview>()
-            .ProducesProblem(StatusCodes.Status404NotFound);
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         settings.MapPut("/{group}", PutAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
@@ -72,11 +74,29 @@ internal static class CameraAgentSettingsEndpoints
             ? Results.Ok(state)
             : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No settings group has this name.");
 
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "The authenticated operator boundary returns only fixed failure details.")]
     private static async Task<IResult> PreviewAsync(string group, CameraAgentSettingsUpdateRequest request,
-        CameraAgentSettingsService service, CancellationToken cancellationToken)
-        => await service.PreviewAutomationSettingsAsync(group, request, cancellationToken).ConfigureAwait(false) is { } preview
-            ? Results.Ok(preview)
-            : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No automation settings group has this name.");
+        CameraAgentSettingsService service, ILoggerFactory loggerFactory, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await service.PreviewAutomationSettingsAsync(group, request, cancellationToken).ConfigureAwait(false) is { } preview
+                ? Results.Ok(preview)
+                : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No automation settings group has this name.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            loggerFactory.CreateLogger(typeof(CameraAgentSettingsEndpoints))
+                .LogWarning("CameraAgent settings preview failed ({FailureType}).", exception.GetType().Name);
+            return Problem(StatusCodes.Status503ServiceUnavailable, "settings.unavailable",
+                new(CameraAgentSettingsWriteOutcome.Unavailable, null, "The settings preview could not be completed."));
+        }
+    }
 
     private static async Task<IResult> PutAsync(
         string group,
