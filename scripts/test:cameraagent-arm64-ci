@@ -2,6 +2,7 @@
 # Produce bounded native Linux ARM64 CameraAgent CI evidence.
 
 set -euo pipefail
+readonly SCRIPT_PID=$$ INITIAL_PPID=$PPID
 export LC_ALL=C
 export MSBUILDDISABLENODEREUSE=1
 
@@ -21,7 +22,11 @@ readonly TEMP_BASE="${RUNNER_TEMP:-/tmp}"
 readonly TEMP_ROOT="$TEMP_BASE/hvo-arm64-$RUN_KEY"
 readonly RESULTS="$TEMP_ROOT/evidence"
 readonly UPLOAD_RESULTS="${HVO_ARM64_RESULTS_ROOT:-$REPO_ROOT/TestResults/issue-381/$RUN_KEY}"
-readonly UPLOAD_STAGING="${UPLOAD_RESULTS}.staging-$$"
+readonly UPLOAD_STAGING="$TEMP_ROOT/upload-staging"
+readonly HOST_SAMPLES="$UPLOAD_RESULTS/host-samples.csv"
+readonly PHASE_DURATIONS="$UPLOAD_RESULTS/phase-durations.csv"
+# Only harness-generated error labels are written directly to this file.
+readonly CLEANUP_ERRORS="$UPLOAD_RESULTS/cleanup-errors.txt"
 readonly STATE_ROOT="$TEMP_ROOT/state"
 readonly AGENT_ROOT="$STATE_ROOT/agent"
 readonly CATALOG_ROOT="$STATE_ROOT/catalogs/hyg-v44-production"
@@ -45,6 +50,12 @@ readonly EXPECTED_DEPLOYMENT_LOCATION_SHA256="804A0DBBD7E53FE2D1845BE9BE0D677C5D
 SAMPLER_PID=""
 CONTAINER_SAMPLER_PID=""
 PUBLISH_PID=""
+WORKLOAD_PID=""
+WATCHDOG_PID=""
+STARTING_BACKGROUND_JOB=false
+DEFERRED_SIGNAL=""
+DEFERRED_STATUS=""
+ACTIVE_PHASE=""
 DOCKER_RESOURCES_ACTIVE=false
 
 fail() {
@@ -56,26 +67,166 @@ require_command() {
     command -v "$1" >/dev/null 2>&1 || fail "required command is unavailable: $1"
 }
 
-stop_process() {
-    local pid="$1" deadline exit_code process_state
-    kill -TERM "$pid" >/dev/null 2>&1 || return 1
-    deadline=$((SECONDS + 45))
-    while kill -0 "$pid" >/dev/null 2>&1 && (( SECONDS < deadline )); do
-        process_state="$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null)"
-        [[ "$process_state" != Z ]] || break
-        sleep 1
-    done
-    if kill -0 "$pid" >/dev/null 2>&1; then
-        process_state="$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null)"
-        if [[ "$process_state" != Z ]]; then
-            kill -KILL "$pid" >/dev/null 2>&1 || true
-            wait "$pid" >/dev/null 2>&1 || true
-            return 124
-        fi
+start_phase() {
+    ACTIVE_PHASE="$1"
+    phase_started=$SECONDS
+}
+
+finish_phase() {
+    printf '%s,%s\n' "$ACTIVE_PHASE" "$((SECONDS - phase_started))" >> "$PHASE_DURATIONS"
+    ACTIVE_PHASE=""
+}
+
+interrupt() {
+    local signal="${DEFERRED_SIGNAL:-$1}" status="${DEFERRED_STATUS:-$2}"
+    if [[ "$STARTING_BACKGROUND_JOB" == true ]]; then
+        DEFERRED_SIGNAL="$signal" DEFERRED_STATUS="$status"
+        return
     fi
-    wait "$pid"
-    exit_code=$?
-    return "$exit_code"
+    trap '' INT TERM
+    if [[ -n "$ACTIVE_PHASE" ]]; then
+        printf '%s-interrupted-%s,%s\n' "$ACTIVE_PHASE" "$signal" "$((SECONDS - phase_started))" >> "$PHASE_DURATIONS" || true
+    fi
+    exit "$status"
+}
+
+# Defer cancellation across the fork and PID assignment so cleanup can always
+# find the job, including a setsid workload that has already started children.
+start_background() {
+    local pid_variable="$1"
+    shift
+    STARTING_BACKGROUND_JOB=true
+    "$@" &
+    printf -v "$pid_variable" '%s' "$!"
+    STARTING_BACKGROUND_JOB=false
+    if [[ -n "${DEFERRED_SIGNAL:-}" ]]; then
+        interrupt "$DEFERRED_SIGNAL" "$DEFERRED_STATUS"
+    fi
+}
+
+watch_parent() {
+    # The runner can terminate the step shell alone. Detect reparenting even
+    # if the original parent's PID still exists or has already been reused.
+    # Use a single process so stopping the watchdog also stops its polling.
+    exec python3 -c '
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+script_pid, initial_parent = map(int, sys.argv[1:])
+script_stat = Path(f"/proc/{script_pid}/stat")
+while os.getppid() == script_pid:
+    try:
+        # The command name is parenthesized and can contain spaces or ")".
+        current_parent = int(script_stat.read_bytes().rsplit(b")", 1)[1].split()[1])
+    except FileNotFoundError:
+        break
+    if current_parent != initial_parent:
+        break
+    try:
+        os.kill(initial_parent, 0)
+    except ProcessLookupError:
+        break
+    except PermissionError:
+        pass  # The parent still exists.
+    time.sleep(0.2)
+
+if os.getppid() == script_pid:
+    try:
+        os.kill(script_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+' "$SCRIPT_PID" "$INITIAL_PPID"
+}
+
+# Bash runs its traps while waiting for a background command. Give long-running
+# workloads their own process group so cleanup can signal their descendants.
+run_workload() {
+    local status=0
+    start_background WORKLOAD_PID setsid -- "$@"
+    wait "$WORKLOAD_PID" || status=$?
+    if kill -0 -- "-$WORKLOAD_PID" 2>/dev/null; then
+        stop_process_group "$WORKLOAD_PID" 3 || fail "workload process group did not stop"
+    fi
+    WORKLOAD_PID=""
+    return "$status"
+}
+
+publish_trx() {
+    local source="$1" destination="$2" temporary
+    temporary="$(mktemp -- "${destination%/*}/.${destination##*/}.XXXXXX")" || return 1
+    if ! cp -- "$source" "$temporary" || ! mv -T -- "$temporary" "$destination"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+}
+
+run_unit_project() {
+    local project="$1" name="$2" test_status=0 trx
+    local private_tests="$TEMP_ROOT/unit-$name" uploaded_tests="$UPLOAD_RESULTS/unit-$name" traces="$TEMP_ROOT/vstest-$name"
+    start_phase "unit-$name"
+    mkdir -p -- "$private_tests" "$uploaded_tests" "$traces"
+    printf 'Running %s Unit tests. Live progress: %s\n' "$name" "$uploaded_tests/progress.log"
+    # These run before the smoke credentials exist. Keep the console logger's
+    # completed case names and durations even if VSTest never writes a TRX.
+    HVO_PRODUCTION_CATALOG_BUNDLE="$BUNDLE" \
+    DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
+        run_workload python3 -B "$SCRIPT_DIR/lib/cameraagent_arm64_test_activity.py" "$traces" "$uploaded_tests/case-activity.log" \
+        dotnet test "$project" --no-build --configuration Release --runtime linux-arm64 --filter "$UNIT_FILTER" \
+        --results-directory "$private_tests" --logger "trx;LogFileName=unit-$name-arm64.trx" \
+        --logger 'console;verbosity=normal' --diag "$traces/vstest.log" > "$uploaded_tests/progress.log" 2>&1 || test_status=$?
+    trx="$private_tests/unit-$name-arm64.trx"
+    if [[ -f "$trx" ]]; then
+        publish_trx "$trx" "$uploaded_tests/${trx##*/}" || fail "could not publish $name Unit TRX"
+    fi
+    finish_phase
+    # Keep any attachments from the exited test run in the scanned evidence.
+    mv -T -- "$private_tests" "$RESULTS/unit-$name"
+    if (( test_status != 0 )); then
+        printf '%s Unit test process exited %s. See %s\n' "$name" "$test_status" "$uploaded_tests/progress.log" >&2
+        return "$test_status"
+    fi
+    # Shared with scripts/test:cameraagent-ui; anchored to the result element rather than to the
+    # line, because a collapsed TRX defeats a line-oriented check in both directions (#769).
+    trx_assert_executed_and_passed "$RESULTS/unit-$name/${trx##*/}" "$name Unit" || fail "$name Unit evidence did not record an executed, passing run"
+}
+
+wait_for_process_group() {
+    local pid="$1" polls="$2" attempt
+    for ((attempt = 0; attempt < polls; attempt++)); do
+        if ! kill -0 -- "-$pid" 2>/dev/null && ! kill -0 -- "$pid" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+stop_process_group() {
+    local pid="$1" grace_seconds="$2" live
+    # The leader can exit while descendants are still writing evidence. The
+    # PID fallback covers cancellation before setsid establishes the group.
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM -- "$pid" 2>/dev/null || true
+    if wait_for_process_group "$pid" "$((grace_seconds * 10))"; then
+        return 0
+    fi
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL -- "$pid" 2>/dev/null || true
+    if wait_for_process_group "$pid" 10; then
+        return 0
+    fi
+    # A killed orphan can still appear in kill -0 until its new parent reaps it.
+    live="$(ps -e -o pid=,pgid=,stat= | awk -v pid="$pid" '($1 == pid || $2 == pid) && $3 !~ /^Z/ { print $1 }')" || return 1
+    [[ -z "$live" ]]
+}
+
+copy_missing_evidence() {
+    local -a update_option=(-n)
+    if cp --update=none --version >/dev/null 2>&1; then
+        update_option=(--update=none)
+    fi
+    cp -R "${update_option[@]}" -- "$1/." "$2/"
 }
 
 read_throttle() {
@@ -99,6 +250,22 @@ read_temperature_millic() {
     printf '%s' "${maximum:-unavailable}"
 }
 
+sample_host() {
+    while true; do
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+            "$(read_temperature_millic)" \
+            "$(read_throttle)" \
+            "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" \
+            "$(awk '{ print $1 }' /proc/loadavg)" \
+            "$(df -Pk "$TEMP_BASE" | awk 'NR == 2 { print $4 }')" \
+            "$(df -Pk "$DOCKER_ROOT" | awk 'NR == 2 { print $4 }')" \
+            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $6 } END { print total + 0 }' /proc/diskstats)" \
+            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $10 } END { print total + 0 }' /proc/diskstats)"
+        sleep 5
+    done
+}
+
 capture_docker_logs() {
     local resource_label
     timeout 30 docker container inspect "$CONTAINER" >/dev/null 2>&1 || return 0
@@ -119,7 +286,7 @@ remove_owned_docker_resources() {
     local -a flags
     for kind in container image network; do
         inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL")" || {
-            printf '%s-inventory-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+            printf '%s-inventory-failed\n' "$kind" >> "$CLEANUP_ERRORS"
             failed=1
             continue
         }
@@ -133,10 +300,10 @@ remove_owned_docker_resources() {
             [[ -n "$identity" ]] || continue
             if ! label="$(timeout 30 docker "$kind" inspect --format "{{index $label_map \"$OWNERSHIP_LABEL_KEY\"}}" "$identity")" ||
                 [[ "$label" != "$RUN_KEY" ]]; then
-                printf '%s-ownership-mismatch\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+                printf '%s-ownership-mismatch\n' "$kind" >> "$CLEANUP_ERRORS"
                 failed=1
             elif ! timeout 30 docker "$kind" rm "${flags[@]}" "$identity" >/dev/null 2>&1; then
-                printf '%s-removal-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+                printf '%s-removal-failed\n' "$kind" >> "$CLEANUP_ERRORS"
                 failed=1
             fi
         done <<< "$inventory"
@@ -154,7 +321,7 @@ arm64_docker_inventory() {
 record_remaining_docker_resources() {
     local kind="$1" inventory
     if ! inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL_KEY")"; then
-        printf '%s-final-inventory-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf '%s-final-inventory-failed\n' "$kind" >> "$CLEANUP_ERRORS"
         printf '%s\n' -1
         return 1
     fi
@@ -172,14 +339,30 @@ require_clean_docker_inventory() {
 }
 
 cleanup() {
-    local status=$? cleanup_failed=0 evidence_safe=1 remaining_containers=-1 remaining_images=-1 remaining_networks=-1
+    local status=$?
+    trap '' INT TERM
+    trap - EXIT
+    local cleanup_failed=0 evidence_safe=1 processes_stopped=1 remaining_containers=-1 remaining_images=-1 remaining_networks=-1
     local secret file scan_status final_throttle sample_count credential
     local secret_patterns="$TEMP_ROOT/secret-patterns" secret_matches="$TEMP_ROOT/secret-matches"
     local -a secrets=("${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}")
-    trap - EXIT INT TERM
     set +e
-    rm -rf -- "$UPLOAD_STAGING" || cleanup_failed=1
-    mkdir -p "$UPLOAD_STAGING" || cleanup_failed=1
+    if [[ -n "$WATCHDOG_PID" ]]; then
+        kill "$WATCHDOG_PID" 2>/dev/null || true
+        wait "$WATCHDOG_PID" 2>/dev/null || true
+    fi
+    mkdir -m 700 -- "$UPLOAD_STAGING" || { cleanup_failed=1; evidence_safe=0; }
+    # Direct signals and SIGTERM from the wrapper-death watchdog use the same
+    # path. Bound the workload grace period to leave time for evidence and Docker cleanup.
+    if [[ -n "$WORKLOAD_PID" ]]; then
+        if stop_process_group "$WORKLOAD_PID" 3; then
+            wait "$WORKLOAD_PID" 2>/dev/null || true
+        else
+            printf 'workload-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
+            cleanup_failed=1
+            processes_stopped=0
+        fi
+    fi
     if [[ -n "$SAMPLER_PID" ]]; then
         kill "$SAMPLER_PID" >/dev/null 2>&1 || true
         wait "$SAMPLER_PID" >/dev/null 2>&1 || true
@@ -189,10 +372,13 @@ cleanup() {
         wait "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
     fi
     if [[ -n "$PUBLISH_PID" ]]; then
-        stop_process "$PUBLISH_PID" >/dev/null 2>&1 || {
-            printf 'published-process-cleanup-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        if stop_process_group "$PUBLISH_PID" 3; then
+            wait "$PUBLISH_PID" 2>/dev/null || true
+        else
+            printf 'published-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
-        }
+            processes_stopped=0
+        fi
     fi
     final_throttle="$(read_throttle)"
     jq -n \
@@ -202,22 +388,22 @@ cleanup() {
         '{schemaVersion:"hvo-arm64-runner-postflight-v1",finalThrottle:$finalThrottle,finalTemperatureMillic:$finalTemperatureMillic,completedUtc:$completedUtc}' \
         > "$RESULTS/postflight.json" || cleanup_failed=1
     if [[ "${PI_MODEL:-}" == *Raspberry\ Pi* && "$final_throttle" != "throttled=0x0" ]]; then
-        printf 'postflight-throttle-state-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf 'postflight-throttle-state-failed\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
     fi
     if [[ -n "$SAMPLER_PID" ]]; then
-        sample_count="$(awk -F, 'NR > 1 && NF == 9 { count++ } END { print count + 0 }' "$RESULTS/host-samples.csv" 2>/dev/null)"
-        if (( sample_count < 1 )) || ! awk -F, 'NR == 1 { next } NF != 9 { exit 1 }' "$RESULTS/host-samples.csv"; then
-            printf 'host-sample-validation-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        sample_count="$(awk -F, 'NR > 1 && NF == 9 { count++ } END { print count + 0 }' "$HOST_SAMPLES" 2>/dev/null)"
+        if (( sample_count < 1 )) || ! awk -F, 'NR == 1 { next } NF != 9 { exit 1 }' "$HOST_SAMPLES"; then
+            printf 'host-sample-validation-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
         fi
     elif (( status == 0 )); then
-        printf 'host-sampler-not-started\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf 'host-sampler-not-started\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
     fi
     if [[ "$DOCKER_RESOURCES_ACTIVE" == true ]]; then
         capture_docker_logs || {
-            printf 'container-evidence-ownership-check-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+            printf 'container-evidence-ownership-check-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
         }
         remove_owned_docker_resources || cleanup_failed=1
@@ -225,7 +411,7 @@ cleanup() {
         remaining_images="$(record_remaining_docker_resources image)" || cleanup_failed=1
         remaining_networks="$(record_remaining_docker_resources network)" || cleanup_failed=1
     fi
-    cp -a "$RESULTS/." "$UPLOAD_STAGING/" || cleanup_failed=1
+    cp -a "$RESULTS/." "$UPLOAD_STAGING/" || { cleanup_failed=1; evidence_safe=0; }
     for credential in "$SILO_ROOT"/store-secrets/root-{user,password} \
         {"$PUBLISH_SILO_SETTINGS","$CONTAINER_SILO_SETTINGS"}/CameraAgent__Silo__{AccessKey,SecretKey}; do
         [[ -f "$credential" ]] || continue
@@ -254,33 +440,29 @@ cleanup() {
             evidence_safe=0
         fi
     fi
-    chmod -R u+w "$TEMP_ROOT" >/dev/null 2>&1 || {
-        printf 'temp-root-permission-reset-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
-    }
-    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$TEMP_ROOT" || {
-        printf 'temp-root-removal-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
-    }
-    if [[ -e "$TEMP_ROOT" || -L "$TEMP_ROOT" ]]; then
-        printf 'temp-root-remains\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
+    # The upload directory may already hold workflow metadata and live evidence.
+    # Publish only the scanned snapshot and leave every existing file in place.
+    if (( evidence_safe != 0 && processes_stopped != 0 )); then
+        copy_missing_evidence "$UPLOAD_STAGING" "$UPLOAD_RESULTS" || cleanup_failed=1
     fi
-    rm -rf -- "$UPLOAD_RESULTS" || {
-        printf 'prior-upload-destination-removal-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
-    }
-    if (( evidence_safe != 0 )); then
-        if ! mv "$UPLOAD_STAGING" "$UPLOAD_RESULTS"; then
+    if (( processes_stopped != 0 )); then
+        chmod -R u+w "$TEMP_ROOT" >/dev/null 2>&1 || {
+            printf 'temp-root-permission-reset-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
-        fi
-    else
-        rm -rf -- "$UPLOAD_STAGING" || cleanup_failed=1
+        }
+        python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$TEMP_ROOT" || {
+            printf 'temp-root-removal-failed\n' >> "$CLEANUP_ERRORS"
+            cleanup_failed=1
+        }
+    fi
+    if [[ -e "$TEMP_ROOT" || -L "$TEMP_ROOT" ]]; then
+        printf 'temp-root-remains\n' >> "$CLEANUP_ERRORS"
+        cleanup_failed=1
     fi
     if (( status == 0 && cleanup_failed != 0 )); then
         status=1
     fi
-    if (( evidence_safe != 0 )) && [[ -d "$UPLOAD_RESULTS" ]]; then
+    if [[ -d "$UPLOAD_RESULTS" ]]; then
         jq -n \
             --argjson exitCode "$status" \
             --argjson cleanupFailed "$cleanup_failed" \
@@ -301,20 +483,29 @@ if [[ ! -d "${HVO_OPENNGC_CATALOG_BUNDLE:-}" || -L "${HVO_OPENNGC_CATALOG_BUNDLE
     fail "HVO_OPENNGC_CATALOG_BUNDLE must name the verified standalone OpenNGC bundle directory"
 fi
 
-for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk nproc python3 readelf readlink sha256sum sqlite3 stat tar tee timeout wc; do
+for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk mktemp nproc ps python3 readelf readlink setsid sha256sum sqlite3 stat tar tee timeout wc; do
     require_command "$command"
 done
 
 # Fail before invoking dotnet or creating any ARM64 workload resources.
 dotnet_runtime_home_check || fail "runner runtime directory is unusable"
 
+upload_path="$(readlink -m -- "$UPLOAD_RESULTS")"
+private_path="$(readlink -m -- "$TEMP_ROOT")"
+[[ "${upload_path%/}/" != "${private_path%/}/"* && "${private_path%/}/" != "${upload_path%/}/"* ]] || \
+    fail "upload evidence and private runtime state must use separate directory trees"
+
 mkdir -m 700 "$TEMP_ROOT"
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-mkdir -p "$RESULTS" "$AGENT_ROOT/home" "$AGENT_ROOT/identity" "$AGENT_ROOT/provisioning" \
+mkdir -p "$UPLOAD_RESULTS" "$RESULTS" "$AGENT_ROOT/home" "$AGENT_ROOT/identity" "$AGENT_ROOT/provisioning" \
     "$DATA_PROTECTION_ROOT" "$TEMP_ROOT/publish" "$PUBLISH_SMOKE_ROOT/home" \
     "$PUBLISH_SMOKE_ROOT/identity" "$PUBLISH_SMOKE_ROOT/provisioning" "$PUBLISH_SMOKE_ROOT/data-protection"
+trap 'interrupt INT 130' INT
+trap 'interrupt TERM 143' TERM
+printf 'phase,elapsed_seconds\n' > "$PHASE_DURATIONS"
+printf 'timestamp_utc,temperature_millic,throttle,mem_available_kib,load_1m,temp_available_kib,docker_available_kib,disk_read_sectors,disk_write_sectors\n' > "$HOST_SAMPLES"
+start_phase preflight
+start_background WATCHDOG_PID watch_parent </dev/null >/dev/null 2>&1
 chmod 700 "$TEMP_ROOT" "$STATE_ROOT" "$AGENT_ROOT" "$DATA_PROTECTION_ROOT" "$PUBLISH_SMOKE_ROOT"
 
 HOST_ARCH="$(uname -m)"
@@ -367,6 +558,7 @@ readonly NETWORK_TRANSPORT
 DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}')"
 readonly DOCKER_ROOT
 [[ -n "$DOCKER_ROOT" && -d "$DOCKER_ROOT" ]] || fail "Docker root is unavailable"
+start_background SAMPLER_PID sample_host >> "$HOST_SAMPLES"
 DOCKER_SOURCE="$(findmnt -no SOURCE --target "$DOCKER_ROOT")"
 TEMP_SOURCE="$(findmnt -no SOURCE --target "$TEMP_BASE")"
 WORKSPACE_SOURCE="$(findmnt -no SOURCE --target "$REPO_ROOT")"
@@ -428,24 +620,6 @@ jq -n \
     '{schemaVersion:"hvo-arm64-runner-preflight-v1",architecture:$architecture,docker:{os:$os,architecture:$dockerArchitecture,version:$dockerVersion,storageSource:$dockerStorageSource},kernel:$kernel,dotnetSdk:$sdk,sqliteVersion:$sqliteVersion,processorCount:$processorCount,memoryBytes:$memoryBytes,runnerStorageSource:$runnerStorageSource,workspaceStorageSource:$workspaceStorageSource,networkInterface:$networkInterface,networkTransport:$networkTransport,wiredCarrierAvailable:$wiredCarrierAvailable,piModel:$piModel,initialThrottle:$initialThrottle}' \
     > "$RESULTS/preflight.json"
 
-printf 'timestamp_utc,temperature_millic,throttle,mem_available_kib,load_1m,temp_available_kib,docker_available_kib,disk_read_sectors,disk_write_sectors\n' > "$RESULTS/host-samples.csv"
-(
-    while true; do
-        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-            "$(read_temperature_millic)" \
-            "$(read_throttle)" \
-            "$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)" \
-            "$(awk '{ print $1 }' /proc/loadavg)" \
-            "$(df -Pk "$TEMP_BASE" | awk 'NR == 2 { print $4 }')" \
-            "$(df -Pk "$DOCKER_ROOT" | awk 'NR == 2 { print $4 }')" \
-            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $6 } END { print total + 0 }' /proc/diskstats)" \
-            "$(awk '$3 !~ /^(loop|ram|dm-)/ { total += $10 } END { print total + 0 }' /proc/diskstats)"
-        sleep 5
-    done
-) >> "$RESULTS/host-samples.csv" &
-SAMPLER_PID=$!
-
 readonly CAMERA_PROJECT="$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj"
 readonly REPLAY_RUNNER_PROJECT="$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj"
 readonly CAMERA_TESTS="$REPO_ROOT/tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj"
@@ -465,49 +639,39 @@ readonly DOCKER_SERVER_ID
 
 [[ -z "$(git -C "$REPO_ROOT" status --porcelain=v1)" ]] || fail "source tree is dirty"
 
-printf 'phase,elapsed_seconds\n' > "$RESULTS/phase-durations.csv"
-phase_started=$SECONDS
+finish_phase
+start_phase build
 
-dotnet tool restore
+run_workload dotnet tool restore
 "$SCRIPT_DIR/test:linux-build-rids" --output "$RESULTS/build-rid-contract.json"
 for project in "$CAMERA_PROJECT" "$REPLAY_RUNNER_PROJECT" "$CAMERA_TESTS" "$ACCEPTANCE_TESTS" "$CATALOG_TESTS" "$CLI_TESTS"; do
-    dotnet restore "$project" --runtime linux-arm64
-    dotnet build "$project" --no-restore --configuration Release --runtime linux-arm64 -warnaserror
+    run_workload dotnet restore "$project" --runtime linux-arm64
+    run_workload dotnet build "$project" --no-restore --configuration Release --runtime linux-arm64 -warnaserror
 done
-printf 'build,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
+unit_tests_started=$SECONDS
 # Record the exact selection so the evidence shows any by-name exclusion that applied to this run.
-printf '%s\n' "$UNIT_FILTER" > "$RESULTS/unit-filter.txt"
+printf '%s\n' "$UNIT_FILTER" > "$UPLOAD_RESULTS/unit-filter.txt"
 [[ ! -e /tmp/hvo-no-docker.sock && ! -L /tmp/hvo-no-docker.sock ]] || fail "the disabled Unit Docker endpoint exists"
 for entry in \
     "$CAMERA_TESTS:cameraagent" \
     "$ACCEPTANCE_TESTS:cameraagent-acceptance" \
     "$CATALOG_TESTS:catalog-sqlite" \
     "$CLI_TESTS:deployment-cli"; do
-    project="${entry%%:*}"
-    name="${entry##*:}"
-    mkdir -p "$RESULTS/unit-$name"
     # The deployment CLI's installer-flow cases are Inconclusive without the production catalog bundle, and this
     # lane refuses any result that is not Passed, so the bundle the script was given is passed through.
-    HVO_PRODUCTION_CATALOG_BUNDLE="$BUNDLE" \
-    DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
-        dotnet test "$project" --no-build --configuration Release --runtime linux-arm64 --filter "$UNIT_FILTER" \
-        --results-directory "$RESULTS/unit-$name" --logger "trx;LogFileName=unit-$name-arm64.trx"
-    trx="$RESULTS/unit-$name/unit-$name-arm64.trx"
-    # Shared with scripts/test:cameraagent-ui; anchored to the result element rather than to the
-    # line, because a collapsed TRX defeats a line-oriented check in both directions (#769).
-    trx_assert_executed_and_passed "$trx" "$name Unit" || fail "$name Unit evidence did not record an executed, passing run"
+    run_unit_project "${entry%%:*}" "${entry##*:}"
 done
-printf 'unit-tests,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+printf 'unit-tests,%s\n' "$((SECONDS - unit_tests_started))" >> "$PHASE_DURATIONS"
 [[ "$(docker info --format '{{.ID}}')" == "$DOCKER_SERVER_ID" ]] || fail "Docker daemon changed after Unit tests"
 
-phase_started=$SECONDS
-dotnet restore "$CAMERA_PROJECT" --runtime linux-arm64
-dotnet publish "$CAMERA_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
+start_phase publish
+run_workload dotnet restore "$CAMERA_PROJECT" --runtime linux-arm64
+run_workload dotnet publish "$CAMERA_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
     --self-contained false -p:UseAppHost=true --output "$TEMP_ROOT/publish"
-dotnet restore "$REPLAY_RUNNER_PROJECT" --runtime linux-arm64
-dotnet publish "$REPLAY_RUNNER_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
+run_workload dotnet restore "$REPLAY_RUNNER_PROJECT" --runtime linux-arm64
+run_workload dotnet publish "$REPLAY_RUNNER_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
     --output "$TEMP_ROOT/replay-runner-publish"
 file "$TEMP_ROOT/publish/HVO.SkyMonitor.CameraAgent" | tee "$RESULTS/publish-elf.txt"
 readelf -h "$TEMP_ROOT/publish/HVO.SkyMonitor.CameraAgent" >> "$RESULTS/publish-elf.txt"
@@ -542,27 +706,27 @@ fi
     cd "$TEMP_ROOT/replay-runner-publish"
     find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RESULTS/replay-runner-linux-arm64.sha256"
 )
-printf 'publish,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
-HVO_INSTALLER_ALLOW_TEST_ROOT=1 dotnet run --project "$REPO_ROOT/src/HVO.SkyMonitor.Deployment.Cli" \
+start_phase catalog-install
+HVO_INSTALLER_ALLOW_TEST_ROOT=1 run_workload dotnet run --project "$REPO_ROOT/src/HVO.SkyMonitor.Deployment.Cli" \
     --no-build --configuration Release --runtime linux-arm64 -- \
     catalog install --catalog-bundle "$BUNDLE" --product-root "$STATE_ROOT" \
     > "$RESULTS/catalog-install.log"
 readonly CATALOG_DATABASE="$CATALOG_ROOT/current/hyg_v44.sqlite"
 [[ "$(sqlite3 "$CATALOG_DATABASE" 'PRAGMA quick_check;')" == ok ]] || fail "installed catalog quick_check failed"
 sha256sum "$CATALOG_DATABASE" > "$RESULTS/catalog-database.sha256"
-printf 'catalog-install,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
 git -C "$REPO_ROOT" rev-parse HEAD > "$RESULTS/source-revision.txt"
-phase_started=$SECONDS
+start_phase image-build
 # The dotnet-sdk and dotnet-aspnet alias stages carry the pinned base images on their FROM lines.
 mapfile -t base_images < <(awk '$1 == "FROM" && $3 == "AS" && ($4 == "dotnet-sdk" || $4 == "dotnet-aspnet") { print $2 }' "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/Dockerfile" | sort -u)
 printf '[]\n' > "$RESULTS/base-images.json"
 SDK_IMAGE_DIGEST=""
 ASPNET_IMAGE_DIGEST=""
 for base_image in "${base_images[@]}"; do
-    docker pull --platform linux/arm64 "$base_image" >/dev/null
+    run_workload docker pull --platform linux/arm64 "$base_image" >/dev/null
     docker image inspect "$base_image" > "$TEMP_ROOT/base-image.json"
     jq -e '.[0].Architecture == "arm64" and .[0].Os == "linux" and (.[0].RepoDigests | length > 0)' \
         "$TEMP_ROOT/base-image.json" >/dev/null || fail "base image is not immutable native Linux ARM64: $base_image"
@@ -581,7 +745,7 @@ for base_image in "${base_images[@]}"; do
 done
 readonly SDK_IMAGE_DIGEST ASPNET_IMAGE_DIGEST
 [[ -n "$SDK_IMAGE_DIGEST" && -n "$ASPNET_IMAGE_DIGEST" ]] || fail "resolved base-image digests are incomplete"
-docker build --pull --platform linux/arm64 --build-arg "HVO_SOURCE_REVISION=$(<"$RESULTS/source-revision.txt")" \
+run_workload docker build --pull --platform linux/arm64 --build-arg "HVO_SOURCE_REVISION=$(<"$RESULTS/source-revision.txt")" \
     --build-arg "SOURCE_DATE_EPOCH=$(git -C "$REPO_ROOT" show -s --format=%ct "$(<"$RESULTS/source-revision.txt")")" \
     --build-arg "DOTNET_SDK_IMAGE=$SDK_IMAGE_DIGEST" \
     --build-arg "DOTNET_ASPNET_IMAGE=$ASPNET_IMAGE_DIGEST" \
@@ -593,7 +757,7 @@ image_config="$(tar -xOf "$TEMP_ROOT/image.tar" manifest.json | jq -er 'if lengt
 image_config_digest="$(tar -xOf "$TEMP_ROOT/image.tar" "$image_config" | sha256sum)"
 image_config_digest="sha256:${image_config_digest%% *}"
 printf '%s\n' "$image_config_digest" > "$RESULTS/image-config-digest.txt"
-docker load --input "$TEMP_ROOT/image.tar" > "$RESULTS/docker-load.log"
+run_workload docker load --input "$TEMP_ROOT/image.tar" > "$RESULTS/docker-load.log"
 IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
 rm -f -- "$TEMP_ROOT/image.tar"
 printf '%s\n' "$IMAGE_ID" | tee "$RESULTS/image-id.txt"
@@ -623,12 +787,12 @@ grep -q '"protocolVersion":1' "$RESULTS/replay-runner-image-capabilities.json" \
 grep -q '"status":"Completed"' "$RESULTS/replay-runner-image-capabilities.json" \
     || fail "embedded replay runner did not complete warmup"
 docker history --no-trunc "$IMAGE_ID" > "$RESULTS/image-history.txt"
-printf 'image-build,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
-python3 -B "$SILO_SMOKE" prepare "$RUN_KEY" "$SILO_NETWORK" "$SILO_ROOT" \
+start_phase silo-setup
+run_workload python3 -B "$SILO_SMOKE" prepare "$RUN_KEY" "$SILO_NETWORK" "$SILO_ROOT" \
     "$PUBLISH_SILO_SETTINGS" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
-printf 'silo-setup,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
 OWNER_PASSWORD="Arm64-$(tr -d '-' </proc/sys/kernel/random/uuid)-Aa1!"
 readonly OWNER_PASSWORD
@@ -643,10 +807,10 @@ readonly INSTALL_TOKEN
         "$CONFIG_PATH" > "$PUBLISH_SMOKE_CONFIG"
 )
 
-phase_started=$SECONDS
-(
+start_phase publish-smoke
+run_published_apphost() {
     cd "$TEMP_ROOT/publish"
-    exec env \
+    exec setsid -- env \
         ASPNETCORE_ENVIRONMENT=Production \
         ASPNETCORE_URLS=http://127.0.0.1:0 \
         HOME="$PUBLISH_SMOKE_ROOT/home" \
@@ -668,8 +832,8 @@ phase_started=$SECONDS
         DeviceProvisioning__StateDirectory="$PUBLISH_SMOKE_ROOT/provisioning" \
         InstallationVerification__Token="$INSTALL_TOKEN" \
         ./HVO.SkyMonitor.CameraAgent
-) > "$RESULTS/publish-smoke.log" 2>&1 &
-PUBLISH_PID=$!
+}
+start_background PUBLISH_PID run_published_apphost > "$RESULTS/publish-smoke.log" 2>&1
 # CameraCaptureService emits this only after ApplicationStarted and module initialization.
 readonly PUBLISH_READY_SIGNAL='Camera module Virtual Sky Camera initialized'
 readonly SILO_READY_SIGNAL='CameraAgent Silo storage state silo-ready'
@@ -684,19 +848,18 @@ while (( SECONDS < deadline )); do
 done
 grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not report application readiness"
 grep -Fq "$SILO_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not verify its Silo binding"
-set +e
-stop_process "$PUBLISH_PID"
-publish_exit=$?
-set -e
+stop_process_group "$PUBLISH_PID" 45 || fail "published CameraAgent process group did not stop"
+publish_exit=0
+wait "$PUBLISH_PID" || publish_exit=$?
 PUBLISH_PID=""
 (( publish_exit == 0 )) || fail "published CameraAgent did not stop cleanly"
 if grep -Eq '\[[^]]+ (ERR|FTL)\]|Unhandled exception' "$RESULTS/publish-smoke.log"; then
     fail "published CameraAgent logged a runtime error"
 fi
-printf 'publish-smoke,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+finish_phase
 
-phase_started=$SECONDS
-timeout 60 docker run --detach \
+start_phase container-smoke
+run_workload timeout 60 docker run --detach \
     --pull never \
     --name "$CONTAINER" \
     --label "$OWNERSHIP_LABEL" \
@@ -748,16 +911,16 @@ done
 [[ "$(docker exec "$CONTAINER" uname -m)" == aarch64 ]] || fail "container process is not native AArch64"
 [[ "$(docker inspect --format '{{.Image}}' "$CONTAINER")" == "$IMAGE_ID" ]] || fail "container did not start from the retained image ID"
 docker stats --no-stream --format '{{json .}}' "$CONTAINER" > "$RESULTS/container-stats.json"
-(
+sample_container() {
     while timeout 30 docker container inspect "$CONTAINER" >/dev/null 2>&1; do
         timeout 30 docker stats --no-stream --format '{{json .}}' "$CONTAINER" |
             jq -c --arg sampledUtc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '. + {sampledUtc:$sampledUtc}' || true
         sleep 5
     done
-) > "$RESULTS/container-samples.jsonl" &
-CONTAINER_SAMPLER_PID=$!
+}
+start_background CONTAINER_SAMPLER_PID sample_container > "$RESULTS/container-samples.jsonl"
 
-timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
+run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     -H "X-HVO-Installation-Token: $INSTALL_TOKEN" \
     http://127.0.0.1:8080/api/internal/owner-bootstrap/installation-verification \
     > "$RESULTS/installation-verification.json"
@@ -796,7 +959,7 @@ if grep -Fq 'Created camera module ZwoAsi' "$RESULTS/cameraagent.log"; then
     fail "ZWO module was created during VirtualSky smoke"
 fi
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "$CONTAINER")" == healthy ]] || fail "CameraAgent was not healthy before shutdown"
-timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
+run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     http://127.0.0.1:8080/health > "$RESULTS/health.json"
 jq -e '
     ([.checks[] | select(.status == "Unhealthy")] | length) == 0 and
@@ -804,7 +967,7 @@ jq -e '
         all(.[]; . as $required | any($health.checks[]; .name == $required and .status == "Healthy")))
 ' "$RESULTS/health.json" >/dev/null || fail "CameraAgent detailed health contains an unhealthy or missing required check"
 
-docker stop --time 45 "$CONTAINER" >/dev/null
+run_workload docker stop --time 45 "$CONTAINER" >/dev/null
 capture_docker_logs
 [[ "$(docker inspect --format '{{.State.ExitCode}}' "$CONTAINER")" == 0 ]] || fail "CameraAgent did not exit cleanly"
 grep -Fq 'Capture lane workers drained before shutdown' "$RESULTS/cameraagent.log" || fail "CameraAgent did not report drained capture lanes"
@@ -830,9 +993,9 @@ pending_count="$(sqlite3 "$RAW_INGRESS_DATABASE" "SELECT count(*) FROM capture_l
 (( pending_count == 0 )) || fail "capture lanes retained non-completed work after shutdown"
 abandoned_count="$(sqlite3 "$RAW_INGRESS_DATABASE" "SELECT count(*) FROM capture_lane_work WHERE state = 'abandoned';")"
 (( abandoned_count == 0 )) || fail "capture lanes abandoned work during the bounded smoke"
-python3 -B "$SILO_SMOKE" verify-captures "$RUN_KEY" "$SILO_NETWORK" "$AGENT_ROOT" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
-printf 'container-smoke,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+run_workload python3 -B "$SILO_SMOKE" verify-captures "$RUN_KEY" "$SILO_NETWORK" "$AGENT_ROOT" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
+finish_phase
 du -sb "$AGENT_ROOT" > "$RESULTS/retained-storage-bytes.txt"
 du -sb "$SILO_ROOT/silo" | awk '{ print $1 }' > "$RESULTS/silo-retained-storage-bytes.txt"
 
-printf 'Native ARM64 CameraAgent evidence completed: %s\n' "$RESULTS"
+printf 'Native ARM64 CameraAgent evidence completed: %s\n' "$UPLOAD_RESULTS"

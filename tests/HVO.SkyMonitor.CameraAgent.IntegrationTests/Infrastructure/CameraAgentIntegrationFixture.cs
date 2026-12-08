@@ -44,7 +44,8 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
         Action<IServiceCollection>? configureServices = null,
         IReadOnlyDictionary<string, string?>? settings = null,
         string? storageRoot = null,
-        Func<string, string>? configureCamera = null)
+        Func<string, string>? configureCamera = null,
+        bool useKestrel = false)
     {
         _storageRoot = Path.GetFullPath(storageRoot ?? Path.Combine(Path.GetTempPath(), $"hvo-cameraagent-standalone-integration-{Guid.NewGuid():N}"));
         Directory.CreateDirectory(_storageRoot);
@@ -104,6 +105,9 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
             });
         });
 
+        if (useKestrel)
+            _agentFactory.UseKestrel(0);
+
         using var scope = _agentFactory.Services.CreateScope();
         var ownerManager = scope.ServiceProvider.GetRequiredService<Microsoft.AspNetCore.Identity.UserManager<ApplicationUser>>();
         var owner = await ownerManager.FindByEmailAsync("owner@cameraagent.integration").ConfigureAwait(false)
@@ -125,7 +129,11 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
     public HttpClient CreateCameraAgentClient()
     {
         EnsureInitialized();
-        return _agentFactory!.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        return _agentFactory!.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = _agentFactory.ClientOptions.BaseAddress,
+            AllowAutoRedirect = false
+        });
     }
 
     /// <summary>A handler that sends requests to the in-process CameraAgent, for a client that builds its own HttpClient.</summary>
