@@ -19,6 +19,9 @@ import shutil
 import stat
 import sys
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wave4_release import check_release_artifact, check_release_claims, check_release_receipt
 
 SCHEMA = Path(__file__).resolve().parents[2] / "docs/silo-qualification/wave4-silo-qualification-evidence.schema.json"
 MANIFEST = "manifest.json"
@@ -336,6 +339,7 @@ def verify_manifest(bundle, schemas, *, plan_numbers=False):
         references.append(bundle["release"]["verificationEvidence"])
     for name, track in bundle["tracks"].items():
         results = track.get("results", {})
+        check_release_claims(results, bundle["release"], f"{name} results")
         references.extend(results.get("evidence", []))
         if name == "populated" and "publicationPowerLossEvidence" in results:
             references.append(results["publicationPowerLossEvidence"])
@@ -361,16 +365,17 @@ def verify_manifest(bundle, schemas, *, plan_numbers=False):
         inventory.add(entry["path"])
     missing = set(references) - {entry["path"] for entry in bundle["artifacts"]}
     require(not missing, f"unlisted evidence references: {sorted(missing)!r}")
+    return set(references)
 
 
 def validate_manifest_json(content, schema_documents):
     bundle = decode_json(content)
-    verify_manifest(bundle, [Wave4Schema(decode_json(doc)) for doc in schema_documents])
+    references = verify_manifest(bundle, [Wave4Schema(decode_json(doc)) for doc in schema_documents])
     # Recheck the bytes as the embedded plan checker will parse them.
     plan_bundle = decode_json(content, plan_float)
     verify_manifest(plan_bundle, [Wave4Schema(decode_json(doc, plan_float)) for doc in schema_documents],
                     plan_numbers=True)
-    return bundle
+    return bundle, references
 
 
 class ArtifactPaths:
@@ -573,7 +578,8 @@ def verify_bundle_files(root_fd, schema_documents):
     check_darwin_acl(root_fd, "bundle root")
     with open_regular(root_fd, MANIFEST) as (source, manifest_info):
         check_darwin_acl(source.fileno(), MANIFEST)
-        bundle = validate_manifest_json(source.read(), schema_documents)
+        bundle, references = validate_manifest_json(source.read(), schema_documents)
+    release = bundle["release"]
     expected = {entry["path"]: entry["sha256"] for entry in bundle["artifacts"]}
     seen = {identity(root)}
     inventory = ArtifactPaths()
@@ -596,7 +602,10 @@ def verify_bundle_files(root_fd, schema_documents):
             require(identity(info) == identity(current), f"artifact changed during validation: {path!r}")
             check_darwin_acl(source.fileno(), path)
             digest = hashlib.file_digest(source, "sha256").hexdigest()
-        require(digest == expected.pop(path), f"SHA-256 mismatch: {path!r}")
+            require(digest == expected.pop(path), f"SHA-256 mismatch: {path!r}")
+            if bundle["executionMode"] == "live" and path in references:
+                check_release_artifact(source, release, path, lambda stream: decode_json(stream.read()),
+                                       decision2=path == release.get("verificationEvidence"))
     require(not expected, f"missing files: {sorted(expected)!r}")
     return bundle
 
@@ -679,7 +688,10 @@ def package(args):
         schemas = schema_inputs(args.schema, output_ancestors)
         release = decode_json(read_input(args.release, output_ancestors))
         if isinstance(release, dict) and "release" in release:
+            receipt = release
             release = release["release"]
+            if isinstance(release, dict):
+                check_release_receipt(receipt, release, "--release")
         tracks = load_tracks(args, output_ancestors)
         staging = nullcontext(None) if args.dry_run else private_stage(parent_fd, output.name)
         with staging as stage_fd:

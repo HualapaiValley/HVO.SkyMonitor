@@ -23,13 +23,17 @@ import time
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wave4_release import BASELINE_TAG, WAVE4_TAG, add_release_arguments, select_release
+
 
 SILO = "/api/v1/operations/silo/"
 RESTORE = SILO + "restore/"
 EVIDENCE = "restore-campaign-evidence.json"
 MANIFEST = "restore-campaign.json"
-TARGET_RELEASE = {
-    "tag": "v0.10.0-beta.1", "stateContract": "cameraagent-silo-state-v1",
+RELEASE_CONTRACT = {
+    "stateContract": "cameraagent-silo-state-v1",
     "stockSiloIndexDigest": "sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
 }
 WINDOW_HOURS = {"hour": 1, "day": 24, "week": 168}
@@ -539,6 +543,7 @@ class CampaignOptions:
     lease_expiry_timeout_seconds: float = DEFAULT_LEASE_EXPIRY_TIMEOUT_SECONDS
     pin_min_bytes: int = DEFAULT_PIN_MIN_BYTES
     interrupt_batch_hook: Optional[Callable[[dict], dict]] = None
+    release_tag: str = BASELINE_TAG
 
 
 def selections(options):
@@ -670,7 +675,8 @@ class Campaign:
         self.clock = clock
         self.artifacts = []
         self.baseline = Decimal(str(options.same_route_tcp_mbps)) if options.same_route_tcp_mbps is not None else None
-        self.report = {"formatVersion": 1, "windows": {}, "restartCheckpointAudit": None, "leasePinAudit": None,
+        self.report = {"formatVersion": 1, "releaseTag": options.release_tag,
+                       "windows": {}, "restartCheckpointAudit": None, "leasePinAudit": None,
                        "batchInterruptionAudit": None, "statusCacheMaximumBytes": None,
                        "sameRouteTcpMbps": float(self.baseline) if self.baseline is not None else None,
                        "thresholds": {"restoreMbps": int(MIN_MBPS), "restoreToTcpFraction": float(MIN_TCP_FRACTION)}}
@@ -984,7 +990,8 @@ class Campaign:
         # The bundle describes this one restore slice. Full Track 1 requires both architectures and release provenance.
         track_verdict = "fail" if verdict == "failed" else "blocked"
         save_record(self.output, MANIFEST, {"schemaVersion": 1, "executionMode": "live", "verdict": track_verdict,
-                    "recordedAt": self.report["recordedAt"], "release": TARGET_RELEASE,
+                    "recordedAt": self.report["recordedAt"],
+                    "release": {"tag": self.options.release_tag, **RELEASE_CONTRACT},
                     "tracks": {"populated": {"verdict": track_verdict, "results": {"evidence": [EVIDENCE]},
                                              "note": "Restore campaign only. Full populated qualification requires paired "
                                                      "installed trials and exact-release verification."}},
@@ -1003,6 +1010,8 @@ def run_campaign(options, *, restart_hook=None, lease_expiry_hook=None, telemetr
     A lease hook must witness an active pin at expiry while the file response is open.
     The restart hook must witness a changed writer identity and readiness. An interruption hook arms one batch.
     """
+    require(isinstance(options.release_tag, str) and WAVE4_TAG.fullmatch(options.release_tag),
+            "invalid Wave 4 release tag")
     requested = selections(options)
     require((options.restart_after_batch is None) == (restart_hook is None)
             and (options.restart_after_batch is None or
@@ -1079,6 +1088,7 @@ def main(argv=None):
         "Each command receives its audit context as JSON on stdin and runs without a shell. "
         "The restore-campaign.json bundle references the driver result and checkpoints for the wider qualification."))
     parser.add_argument("--base-url", required=True, help="approved isolated CameraAgent origin")
+    add_release_arguments(parser, default_help=f"default: {BASELINE_TAG}")
     parser.add_argument("--owner-headers", default=os.environ.get("OWNER_HEADERS"), type=Path,
                         help="private curl-format header file (defaults to OWNER_HEADERS)")
     parser.add_argument("--output", required=True, type=Path, help="new or empty private evidence directory")
@@ -1106,6 +1116,7 @@ def main(argv=None):
     parser.add_argument("--allow-loopback-http", action="store_true")
     args = parser.parse_args(argv)
     try:
+        release_tag = select_release(args)
         require(args.owner_headers is not None, "set OWNER_HEADERS or pass --owner-headers")
         hooks = {}
         for name, command, timeout in (("restart_hook", args.restart_command, args.timeout_seconds),
@@ -1123,13 +1134,14 @@ def main(argv=None):
                                   retry_delay_seconds=args.retry_delay_seconds, timeout_seconds=args.timeout_seconds,
                                   lease_expiry_timeout_seconds=args.lease_expiry_timeout_seconds, pin_min_bytes=args.pin_min_bytes,
                                   configured_cache_bytes=args.configured_cache_bytes, same_route_tcp_mbps=args.same_route_tcp_mbps,
-                                  allow_loopback_http=args.allow_loopback_http, interrupt_batch_hook=interrupt)
+                                  allow_loopback_http=args.allow_loopback_http, interrupt_batch_hook=interrupt,
+                                  release_tag=release_tag)
         report = run_campaign(options, expected_items=expected, **hooks)
         print(report["verdict"])
         for reason in report["reasons"]:
             print(reason, file=sys.stderr)
         return 0 if report["verdict"] == "passed" else 1
-    except QualificationError as error:
+    except (QualificationError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1
     except KeyboardInterrupt:

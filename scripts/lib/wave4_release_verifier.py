@@ -15,10 +15,10 @@ import subprocess
 import sys
 
 from cameraagent_silo_runtime import CHILDREN as SILO_PLATFORMS, IMAGE as SILO_IMAGE
+from wave4_release import BASELINE_TAG, add_release_arguments, select_release
 
 
 REPOSITORY = "HualapaiValley/HVO.SkyMonitor"
-WAVE4_TAG = "v0.10.0-beta.1"
 CAMERA_REPOSITORY = "ghcr.io/hualapaivalley/skymonitor-cameraagent"
 STATE_CONTRACT = "cameraagent-silo-state-v1"
 STATE_LABEL = "io.hvo.skymonitor.state-contract"
@@ -28,7 +28,6 @@ MANIFEST = "release.json"
 REQUIRED_ASSETS = {MANIFEST, "hvo-sky-install-linux-x64", "hvo-sky-install-linux-arm64"}
 CHECKSUM_ROW = re.compile(rb"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._-]{0,200})\n")
 MAX_CHECKSUM_ROW = 64 + 2 + 201 + 1
-TAG_PATTERN = re.compile(r"v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}-(beta|rc)\.[1-9][0-9]*")
 ARTIFACT_PATH = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 EXIT_CODE = {"pass": 0, "fail": 1, "blocked": 2}
@@ -57,9 +56,7 @@ def parser():
     )
     cli.add_argument("--release-dir", required=True, help="Directory of already-downloaded release files.")
     cli.add_argument("--release-commit", required=True, help="Owner-approved 40-character lowercase source SHA.")
-    cli.add_argument("--tag", default=WAVE4_TAG,
-                     help=f"Prerelease tag (default: {WAVE4_TAG}). A passing Wave 4 receipt requires the default tag.")
-    cli.add_argument("--version", help="Expected version, which must match the tag without its leading v.")
+    add_release_arguments(cli, default_help=f"default: {BASELINE_TAG}", legacy=True)
     cli.add_argument("--owner-release-cut-ref", help="Reference to the owner's release approval, required for a pass.")
     cli.add_argument("--verification-evidence", help="Bundle-relative path for the receipt, required for a pass.")
     cli.add_argument("--expect-checksums-sha256", help="SHA-256 of SHA256SUMS recorded on the trusted controller.")
@@ -82,15 +79,14 @@ def parser():
 
 def validate_arguments(args):
     require(re.fullmatch(r"[0-9a-f]{40}", args.release_commit), "--release-commit must be 40 lowercase hex digits")
-    require(TAG_PATTERN.fullmatch(args.tag), "--tag must be a version tag of the form vX.Y.Z-beta.N or vX.Y.Z-rc.N")
-    require(args.version is None or args.version == args.tag[1:], "--version must match --tag without the leading v")
+    args.tag = select_release(args)
     if args.expect_checksums_sha256 is not None:
         require(re.fullmatch(r"[0-9a-f]{64}", args.expect_checksums_sha256),
                 "--expect-checksums-sha256 must be 64 lowercase hex digits")
     require(math.isfinite(args.attestation_timeout) and args.attestation_timeout > 0,
             "--attestation-timeout must be a positive finite number of seconds")
     require(not args.installed_silo_digest or args.platform is not None, "--installed-silo-digest requires --platform")
-    can_pass = args.verify_attestations and args.tag == WAVE4_TAG
+    can_pass = args.verify_attestations
     owner_ref = args.owner_release_cut_ref
     if can_pass or owner_ref is not None:
         require(owner_ref and re.search(r"\S", owner_ref) and not re.search(r"[\x00-\x1f\x7f]", owner_ref),
@@ -289,10 +285,6 @@ def verify_release(args, path, directory_fd, receipt):
     verify_attestations(args, path, checksums, camera_digest, receipt["attestations"])
     require_unchanged(path, directory_fd, snapshot)
     receipt["attestationsVerified"] = True
-    if args.tag != WAVE4_TAG:
-        receipt.update(verdict="blocked", reason=f"The Wave 4 evidence schema requires {WAVE4_TAG}.")
-        return
-
     receipt["verdict"] = "pass"
     receipt["release"] = {
         "tag": args.tag, "stateContract": STATE_CONTRACT, "stockSiloIndexDigest": SILO_INDEX,
@@ -392,7 +384,7 @@ def main(argv=None):
                     output = args.output
             validate_arguments(args)
             verify_release(args, path, directory_fd, receipt)
-        except (VerificationError, OSError, KeyboardInterrupt) as error:
+        except (VerificationError, ValueError, OSError, KeyboardInterrupt) as error:
             fail_receipt(receipt, error)
 
         if output is not None:

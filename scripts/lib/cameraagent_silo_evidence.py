@@ -13,9 +13,9 @@ import sqlite3
 import sys
 
 from cameraagent_silo_runtime import CHILDREN, PIN, create_file, encode, require, sync_directory
+from wave4_release import RELEASE_SERIES, WAVE4_TAG
 
 FORMAT = "cameraagent-silo-qualification/1"
-VERSION = "0.10.0-beta.1"
 STATE = "cameraagent-silo-state-v1"
 CADENCE = 20
 WEEK = 7 * 24 * 60 * 60 // CADENCE
@@ -70,9 +70,9 @@ PRE_BETA_LABELS = {"githubProvenance": "unattested-pre-beta", "qualificationMode
                    "canarySignOffEligible": False}
 PRE_BETA_MODE_FIELDS = {"qualificationMode", "canarySignOffEligible"}
 PRE_BETA_NOTICE = ("Pre-beta unattested run. MUST NOT be counted toward #1975 canary sign-off. "
-                   "Re-confirm on the final attested v0.10.0-beta.1 release.")
+                   "Re-confirm on the attested Wave 4 release approved for qualification.")
 _PRERELEASE_IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-PRE_BETA_VERSION = re.compile(rf"{re.escape(VERSION.split('-')[0])}-dev(?:\.{_PRERELEASE_IDENTIFIER})*")
+PRE_BETA_VERSION = re.compile(rf"{re.escape(RELEASE_SERIES)}-dev(?:\.{_PRERELEASE_IDENTIFIER})*")
 CAMERA_PIXEL_FORMATS = ("Mono16", "BayerRggb16")
 POPULATED_PROFILES = {
     ("Mono16", "clean-local"): "monoLocal",
@@ -121,11 +121,12 @@ def pre_beta_labels_match(record):
 def release_mode_matches(source, pre_beta_unattested):
     if not isinstance(source, dict):
         return False
+    version = source.get("version")
     if pre_beta_unattested:
-        version = source.get("version")
         return (isinstance(version, str) and len(version) <= 128 and PRE_BETA_VERSION.fullmatch(version) and
                 pre_beta_labels_match(source))
-    return source.get("githubProvenance") == "verified" and PRE_BETA_MODE_FIELDS.isdisjoint(source)
+    return (isinstance(version, str) and WAVE4_TAG.fullmatch(f"v{version}") and
+            source.get("githubProvenance") == "verified" and PRE_BETA_MODE_FIELDS.isdisjoint(source))
 
 
 class Ledger:
@@ -348,7 +349,7 @@ def combined_status(states):
     return next((state for state in ("pass", "same-daemon-pass", "insufficient-overlap") if state in observed), "missing")
 
 
-def native_reports(paths, *, pre_beta_unattested=False):
+def native_reports(paths, *, pre_beta_unattested=False, release_tag=None):
     """Read each report once so its provenance and artifact hash describe the same bytes."""
     seen = set()
     source = None
@@ -372,6 +373,8 @@ def native_reports(paths, *, pre_beta_unattested=False):
                 HASH.fullmatch(identity["checksumsSha256"]) and
                 re.fullmatch("sha256:[0-9a-f]{64}", identity["imageIndexDigest"]),
                 "aggregate inputs must identify their pinned release")
+        require(release_tag in (None, f"v{identity['version']}"),
+                "native report does not match the selected Wave 4 release")
         if source is None:
             source = identity
         require(source == identity, "aggregate reports identify different releases")
@@ -580,11 +583,10 @@ def missing_populated_evidence(platforms):
             yield f"{platform} is missing " + ", ".join(missing) + "."
 
 
-def export_populated(output, paths):
+def export_populated(output, paths, *, release_tag=None):
     """Stage measured Track 1 evidence for completion with separately accepted records."""
-    inputs = list(native_reports(paths))
+    inputs = list(native_reports(paths, release_tag=release_tag))
     source = inputs[0][0]["source"]
-    require(source["version"] == VERSION, "expected Wave 4 evidence for " + VERSION)
     platforms, failures, files = {}, [], []
     for arch in CHILDREN:
         runs = [run for run, _, _ in inputs if run["architecture"] == arch and
@@ -608,7 +610,7 @@ def export_populated(output, paths):
     manifest = {
         "schemaVersion": 1, "executionMode": "live", "verdict": verdict,
         "recordedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
-        "release": {"tag": "v" + VERSION, "stateContract": STATE, "stockSiloIndexDigest": PIN,
+        "release": {"tag": f"v{source['version']}", "stateContract": STATE, "stockSiloIndexDigest": PIN,
                     "sourceCommit": source["commit"], "cameraAgentImageDigest": source["imageIndexDigest"],
                     "checksumsSha256": source["checksumsSha256"], "checksumsVerified": True, "provenanceVerified": True},
         "tracks": {"populated": {"verdict": verdict, "note": note,
@@ -630,10 +632,10 @@ def export_populated(output, paths):
         raise
 
 
-def aggregate_reports(output, paths, *, pre_beta_unattested=False):
+def aggregate_reports(output, paths, *, pre_beta_unattested=False, release_tag=None):
     """Combine reports for one release and qualification mode."""
     runs, fingerprints = [], []
-    for run, sha256, _ in native_reports(paths, pre_beta_unattested=pre_beta_unattested):
+    for run, sha256, _ in native_reports(paths, pre_beta_unattested=pre_beta_unattested, release_tag=release_tag):
         runs.append(run)
         fingerprints.append({"architecture": run["architecture"], "sha256": sha256,
                              "cameraPixelFormat": run["source"].get("cameraPixelFormat")})

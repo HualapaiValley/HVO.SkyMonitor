@@ -69,7 +69,7 @@
         "verdict": { "const": "blocked" },
         "tracks": { "required": ["canary"], "properties": { "canary": {} }, "additionalProperties": false }
       } },
-      "else": { "properties": { "release": { "properties": { "tag": { "const": "v0.10.0-beta.1" } } } } }
+      "else": { "properties": { "release": { "$ref": "#/$defs/wave4ReleaseTag" } } }
     },
     {
       "if": { "properties": { "tracks": { "additionalProperties": { "$ref": "#/$defs/passingTrack" } } } },
@@ -141,6 +141,10 @@
         "ownerReleaseCutRef": { "$ref": "#/$defs/text" },
         "verificationEvidence": { "$ref": "#/$defs/artifactPath" }
       }
+    },
+    "wave4ReleaseTag": {
+      "required": ["tag"],
+      "properties": { "tag": { "pattern": "^v0\\.10\\.0-beta\\.[1-9][0-9]*(?![\\s\\S])" } }
     },
     "verifiedRelease": {
       "required": [

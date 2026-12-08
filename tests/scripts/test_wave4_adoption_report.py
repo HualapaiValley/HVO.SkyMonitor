@@ -261,8 +261,9 @@ class AdoptionReportTests(unittest.TestCase):
 
     def test_decision_two_requires_nonblank_canonical_release_fields(self):
         schema = self.permissive_schema()
-        for field in ("tag", "stateContract", "stockSiloIndexDigest", "sourceCommit"):
-            for invalid in (None, " ", "mismatched"):
+        for field in ("tag", "stateContract", "stockSiloIndexDigest", "sourceCommit", "checksumsSha256",
+                      "cameraAgentImageDigest", "ownerReleaseCutRef", "checksumsVerified", "provenanceVerified"):
+            for invalid in (None, " ", "\n" if field == "ownerReleaseCutRef" else "mismatched"):
                 with self.subTest(field=field, invalid=invalid):
                     bundle = evidence(dict.fromkeys(TRACKS, "pass"))
                     if invalid is None:
@@ -276,10 +277,12 @@ class AdoptionReportTests(unittest.TestCase):
                     decision = next(gate for gate in report["decisionGates"] if gate["gate"] == "decision2")
                     self.assertEqual(decision["status"], "blocked")
 
-    def test_decision_two_enforces_live_release_pin_with_permissive_schema(self):
+    def test_decision_two_enforces_live_release_series_with_permissive_schema(self):
         schema = self.permissive_schema()
         bundle = evidence(dict.fromkeys(TRACKS, "pass"))
-        for tag, expected in (("v0.10.0-beta.1", "pass"), ("v0.10.0-beta.3", "blocked")):
+        for tag, expected in (("v0.10.0-beta.1", "pass"), ("v0.10.0-beta.3", "pass"), ("v0.10.0-beta.4", "pass"),
+                              ("v0.10.0-beta.04", "blocked"), ("v0.10.0-rc.4", "blocked"),
+                              ("v0.11.0-beta.4", "blocked"), ("v0.10.0-beta.4\n", "blocked")):
             with self.subTest(tag=tag):
                 bundle["release"]["tag"] = tag
                 self.save_manifest(bundle)
@@ -291,6 +294,75 @@ class AdoptionReportTests(unittest.TestCase):
                 self.assertIn("Non-canonical schema override", report["blockingReasons"])
                 decision = next(gate for gate in report["decisionGates"] if gate["gate"] == "decision2")
                 self.assertEqual(decision["status"], expected)
+
+    def test_live_tracks_use_the_same_attested_release_and_reject_mixed_evidence(self):
+        schema = self.permissive_schema()
+        receipt_path = "evidence/release.json"
+        proof_path = "evidence/canary-rehearsal.json"
+        for tag in ("v0.10.0-beta.3", "v0.10.0-beta.4"):
+            with self.subTest(tag=tag):
+                bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+                release = bundle["release"]
+                release.update(tag=tag, verificationEvidence=receipt_path)
+                canary = bundle["tracks"]["canary"]["results"]
+                canary["evidence"].append(proof_path)
+                receipt = {"verdict": "pass", "tag": tag, "checksumsVerified": True, "attestationsVerified": True,
+                           "release": release.copy()}
+                observation = {"release": tag[1:], "releaseProof": {"tag": tag, "commit": release["sourceCommit"]}}
+                rehearsal = {"format": 1, "sheetSha256": "a" * 64, "observations": {"install-held": observation}}
+
+                def save(release_receipt=receipt):
+                    bundle["artifacts"] = bundle["artifacts"][:1]
+                    for path, data in ((receipt_path, release_receipt), (proof_path, rehearsal)):
+                        self.save_json(self.bundle / path, data)
+                        bundle["artifacts"].append({"path": path,
+                                                    "sha256": hashlib.sha256((self.bundle / path).read_bytes()).hexdigest()})
+                    self.save_manifest(bundle)
+
+                save()
+                report = self.report()
+                self.assertEqual(report["adoptionDecision"], READY, report)
+                self.assertEqual(report["releaseTag"], tag)
+                for document, field, value in ((receipt["release"], "tag", "v0.10.0-beta.1"),
+                                                (receipt["release"], "checksumsSha256", "a" * 64),
+                                                (receipt, "attestationsVerified", False),
+                                                (observation["releaseProof"], "tag", "v0.10.0-beta.1"),
+                                                (canary, "releaseTag", "v0.10.0-beta.1")):
+                    with self.subTest(field=field, value=value):
+                        original = document.get(field)
+                        document[field] = value
+                        save()
+                        for schema_path in (verifier.DEFAULT_SCHEMA, schema):
+                            blocked = self.report(schema=schema_path)
+                            self.assertEqual(blocked["adoptionDecision"], "blocked")
+                            self.assertFalse(blocked["verification"]["valid"])
+                        if original is None:
+                            del document[field]
+                        else:
+                            document[field] = original
+                save(dict(release, provenanceVerified=False))
+                blocked = self.report()
+                self.assertEqual(blocked["adoptionDecision"], "blocked")
+                self.assertIn("Decision 2 requires provenanceVerified=true", blocked["verification"]["errors"][0])
+
+    def test_historical_beta1_canary_proof_without_tag_still_binds_the_digests(self):
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+        release = bundle["release"]
+        path = "evidence/historical-canary.json"
+        bundle["tracks"]["canary"]["results"]["evidence"].append(path)
+        proof = {"commit": release["sourceCommit"], "checksumsSha256": release["checksumsSha256"],
+                 "cameraAgentSha256": release["cameraAgentImageDigest"].removeprefix("sha256:"),
+                 "siloSha256": release["stockSiloIndexDigest"].removeprefix("sha256:")}
+        record = {"release": "0.10.0-beta.1", "releaseProof": proof}
+        artifact = {"path": path}
+        bundle["artifacts"].append(artifact)
+        for field, value, expected in ((None, None, READY), ("checksumsSha256", "a" * 64, "blocked"),
+                                       ("tag", "v0.10.0-beta.4", "blocked")):
+            with self.subTest(field=field):
+                self.save_json(self.bundle / path, record if field is None else dict(record, releaseProof=proof | {field: value}))
+                artifact["sha256"] = hashlib.sha256((self.bundle / path).read_bytes()).hexdigest()
+                self.save_manifest(bundle)
+                self.assertEqual(self.report()["adoptionDecision"], expected)
 
     def test_readiness_requires_every_platform_and_fault_window_to_pass(self):
         schema = self.permissive_schema()
