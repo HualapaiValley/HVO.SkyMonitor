@@ -38,7 +38,7 @@ _GATE_LABELS = {
 _REVIEW_DECISION = "ready-for-cutover-review"
 _REVIEW_NOTICE = "Human sign-off is required for cutover."
 # Update with the committed qualification schema when its contract changes.
-_CANONICAL_SCHEMA_SHA256 = "eb4421657be7e197a737edeed276795a7ab95972d20cee43f06e917a313f5ea2"
+_CANONICAL_SCHEMA_SHA256 = "05c632c8696cf970b0a51a4132b10a93e5cc4aa99fc0b191b8d1269f3377f083"
 
 
 class InputError(ValueError):
@@ -300,9 +300,11 @@ def _evidence_gates(verified, bundle, canonical):
         and _nonblank_text(power_loss.get("ownerAuthorizationRef"))
         and power_loss.get("disposableNonProduction") is True
     )
+    # The first root allOf rule pins the release outside synthetic canary rehearsals.
     release_verified = (
         live and release.get("checksumsVerified") is True and release.get("provenanceVerified") is True
         and _matches_canonical(canonical, release, canonical.definitions["release"], ("release",))
+        and _matches_canonical(canonical, bundle, canonical.schema["allOf"][0], ())
         and all(_nonblank_text(release.get(field)) for field in (
             "tag", "stateContract", "stockSiloIndexDigest", "sourceCommit", "cameraAgentImageDigest",
             "checksumsSha256", "ownerReleaseCutRef", "verificationEvidence",

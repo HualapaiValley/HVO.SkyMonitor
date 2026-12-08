@@ -1,0 +1,1 @@
+- CameraAgent Silo canary rehearsals accept a release version or tag, default to the checkout's product version, and check that the private sheet and its release proof identify the selected release. (#1975)

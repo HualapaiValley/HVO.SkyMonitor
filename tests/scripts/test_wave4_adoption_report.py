@@ -276,6 +276,22 @@ class AdoptionReportTests(unittest.TestCase):
                     decision = next(gate for gate in report["decisionGates"] if gate["gate"] == "decision2")
                     self.assertEqual(decision["status"], "blocked")
 
+    def test_decision_two_enforces_live_release_pin_with_permissive_schema(self):
+        schema = self.permissive_schema()
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+        for tag, expected in (("v0.10.0-beta.1", "pass"), ("v0.10.0-beta.3", "blocked")):
+            with self.subTest(tag=tag):
+                bundle["release"]["tag"] = tag
+                self.save_manifest(bundle)
+                out, err = self.run_cli(self.manifest, "--schema", schema, "--json", "--fail-on-blocked", status=2)
+                self.assertEqual(err, "")
+                report = json.loads(out)
+                self.assertTrue(report["verification"]["valid"])
+                self.assertEqual(report["executionMode"], "live")
+                self.assertIn("Non-canonical schema override", report["blockingReasons"])
+                decision = next(gate for gate in report["decisionGates"] if gate["gate"] == "decision2")
+                self.assertEqual(decision["status"], expected)
+
     def test_readiness_requires_every_platform_and_fault_window_to_pass(self):
         schema = self.permissive_schema()
         for track, group, row_names, field, failed in (
