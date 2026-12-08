@@ -77,7 +77,8 @@ internal sealed class FrameFactsPresentationCaptureProcessingStep(
         var factsProduct = PresentationProcessingProducts.CreateMetadataFactsProduct(
             facts, Options.FactsOutputVariant, [sceneArtifact, stackArtifact]);
         var source = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, factsProduct);
-        var payload = FrameFactsPresentation.Create(facts.FactsIdentitySha256, facts.FrameFacts!, Options);
+        var payload = FrameFactsPresentation.Create(facts.FactsIdentitySha256, facts.FrameFacts!, Options,
+            previewProduct.Layout?.Width ?? 0, previewProduct.Layout?.Height ?? 0);
         var product = PresentationProcessingProducts.CreateLayerProduct(
             payload, Options.OutputVariant, [source], FrameFactsPresentation.ProducerVersion);
         LayeredPresentationCaptureProcessing.Add(context, factsProduct, product);

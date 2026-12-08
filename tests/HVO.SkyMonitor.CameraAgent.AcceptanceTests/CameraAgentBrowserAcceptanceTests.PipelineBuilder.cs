@@ -75,7 +75,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 
     private static async Task<JsonNode> ReadInstallerPipelineAsync()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "installer-defaults-5.camera-module.json");
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", $"{CameraConfigurationDefaultsVersion.LatestId}.camera-module.json");
         var fixture = JsonNode.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false))!;
         return fixture["pipeline"]!.DeepClone();
     }

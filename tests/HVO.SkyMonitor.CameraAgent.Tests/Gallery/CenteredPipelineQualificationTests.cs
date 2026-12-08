@@ -38,7 +38,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 [TestClass]
 [TestCategory("Unit")]
 [TestProperty(CameraAgentTestAreas.PropertyName, CameraAgentTestAreas.Gallery)]
-public sealed class CenteredPipelineQualificationTests
+public sealed partial class CenteredPipelineQualificationTests
 {
     private const int Width = 160;
     private const int Height = 128;
@@ -1200,7 +1200,7 @@ public sealed class CenteredPipelineQualificationTests
     private static bool InPatch(double x, double y, PixelPoint center, double halfWidth) =>
         Math.Abs(x - center.X) <= halfWidth && Math.Abs(y - center.Y) <= halfWidth;
 
-    private static ServiceProvider CreateProvider(string root, TimeProvider clock) =>
+    private static ServiceProvider CreateProvider(string root, TimeProvider clock, Action<IServiceCollection>? configure = null) =>
         ProcessingGraphOperationsTests.CreateProvider(root, new Dictionary<string, string?>(), timeProvider: clock,
             configureServices: services =>
             {
@@ -1209,6 +1209,7 @@ public sealed class CenteredPipelineQualificationTests
                 services.AddSingleton<IDeploymentLocationProtector, DataProtectionDeploymentLocationProtector>();
                 services.AddSingleton<ICelestialCatalog>(new InMemoryCelestialCatalog([]));
                 services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Warning));
+                configure?.Invoke(services);
             });
 
     private static CameraModuleConfig CreateProfile(string root, string cameraId, FrameLayoutDescriptor layout)

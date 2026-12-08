@@ -30,6 +30,8 @@ public sealed partial class InstallerFlowTests
     private const string PresentationChange = "presentation: replaces the scene and environment layers with Scene Style and Frame Facts";
     private const string GraphPolicyDefaults = "installer-defaults-4";
     private const string GraphPolicyChange = "processing graph: optional inputs can be disabled independently";
+    private const string PreviewGeometryDefaults = "installer-defaults-6";
+    private const string PreviewGeometryChange = "presentation: Frame Facts and cloud layers follow the combined preview dimensions";
     private const string NothingToChangeSummary = "Nothing to change: the instance is installed as the answers describe.";
     private static readonly string[] CloudSteps = ["CloudAssessment", "CloudPresentation"];
 
@@ -40,11 +42,18 @@ public sealed partial class InstallerFlowTests
     [DataRow(1, 4)]
     [DataRow(2, 4)]
     [DataRow(3, 4)]
+    [DataRow(4, 6)]
+    [DataRow(5, 6)]
     public async Task InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade(int installedGeneration, int targetGeneration)
     {
         var (installed, root) = ResourceRequest(RequireProductionCatalogBundle(), Guid.NewGuid());
         installed = installed with { Port = 5130 };
-        var previous = DefaultsDaemon(installed, root, targetGeneration == 4 ? PresentationDefaults : CloudDefaults);
+        var previous = DefaultsDaemon(installed, root, targetGeneration switch
+        {
+            6 => "installer-defaults-5",
+            4 => PresentationDefaults,
+            _ => CloudDefaults
+        });
         var owner = new InstallerOwnerClient();
         try
         {
@@ -57,11 +66,16 @@ public sealed partial class InstallerFlowTests
             if (installedGeneration <= 2)
                 AssertFrozenGeneration(installedJson, original.ApplicationIdentity, installedGeneration);
             else
-                Assert.AreEqual(CameraConfigurationDefaults.Shipped[2].Generate(installed, original.ApplicationIdentity).Json,
+                Assert.AreEqual(CameraConfigurationDefaults.Shipped[installedGeneration - 1].Generate(installed, original.ApplicationIdentity).Json,
                     installedJson);
 
             using var target = CameraConfigurationDefaults.Use(CameraConfigurationDefaults.Shipped.Take(targetGeneration).ToArray());
-            var requiredImage = targetGeneration == 4 ? GraphPolicyDefaults : PresentationDefaults;
+            var requiredImage = targetGeneration switch
+            {
+                6 => PreviewGeometryDefaults,
+                4 => GraphPolicyDefaults,
+                _ => PresentationDefaults
+            };
             var refused = await RunInstallProgramAsync(installed, previous, owner);
             Assert.AreEqual((int)InstallerExitCode.Refused, refused.ExitCode, refused.Output);
             StringAssert.Contains(refused.Error, $"{requiredImage} or later", StringComparison.Ordinal);
@@ -85,6 +99,8 @@ public sealed partial class InstallerFlowTests
                 plan.PlanLines.Any(line => line.Contains(PresentationChange, StringComparison.Ordinal)), plan.Output);
             Assert.AreEqual(targetGeneration == 4,
                 plan.PlanLines.Any(line => line.Contains(GraphPolicyChange, StringComparison.Ordinal)), plan.Output);
+            Assert.AreEqual(targetGeneration == 6,
+                plan.PlanLines.Any(line => line.Contains(PreviewGeometryChange, StringComparison.Ordinal)), plan.Output);
             plan.AssertChangedNothing("a plan must leave the installed configuration in place");
 
             var adopted = await RunInstallProgramAsync(request, upgraded, owner);

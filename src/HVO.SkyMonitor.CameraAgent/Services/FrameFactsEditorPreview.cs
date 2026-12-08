@@ -38,6 +38,8 @@ internal static class FrameFactsEditorPreview
     }
 
     private static readonly Lazy<FrameFactsSnapshotV1> Sample = new(CreateSampleSnapshot);
+    private const int SampleWidth = 1936;
+    private const int SampleHeight = 1216;
 
     internal static IReadOnlyList<FrameFactsSampleCorner> SampleCorners(ProcessingNodeOptionsForm form)
     {
@@ -47,10 +49,10 @@ internal static class FrameFactsEditorPreview
         {
             var options = (json ?? JsonSerializer.SerializeToElement(new { })).Deserialize<FrameFactsPresentationOptions>(JsonOptions)!;
             var snapshot = Sample.Value;
-            var payload = FrameFactsPresentation.Create(snapshot.IdentitySha256, snapshot, options);
+            var payload = FrameFactsPresentation.Create(snapshot.IdentitySha256, snapshot, options, SampleWidth, SampleHeight);
             return payload.RichText!.Corners.Select(corner => new FrameFactsSampleCorner(corner.Anchor.ToString(), corner.Font.ToString(),
                 FormattableString.Invariant($"rgb({corner.Color.Red},{corner.Color.Green},{corner.Color.Blue})"),
-                Math.Clamp(corner.SizeMilliPixels / 1000d * 560 / options.WidthPixels, 6, 24),
+                Math.Clamp(corner.SizeMilliPixels / 1000d * 560 / payload.WidthPixels, 6, 24),
                 corner.Lines.Select(static line => string.Concat(line.Runs.Select(static run => run.Text))).ToArray())).ToArray();
         }
         catch (ArgumentException)
@@ -78,8 +80,8 @@ internal static class FrameFactsEditorPreview
             long? whole = kind == FrameFactsValueKind.WholeNumber ? key switch
             {
                 "capture.sequence" => 1284,
-                "capture.width" => 1936,
-                "capture.height" => 1216,
+                "capture.width" => SampleWidth,
+                "capture.height" => SampleHeight,
                 "stack.count" => 5,
                 _ => 1
             } : null;
@@ -109,11 +111,16 @@ internal static class FrameFactsEditorPreview
         if (!form.TryBuild(out var json, out var diagnostics))
             throw new ArgumentException(string.Join(' ', diagnostics.Select(diagnostic => diagnostic.Message)), nameof(form));
         var options = (json ?? JsonSerializer.SerializeToElement(new { })).Deserialize<FrameFactsPresentationOptions>(JsonOptions)!;
-        var payload = FrameFactsPresentation.Create(snapshot.IdentitySha256, snapshot, options);
-        var layout = new ImageLayout(options.WidthPixels, options.HeightPixels, CameraPixelFormat.Mono8, options.WidthPixels);
+        var width = options.WidthPixels == 0 ? ReadDimension("capture.width", SampleWidth) : options.WidthPixels;
+        var height = options.HeightPixels == 0 ? ReadDimension("capture.height", SampleHeight) : options.HeightPixels;
+        var payload = FrameFactsPresentation.Create(snapshot.IdentitySha256, snapshot, options, width, height);
+        var layout = new ImageLayout(payload.WidthPixels, payload.HeightPixels, CameraPixelFormat.Mono8, payload.WidthPixels);
         var raster = PresentationLayerCompositor.CompositeDisplay(layout, new byte[layout.RequiredByteLength],
             [new(payload, true, PresentationRasterBlendMode.Normal, 1_000_000)]);
         return ("data:image/jpeg;base64," + Convert.ToBase64String(JpegImageCodec.EncodeToJpeg(raster.Layout, raster.Pixels, 95)), payload);
+
+        int ReadDimension(string key, int fallback) =>
+            checked((int)(snapshot.Facts.FirstOrDefault(fact => fact.Key == key)?.WholeNumber ?? fallback));
     }
 }
 

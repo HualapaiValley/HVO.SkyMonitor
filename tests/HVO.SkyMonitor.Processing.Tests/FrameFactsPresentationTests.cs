@@ -36,6 +36,32 @@ public sealed class FrameFactsPresentationTests
     }
 
     [TestMethod]
+    [DataRow(0, 0, 484, 304)]
+    [DataRow(480, 0, 480, 304)]
+    [DataRow(0, 300, 484, 300)]
+    [DataRow(480, 300, 480, 300)]
+    public void CanvasUsesPreviewDimensionsForEachUnspecifiedAxis(int width, int height, int expectedWidth, int expectedHeight)
+    {
+        var options = new FrameFactsPresentationOptions { WidthPixels = width, HeightPixels = height };
+        var payload = FrameFactsPresentation.Create(Hash, Snapshot(), options, 484, 304);
+        Assert.AreEqual((expectedWidth, expectedHeight), (payload.WidthPixels, payload.HeightPixels));
+    }
+
+    [TestMethod]
+    public void PreviewSizedCanvasFitsTheCornerOrOmitsItWhenTheMinimumFontCannotFit()
+    {
+        var options = new FrameFactsPresentationOptions { TopLeftTemplate = new string('W', 48) };
+        var payload = FrameFactsPresentation.Create(Hash, Snapshot(), options, 484, 304);
+        var corner = payload.RichText!.Corners[0];
+        Assert.IsLessThan(options.TopLeftSizeMilliPixels, corner.SizeMilliPixels);
+        Assert.AreEqual(options.TopLeftTemplate, corner.Lines[0].Runs[0].Text);
+
+        var tiny = FrameFactsPresentation.Create(Hash, Snapshot(), options, 16, 16);
+        Assert.IsEmpty(tiny.RichText!.Corners[0].Lines);
+        Assert.AreEqual(options.TopLeftTemplate, tiny.RichText.Corners[0].Template);
+    }
+
+    [TestMethod]
     [DataRow("MonoRegular", 0)]
     [DataRow("MonoRegular", 1)]
     [DataRow("MonoRegular", 2)]

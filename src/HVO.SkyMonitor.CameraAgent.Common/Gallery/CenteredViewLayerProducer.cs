@@ -528,52 +528,9 @@ internal sealed class CenteredViewLayerProducer(
     }
 
     private static PresentationRichCornerV1 FitPreviewCorner(PresentationRichCornerV1 corner, double scale, int width, int height)
-    {
-        var preferred = Scale(scale);
-        if (Fits(preferred))
-            return preferred;
-
-        // The text scales, but the compositor's panel padding remains fixed in preview pixels.
-        // If necessary, fit against the actual packaged glyphs down to the supported font floor.
-        var best = Scale(0);
-        if (!Fits(best))
-            throw new ArgumentException("The Frame Facts corner cannot fit the preview.", nameof(corner));
-
-        var lower = 0d;
-        for (var iteration = 0; iteration < 10; iteration++)
-        {
-            var mid = (lower + scale) / 2;
-            var candidate = Scale(mid);
-            if (Fits(candidate))
-            {
-                lower = mid;
-                best = candidate;
-            }
-            else
-                scale = mid;
-        }
-        return best;
-
-        PresentationRichCornerV1 Scale(double factor) => corner with
-        {
-            SizeMilliPixels = Math.Max(4_000, (int)Math.Floor(corner.SizeMilliPixels * factor)),
-            Inset = (int)Math.Floor(corner.Inset * factor),
-            LineSpacing = (int)Math.Floor(corner.LineSpacing * factor)
-        };
-
-        bool Fits(PresentationRichCornerV1 scaled)
-        {
-            try
-            {
-                using var layout = PresentationRichText.Layout(scaled, width, height);
-                return true;
-            }
-            catch (ArgumentException)
-            {
-                return false;
-            }
-        }
-    }
+        => PresentationRichText.TryFitCorner(corner, scale, width, height, out var fitted)
+            ? fitted
+            : throw new ArgumentException("The Frame Facts corner cannot fit the preview.", nameof(corner));
 
     private static void AddTileSegments(PresentationTileMaskV1 mask, CenteredViewPreviewTransform transform,
         List<PresentationSegmentV1> segments)

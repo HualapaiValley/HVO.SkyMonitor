@@ -66,7 +66,9 @@ internal static class CameraConfigurationDefaults
             static (request, identity) => CameraConfiguration.Generate(request, identity, 4)),
         // Preview and durable publication already exist in the supported base images.
         new(5, "pipeline: 13 → 14 steps (adds NightlyPreview)", false,
-            static (request, identity) => CameraConfiguration.Generate(request, identity, 5))
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 5)),
+        new(6, "presentation: Frame Facts and cloud layers follow the combined preview dimensions", true,
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 6))
     ];
 
     private static readonly AsyncLocal<IReadOnlyList<CameraConfigurationGeneration>?> Substitute = new();

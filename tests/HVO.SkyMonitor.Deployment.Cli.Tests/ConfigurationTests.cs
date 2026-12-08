@@ -9,7 +9,7 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed class ConfigurationTests
 {
     private static readonly string[] ExpectedCloudInput = ["$raw"];
-    private static readonly string[] ExpectedCloudLayerInput = ["CloudAssessment"];
+    private static readonly string[] ExpectedCloudLayerInput = ["CloudAssessment", "CombinedPreview"];
     private static readonly string[] ExpectedArchiveDependencies =
         ["$raw", "ProjectedScene", "Calibration", "RollingCombination", "CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"];
     private static readonly string[] ExpectedTelemetryDependencies =
@@ -84,6 +84,8 @@ public sealed class ConfigurationTests
             step.GetProperty("id").GetString() == "ScenePresentation").GetProperty("type").GetString());
         var facts = steps.Single(static step => step.GetProperty("id").GetString() == "EnvironmentPresentation");
         Assert.AreEqual("FrameFactsPresentationLayerV1", facts.GetProperty("type").GetString());
+        Assert.IsFalse(facts.GetProperty("options").TryGetProperty("widthPixels", out _));
+        Assert.IsFalse(facts.GetProperty("options").TryGetProperty("heightPixels", out _));
         Assert.IsFalse(string.IsNullOrWhiteSpace(facts.GetProperty("options").GetProperty("topLeftTemplate").GetString()));
         CollectionAssert.AreEqual(ExpectedManifestDependencies,
             Dependencies(steps.Single(static step => step.GetProperty("id").GetString() == "OverlayManifest")));
@@ -129,8 +131,8 @@ public sealed class ConfigurationTests
         CollectionAssert.AreEqual(ExpectedCloudInput, Dependencies(cloud));
         CollectionAssert.AreEqual(ExpectedCloudLayerInput, Dependencies(layer));
         Assert.AreEqual("references/cloud/clear-reference.manifest.json", cloud.GetProperty("options").GetProperty("clearReferenceManifestPath").GetString());
-        Assert.AreEqual(1936, layer.GetProperty("options").GetProperty("widthPixels").GetInt32());
-        Assert.AreEqual(1216, layer.GetProperty("options").GetProperty("heightPixels").GetInt32());
+        Assert.IsFalse(layer.GetProperty("options").TryGetProperty("widthPixels", out _));
+        Assert.IsFalse(layer.GetProperty("options").TryGetProperty("heightPixels", out _));
         Assert.IsTrue(layer.GetProperty("options").GetProperty("requireQuantifiedAssessment").GetBoolean());
         foreach (var id in new[] { "OverlayManifest", "PresentationMaterializer" })
             CollectionAssert.Contains(Dependencies(steps.Single(step => step.GetProperty("id").GetString() == id)), "CloudPresentation");
