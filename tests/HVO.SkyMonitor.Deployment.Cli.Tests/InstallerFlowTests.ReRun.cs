@@ -434,7 +434,7 @@ public sealed partial class InstallerFlowTests
         public Task<string> ReadInstallationStateAsync(string verificationToken, CancellationToken cancellationToken)
             => inner.ReadInstallationStateAsync(verificationToken, cancellationToken);
 
-        public Task<string> VerifyInstallationAsync(
+        public Task<VerifiedInstallation> VerifyInstallationAsync(
             string verificationToken,
             InstallationVerificationExpectation expectation,
             CancellationToken cancellationToken)

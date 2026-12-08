@@ -307,7 +307,7 @@ public sealed partial class LifecycleContractTests
         StringAssert.Contains(compose, "    cpus: \"1\"\n", StringComparison.Ordinal);
         fixture.Runner.CpuCfsQuota = false;
         var started = fixture.Runner.StartedModels.Count;
-        var lifecycle = new FakeLifecycleClient();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
         using var error = new StringWriter();
 
         var result = await BackupAsync(fixture, lifecycle, error: error);

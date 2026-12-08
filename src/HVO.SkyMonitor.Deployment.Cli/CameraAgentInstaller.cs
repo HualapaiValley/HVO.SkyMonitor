@@ -43,10 +43,12 @@ internal sealed partial class CameraAgentInstaller
         CancellationToken cancellationToken,
         Action<string, int>? portAvailabilityProbe = null,
         IHostEnvironment? hostEnvironment = null,
-        Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>>? stageSiloImage = null)
+        Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>>? stageSiloImage = null,
+        Func<string, string, CatalogInstallationIdentity>? validateInstalledCatalog = null)
     {
         var result = await InstallCoreAsync(request, processRunner, ownerClientFactory, uid, gid,
-            portAvailabilityProbe, hostEnvironment, stageSiloImage ?? SiloImageSnapshot.CreateAsync, cancellationToken).ConfigureAwait(false);
+            portAvailabilityProbe, hostEnvironment, stageSiloImage ?? SiloImageSnapshot.CreateAsync,
+            validateInstalledCatalog ?? CatalogInstaller.ValidateExisting, cancellationToken).ConfigureAwait(false);
         var paths = InstallationPaths.Create(request.ProductRoot, result.InstanceId, ProductionCatalog.DefaultCatalogId);
         var programs = await PathPrograms.PlanAsync(paths, request.ProductionProductRoot, request.Release, result.Image.ImageId,
             operation: null, cancellationToken).ConfigureAwait(false);
@@ -59,6 +61,7 @@ internal sealed partial class CameraAgentInstaller
         uint uid, uint gid, Action<string, int>? portAvailabilityProbe,
         IHostEnvironment? hostEnvironment,
         Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>> stageSiloImage,
+        Func<string, string, CatalogInstallationIdentity> validateInstalledCatalog,
         CancellationToken cancellationToken)
     {
         request.Validate();
@@ -205,19 +208,32 @@ internal sealed partial class CameraAgentInstaller
         {
             var sameInputs = RequestIdentityMatches(retained.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
             // A plan makes the run's refusals and reports what the run would verify; it starts no container (#1966 review).
-            return request.DryRun
-                ? SiloInstallation.PlanReRun(instanceId, sameInputs, completedManifest, completedResult, warnings)
-                : await SiloInstallation.ReRunAsync(docker, paths, instanceId, sameInputs, completedManifest, completedResult, warnings,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+            if (request.DryRun)
+                return SiloInstallation.PlanReRun(instanceId, sameInputs, completedManifest, completedResult, warnings);
+            using var reRunProductLock = OperationLock.Acquire(Path.Combine(paths.OperationsRoot, "deployment.lock"), cancellationToken: cancellationToken);
+            using var reRunInstanceLock = OperationLock.Acquire(Path.Combine(paths.InstanceRoot, ".deployment.lock"), cancellationToken: cancellationToken);
+            var current = await ReadRetainedAsync(paths, cancellationToken).ConfigureAwait(false);
+            if (current is not { Completed: true, Manifest: { } currentManifest, Result: { } currentResult })
+                throw new InstallerException("The installation changed while this re-run was starting; run it again.");
+            sameInputs = RequestIdentityMatches(current.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
+            var verifiedRuntime = await SiloInstallation.ReRunAsync(docker, paths, instanceId, sameInputs, currentManifest, currentResult, warnings, cancellationToken)
+                .ConfigureAwait(false);
+            var token = await CameraAgentLifecycleManager.ReadInstallationVerificationTokenAsync(paths, currentManifest, cancellationToken)
+                .ConfigureAwait(false);
+            var owner = ownerClientFactory(currentResult.Url);
+            var verified = await owner.VerifyInstallationAsync(
+                token, CameraAgentLifecycleManager.CurrentInstallationExpectation(currentManifest, currentResult), cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.CommitVerifiedLocationAsync(paths, currentManifest, verified, cancellationToken).ConfigureAwait(false);
+            return verifiedRuntime;
         }
         if (retained is { Completed: true })
         {
             return request.DryRun
-                ? await PlanReRunAsync(request, retained, paths, instanceId, docker, acquiredImage, uid, gid, warnings, cancellationToken)
+                ? await PlanReRunAsync(request, retained, paths, instanceId, docker, acquiredImage, uid, gid, warnings,
+                    validateInstalledCatalog, cancellationToken)
                     .ConfigureAwait(false)
                 : await ReRunAsync(
-                        request, paths, instanceId, docker, acquiredImage, preflightDaemon, warnings, uid, gid, ownerClientFactory,
+                        request, paths, instanceId, docker, acquiredImage, preflightDaemon, warnings, uid, gid, ownerClientFactory, validateInstalledCatalog,
                         cancellationToken)
                     .ConfigureAwait(false);
         }
@@ -996,7 +1012,7 @@ internal sealed partial class CameraAgentInstaller
             silo);
     }
 
-    private static InstallationResult CreateInstalledResult(
+    internal static InstallationResult CreateInstalledResult(
         InstallRequest request,
         InstallationPaths paths,
         Guid instanceId,
