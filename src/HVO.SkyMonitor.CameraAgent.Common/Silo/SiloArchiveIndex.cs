@@ -67,6 +67,27 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal bool Matches(SiloArchiveMarker archive) => marker == archive;
 
+    internal async ValueTask ClampReplicaRetryDeadlinesAsync(DateTimeOffset deadline, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        // An existing index may still carry replica-miss deadlines written by the old scheduler.
+        await ExecuteAsync(connection, null, """
+            UPDATE archive_work SET next_ticks = $deadline
+            WHERE state IN ('pending', 'blocked') AND next_ticks > $deadline
+                AND reason IN ('archive-journal-version-pending', 'archive-exact-version-pending', 'archive-retention-version-pending');
+            """, cancellationToken, ("$deadline", Ticks(deadline))).ConfigureAwait(false);
+    }
+
+    internal async ValueTask ResumeUnavailableRetriesAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(connection, null, """
+            UPDATE archive_work SET next_ticks = $now
+            WHERE state = 'blocked' AND next_ticks > $now
+                AND reason IN ('archive-attempt-unavailable', 'archive-version-unreachable', 'archive-retention-unavailable');
+            """, cancellationToken, ("$now", Ticks(now))).ConfigureAwait(false);
+    }
+
     internal async ValueTask DiscoverAsync(SiloCatalogIndex index, int limit, CancellationToken cancellationToken)
     {
         using var destination = await OpenAsync(path, cancellationToken).ConfigureAwait(false);

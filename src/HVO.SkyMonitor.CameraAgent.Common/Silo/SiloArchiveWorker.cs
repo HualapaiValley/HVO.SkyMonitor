@@ -20,10 +20,13 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private const int IdlePollSeconds = 2;
     // Leave room in the 30-second receipt lookup window for verification and a replica retry.
     private const int MaxFaultPollSeconds = 8;
+    // Allow two fault polls between replica checks without letting replication lag park work for minutes.
+    private const int MaxReplicaRetrySeconds = 16;
     private static readonly TimeSpan AttemptLimit = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan ReadLimit = TimeSpan.FromMinutes(2);
     private int _downloadInProgress;
     private PrefixRetry? _prefixRetry;
+    private SiloArchiveMarker? _unreachableArchive;
 
     private sealed record PrefixRetry(SiloArchiveMarker Marker, SiloJournalPosition Position, int Attempts, DateTimeOffset Next, SiloArchiveException Fault);
     private SiloArchiveIndex? _index;
@@ -80,6 +83,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             {
                 Volatile.Write(ref _index, null);
                 _prefixRetry = null;
+                _unreachableArchive = null;
                 ResetArchiveGauges();
                 return (Publish(new("disabled", null)), false);
             }
@@ -92,6 +96,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             if (!enabled)
             {
                 _prefixRetry = null;
+                _unreachableArchive = null;
                 ResetArchiveGauges();
                 if (bound)
                     index = await TryOpenIndexAsync(source!, marker, create: false, stoppingToken).ConfigureAwait(false);
@@ -116,7 +121,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 throw new SiloArchiveException("failed", "archive-prefix-outside-writer-history");
             // The local backlog remains observable even when the archive cannot answer the next request.
             await index.DiscoverAsync(source.Index, DiscoverLimit, stoppingToken).ConfigureAwait(false);
-            await archive.VerifyAsync(stoppingToken).ConfigureAwait(false);
+            await VerifyArchiveAsync(archive, index, stoppingToken).ConfigureAwait(false);
             var verification = new SiloArchiveVerification(archive, clock);
             var due = await index.ReadDueAsync(clock.GetUtcNow(), VerifyLimit, stoppingToken).ConfigureAwait(false);
             var receiptProgress = false;
@@ -182,6 +187,30 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         return (Publish(new(state, reason, storeId, bucket, enabled, backlog?.Count ?? 0, backlog?.Bytes ?? 0,
             backlog?.Oldest is { } oldest ? Math.Max(0, (long)(now - oldest).TotalSeconds) : null,
             backlog?.Cutoff, backlog?.Latest)), continuePromptly);
+    }
+
+    private async ValueTask VerifyArchiveAsync(SiloArchiveStore archive, SiloArchiveIndex index, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await archive.VerifyAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (SiloArchiveException exception) when (exception.Reason == SiloArchiveStore.UnreachableReason)
+        {
+            _unreachableArchive = archive.Marker;
+            throw;
+        }
+
+        if (_unreachableArchive == archive.Marker)
+        {
+            // The profile has recovered. Work parked on availability errors can use the normal retry slots again.
+            var now = clock.GetUtcNow();
+            await index.ResumeUnavailableRetriesAsync(now, cancellationToken).ConfigureAwait(false);
+            if (_prefixRetry is { } retry && retry.Marker == archive.Marker && retry.Fault.State == "blocked" &&
+                retry.Fault.Reason is "archive-journal-unavailable" or "archive-checkpoint-not-verified")
+                _prefixRetry = retry with { Next = now };
+        }
+        _unreachableArchive = null;
     }
 
     private static void ResetArchiveGauges()
@@ -282,6 +311,8 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             source.PhysicalState.Verify(path + suffix, "silo-archive-index");
         var index = new SiloArchiveIndex(path, marker);
         await index.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await index.ClampReplicaRetryDeadlinesAsync(clock.GetUtcNow().AddSeconds(MaxReplicaRetrySeconds), cancellationToken)
+            .ConfigureAwait(false);
         Volatile.Write(ref _index, index);
         return index;
     }
@@ -358,7 +389,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         var resetAttempts = state == "reachable" && !awaitingRefresh;
         var retry = now + (resetAttempts
             ? TimeSpan.FromDays(1)
-            : TimeSpan.FromSeconds(2 << Math.Min(work.Attempts, 7)));
+            : RetryDelay(work.Attempts, IsReplicaVersionPending(reason)));
         var settled = await index.CompleteAttemptAsync(work, state, reason, retry, receipt, now, resetAttempts, stoppingToken, expiryPosition)
             .ConfigureAwait(false);
         // The receipt commit can advance work even while that exact journal version is still replicating.
@@ -508,6 +539,11 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             _prefixRetry = null;
             return (position, head, null);
         }
+        catch (SiloArchiveException exception) when (exception.Reason == SiloArchiveStore.UnreachableReason)
+        {
+            // Like receipts, keep connection-interrupted work due. The next batch must pass the profile check first.
+            return (position, head, exception);
+        }
         catch (SiloArchiveException exception)
         {
             return (position, head, DeferPrefix(archive.Marker, position, exception));
@@ -528,10 +564,21 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     {
         var attempts = _prefixRetry is { } retry && retry.Marker == marker && retry.Position == position
             ? Math.Min(retry.Attempts + 1, 7) : 0;
+        var replicaPending = IsReplicaVersionPending(fault.Reason) ||
+            fault is { State: "pending", Reason: "archive-checkpoint-not-verified" };
         if (fault.State == "pending" && attempts >= 5)
             fault = new("blocked", fault.Reason);
-        _prefixRetry = new(marker, position, attempts, clock.GetUtcNow() + TimeSpan.FromSeconds(2 << attempts), fault);
+        _prefixRetry = new(marker, position, attempts, clock.GetUtcNow() + RetryDelay(attempts, replicaPending), fault);
         return fault;
+    }
+
+    private static bool IsReplicaVersionPending(string? reason) =>
+        reason is "archive-journal-version-pending" or "archive-exact-version-pending" or "archive-retention-version-pending";
+
+    private static TimeSpan RetryDelay(int attempts, bool replicaPending)
+    {
+        var seconds = 2 << Math.Min(attempts, 7);
+        return TimeSpan.FromSeconds(replicaPending ? Math.Min(seconds, MaxReplicaRetrySeconds) : seconds);
     }
 
     public ValueTask<CameraAgentSiloArchivePublication?> FindAsync(string groupId, string revisionId, CancellationToken cancellationToken) =>
