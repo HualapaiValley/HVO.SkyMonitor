@@ -364,7 +364,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                     (receipt, awaitingRefresh, current) = await VerifyReceiptAsync(verification, work, evidence, candidate, historical, prefix, deadline.Token)
                         .ConfigureAwait(false);
                     if (!current)
-                        (state, reason) = ("pending", "archive-receipt-refresh-pending");
+                        (state, reason) = ("pending", SiloArchiveIndex.ReceiptRefreshPending);
                 }
             }
             // A lost archive connection blocks the cycle. Leave this publication due for the next reachable pass.
@@ -389,7 +389,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         var resetAttempts = state == "reachable" && !awaitingRefresh;
         var retry = now + (resetAttempts
             ? TimeSpan.FromDays(1)
-            : RetryDelay(work.Attempts, IsReplicaVersionPending(reason)));
+            : RetryDelay(work.Attempts, awaitingRefresh || SiloArchiveIndex.IsReplicaVersionPending(reason)));
         var settled = await index.CompleteAttemptAsync(work, state, reason, retry, receipt, now, resetAttempts, stoppingToken, expiryPosition)
             .ConfigureAwait(false);
         // The receipt commit can advance work even while that exact journal version is still replicating.
@@ -564,16 +564,13 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     {
         var attempts = _prefixRetry is { } retry && retry.Marker == marker && retry.Position == position
             ? Math.Min(retry.Attempts + 1, 7) : 0;
-        var replicaPending = IsReplicaVersionPending(fault.Reason) ||
+        var replicaPending = SiloArchiveIndex.IsReplicaVersionPending(fault.Reason) ||
             fault is { State: "pending", Reason: "archive-checkpoint-not-verified" };
         if (fault.State == "pending" && attempts >= 5)
             fault = new("blocked", fault.Reason);
         _prefixRetry = new(marker, position, attempts, clock.GetUtcNow() + RetryDelay(attempts, replicaPending), fault);
         return fault;
     }
-
-    private static bool IsReplicaVersionPending(string? reason) =>
-        reason is "archive-journal-version-pending" or "archive-exact-version-pending" or "archive-retention-version-pending";
 
     private static TimeSpan RetryDelay(int attempts, bool replicaPending)
     {
