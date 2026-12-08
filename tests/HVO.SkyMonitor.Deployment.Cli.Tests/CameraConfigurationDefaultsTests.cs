@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Deployment;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
@@ -52,6 +53,13 @@ public sealed class CameraConfigurationDefaultsTests
     private static readonly Guid ApplicationIdentity = Guid.Parse("65c0dd43-6490-4f10-b972-0f68c79e45a8");
 
     private static readonly string?[] Lighting = [null, "LegacyScalarSolar", "SolarDriven", "ControlledNight"];
+
+    [TestMethod]
+    public void LatestDefaultsVersion_MatchesTheNewestShippedGeneration()
+    {
+        Assert.AreEqual(CameraConfigurationDefaultsVersion.LatestGeneration, CameraConfigurationDefaults.Shipped[^1].Number);
+        Assert.AreEqual(CameraConfigurationDefaultsVersion.LatestId, CameraConfigurationDefaults.Current.Id);
+    }
 
     [TestMethod]
     public void TheFrozenDefaultConfigurationHash_IsTheNewestRegistryEntry()

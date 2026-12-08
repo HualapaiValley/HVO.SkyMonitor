@@ -20,18 +20,20 @@ unchanged. The opt-in requires the existing `HVO_CREATED` release input as a UTC
 `scripts/cameraagent-release.targets` is imported only by that path and only acts on CameraAgent: before the SDK
 generates publish manifests, its `UpdateStaticWebAssetEndpoints` task sets `Last-Modified` from that immutable release
 time. This avoids wall-clock timestamps from compressed/scoped assets; the generated manifest is hashed intact.
-The two CameraAgent store partial types keep each type's logging declarations in one source file: the pinned modern
-logging generator sorts by namespace/type, and split declaration sites otherwise leave unstable ties. Logging attributes,
-method contracts and runtime behavior remain unchanged; the default analyzer is retained.
+Keep all `[LoggerMessage]` declarations for each type in a single source file across the repository. Split declarations
+can produce a different generated method order between builds. `LoggerMessageSourceDeterminismTests` guards this rule.
 ReplayRunner and the other executables keep their existing publish settings.
 
 Before producing each image, the native job exports the CameraAgent payload twice with `--no-cache` and identical
 source and build arguments. `scripts/release:check-cameraagent-publish` checks the Linux PE machine, CLI
 managed-native pointer and ReadyToRun header of every top-level `HVO.*.dll`, along with the RID, framework-dependent
 layout, Blazor script, native-library architecture and forbidden files. The job compares every published file's path,
-size and SHA-256, separately from OCI metadata. Both outputs and their manifests are retained for seven days, including
-on failure. A mismatch blocks image publication; it is not normalized away. Existing architecture and publish gates
-remain required by full qualification.
+size and SHA-256, separately from OCI metadata. On a mismatch, `scripts/release:check-cameraagent-publish --compare`
+also checks `EmbeddedSource` entries in matching Portable PDBs from both trials for each changed assembly or PDB.
+When embedded generated source differs, the diagnostic names the first differing generated file and, when present
+in both trials, reports the exact first differing line number and excerpts from each trial. Both outputs and their
+manifests are retained for seven days, including on failure. Every mismatch blocks image publication, regardless of
+what the diagnostic finds. Existing architecture and publish gates remain required by full qualification.
 
 On the next pre-release, compare IL and R2R on the Pi with identical state, catalogs, image inputs and resource limits.
 Alternate cold starts; record first Current Sky render/API read, readiness and first useful image, CPU, RSS, compressed

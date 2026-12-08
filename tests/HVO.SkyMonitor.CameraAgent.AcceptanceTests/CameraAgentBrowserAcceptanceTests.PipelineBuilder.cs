@@ -5,6 +5,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.Deployment.Contracts;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.Playwright;
@@ -85,7 +86,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         const string ownerEmail = "owner@example.com";
         var expectedPipeline = await ReadInstallerPipelineAsync().ConfigureAwait(false);
         using var stream = typeof(Program).Assembly.GetManifestResourceStream(
-            "HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder.installer-defaults-5.pipeline.json");
+            $"HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder.{CameraConfigurationDefaultsVersion.LatestId}.pipeline.json");
         Assert.IsNotNull(stream);
         Assert.IsTrue(JsonNode.DeepEquals(expectedPipeline, await JsonNode.ParseAsync(stream).ConfigureAwait(false)));
 
