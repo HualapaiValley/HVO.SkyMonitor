@@ -49,7 +49,8 @@ public sealed class CameraAgentSkyMapProjection(
     ILatestFrameAccessor? latestFrameAccessor = null,
     CaptureScheduleRuntimeCoordinator? scheduleRuntime = null,
     Func<int>? maximumObjects = null,
-    IPlanetEphemeris? planetEphemeris = null) : ICameraAgentSkyMapProjection
+    IPlanetEphemeris? planetEphemeris = null,
+    SceneContentSettings? sceneContent = null) : ICameraAgentSkyMapProjection
 {
     /// <summary>The object bound applied when the host does not configure <c>SkyMap:MaximumObjects</c>.</summary>
     public const int DefaultMaximumObjects = 200;
@@ -82,7 +83,7 @@ public sealed class CameraAgentSkyMapProjection(
     {
         var instant = (atUtc ?? timeProvider.GetUtcNow()).ToUniversalTime();
         // Read on every projection, so an operator's change to the bound applies to the next one.
-        var limit = maximumObjects?.Invoke() ?? DefaultMaximumObjects;
+        var limit = sceneContent?.Configured?.Depth.SkyMapMaximumObjects ?? maximumObjects?.Invoke() ?? DefaultMaximumObjects;
         if (limit is < 1 or > MaximumConfigurableObjects)
         {
             throw new InvalidOperationException(

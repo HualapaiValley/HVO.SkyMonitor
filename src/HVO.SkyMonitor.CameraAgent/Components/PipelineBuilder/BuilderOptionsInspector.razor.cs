@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.Processing;
 using Microsoft.AspNetCore.Components;
@@ -6,7 +7,6 @@ namespace HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 
 public sealed partial class BuilderOptionsInspector
 {
-    private static readonly HashSet<string> NodeEnabledKeys = new(StringComparer.Ordinal) { "enabled" };
     private bool _expanded;
     private bool _collapsed;
     private int _accordionGeneration;
@@ -18,8 +18,12 @@ public sealed partial class BuilderOptionsInspector
     [Parameter] public EventCallback<bool> NodeEnabledChanged { get; set; }
     [Parameter] public EventCallback Changed { get; set; }
 
+    private IReadOnlySet<string> ExcludedKeys => ProcessingNodeOptionsEditor.ResetExcludedKeys(Form.Descriptor.StepAlias);
+
     private IEnumerable<IGrouping<string, ProcessingOptionDescriptor>> Groups()
-        => Form.Descriptor.Options.Where(option => NodeEnabled.HasValue || option.Key != "enabled").GroupBy(option => ProcessingNodeSectionRegistry.FeatureForOption(Form.Descriptor.StepAlias, option));
+        => Form.Descriptor.Options
+            .Where(option => option.Key == "enabled" ? NodeEnabled.HasValue : !ExcludedKeys.Contains(option.Key))
+            .GroupBy(option => ProcessingNodeSectionRegistry.FeatureForOption(Form.Descriptor.StepAlias, option));
 
     private string Anchor(string title)
         => title switch
@@ -43,7 +47,7 @@ public sealed partial class BuilderOptionsInspector
 
     private async Task ResetAsync()
     {
-        Form.ResetAllToDefaultsExcluding(NodeEnabledKeys);
+        Form.ResetAllToDefaultsExcluding(ExcludedKeys);
         await Changed.InvokeAsync();
     }
 }

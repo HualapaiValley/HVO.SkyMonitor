@@ -104,6 +104,10 @@ public static class ConstellationNames
         ["Vul"] = "Vulpecula"
     }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Gets the canonical uppercase IAU abbreviations in ordinal order.</summary>
+    public static IReadOnlyList<string> Abbreviations { get; } = Array.AsReadOnly(
+        Names.Keys.Select(static id => id.ToUpperInvariant()).Order(StringComparer.Ordinal).ToArray());
+
     /// <summary>Gets the number of constellations known by name.</summary>
     public static int Count => Names.Count;
 

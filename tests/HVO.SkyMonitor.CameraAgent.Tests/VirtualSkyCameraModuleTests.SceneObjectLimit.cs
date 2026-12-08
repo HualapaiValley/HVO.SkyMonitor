@@ -2,6 +2,7 @@ using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.Modules;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
@@ -12,6 +13,7 @@ using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests;
 
@@ -41,6 +43,48 @@ public sealed partial class VirtualSkyCameraModuleTests
     // Operator-facing profiles behave as an installed camera does.
     private static readonly string[] OperatorLimitProfiles =
         ["cameraagent.standalone-production-smoke.json"];
+
+    [TestMethod]
+    [DataRow(false, 2, 2)]
+    [DataRow(true, 7, 4)]
+    public async Task SavedSceneContentControlsVirtualSkyQueryAndRendererAdmission(bool exhaustive, int limit, int admitted)
+    {
+        var depth = SceneContentSettings.DepthPresets["Deep"] with
+        {
+            VirtualSkySelection = exhaustive ? SceneStellarSelection.Exhaustive : SceneStellarSelection.Ranked,
+            VirtualSkyMaximumMagnitude = 1.16,
+            VirtualSkyMaximumCandidates = limit
+        };
+        var profile = new SceneContentProfile(depth, ["CYG", "ORI"], null);
+        var saved = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [SceneContentSettings.ConfigurationKey] = SceneContentSettings.Serialize(profile)
+        }).Build();
+        var stars = CreateSceneLimitCatalog(8);
+        var queries = new List<CatalogCandidateQuery>();
+        var catalog = new Mock<ICelestialCatalog>();
+        catalog.Setup(value => value.QueryCandidatesAsync(It.IsAny<CatalogCandidateQuery>(), It.IsAny<CancellationToken>()))
+            .Returns((CatalogCandidateQuery query, CancellationToken token) =>
+            {
+                queries.Add(query);
+                return stars.QueryCandidatesAsync(query, token);
+            });
+        var module = new VirtualSkyCameraModule(ExposureTestTimeProvider.ForRendering(), catalog.Object, new ProjectedSceneStore(),
+            new InMemoryConstellationTopology([]), sceneObjectBound: new MutableSceneObjectBound(1),
+            sceneContent: new SceneContentSettings(saved));
+        await using var lifetime = module.ConfigureAwait(false);
+        await module.InitializeAsync(CreateSceneLimitConfig(maximumResults: 10), CancellationToken.None).ConfigureAwait(false);
+
+        var frame = (await module.CaptureAsync(SceneLimitRequest(), CancellationToken.None).ConfigureAwait(false)).Frame!;
+
+        CollectionAssert.AreEqual(profile.ConstellationIds.ToArray(), frame.Metadata.Scene!.ConstellationIds!.ToArray());
+        Assert.IsNotEmpty(queries);
+        Assert.IsTrue(queries.All(query => query.MaximumMagnitude == depth.VirtualSkyMaximumMagnitude));
+        Assert.AreEqual(limit.ToString(System.Globalization.CultureInfo.InvariantCulture), frame.Metadata.Extra!["stellarMaximumCandidates"]);
+        Assert.AreEqual(exhaustive ? nameof(StellarCandidateSelection.Exhaustive) : nameof(StellarCandidateSelection.BrightestSupported),
+            frame.Metadata.Extra["stellarCandidateSelection"]);
+        CollectionAssert.AreEquivalent(SceneLimitStarIds(admitted), frame.Metadata.Scene.Objects!.Select(static item => item.Id).ToArray());
+    }
 
     [TestMethod]
     public async Task SceneObjectLimit_CatalogLargerThanTheRigBudgetCapturesTheBrightestSupportedStars()

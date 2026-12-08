@@ -179,7 +179,8 @@ public sealed class ConstellationOptionsEditorTests
         cut.Find("#node-options-0-markerRadius").Change("12");
         cut.Find("#node-options-0-labelScale").Change("3");
         cut.Find("#node-options-0-maximumLabelCharacters").Change("16");
-        cut.Find("#node-options-0-maximumLabelMagnitude").Change("-1.25");
+        Assert.IsEmpty(cut.FindAll("#node-options-0-maximumLabelMagnitude"));
+        Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/scene-settings']"));
         cut.Find("#node-options-0-cardinalScale").Change("4");
         cut.ValidateBuilder();
         cut.Find("#builder-save").Click();
@@ -192,7 +193,7 @@ public sealed class ConstellationOptionsEditorTests
         Assert.AreEqual(12, saved.GetProperty("markerRadius").GetInt32());
         Assert.AreEqual(3, saved.GetProperty("labelScale").GetInt32());
         Assert.AreEqual(16, saved.GetProperty("maximumLabelCharacters").GetInt32());
-        Assert.AreEqual(-1.25, saved.GetProperty("maximumLabelMagnitude").GetDouble());
+        Assert.IsFalse(saved.TryGetProperty("maximumLabelMagnitude", out _));
         Assert.AreEqual(4, saved.GetProperty("cardinalScale").GetInt32());
         Assert.AreEqual("[\"Ori\"]", saved.GetProperty("constellationIds").GetRawText());
         Assert.AreEqual(44, saved.GetProperty("markerRed").GetInt32());
@@ -213,7 +214,7 @@ public sealed class ConstellationOptionsEditorTests
             cut.Find("#node-options-0-" + member).Change(false);
             cut.Find("#node-options-0-" + member).Change(true);
         }
-        foreach (var (member, original) in new[] { ("markerRadius", "6"), ("labelScale", "2"), ("maximumLabelCharacters", "24"), ("maximumLabelMagnitude", "2.5"), ("cardinalScale", "2") })
+        foreach (var (member, original) in new[] { ("markerRadius", "6"), ("labelScale", "2"), ("maximumLabelCharacters", "24"), ("cardinalScale", "2") })
         {
             cut.Find("#node-options-0-" + member).Change("1");
             cut.Find("#node-options-0-" + member).Change(original);
@@ -269,8 +270,6 @@ public sealed class ConstellationOptionsEditorTests
     [DataRow("markerRadius", "33")]
     [DataRow("labelScale", "0")]
     [DataRow("maximumLabelCharacters", "65")]
-    [DataRow("maximumLabelMagnitude", "30.1")]
-    [DataRow("maximumLabelMagnitude", "NaN")]
     [DataRow("cardinalScale", "9")]
     public void InvalidSceneScalarCannotSaveAfterAValidPreview(string member, string input)
     {

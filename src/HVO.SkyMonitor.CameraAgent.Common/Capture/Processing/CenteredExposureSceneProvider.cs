@@ -41,7 +41,7 @@ internal sealed class CenteredExposureSceneProvider(
         return new(new(descriptor.Capture.CaptureId, descriptor.Artifact.ArtifactId,
                 CaptureContractJson.ComputeDescriptorSha256(descriptor)),
             descriptor.Timing, descriptor.Controls.EffectiveExposure, raw.Run.Location, raw.Run.Configuration.Rig, descriptor.Layout, raw.Run.SceneResources,
-            CaptureProjectedSceneStager.ResolveOptions(raw.Run.Configuration) ?? new());
+            raw.Run.CenteredPredictionOptions ?? CaptureProjectedSceneStager.ResolveOptions(raw.Run.Configuration) ?? new());
     }
 
     internal Task<ProjectedSceneV1?> ResolvePredictionsAsync(

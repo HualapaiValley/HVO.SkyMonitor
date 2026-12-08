@@ -23,6 +23,9 @@ internal sealed record CenteredRunSnapshot(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? AdmissionStateVersion { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProjectedSceneCaptureProcessingStepOptions? CenteredPredictionOptions { get; init; }
+
     internal byte[] Serialize() => JsonSerializer.SerializeToUtf8Bytes(this);
 }
 

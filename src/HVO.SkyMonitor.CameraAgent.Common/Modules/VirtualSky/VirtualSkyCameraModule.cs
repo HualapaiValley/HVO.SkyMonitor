@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -28,7 +29,8 @@ public sealed class VirtualSkyCameraModule(
     IPlanetEphemeris? planetEphemeris = null,
     IProjectedSceneStagingStore? stagingStore = null,
     ISceneObjectBound? sceneObjectBound = null,
-    IVirtualSkyGraphSelection? graphSelection = null) :
+    IVirtualSkyGraphSelection? graphSelection = null,
+    SceneContentSettings? sceneContent = null) :
     ICameraModule,
     ICameraSetpointController,
     ICameraBoundExposureCapture,
@@ -396,15 +398,20 @@ public sealed class VirtualSkyCameraModule(
         };
         var queryCeiling = StellarExposureRenderPlan.BestCaseMagnitudeCeiling(initialRenderOptions,
             _options.MinimumStellarSignalToNoise);
-        var selectedMagnitude = Math.Min(_options.MaximumMagnitude, queryCeiling ?? -30);
+        var content = sceneContent?.Running;
+        var depth = content?.Depth;
+        var catalogMagnitude = depth?.VirtualSkyMaximumMagnitude ?? _options.MaximumMagnitude;
+        var selectedMagnitude = Math.Min(catalogMagnitude, queryCeiling ?? -30);
         // Read once per capture so a limit the operator saves applies to the next exposure.
-        var exhaustiveStars = _options.StellarCandidateSelection == VirtualSkyStellarCandidateSelection.Exhaustive;
+        var exhaustiveStars = depth is null
+            ? _options.StellarCandidateSelection == VirtualSkyStellarCandidateSelection.Exhaustive
+            : depth.VirtualSkySelection == SceneStellarSelection.Exhaustive;
         var stellarSelection = exhaustiveStars
             ? StellarCandidateSelection.Exhaustive
             : StellarCandidateSelection.BrightestSupported;
-        var stellarLimit = exhaustiveStars
+        var stellarLimit = depth?.VirtualSkyMaximumCandidates ?? (exhaustiveStars
             ? _options.MaximumResults
-            : sceneObjectBound?.VirtualSkyOverride ?? _options.BrightestCandidateCap;
+            : sceneObjectBound?.VirtualSkyOverride ?? _options.BrightestCandidateCap);
         if (stellarLimit is < 1 or > 100000)
         {
             throw new InvalidOperationException("The scene object limit must be between 1 and 100000.");
@@ -420,7 +427,7 @@ public sealed class VirtualSkyCameraModule(
             horizonPolicy: HorizonPolicy.GeometricHorizon,
             projectionVersion: config.Rig.Optics.CalibrationVersion,
             algorithmVersion: "visible-scene-iau1976-constellation-v2",
-            constellationIds: _options.ConstellationIds,
+            constellationIds: content?.ConstellationIds ?? _options.ConstellationIds,
             solarSystemBodies: ParseSolarSystemBodies(_options.SolarSystemBodies),
             includeConstellationEndpointStars: _options.IncludeConstellationEndpointStars);
         using var stageProcess = Process.GetCurrentProcess();
@@ -518,8 +525,18 @@ public sealed class VirtualSkyCameraModule(
         }
         var referenceCpuStarted = ReadProcessCpu();
         var referenceStarted = Stopwatch.GetTimestamp();
+        // The publication query can differ from renderer admission. Keep only stars that actually
+        // contributed photons so the canonical VirtualSky stage retains its render authority.
+        var referenceRequest = depth is not null && preview is null && stageProjectedScene
+            ? new VisibleSceneRequest(sceneRequest.Utc, sceneRequest.Observer, sceneRequest.Projection,
+                new CatalogQuery(depth.ProjectedSceneMaximumMagnitude, depth.ProjectedSceneMaximumResults), metadata,
+                horizonPolicy: sceneRequest.HorizonPolicy, projectionVersion: sceneRequest.ProjectionVersion,
+                algorithmVersion: sceneRequest.AlgorithmVersion, constellationIds: sceneRequest.ConstellationIds,
+                solarSystemBodies: sceneRequest.SolarSystemBodies,
+                includeConstellationEndpointStars: sceneRequest.IncludeConstellationEndpointStars)
+            : sceneRequest;
         var renderScene = (await new VisibleSceneBuilder(catalog, constellationTopology, planetEphemeris)
-            .BuildAsync(sceneRequest, cancellationToken).ConfigureAwait(false))
+            .BuildAsync(referenceRequest, cancellationToken).ConfigureAwait(false))
             .WithSelectedStars(stellarPlan.Sources.Select(static source => source.Source.Source.Id).ToHashSet(StringComparer.Ordinal));
         if (initialRenderOptions.SolarDisks is { } resolvedDisks)
         {
@@ -786,8 +803,8 @@ public sealed class VirtualSkyCameraModule(
             ["stellarRenderProcessCpuMilliseconds"] = renderProcessCpuMilliseconds.ToString("R", CultureInfo.InvariantCulture),
             ["stellarQueryCeiling"] = selectedMagnitude.ToString("R", CultureInfo.InvariantCulture),
             ["stellarSensitivityCeiling"] = queryCeiling?.ToString("R", CultureInfo.InvariantCulture) ?? "no-source-photons",
-            ["stellarCatalogFidelityCeiling"] = _options.MaximumMagnitude.ToString("R", CultureInfo.InvariantCulture),
-            ["stellarCatalogDepthLimiting"] = (queryCeiling is { } ceiling && _options.MaximumMagnitude <= ceiling).ToString(),
+            ["stellarCatalogFidelityCeiling"] = catalogMagnitude.ToString("R", CultureInfo.InvariantCulture),
+            ["stellarCatalogDepthLimiting"] = (queryCeiling is { } ceiling && catalogMagnitude <= ceiling).ToString(),
             ["stellarSkyBackgroundModel"] = StellarSkyBackgroundModel.AlgorithmVersion,
             ["stellarSolarBackgroundEphemerisModel"] = SolarBackgroundEphemeris.ModelVersion,
             ["stellarBackgroundElectronsPerSecond"] = initialRenderOptions.BackgroundElectronsPerSecond.ToString("R", CultureInfo.InvariantCulture),

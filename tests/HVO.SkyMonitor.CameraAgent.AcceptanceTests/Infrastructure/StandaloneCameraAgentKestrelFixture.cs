@@ -153,7 +153,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
 
     internal static async Task<StandaloneCameraAgentKestrelFixture> CreateProductionSmokeAsync(
         string catalogRoot,
-        DateTimeOffset fixedStartUtc)
+        DateTimeOffset fixedStartUtc,
+        SceneContentProfile? sceneContent = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(catalogRoot);
         if (fixedStartUtc.Offset != TimeSpan.Zero)
@@ -166,7 +167,7 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
         try
         {
             var configPath = Path.Combine(root, "cameraagent.standalone-production-smoke.json");
-            await WriteProductionSmokeConfigurationAsync(configPath).ConfigureAwait(false);
+            await WriteProductionSmokeConfigurationAsync(configPath, sceneContent is not null).ConfigureAwait(false);
             var overrides = new Dictionary<string, string?>
             {
                 ["CameraAgent:CaptureDistribution:ShutdownDrainSeconds"] = "1",
@@ -195,6 +196,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
                 ["Logging:LogLevel:Default"] = "Warning",
                 ["Serilog:MinimumLevel:Default"] = "Warning"
             };
+            if (sceneContent is not null)
+                overrides[SceneContentSettings.ConfigurationKey] = SceneContentSettings.Serialize(sceneContent);
             var timeProvider = new AnchoredTimeProvider(fixedStartUtc);
             var laneFaultInjector = new ControllableLaneFaultInjector();
             var fixture = new StandaloneCameraAgentKestrelFixture(
@@ -570,12 +573,25 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
             configuration.ToJsonString(new JsonSerializerOptions { WriteIndented = true })).ConfigureAwait(false);
     }
 
-    private static async Task WriteProductionSmokeConfigurationAsync(string configPath)
+    private static async Task WriteProductionSmokeConfigurationAsync(string configPath, bool qualifySceneContent)
     {
         var configuration = JsonNode.Parse(await File.ReadAllTextAsync(
             Path.Combine(AppContext.BaseDirectory, "cameraagent.standalone-production-smoke.json")).ConfigureAwait(false))?.AsObject()
             ?? throw new InvalidDataException("The production smoke CameraAgent configuration is invalid.");
         configuration["agentId"] = AgentId;
+        if (qualifySceneContent)
+        {
+            // Keep 8.5 mag within the photometric ceiling so the Exhaustive trial exercises its full depth.
+            configuration["module"]!["options"]!["magnitudeZeroElectronsPerSecond"] = 600_000d;
+            configuration["module"]!["options"]!["backgroundElectronsPerSecond"] = 2d;
+            var pipeline = configuration["rig"]!["pipeline"]!;
+            pipeline["dayExposure"] = "00:00:01";
+            pipeline["nightExposure"] = "00:00:01";
+            pipeline["captureInterval"] = "00:00:02";
+            var setpoint = configuration["schedule"]!["setpointProfiles"]![0]!;
+            setpoint["exposure"] = "00:00:01";
+            setpoint["captureInterval"] = "00:00:02";
+        }
         await File.WriteAllTextAsync(
             configPath,
             configuration.ToJsonString(new JsonSerializerOptions { WriteIndented = true })).ConfigureAwait(false);
