@@ -51,6 +51,10 @@ internal interface ICameraAgentProcessingGraphUiService
         CancellationToken cancellationToken)
         => PreviewAsync(pipeline, cancellationToken);
 
+    async ValueTask<BuilderGraphPreview> PreviewBuilderAsync(CapturePipelineConfig pipeline, string? sourceRevisionId,
+        CancellationToken cancellationToken)
+        => new(await PreviewAsync(pipeline, sourceRevisionId, cancellationToken).ConfigureAwait(false), []);
+
     ValueTask<OperatorUiResult<ProcessingGraphRegistryState>> ActivateAsync(
         string revisionId, long expectedVersion, string idempotencyKey, string? reason, CancellationToken cancellationToken);
 
@@ -71,6 +75,10 @@ internal interface ICameraAgentProcessingGraphUiService
         string? sourceRevisionId, CancellationToken cancellationToken)
         => CreateRevisionAsync(name, revision, pipeline, idempotencyKey, reason, cancellationToken);
 }
+
+internal sealed record BuilderGraphPreview(
+    OperatorUiResult<CaptureProcessingPlanPreview> Result,
+    IReadOnlyList<CaptureProcessingDisabledDependencyConflict> Conflicts);
 
 /// <summary>One execution as the operator sees it; lease owners and runner internals are not carried.</summary>
 internal sealed record CameraAgentProcessingExecutionSummary(
@@ -348,7 +356,7 @@ internal sealed class CameraAgentProcessingGraphUiService(
             {
                 return null;
             }
-            var (plan, failure) = await CompileAsync(source.Pipeline, null, token, inspecting: source).ConfigureAwait(false);
+            var (plan, failure, _) = await CompileAsync(source.Pipeline, null, token, inspecting: source).ConfigureAwait(false);
             return new CameraAgentProcessingGraphRevisionDetail(source.State, source.Pipeline, plan, failure, source.NodeVersions);
         }, "The graph revision could not be read.", cancellationToken, "The graph revision was not found.");
 
@@ -361,23 +369,28 @@ internal sealed class CameraAgentProcessingGraphUiService(
         CapturePipelineConfig pipeline,
         string? sourceRevisionId,
         CancellationToken cancellationToken)
+        => (await PreviewBuilderAsync(pipeline, sourceRevisionId, cancellationToken).ConfigureAwait(false)).Result;
+
+    public async ValueTask<BuilderGraphPreview> PreviewBuilderAsync(CapturePipelineConfig pipeline, string? sourceRevisionId,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pipeline);
         if (await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false) is null)
         {
-            return Denied<CaptureProcessingPlanPreview>();
+            return new(Denied<CaptureProcessingPlanPreview>(), []);
         }
-        var (plan, failure) = await CompileAsync(pipeline, sourceRevisionId, cancellationToken).ConfigureAwait(false);
-        return plan is null
+        var (plan, failure, conflicts) = await CompileAsync(pipeline, sourceRevisionId, cancellationToken).ConfigureAwait(false);
+        var result = plan is null
             ? OperatorUiResult<CaptureProcessingPlanPreview>.Failure(OperatorUiResultKind.Invalid, failure ?? "The graph definition is invalid.")
             : OperatorUiResult<CaptureProcessingPlanPreview>.Success(plan);
+        return new(result, conflicts);
     }
 
     // Compiles the candidate against the current configuration; no durable state is touched and
     // validation text is sanitized through the same allowlist as the profile editor.
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Compilation failures are mapped to a sanitized message for the operator.")]
-    private async ValueTask<(CaptureProcessingPlanPreview? Plan, string? Failure)> CompileAsync(
+    private async ValueTask<(CaptureProcessingPlanPreview? Plan, string? Failure, IReadOnlyList<CaptureProcessingDisabledDependencyConflict> Conflicts)> CompileAsync(
         CapturePipelineConfig pipeline,
         string? sourceRevisionId,
         CancellationToken cancellationToken,
@@ -389,18 +402,18 @@ internal sealed class CameraAgentProcessingGraphUiService(
             var source = inspecting ?? await ReadSourceAsync(sourceRevisionId, cancellationToken).ConfigureAwait(false);
             if (ValidateOptions(pipeline, source, inspecting is not null) is { } optionsFailure)
             {
-                return (null, optionsFailure);
+                return (null, optionsFailure, []);
             }
             var configuration = await ReadConfigurationAsync(cancellationToken).ConfigureAwait(false);
             var candidate = configuration with { Pipeline = pipeline };
             if (inspecting is null) candidate = IProcessingGraphOperations.PrepareAuthoredDraft(candidate);
             CaptureStoragePolicy.EnsureMatchesProfile(candidate.Pipeline, configuration.Pipeline);
             if (inspecting is not null)
-                return (pipelineFactory.PreviewRetainedPlan(candidate), null);
+                return (pipelineFactory.PreviewRetainedPlan(candidate), null, []);
             var plan = pipelineFactory.PreviewPlan(candidate);
             source?.NodeVersions.EnsureRetainedProducers(plan.NodeVersions
                 ?? throw new InvalidOperationException("Source-based drafts require a versioned graph."));
-            return (plan, null);
+            return (plan, null, []);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -411,7 +424,8 @@ internal sealed class CameraAgentProcessingGraphUiService(
             logger.LogInformation(exception, "CameraAgent processing graph preview rejected.");
             return (null, LocalPolicyFailure(exception) ?? (exception is InvalidOperationException invalid
                 ? CameraAgentPipelineOperatorProjection.SanitizeValidationFailure(invalid)
-                : "The graph definition is invalid for this CameraAgent."));
+                : "The graph definition is invalid for this CameraAgent."),
+                exception is CaptureProcessingDisabledDependencyException dependency ? dependency.Conflicts : []);
         }
     }
 

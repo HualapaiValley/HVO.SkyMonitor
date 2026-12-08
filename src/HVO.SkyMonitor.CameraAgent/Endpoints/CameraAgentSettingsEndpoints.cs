@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Antiforgery;
@@ -41,7 +42,15 @@ internal static class CameraAgentSettingsEndpoints
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
 
-        settings.MapPost("/{group}/preview", PreviewAsync)
+        settings.MapPost("/sceneContent/preview", PreviewSceneContentAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithMetadata(new RequestSizeLimitAttribute(16 * 1024))
+            .WithName("PreviewCameraAgentSceneContent")
+            .Produces<SceneContentPreview>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .Produces(StatusCodes.Status401Unauthorized)
+            .Produces(StatusCodes.Status403Forbidden);
+        settings.MapPost("/{group}/preview", PreviewAutomationAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithName("PreviewCameraAgentAutomationSettings")
             .Produces<AutomationSettingsPreview>()
@@ -76,7 +85,7 @@ internal static class CameraAgentSettingsEndpoints
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The authenticated operator boundary returns only fixed failure details.")]
-    private static async Task<IResult> PreviewAsync(string group, CameraAgentSettingsUpdateRequest request,
+    private static async Task<IResult> PreviewAutomationAsync(string group, CameraAgentSettingsUpdateRequest request,
         CameraAgentSettingsService service, ILoggerFactory loggerFactory, CancellationToken cancellationToken)
     {
         try
@@ -97,6 +106,14 @@ internal static class CameraAgentSettingsEndpoints
                 new(CameraAgentSettingsWriteOutcome.Unavailable, null, "The settings preview could not be completed."));
         }
     }
+
+    private static async Task<IResult> PreviewSceneContentAsync(
+        [FromBody] Dictionary<string, JsonElement> values,
+        CameraAgentSettingsService service,
+        CancellationToken cancellationToken)
+        => await service.PreviewSceneContentAsync(values, cancellationToken).ConfigureAwait(false) is { } preview
+            ? Results.Ok(preview)
+            : Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "The scene preview values are invalid or unavailable.");
 
     private static async Task<IResult> PutAsync(
         string group,

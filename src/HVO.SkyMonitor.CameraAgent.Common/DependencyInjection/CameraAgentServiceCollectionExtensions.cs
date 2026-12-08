@@ -213,9 +213,11 @@ public static class CameraAgentServiceCollectionExtensions
                 provider.GetService<IConstellationTopology>(),
                 provider.GetService<IPlanetEphemeris>());
         });
+        services.AddSingleton<SceneContentSettings>();
         services.AddSingleton<IVirtualSkyGraphSelection>(provider => new VirtualSkyGraphSelectionProvider(
             provider.GetRequiredService<ProcessingGraphOperationsCoordinator>(),
-            (provider.GetRequiredService<ICelestialCatalog>() as IDeepSkyCatalogSource)?.DeepSky?.Semantics.SnapshotIdentity is not null));
+            (provider.GetRequiredService<ICelestialCatalog>() as IDeepSkyCatalogSource)?.DeepSky?.Semantics.SnapshotIdentity is not null ||
+            provider.GetRequiredService<SceneContentSettings>().Running is not null));
         services.AddSingleton<IConstellationTopology>(StandardConstellationTopology.CreateD3Celestial());
         services.AddSingleton<IPlanetEphemeris, AstronomyEnginePlanetEphemeris>();
         services.AddSingleton(CreateSceneObjectBound(configuration));
@@ -231,7 +233,8 @@ public static class CameraAgentServiceCollectionExtensions
                 provider.GetService<ILatestFrameAccessor>(),
                 provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>(),
                 () => sceneObjectBound.Current,
-                provider.GetService<IPlanetEphemeris>());
+                provider.GetService<IPlanetEphemeris>(),
+                provider.GetRequiredService<SceneContentSettings>());
         });
         services.AddSingleton<ILatestFrameAccessor, LatestFrameAccessor>();
         services.AddSingleton<ICaptureCalibrationProcessor, NullCaptureCalibrationProcessor>();
@@ -333,7 +336,8 @@ public static class CameraAgentServiceCollectionExtensions
                 ? provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>().Snapshot?.Configuration
                 : null,
             provider.GetServices<ICenteredExposureGraphExtension>(),
-            () => provider.GetService<IAstrometricCatalogSource>()));
+            () => provider.GetService<IAstrometricCatalogSource>(),
+            provider.GetRequiredService<SceneContentSettings>()));
         services.AddSingleton<IProcessingGraphOperations>(provider =>
             provider.GetRequiredService<ProcessingGraphOperationsCoordinator>());
         services.AddSingleton<IObservingDayCalendarProvider, DeploymentObservingDayCalendarProvider>();

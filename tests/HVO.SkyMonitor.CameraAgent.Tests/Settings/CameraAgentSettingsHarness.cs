@@ -73,7 +73,8 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
         TimeLapseOptions? runningVideo = null,
         TransientDetectionOptions? runningMeteor = null,
         Func<ICameraAgentConfigurationAccessor, NightlyProductSourceCatalogue>? sourceCatalogue = null,
-        ILocalAutomationStore? automations = null)
+        ILocalAutomationStore? automations = null,
+        bool withSceneContent = false)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var root = Path.Combine(Path.GetTempPath(), "hvo-settings-harness", Guid.NewGuid().ToString("N"));
@@ -171,7 +172,8 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
                 accessor,
                 harness.Own(new CameraAgentOperatorTelemetry()),
                 logger ?? NullLogger<CameraAgentSettingsService>.Instance,
-                settingsFile, hostOptions, catalogue, automations, admission)
+                settingsFile, hostOptions, catalogue, automations, admission,
+                sceneContent: withSceneContent ? new SceneContentSettings(configuration) : null)
             {
                 BeforeStoreWriteAsync = beforeStoreWrite
             };

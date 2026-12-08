@@ -1,5 +1,6 @@
+using System.Text.Json;
 using Bunit;
-using HVO.SkyMonitor.CameraAgent.Components.Pages;
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,28 +15,24 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         const string source = """{ "ConstellationIds":[ "\u004fRI", "retained-id", "Ori" ], "SolarSystemBodies":[ 4, "mArS", "Moon" ], "future":[1e+02] }""";
         var service = Configure(context, "ProjectedScene", source);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var ids = "#node-options-0-constellationIds";
         var bodies = "#node-options-0-solarSystemBodies";
-        Assert.AreEqual("retained-id", cut.Find(ids + "-1").GetAttribute("value"));
-        Assert.AreEqual("node-options-0-constellationIds-help", cut.Find(ids).GetAttribute("aria-describedby"));
-        Assert.IsNotEmpty(cut.Find("label[for='node-options-0-constellationIds-1']").TextContent);
-        Assert.IsTrue(cut.Find(ids + "-0-up").HasAttribute("disabled"));
-        Assert.IsTrue(cut.Find(ids + "-2-down").HasAttribute("disabled"));
+        Assert.IsEmpty(cut.FindAll(ids));
+        Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/scene-settings']"));
+        Assert.AreEqual("node-options-0-solarSystemBodies-help", cut.Find(bodies).GetAttribute("aria-describedby"));
+        Assert.IsNotEmpty(cut.Find("label[for='node-options-0-solarSystemBodies-1']").TextContent);
+        Assert.IsTrue(cut.Find(bodies + "-0-up").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find(bodies + "-2-down").HasAttribute("disabled"));
         Assert.IsTrue(cut.FindAll(".collection-actions button").All(static button => button.GetAttribute("type") == "button" && !string.IsNullOrWhiteSpace(button.GetAttribute("aria-label"))));
-        cut.Find(ids + "-0-down").Click();
-        cut.Find(ids + "-2-remove").Click();
-        cut.Find(ids + "-add").Click();
-        Assert.IsNotEmpty(cut.FindAll(".option-errors li"), "A new blank ID must prevent saving until filled.");
-        cut.Find(ids + "-2").Change("CAS");
         cut.Find(bodies + "-0-down").Click();
         cut.Find(bodies + "-2").Change("Sun");
         var fixture = Path.Combine(TestContext.TestResultsDirectory!, "selection-collections.html");
         File.WriteAllText(fixture, "<!doctype html><html lang='en' data-theme='hvo-dark'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Selection collection editor</title><body data-theme='hvo-dark'>" + cut.Markup + "</body></html>");
         TestContext.AddResultFile(fixture);
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
-        Assert.AreEqual("""{ "ConstellationIds":["retained-id","\u004fRI","CAS"], "SolarSystemBodies":["mArS",4,"Sun"], "future":[1e+02] }""", service.Created.Single().Pipeline.Steps[0].Options!.Value.GetRawText());
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
+        Assert.AreEqual("""{ "ConstellationIds":[ "\u004fRI", "retained-id", "Ori" ], "SolarSystemBodies":["mArS",4,"Sun"], "future":[1e+02] }""", service.Created.Single().Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.AreEqual(source, service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.IsEmpty(service.Commands, "A collection save creates a draft only.");
     }
@@ -43,17 +40,30 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     [DataRow(" ")]
     [DataRow("12345678901234567")]
-    public void InvalidCollectionItemClearsAPreviouslyValidPreview(string invalid)
+    public void SharedFormRejectsInvalidRetainedConstellationItems(string invalid)
+    {
+        var form = new ProcessingNodeOptionsForm(ProjectedSceneOptionDescriptors.Descriptor, null);
+        form.AddCollectionItem("constellationIds");
+        Assert.IsFalse(form.TryBuild(out _, out _), "A new blank ID requires a value.");
+        form.SetCollectionItem("constellationIds", 0, "CAS");
+        Assert.IsTrue(form.TryBuild(out _, out _));
+        form.SetCollectionItem("constellationIds", 0, invalid);
+        Assert.IsFalse(form.TryBuild(out _, out var diagnostics));
+        Assert.IsNotEmpty(diagnostics);
+    }
+
+    [TestMethod]
+    public void InvalidCollectionItemClearsAPreviouslyValidPreview()
     {
         using var context = new BunitContext();
-        var service = Configure(context, "ProjectedScene", """{"constellationIds":["ORI"]}""");
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        cut.Find("#node-options-0-constellationIds-0").Change("CAS");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
-        cut.Find("#node-options-0-constellationIds-0").Change(invalid);
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
-        cut.Find("form").Submit();
+        var service = Configure(context, "ProjectedScene", """{"solarSystemBodies":["Moon"]}""");
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        cut.Find("#node-options-0-solarSystemBodies-0").Change("Mars");
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
+        cut.Find("#node-options-0-solarSystemBodies-0").Change("Pluto");
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
         Assert.IsEmpty(service.Created);
     }
@@ -66,21 +76,18 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, "ProjectedScene", source);
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        foreach (var key in new[] { "constellationIds", "solarSystemBodies" })
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        const string id = "#node-options-0-solarSystemBodies";
+        var length = cut.FindAll(id + " > ol > li").Count;
+        cut.Find(id + "-add").Click();
+        cut.Find(id + "-" + length + "-remove").Click();
+        if (length > 1)
         {
-            var id = "#node-options-0-" + key;
-            var length = cut.FindAll(id + " > ol > li").Count;
-            cut.Find(id + "-add").Click();
-            cut.Find(id + "-" + length + "-remove").Click();
-            if (length > 1)
-            {
-                cut.Find(id + "-0-down").Click();
-                cut.Find(id + "-1-up").Click();
-            }
+            cut.Find(id + "-0-down").Click();
+            cut.Find(id + "-1-up").Click();
         }
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
         Assert.AreEqual(source, service.RevisionDetail!.Pipeline.Steps[0].Options?.GetRawText());
     }
@@ -88,39 +95,57 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     [DataRow("projected-scene-presentation-v14-explicit-style")]
     [DataRow("projected-scene-presentation-v15-explicit-style")]
-    public void SceneStyleDescriptorsUseTheSameOrderedSelectionControls(string version)
+    public void SceneStyleDescriptorsLinkToSceneSettingsAndPreserveOrderedSelections(string version)
     {
         using var context = new BunitContext();
         var descriptor = ProcessingNodeOptionsCatalog.BuiltIn.Resolve("SceneStylePresentationLayerV1", version).Descriptor!;
         const string source = """{ "ConstellationIds":[ "retained-id", "Ori", "Ori" ], "future":1e+02 }""";
-        var form = new ProcessingNodeOptionsForm(descriptor, System.Text.Json.JsonDocument.Parse(source).RootElement.Clone());
-        var cut = context.Render<HVO.SkyMonitor.CameraAgent.Components.Operations.ProcessingNodeOptionsEditor>(parameters =>
+        var form = new ProcessingNodeOptionsForm(descriptor, JsonSerializer.Deserialize<JsonElement>(source));
+        var cut = context.Render<ProcessingNodeOptionsEditor>(parameters =>
             parameters.Add(static component => component.Form, form).Add(static component => component.IdPrefix, "layer"));
-        StringAssert.Contains(cut.Find("#layer-constellationIds-help").TextContent, "empty list draws all", StringComparison.Ordinal);
-        cut.Find("#layer-constellationIds-0-down").Click();
-        cut.Find("#layer-constellationIds-2-remove").Click();
+        Assert.IsEmpty(cut.FindAll("#layer-constellationIds"));
+        Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/scene-settings']"));
+        Assert.IsTrue(form.TryBuild(out var unchanged, out _));
+        Assert.AreEqual(source, unchanged!.Value.GetRawText());
+        StringAssert.Contains(descriptor.Find("constellationIds")!.Help, "empty list draws all", StringComparison.Ordinal);
+        form.MoveCollectionItem("constellationIds", 0, 1);
+        form.RemoveCollectionItem("constellationIds", 2);
         Assert.IsTrue(form.TryBuild(out var changed, out _));
         Assert.AreEqual("""{ "ConstellationIds":["Ori","retained-id"], "future":1e+02 }""", changed!.Value.GetRawText());
-        cut.Find("#layer-constellationIds-1-remove").Click();
-        cut.Find("#layer-constellationIds-0-remove").Click();
+        form.RemoveCollectionItem("constellationIds", 1);
+        form.RemoveCollectionItem("constellationIds", 0);
         Assert.IsTrue(form.TryBuild(out changed, out _));
         Assert.AreEqual("[]", changed!.Value.GetProperty("ConstellationIds").GetRawText());
+    }
+
+    [TestMethod]
+    public void RetainedNullConstellationSelectionRequiresExplicitRepairInTheSharedForm()
+    {
+        const string source = """{"constellationIds":null,"future":1e+02}""";
+        var form = new ProcessingNodeOptionsForm(ProjectedSceneOptionDescriptors.Descriptor,
+            JsonSerializer.Deserialize<JsonElement>(source));
+        Assert.IsFalse(form.TryBuild(out _, out var diagnostics));
+        Assert.IsNotEmpty(diagnostics);
+        form.AddCollectionItem("constellationIds");
+        form.RemoveCollectionItem("constellationIds", 0);
+        Assert.IsTrue(form.TryBuild(out var repaired, out _));
+        Assert.AreEqual("""{"constellationIds":[],"future":1e+02}""", repaired!.Value.GetRawText());
     }
 
     [TestMethod]
     public void ExplicitNullSelectionRequiresAnExplicitRepairBeforeSaving()
     {
         using var context = new BunitContext();
-        var service = Configure(context, "ProjectedScene", """{"constellationIds":null,"future":1e+02}""");
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        var service = Configure(context, "ProjectedScene", """{"solarSystemBodies":null,"future":1e+02}""");
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        cut.ValidateBuilder(expectEnabled: false);
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
-        cut.Find("#node-options-0-constellationIds-add").Click();
-        cut.Find("#node-options-0-constellationIds-0-remove").Click();
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
-        Assert.AreEqual("""{"constellationIds":[],"future":1e+02}""", service.Created.Single().Pipeline.Steps[0].Options!.Value.GetRawText());
+        cut.Find("#node-options-0-solarSystemBodies-add").Click();
+        cut.Find("#node-options-0-solarSystemBodies-0-remove").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
+        Assert.AreEqual("""{"solarSystemBodies":[],"future":1e+02}""", service.Created.Single().Pipeline.Steps[0].Options!.Value.GetRawText());
     }
 
     [TestMethod]
@@ -131,10 +156,10 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var service = Configure(context, "ProjectedScene", source);
         service.Create = _ => OperatorUiResult<HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.ProcessingGraphRevisionState>
             .Failure(OperatorUiResultKind.Unauthorized, "Denied");
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        cut.Find("#node-options-0-constellationIds-0").Change("CAS");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        cut.Find("#node-options-0-solarSystemBodies-add").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         StringAssert.EndsWith(context.Services.GetRequiredService<Microsoft.AspNetCore.Components.NavigationManager>().Uri,
             "/Account/AccessDenied", StringComparison.Ordinal);
         Assert.AreEqual(source, service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText());
@@ -145,21 +170,21 @@ public sealed partial class CaptureScalarOptionsEditorTests
     public void CollectionControlsAndSharedFormEnforceCountsAndClosedEnumChoices()
     {
         using var context = new BunitContext();
-        Configure(context, "ProjectedScene", System.Text.Json.JsonSerializer.Serialize(new
+        Configure(context, "ProjectedScene", JsonSerializer.Serialize(new
         { constellationIds = Enumerable.Repeat("ORI", 128), solarSystemBodies = Enumerable.Repeat(4, 9) }));
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        Assert.IsTrue(cut.Find("#node-options-0-constellationIds-add").HasAttribute("disabled"));
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context);
+        Assert.IsEmpty(cut.FindAll("#node-options-0-constellationIds-add"));
         Assert.IsTrue(cut.Find("#node-options-0-solarSystemBodies-add").HasAttribute("disabled"));
         cut.Find("#node-options-0-solarSystemBodies-0").Change("Pluto");
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder(expectEnabled: false);
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         // Adding never repeats a body, so ten requests select each of the nine bodies once and stay within the count.
         var form = new ProcessingNodeOptionsForm(ProjectedSceneOptionDescriptors.Descriptor, null);
         for (var index = 0; index < 10; index++) form.AddCollectionItem("solarSystemBodies");
         CollectionAssert.AreEqual(Enum.GetNames<HVO.SkyMonitor.Astronomy.SolarSystemBody>(), form.Collection("solarSystemBodies").Items.ToArray());
         Assert.IsTrue(form.TryBuild(out _, out _));
         var overflow = ProcessingNodeOptionsCodec.Encode(ProjectedSceneOptionDescriptors.Descriptor,
-            System.Text.Json.JsonSerializer.SerializeToElement(new { }), new Dictionary<string, ProcessingOptionValue>
+            JsonSerializer.SerializeToElement(new { }), new Dictionary<string, ProcessingOptionValue>
             {
                 ["solarSystemBodies"] = ProcessingOptionValue.FromEnumCollection(Enumerable.Repeat("Mars", 10))
             });

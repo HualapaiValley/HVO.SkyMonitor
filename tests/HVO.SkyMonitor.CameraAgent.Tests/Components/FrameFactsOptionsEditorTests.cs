@@ -295,22 +295,22 @@ public sealed class FrameFactsOptionsEditorTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task InFlightCompilationCannotRestoreAPlanOrConversionAfterTheDraftChanges(bool conversion)
+    public async Task InFlightCompilationCannotRestoreAPlanAfterTheDraftChanges()
     {
         using var context = Context();
         var service = Configure(context, FrameFactsPipeline());
         var completion = new TaskCompletionSource<OperatorUiResult<HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.CaptureProcessingPlanPreview>>(TaskCreationOptions.RunContinuationsAsynchronously);
         service.PendingPreview = completion.Task;
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        var pending = cut.Find("form").TriggerEventAsync("onsubmit", EventArgs.Empty);
-        await cut.Find("input[aria-label='Node identifier']").ChangeAsync(new() { Value = "new-id" }).ConfigureAwait(false);
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        var pending = cut.Find("#builder-validate").TriggerEventAsync("onclick", new Microsoft.AspNetCore.Components.Web.MouseEventArgs());
+        var detail = service.RevisionDetail!;
+        service.RevisionDetail = detail with { State = detail.State with { RevisionId = "another-revision", Name = "changed-graph" } };
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo(ProcessingGraphEditorPage.NodeHref("another-revision", "facts"));
         completion.SetResult(OperatorUiResult<HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.CaptureProcessingPlanPreview>.Success(
             new(service.RevisionDetail!.Pipeline.SchemaVersion, service.RevisionDetail.Pipeline.DependencyPolicy, new string('A', 64), new string('B', 64), [], [])));
         await pending.ConfigureAwait(false);
-        Assert.IsEmpty(cut.FindAll(".editor-preview"));
-        Assert.AreEqual("new-id", cut.Find("input[aria-label='Node identifier']").GetAttribute("value"));
+        Assert.DoesNotContain("Graph is valid", cut.Find(".validation-bar").TextContent, StringComparison.Ordinal);
+        Assert.AreEqual("changed-graph", cut.Find(".builder-toolbar input").GetAttribute("value"));
         Assert.IsEmpty(service.Created);
     }
 
@@ -320,7 +320,7 @@ public sealed class FrameFactsOptionsEditorTests
         using var context = Context();
         var service = Configure(context, FrameFactsPipeline());
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=frame-facts#frame-facts");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.IsNotNull(cut.Find("#frame-facts"));
         Assert.IsNotNull(service.RevisionDetail);
     }

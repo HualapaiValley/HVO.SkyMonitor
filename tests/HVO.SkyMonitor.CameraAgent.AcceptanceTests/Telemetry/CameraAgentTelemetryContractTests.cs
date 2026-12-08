@@ -41,12 +41,13 @@ public sealed class CameraAgentTelemetryContractTests
     private static readonly double[] Seconds = [0.001, 0.005, 0.025, 0.1, 0.25, 1, 5, 15, 60, 300, double.PositiveInfinity];
     private const string SmallBodyAttempts = "hvo.small_bodies.refresh.attempts";
     private static readonly string[] SmallBodyInstruments = [SmallBodyAttempts, "hvo.small_bodies.refresh.duration"];
+    private const string ArchivePrefixLag = "camera_agent.silo.archive.prefix.lag";
+    private const string ArchiveOldestDueAge = "camera_agent.silo.archive.receipt.oldest_due.age";
     private const string ArchiveExactVersionMisses = "camera_agent.silo.archive.exact_version.misses";
     private const string ArchiveReadDuration = "camera_agent.silo.archive.read.duration";
     private static readonly string[] ArchiveVerificationInstruments =
     [
-        "camera_agent.silo.archive.prefix.lag", "camera_agent.silo.archive.receipt.oldest_due.age",
-        ArchiveExactVersionMisses, ArchiveReadDuration,
+        ArchivePrefixLag, ArchiveOldestDueAge, ArchiveExactVersionMisses, ArchiveReadDuration,
         "camera_agent.silo.archive.publication_lock.wait.duration"
     ];
 
@@ -139,6 +140,14 @@ public sealed class CameraAgentTelemetryContractTests
             "Reconcile every added or removed instrument with the documented census.");
         CollectionAssert.IsSubsetOf(ArchiveVerificationInstruments,
             census.Where(i => i.Meter == CaptureProcessingTelemetry.MeterName).Select(static i => i.Instrument).ToArray());
+        Assert.IsInstanceOfType<ObservableGauge<long>>(instruments.Keys.Single(i => i.Name == ArchivePrefixLag));
+        Assert.IsInstanceOfType<ObservableGauge<double>>(instruments.Keys.Single(i => i.Name == ArchiveOldestDueAge));
+        foreach (var gauge in new[] { ArchivePrefixLag, ArchiveOldestDueAge })
+        {
+            Assert.HasCount(1, exporter.Points[gauge]);
+            Assert.HasCount(0, exporter.Points[gauge][0].Bounds);
+            Assert.HasCount(0, exporter.Points[gauge][0].Tags);
+        }
         CollectionAssert.AreEquivalent(SmallBodyInstruments,
             census.Where(i => i.Meter == SmallBodyRefreshService.MeterName).Select(static i => i.Instrument).ToArray());
         var meters = expected.Select(i => i.Meter.Name["HVO.SkyMonitor.CameraAgent.".Length..]).Distinct().ToArray();
@@ -239,6 +248,7 @@ public sealed class CameraAgentTelemetryContractTests
         Sampler? sampler = null;
         await host.InitializeAsync("small", mode, "", services => services.AddOpenTelemetry()
             .WithTracing(tracing => tracing.ConfigureSampler((_, configured) => sampler = configured))).ConfigureAwait(false);
+        ActivateProducers(host.Services);
         Assert.IsNotNull(sampler);
         using var source = new ActivitySource("HVO.SkyMonitor.CameraAgent.RawIngress");
         foreach (var remote in new[] { false, true })
@@ -279,7 +289,17 @@ public sealed class CameraAgentTelemetryContractTests
         Assert.IsFalse(scrape.Contains("caller-supplied-private-244", StringComparison.Ordinal));
         Assert.IsTrue(scrape.Split('\n').Any(line => line.StartsWith("http_server_request_duration_seconds_bucket{", StringComparison.Ordinal) &&
             line.Contains("http_response_status_code=", StringComparison.Ordinal) && line.Contains("le=\"0.001\"", StringComparison.Ordinal)));
-        Assert.IsTrue(scrape.Split('\n').Count(line => line.Length > 0 && line[0] != '#') is > 0 and <= 4000);
+        var lines = scrape.Split('\n');
+        var sampleCount = lines.Count(line => line.Length > 0 && line[0] != '#');
+        TestContext.WriteLine($"Authenticated {mode} scrape samples: {sampleCount}/4000.");
+        Assert.IsTrue(sampleCount is > 0 and <= 4000);
+        foreach (var gauge in new[] { ArchivePrefixLag, ArchiveOldestDueAge })
+        {
+            var familyPrefix = gauge.Replace('.', '_');
+            var type = lines.Single(line => line.StartsWith("# TYPE " + familyPrefix, StringComparison.Ordinal)).Split(' ');
+            Assert.AreEqual("gauge", type[3], gauge);
+            Assert.AreEqual(1, lines.Count(line => line.StartsWith(familyPrefix, StringComparison.Ordinal)), gauge);
+        }
     }
 
     [TestMethod]

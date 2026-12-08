@@ -53,7 +53,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var retainedResult = NormalizeSiloOwnerBootstrapState(await ArchivedRecordAsync(captured, InstallationResultEntry,
             DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false));
         if (retainedResult.OwnerBootstrapState != InstallTimeOwnerBootstrapState)
-            throw new InvalidOperationException("The retained installation result has an unsupported owner bootstrap state.");
+            throw InstallerException.Refused("The retained installation result has an unsupported owner bootstrap state.");
         var daemon = await RequireTargetAsync().ConfigureAwait(false);
         ValidateCanonicalManifest(retainedManifest, allowSiloLayout: true);
         if (retainedManifest.Silo is not { } retainedSilo || old is not null && retainedManifest.DockerDaemon.Id != old.SourceDaemonId ||

@@ -1,0 +1,26 @@
+@inject IConfiguration Configuration
+
+@if (BuilderModuleCatalog.Find(Alias) is { } module)
+{
+    <p class="inspector-kind">@(module.Scheduled ? "Scheduled product" : "Instance settings")</p>
+    <h2>@module.Title</h2>
+    <p>@module.Hint</p>
+    <details class="inspector-section" open>
+        <summary>Configured settings</summary>
+        <dl class="host-settings">
+            @foreach (var field in FieldsFor(Alias))
+            {
+                <dt>@field.Label</dt><dd>@(Configuration[$"CameraAgent:{field.Key}"] ?? "Default")</dd>
+            }
+        </dl>
+    </details>
+    @if (module.Scheduled)
+    {
+        <a href="/operations/schedule">Open Schedule</a>
+    }
+    else
+    {
+        <p>Read-only instance settings in this release.</p>
+        <button type="button" title="@($"PUT /api/v1/operations/settings/{module.SettingsGroup}")" disabled>Save instance settings</button>
+    }
+}

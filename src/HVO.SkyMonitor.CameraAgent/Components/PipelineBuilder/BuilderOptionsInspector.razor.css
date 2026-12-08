@@ -1,0 +1,14 @@
+.builder-options details {
+    border: 1px solid var(--builder-border);
+    background: #101a29;
+    border-radius: .4rem;
+    margin: .3rem 0;
+    overflow-wrap: anywhere;
+}
+.builder-options summary { cursor: pointer; padding: .5rem; font-weight: 680; }
+.builder-options details[open] summary { border-bottom: 1px solid var(--builder-border); }
+.builder-options ::deep .node-options, .builder-options ::deep .frame-facts-editor { padding: .5rem; }
+.builder-options ::deep .node-options { display: block; }
+.builder-options ::deep .option-field { margin-bottom: .65rem; }
+.builder-options ::deep .corner-grid, .builder-options ::deep .corner-style, .builder-options ::deep .layout-options { display: block; }
+.options-actions { display: flex; gap: .3rem; flex-wrap: wrap; }

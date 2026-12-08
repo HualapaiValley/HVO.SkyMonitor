@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
@@ -32,6 +33,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
     private CameraAgentSkyMapProjectionResult? _state;
     private ManualDeploymentLocationState? _manual;
     private CameraAgentSiteView? _site;
+    private string[]? _activeConstellations;
     private NamedRigUiCatalog? _rigCatalog;
     private NamedRigInventory? _rigInventory;
     private DateTime? _instantInput;
@@ -66,10 +68,6 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
     private bool _profileDirty;
     private string? _profileExpectedVersion;
 
-    private string _objectLimitInput = string.Empty;
-    private bool _objectLimitDirty;
-    private string? _objectLimitExpectedVersion;
-
     private string _currentSkyRefreshInput = string.Empty;
     private bool _currentSkyRefreshDirty;
     private string? _currentSkyRefreshExpectedVersion;
@@ -95,6 +93,8 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
 
     [CascadingParameter] internal OperationsLayout? Layout { get; set; }
+
+    [Inject] private IServiceProvider Services { get; set; } = default!;
 
     [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
 
@@ -229,11 +229,17 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
             }
             _manual = manual.IsSuccess ? manual.Value : null;
             _site = site.IsSuccess ? site.Value : null;
+            if (Services.GetService<CameraAgentSettingsService>() is { } settings)
+            {
+                var scene = await settings.GetGroupAsync(CameraAgentSettingsCatalogue.SceneContentGroup, CancellationToken.None)
+                    .ConfigureAwait(false);
+                _activeConstellations = scene?.Settings.FirstOrDefault(item =>
+                    item.Key == CameraAgentSettingsCatalogue.ConstellationIdsKey)?.Value?.Deserialize<string[]>();
+            }
             _rigCatalog = rigCatalog.IsSuccess ? rigCatalog.Value : null;
             _rigInventory = rigInventory.IsSuccess ? rigInventory.Value : null;
             SeedLocationForm();
             SeedProfileForm();
-            SeedObjectLimitForm();
             SeedCurrentSkyRefreshForm();
         }
         finally
@@ -332,22 +338,6 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         _ownerNameInput = profile.OwnerName ?? string.Empty;
         _ownerContactInput = profile.OwnerContact ?? string.Empty;
         _profileExpectedVersion = _site.Profile.Version;
-    }
-
-    private void SeedObjectLimitForm()
-    {
-        if (_objectLimitDirty || _site?.ObjectLimit is not { } limit)
-        {
-            return;
-        }
-        _objectLimitInput = limit.SavedValue ?? string.Empty;
-        _objectLimitExpectedVersion = limit.Version;
-    }
-
-    private void ObjectLimitFormChanged()
-    {
-        _objectLimitDirty = true;
-        _notice = null;
     }
 
     private void SeedCurrentSkyRefreshForm()
@@ -505,58 +495,6 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         SetNotice(result.Message ?? "The site profile could not be saved.", error: true);
     }
 
-    private async Task SaveObjectLimitAsync(bool useDefault)
-    {
-        if (_busy || _objectLimitExpectedVersion is not { } expectedVersion)
-        {
-            return;
-        }
-        int? limit = null;
-        if (!useDefault && !string.IsNullOrWhiteSpace(_objectLimitInput))
-        {
-            if (!int.TryParse(_objectLimitInput.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ||
-                ObjectLimit.Check(parsed) is not null)
-            {
-                SetNotice(ObjectLimitRule, error: true);
-                return;
-            }
-            limit = parsed;
-        }
-        _busy = true;
-        OperatorUiResult<CameraAgentObjectLimitSetting> result;
-        try
-        {
-            result = await SkyMapService.SaveObjectLimitAsync(limit, expectedVersion, CancellationToken.None)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            _busy = false;
-        }
-        if (result.Kind == OperatorUiResultKind.Unauthorized)
-        {
-            NavigationManager.NavigateTo("/Account/AccessDenied");
-            return;
-        }
-        if (result.IsSuccess && result.Value is { } saved)
-        {
-            _objectLimitDirty = false;
-            // Projecting again shows the scene under the new bound.
-            await LoadAsync().ConfigureAwait(false);
-            SetNotice(
-                (limit is null ? "The object limit is back to its default." : $"Saved an object limit of {limit:N0}.")
-                + (saved.Overridden ? " Another setting source still supplies the limit, so it has no effect yet." : string.Empty),
-                error: false);
-            return;
-        }
-        if (result.Kind == OperatorUiResultKind.Conflict)
-        {
-            await LoadAsync().ConfigureAwait(false);
-            _objectLimitExpectedVersion = _site?.ObjectLimit?.Version;
-        }
-        SetNotice(result.Message ?? "The object limit could not be saved.", error: true);
-    }
-
     private async Task SaveCurrentSkyRefreshAsync(bool useDefault)
     {
         if (_busy || _currentSkyRefreshExpectedVersion is not { } expectedVersion)
@@ -623,18 +561,6 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private static string CurrentSkyRefreshPlaceholder
         => Convert.ToString(CurrentSkyRefresh.Default, CultureInfo.InvariantCulture) ?? string.Empty;
-
-    private static string ObjectLimitRule => ObjectLimit.NumberRule;
-
-    private static CameraAgentSettingDefinition ObjectLimit => CameraAgentSettingsCatalogue.MaximumSceneObjects;
-
-    /// <summary>The object limit field label: the catalogue's title and range.</summary>
-    private static string ObjectLimitLabel => string.Create(
-        CultureInfo.InvariantCulture,
-        $"{ObjectLimit.Title} (brightest objects, {ObjectLimit.Minimum:N0} to {ObjectLimit.Maximum:N0})");
-
-    private static string ObjectLimitPlaceholder
-        => Convert.ToString(ObjectLimit.Default, CultureInfo.InvariantCulture) ?? string.Empty;
 
     private static string DescribeLocation(ManualDeploymentLocationResult result) => result.Status switch
     {

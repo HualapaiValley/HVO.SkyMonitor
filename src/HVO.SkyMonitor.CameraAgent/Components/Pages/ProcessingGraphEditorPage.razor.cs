@@ -1,300 +1,659 @@
 using System.Globalization;
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
-using HVO.SkyMonitor.Processing;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Forms;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 
 public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDisposable
 {
-    private ProcessingGraphDraftModel _model = ProcessingGraphDraftModel.Empty();
-    private CaptureProcessingPlanPreview? _plan;
-    private CapturePipelineConfig? _previewedPipeline;
-    private string? _from;
-    private string _newType = string.Empty;
-    private string? _message;
-    private bool _messageIsError;
-    private bool _loading = true;
+    private readonly CancellationTokenSource _lifetime = new();
+    private BuilderDraft? _draft;
+    private BuilderNode? _selected;
+    private BuilderNode? _wireSource;
+    private BuilderNode? _draggedNode;
+    private BuilderModule? _draggedModule;
+    private BuilderModule? _placing;
+    private string _search = "";
+    private bool _presentationSelected;
+    private bool _showDetails;
+    private bool _loading;
     private bool _busy;
-    private string? _savedRevisionId;
+    private string? _initialFrom;
+    private bool _loadedFromSection;
+    private string? _message;
+    private string? _missingSection;
+    private string? _openSection;
+    private bool _isError;
+    private bool _validationRejected;
+    private CaptureProcessingPlanPreview? _plan;
+    private CapturePipelineConfig? _validatedPipeline;
+    private IReadOnlyList<CaptureProcessingCatalogNode> _catalog = [];
+    private IReadOnlyList<CaptureProcessingDisabledDependencyConflict> _conflicts = [];
+    private IReadOnlyList<ScheduledProductPin> _pins = [];
+    private ProcessingGraphRevisionState? _saved;
+    private readonly Stack<BuilderDraft.EditState> _undo = new();
+    private readonly Stack<BuilderDraft.EditState> _redo = new();
+    private BuilderDraft.EditState? _editState;
     private string? _saveKey;
     private string? _savePayload;
-    private IJSObjectReference? _module;
-    private bool _graphChanged;
-    private long _draftGeneration;
-    [SupplyParameterFromQuery(Name = "from")]
-    public string? From { get; set; }
+    private bool _fitOnRender;
+    private bool _focusOnRender;
+    private Task<IJSObjectReference>? _moduleTask;
+    private ElementReference _viewport;
+    private ElementReference _inspector;
+    private ElementReference _overlay;
+    private long _generation;
 
-    [SupplyParameterFromQuery(Name = "section")]
-    public string? Section { get; set; }
+    [SupplyParameterFromQuery(Name = "from")] public string? From { get; set; }
+    [SupplyParameterFromQuery(Name = "section")] public string? Section { get; set; }
+    [SupplyParameterFromQuery(Name = "node")] public string? Node { get; set; }
 
     [Inject] internal ICameraAgentProcessingGraphUiService GraphService { get; set; } = default!;
-
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
-
     [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
+    [Inject] internal IServiceProvider Services { get; set; } = default!;
 
-    protected override async Task OnInitializedAsync()
+    internal static string NodeHref(string revisionId, string nodeId)
+        => $"/operations/pipeline/graphs/new?from={Uri.EscapeDataString(revisionId)}&node={Uri.EscapeDataString(nodeId)}";
+
+    protected override async Task OnParametersSetAsync()
     {
-        _from = string.IsNullOrWhiteSpace(From) ? null : From.Trim();
-        if (_from is null && ProcessingNodeSectionRegistry.IsKnownSection(Section))
+        var routeSource = string.IsNullOrWhiteSpace(From) ? null : From.Trim();
+        var fromSection = routeSource is null && ProcessingNodeSectionRegistry.IsKnownSection(Section);
+        if (!_loading && _draft is not null && _initialFrom == routeSource && _loadedFromSection == fromSection)
         {
-            var registry = await GraphService.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false);
-            if (registry.Kind == OperatorUiResultKind.Unauthorized)
-            {
-                NavigationManager.NavigateTo("/Account/AccessDenied");
-                return;
-            }
-            _from = registry.Value?.ActiveRevisionId;
-            if (_from is null)
-            {
-                SetMessage("The active graph could not be read. Open Named graphs and select a revision to edit.", error: true);
-                _loading = false;
-                return;
-            }
+            SelectDeepLink();
+            return;
         }
-        _newType = GraphService.StepAliases.Count > 0 ? GraphService.StepAliases[0] : string.Empty;
-        if (_from is null)
+
+        _loading = true;
+        InvalidatePlan();
+        var generation = _generation;
+        var token = _lifetime.Token;
+        try
         {
-            _model = ProcessingGraphDraftModel.Empty();
+            var source = routeSource;
+            if (fromSection)
+            {
+                var registry = await GraphService.GetRegistryAsync(token);
+                if (generation != _generation || RedirectIfDenied(registry.Kind))
+                    return;
+                source = registry.Value?.ActiveRevisionId;
+                if (source is null)
+                {
+                    _draft = null;
+                    Message("The active graph could not be read. Open Named graphs to select a revision.", true);
+                    return;
+                }
+            }
+            BuilderDraft draft;
+            IReadOnlyList<CaptureProcessingCatalogNode> catalog = [];
+            if (source is null)
+                draft = BuilderDraft.Start(GraphService.StepAliases);
+            else
+            {
+                var result = await GraphService.GetRevisionDetailAsync(source, token);
+                if (generation != _generation || RedirectIfDenied(result.Kind))
+                    return;
+                if (result.Value is not { } detail)
+                {
+                    _draft = null;
+                    Message(result.Message ?? "The source revision could not be read.", true);
+                    return;
+                }
+                draft = BuilderDraft.Open(detail.Pipeline, detail.State.Name, NextRevisionLabel(detail.State.Revision),
+                    detail.State.RevisionId, detail.NodeVersions, GraphService.StepAliases);
+                catalog = detail.Plan?.NodeCatalog ?? [];
+            }
+            var pins = Services.GetService<IScheduledProductPinProvider>() is { } provider
+                ? await provider.ReadAsync(token)
+                : ConfiguredScheduledProductPins.From(Services.GetService<IOptions<CameraAgentHostOptions>>()?.Value);
+            if (generation != _generation)
+                return;
+            _pins = pins;
             _loading = false;
+            _initialFrom = routeSource;
+            _loadedFromSection = fromSection;
+            OpenDraft(draft);
+            _catalog = catalog;
+            SelectDeepLink();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (generation == _generation)
+                _loading = false;
+        }
+    }
+
+    private void OpenDraft(BuilderDraft draft)
+    {
+        _draft = draft;
+        _undo.Clear();
+        _redo.Clear();
+        _editState = draft.Snapshot();
+        _catalog = [];
+        Select(null);
+        _placing = null;
+        _wireSource = null;
+        EndDrag();
+        _fitOnRender = true;
+        InvalidatePlan();
+    }
+
+    private void SelectDeepLink()
+    {
+        if (_draft is not { } draft)
+            return;
+        _openSection = Section;
+        if (!string.IsNullOrWhiteSpace(Node))
+        {
+            Select(draft.Find(Node));
+            _missingSection = _selected is null ? $"Node '{Node}' was not found in this graph." : null;
+        }
+        else if (ProcessingNodeSectionRegistry.FindSection(Section) is { } entry)
+        {
+            Select(draft.Nodes.FirstOrDefault(node => ProcessingNodeSectionRegistry.MatchesSection(entry.Slug, node.Module.Alias)));
+            _missingSection = _selected is null ? entry.MissingNodeMessage : null;
+        }
+        _focusOnRender = _selected is not null;
+    }
+
+    private void Select(BuilderNode? node)
+    {
+        _selected = node;
+        _scheduledModule = null;
+        _presentationSelected = false;
+        _missingSection = null;
+    }
+
+    private void SelectPresentation()
+    {
+        Select(null);
+        _presentationSelected = true;
+    }
+
+    private void ChooseModule(BuilderModule module)
+    {
+        _openSection = null;
+        if (module.IsHost || module.Slot == BuilderSlot.Spine || BuilderModuleCatalog.IsSystem(module.Alias))
+        {
+            Select(_draft!.Nodes.FirstOrDefault(node => node.Module == module));
+            if (_selected is null)
+                Message(module.Scheduled ? "Configure this product from Schedule." : "This built-in stage is supplied by centered profiles.", false);
+            if (module.Scheduled)
+                _scheduledModule = module;
             return;
         }
-        var result = await GraphService.GetRevisionDetailAsync(_from, CancellationToken.None).ConfigureAwait(false);
-        if (result.Kind == OperatorUiResultKind.Unauthorized)
+        if (module.Alias == BuilderModuleCatalog.Splitter)
         {
-            NavigationManager.NavigateTo("/Account/AccessDenied");
+            _placing = module;
             return;
         }
-        if (result.IsSuccess && result.Value is { } detail)
+        Place(module, module.Slot);
+    }
+
+    private BuilderModule? _scheduledModule;
+
+    private void Place(BuilderModule module, BuilderSlot slot)
+    {
+        if (_busy)
+            return;
+        if (_draft!.Add(module, slot) is not { } node)
         {
-            _model = ProcessingGraphDraftModel.FromPipeline(detail.Pipeline, detail.State.RevisionId, detail.State.Name,
-                NextRevisionLabel(detail.State.Revision), detail.NodeVersions);
+            Message($"{module.Title} cannot be added to {BuilderModuleCatalog.SlotName(slot)}.", true);
+            return;
+        }
+        Select(node);
+        _placing = null;
+        Changed();
+    }
+
+    private void StartDrag(BuilderModule module) => _draggedModule = module;
+    private void StartDrag(BuilderNode node) => _draggedNode = node;
+    private void EndDrag()
+    {
+        _draggedModule = null;
+        _draggedNode = null;
+    }
+
+    private void Drop(BuilderSlot slot, int? cell = null)
+    {
+        if (_busy)
+        {
+            EndDrag();
+            return;
+        }
+        if (cell is null && (_draggedModule ?? _placing) is { } module)
+            Place(module, slot);
+        else if (_draggedNode is { } node)
+        {
+            if (_draft!.Move(node, slot, cell))
+                Changed();
+            else
+                Message($"{node.Module.Title} cannot be moved to {BuilderModuleCatalog.SlotName(slot)}.", true);
+        }
+        EndDrag();
+    }
+
+    private void SetWireSource(BuilderNode node)
+    {
+        _wireSource = _wireSource == node ? null : node;
+        if (_wireSource is not null)
+            Message($"Select an input port to connect {node.Id}.", false);
+    }
+
+    private void Wire(BuilderNode target)
+    {
+        if (_wireSource is not { } source)
+            return;
+        _wireSource = null;
+        if (_draft!.Connect(source, target))
+            Changed();
+        else
+            Message($"Cannot connect {source.Id} to {target.Id}. Check slot boundaries, locked connections and cycles.", true);
+    }
+
+    private void SetDependency(BuilderNode target, string input, bool present)
+    {
+        if (present && (_draft!.Find(input) is not { } source || !_draft.Connect(source, target)))
+        {
+            Message($"Cannot connect {input} to {target.Id}. Check slot boundaries, locked connections and cycles.", true);
+            return;
+        }
+        if (!present)
+            _draft!.Disconnect(target, input);
+        Changed();
+    }
+
+    private static bool CanToggle(BuilderNode node)
+        => !node.Locked || node.Row.OptionsDescriptor?.Find("enabled") is not null ||
+            !node.Row.IsSystemManaged && !node.Row.Enabled && node.Module.Alias is "OverlayManifest" or "PresentationMaterializer";
+
+    private async Task SetEnabledAsync(BuilderNode node, bool enabled)
+    {
+        if (!CanToggle(node) || node.Row.Enabled == enabled)
+            return;
+        node.Row.Enabled = enabled;
+        _draft!.Update(node);
+        Changed();
+        await PreviewAsync();
+    }
+
+    private void Remove(BuilderNode node)
+    {
+        _draft!.Remove(node);
+        Select(null);
+        Changed();
+    }
+
+    private static readonly (string Label, string Color)[] Legend =
+    [
+        ("Raw frame", "#58a6ff"), ("Calibrated frame", "#39c5cf"), ("Combined (linear)", "#3fb950"),
+        ("Preview image", "#e3b341"), ("Projected scene", "#bc8cff"), ("Cloud assessment", "#f778ba"),
+        ("Presentation layer", "#ffa657"), ("Materialized image", "#e6edf3")
+    ];
+
+    private bool MatchesSearch(BuilderModule module)
+        => module.Title.Contains(_search.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            module.Alias.Contains(_search.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    private static string PinLabel(ScheduledPipelineProduct product) => product switch
+    {
+        ScheduledPipelineProduct.TimeLapse => "Time-lapse",
+        ScheduledPipelineProduct.Keogram => "Keogram",
+        _ => "Star trail"
+    };
+
+    private void SelectFromCanvas(BuilderNode node)
+    {
+        _openSection = null;
+        Select(node);
+        _focusOnRender = true;
+    }
+
+    private void SetOutputs(BuilderNode node, object? value)
+    {
+        if (int.TryParse(value?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var count) && count is >= 2 and <= 8 &&
+            count >= _draft!.Nodes.Count(other => other.Row.DependsOn.Contains(node.Id)))
+        {
+            node.Outputs = count;
+            Changed();
         }
         else
-        {
-            _model = ProcessingGraphDraftModel.Empty();
-            SetMessage(result.Message ?? "The source revision could not be read; starting an empty draft.", error: true);
-        }
-        _loading = false;
+            Message("Choose 2–8 outputs and keep enough outputs for connected consumers.", true);
     }
 
-    private void FormChanged()
+    private void MoveNode(BuilderNode node, int delta)
     {
-        _draftGeneration++;
+        if (_draft!.MoveRelative(node, delta))
+            Changed();
+    }
+
+    private void AcknowledgeRepairs()
+    {
+        _draft!.Repairs.Clear();
+        Changed();
+    }
+
+    private void AddAstrometryBranch()
+    {
+        BuilderNode? selected = null;
+        foreach (var alias in new[] { "AstrometryPrediction", "MeasuredStellarAssociations", "MeasuredAstrometry" })
+        {
+            var module = _draft!.Palette.FirstOrDefault(item => item.Alias == alias);
+            if (module is not null)
+                selected = _draft.Nodes.FirstOrDefault(node => node.Module == module && node.Row.Enabled) ?? _draft.Add(module, module.Slot);
+        }
+        if (selected is not null)
+        {
+            SelectFromCanvas(selected);
+            Changed();
+        }
+    }
+
+    private void AutoLayout()
+    {
+        _draft!.AutoLayout();
+        _fitOnRender = true;
+        Changed();
+    }
+
+    private void Changed()
+    {
+        if (_editState is not null)
+            _undo.Push(_editState);
+        _editState = _draft!.Snapshot();
+        _redo.Clear();
+        InvalidatePlan();
+    }
+
+    private void InvalidatePlan()
+    {
+        _generation++;
+        _busy = false;
         _plan = null;
-        _previewedPipeline = null;
+        _validatedPipeline = null;
+        _conflicts = [];
+        _saved = null;
         _message = null;
-        _savedRevisionId = null;
-        _graphChanged = false;
+        _isError = false;
+        _validationRejected = false;
     }
 
-    private bool CanLinkToSourceRevision(ProcessingGraphDraftModel.NodeRow node)
-        => _model.SourceRevisionId is not null &&
-           (_model.ExistsInSourceRevision(node) || (_plan is not null && !_graphChanged && _savedRevisionId is null));
-
-    private string OptionsSection(ProcessingGraphDraftModel.NodeRow node)
-        => ProcessingNodeSectionRegistry.OptionsSectionId(_model.Nodes, node);
-
-    private bool HasRichFrameFactsNode
-        => _model.Nodes.Any(static node => node.OptionsForm?.Descriptor.StepAlias == FrameFactsPresentation.StepAlias);
-
-    private (string Message, string Role)? MissingSectionNotice()
+    private void History(Stack<BuilderDraft.EditState> from, Stack<BuilderDraft.EditState> to)
     {
-        if (ProcessingNodeSectionRegistry.FindSection(Section) is not { } entry)
-        {
-            return null;
-        }
-        var hasMatchingNode = entry.Slug == "frame-facts"
-            ? HasRichFrameFactsNode
-            : _model.Nodes.Any(node => ProcessingNodeSectionRegistry.MatchesSection(entry.Slug, node.OptionsForm?.Descriptor.StepAlias));
-        if (hasMatchingNode)
-        {
-            return null;
-        }
-        var role = entry.Slug is "calibration" or "cloud-assessment" or "regional-stellar-visibility" or "weather-cloud-overlay" ? "note" : "status";
-        return (entry.MissingNodeMessage, role);
-    }
-
-    private static bool IsSceneOptions(ProcessingGraphDraftModel.NodeRow node)
-        => ProcessingNodeSectionRegistry.IsSceneAlias(node.OptionsForm?.Descriptor.StepAlias);
-
-    private string? SceneOptionsAnchor(ProcessingGraphDraftModel.NodeRow node)
-        => IsSceneOptions(node)
-            ? OptionsSection(node).Replace("constellations", "scene-overlay", StringComparison.Ordinal)
-            : null;
-
-    private string? DeepSkyOptionsAnchor(ProcessingGraphDraftModel.NodeRow node)
-        => IsSceneOptions(node)
-            ? OptionsSection(node).Replace("constellations", "deep-sky", StringComparison.Ordinal)
-            : null;
-
-    private void AddNode()
-    {
-        if (string.IsNullOrWhiteSpace(_newType))
-        {
+        if (!from.TryPop(out var state))
             return;
-        }
-        _model.AddNode(_newType);
-        FormChanged();
-    }
-
-    private void NodeEnabledChanged(ProcessingGraphDraftModel.NodeRow node, bool value)
-    {
-        if (node.Enabled == value)
-        {
-            return;
-        }
-        node.Enabled = value;
-        NodeConfigurationChanged(node);
-    }
-
-    private void NodeConfigurationChanged(ProcessingGraphDraftModel.NodeRow node)
-    {
-        _model.EnsureRegionalVisibilityWiring(node);
-        FormChanged();
-    }
-
-    private void Remove(ProcessingGraphDraftModel.NodeRow node)
-    {
-        _model.Remove(node);
-        FormChanged();
-    }
-
-    private void Move(ProcessingGraphDraftModel.NodeRow node, int delta)
-    {
-        _model.Move(node, delta);
-        FormChanged();
-    }
-
-    private void ToggleDependency(ProcessingGraphDraftModel.NodeRow node, string dependency, bool selected)
-    {
-        node.ToggleDependency(dependency, selected);
-        FormChanged();
+        to.Push(_editState!);
+        var selectedId = _selected?.Id;
+        _draft!.Restore(state);
+        _editState = state;
+        Select(_draft.Find(selectedId));
+        _wireSource = null;
+        InvalidatePlan();
     }
 
     private async Task PreviewAsync()
     {
+        if (_draft is null || _loading || _busy)
+            return;
+        _conflicts = [];
         _plan = null;
-        _previewedPipeline = null;
-        if (!_model.TryBuild(out var pipeline, out var errors))
+        _validatedPipeline = null;
+        if (!_draft.TryCompile(out var pipeline, out _))
         {
-            SetMessage(string.Join(' ', errors), error: true);
+            _showDetails = true;
             return;
         }
+
         _busy = true;
-        var generation = _draftGeneration;
+        var generation = _generation;
+        var token = _lifetime.Token;
         try
         {
-            var result = await GraphService.PreviewAsync(pipeline, _model.SourceRevisionId, CancellationToken.None).ConfigureAwait(true);
-            if (result.Kind == OperatorUiResultKind.Unauthorized)
-            {
-                NavigationManager.NavigateTo("/Account/AccessDenied");
+            var preview = await GraphService.PreviewBuilderAsync(pipeline, _draft.SourceRevisionId, token);
+            var result = preview.Result;
+            if (generation != _generation || RedirectIfDenied(result.Kind))
                 return;
-            }
-            if (generation != _draftGeneration) return;
-            if (result.IsSuccess && result.Value is not null)
+            _conflicts = preview.Conflicts;
+            _plan = result.Value;
+            _validationRejected = _plan is null;
+            if (_plan is not null)
             {
-                _plan = result.Value;
-                _previewedPipeline = pipeline;
-                _graphChanged = _model.HasGraphChanges(pipeline);
-                SetMessage(_graphChanged ? "The draft compiles. No durable state changed." : "No graph changes. The source revision is unchanged; no new revision is needed.", error: false);
+                _catalog = _plan.NodeCatalog;
+                _validatedPipeline = pipeline;
             }
-            else
-            {
-                _plan = null;
-                _previewedPipeline = null;
-                SetMessage(result.Message ?? "The draft does not compile.", error: true);
-            }
+            Message(result.Message ?? (_plan is not null
+                ? _draft.HasGraphChanges(pipeline) ? "The graph compiles." : "No graph changes. A new revision is unnecessary."
+                : "The graph does not compile."), _plan is null);
+            if (_plan is null)
+                _showDetails = true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
         finally
         {
-            _busy = false;
+            if (generation == _generation)
+                _busy = false;
         }
     }
 
-    private async Task SaveDraftAsync()
+    private async Task SaveAsync()
     {
-        if (_previewedPipeline is null || !_graphChanged || _savedRevisionId is not null)
-        {
+        if (_draft is not { } draft || _loading || _busy || _saved is not null)
             return;
-        }
-        var signature = string.Join('\n', _model.Name, _model.Revision, _model.SourceRevisionId, _plan?.DesiredSha256, _plan?.EffectiveSha256);
-        if (!string.Equals(_savePayload, signature, StringComparison.Ordinal))
+        var generation = _generation;
+        if (_validatedPipeline is null)
+            await PreviewAsync();
+        if (generation != _generation || _busy || _saved is not null ||
+            _validatedPipeline is not { } pipeline || !draft.HasGraphChanges(pipeline))
+            return;
+
+        var payload = string.Join('\n', draft.Name.Trim(), draft.Revision.Trim(), draft.SourceRevisionId, _plan?.DesiredSha256, _plan?.EffectiveSha256);
+        if (!string.Equals(_savePayload, payload, StringComparison.Ordinal))
         {
-            _savePayload = signature;
+            _savePayload = payload;
             _saveKey = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
         }
+
         _busy = true;
-        OperatorUiResult<ProcessingGraphRevisionState> result;
+        var token = _lifetime.Token;
         try
         {
-            result = await GraphService.CreateRevisionAsync(
-                _model.Name.Trim(), _model.Revision.Trim(), _previewedPipeline, _saveKey!, _model.SourceRevisionId is null ? "operator draft" : $"draft from {_model.SourceRevisionId}", _model.SourceRevisionId, CancellationToken.None).ConfigureAwait(false);
+            var result = await GraphService.CreateRevisionAsync(draft.Name.Trim(), draft.Revision.Trim(), pipeline, _saveKey!,
+                draft.SourceRevisionId is null ? "operator draft" : $"draft from {draft.SourceRevisionId}", draft.SourceRevisionId, token);
+            if (generation != _generation || RedirectIfDenied(result.Kind))
+                return;
+            if (result.Kind != OperatorUiResultKind.Unavailable)
+            {
+                _saveKey = null;
+                _savePayload = null;
+            }
+            _saved = result.Value;
+            Message(result.Message ?? (_saved is not null ? "Saved as an immutable draft." : "The draft could not be saved."), _saved is null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
         }
         finally
         {
-            _busy = false;
-        }
-        if (result.Kind == OperatorUiResultKind.Unauthorized)
-        {
-            NavigationManager.NavigateTo("/Account/AccessDenied");
-            return;
-        }
-        if (result.Kind != OperatorUiResultKind.Unavailable)
-        {
-            _saveKey = null;
-            _savePayload = null;
-        }
-        if (result.IsSuccess && result.Value is { } created)
-        {
-            _savedRevisionId = created.RevisionId;
-            SetMessage($"Draft {created.Name} {created.Revision} saved as an immutable revision. Validate and activate it from the named graphs list.", error: false);
-        }
-        else
-        {
-            SetMessage(result.Message ?? "The draft could not be saved.", error: true);
+            if (generation == _generation)
+                _busy = false;
         }
     }
 
-    private async Task FocusRowAsync(string nodeId)
+    private async Task ValidateAsync()
     {
-        var row = _model.Nodes.FirstOrDefault(node => string.Equals(node.Id, nodeId, StringComparison.Ordinal));
-        if (row is null)
+        if (_loading || _busy)
+            return;
+        if (_saved is not { Lifecycle: ProcessingGraphRevisionLifecycle.Draft } saved)
         {
+            await PreviewAsync();
             return;
         }
-        _module ??= await JSRuntime.InvokeAsync<IJSObjectReference>("import", "./Components/Pages/SchedulePage.razor.js").ConfigureAwait(false);
-        await _module.InvokeVoidAsync("focusById", RowId(row), "page-heading").ConfigureAwait(false);
+        _busy = true;
+        var generation = _generation;
+        var token = _lifetime.Token;
+        try
+        {
+            var result = await GraphService.ValidateAsync(saved.RevisionId, Guid.NewGuid().ToString("N"), null, token);
+            if (generation != _generation || RedirectIfDenied(result.Kind))
+                return;
+            _saved = result.Value ?? saved;
+            Message(result.Message ?? (result.IsSuccess ? "The saved draft is validated." : "Validation failed."), !result.IsSuccess);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (generation == _generation)
+                _busy = false;
+        }
     }
 
-    internal static string RowId(ProcessingGraphDraftModel.NodeRow node) => $"graph-node-{node.Id}";
+    private async Task ImportAsync(InputFileChangeEventArgs args)
+    {
+        if (_loading || _busy)
+            return;
+        _busy = true;
+        var generation = _generation;
+        var token = _lifetime.Token;
+        try
+        {
+            await using var stream = args.File.OpenReadStream(BuilderDraft.MaximumImportBytes, token);
+            using var reader = new StreamReader(stream);
+            var json = await reader.ReadToEndAsync(token);
+            if (generation != _generation)
+                return;
+            var draft = BuilderDraft.Import(json, GraphService.StepAliases);
+            OpenDraft(draft);
+            Message("Graph JSON imported.", false);
+        }
+        catch (Exception exception) when (exception is IOException or JsonException or NotSupportedException)
+        {
+            if (generation == _generation)
+                Message("Import failed. Choose a supported pipeline JSON file of at most 1 MiB.", true);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (generation == _generation)
+                _busy = false;
+        }
+    }
+
+    private async Task ExportAsync()
+    {
+        if (_draft!.TryCompile(out var pipeline, out _, requireAcknowledgement: false))
+            await InvokeModuleAsync("download", _draft.Export(pipeline));
+        else
+            _showDetails = true;
+    }
+
+    private string? EdgePolicy(BuilderNode node, string input)
+        => _catalog.FirstOrDefault(entry => string.Equals(entry.Id, node.Id, StringComparison.OrdinalIgnoreCase))?.Dependencies
+            .FirstOrDefault(edge => string.Equals(edge.ProducerId, input, StringComparison.OrdinalIgnoreCase)) is { } policy
+            ? policy.Required ? "required" : "optional" : null;
+
+    private bool RedirectIfDenied(OperatorUiResultKind kind)
+    {
+        if (kind != OperatorUiResultKind.Unauthorized)
+            return false;
+        NavigationManager.NavigateTo("/Account/AccessDenied");
+        return true;
+    }
+
+    private void Message(string text, bool error)
+    {
+        _message = text;
+        _isError = error;
+    }
+
+    private Task<IJSObjectReference> GetModuleAsync(CancellationToken token)
+        => _moduleTask ??= JSRuntime.InvokeAsync<IJSObjectReference>("import", token, "./Components/Pages/ProcessingGraphEditorPage.razor.js").AsTask();
+
+    private async Task InvokeModuleAsync(string identifier, params object?[] args)
+    {
+        try
+        {
+            var token = _lifetime.Token;
+            token.ThrowIfCancellationRequested();
+            var module = await GetModuleAsync(token);
+            token.ThrowIfCancellationRequested();
+            await module.InvokeVoidAsync(identifier, token, args);
+        }
+        catch (JSException exception)
+        {
+            if (Services.GetService<ILogger<ProcessingGraphEditorPage>>() is { } logger)
+                LogModuleInteropFailed(logger, identifier, exception);
+        }
+        catch (Exception exception) when (exception is JSDisconnectedException or ObjectDisposedException ||
+            exception is OperationCanceledException && _lifetime.IsCancellationRequested)
+        {
+        }
+    }
+
+    [LoggerMessage(LogLevel.Warning, "Pipeline builder JavaScript interop call '{Identifier}' failed.")]
+    private static partial void LogModuleInteropFailed(ILogger logger, string identifier, Exception exception);
+
+    private Task ZoomAsync(int direction) => InvokeModuleAsync("zoom", _viewport, direction);
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_draft is null || _loading)
+            return;
+        if (_fitOnRender)
+        {
+            _fitOnRender = false;
+            await ZoomAsync(0);
+        }
+        if (_focusOnRender)
+        {
+            _focusOnRender = false;
+            await InvokeModuleAsync("focusInspector", _inspector);
+        }
+        if (_selected is { } node && BuilderOverlayPreview.For(node) is { } preview)
+            await InvokeModuleAsync("drawOverlay", _overlay, preview);
+    }
 
     internal static string NextRevisionLabel(string current)
-        => int.TryParse(current, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
-            ? (number + 1).ToString(CultureInfo.InvariantCulture)
-            : $"{current}-next";
-
-    private void SetMessage(string message, bool error)
-    {
-        _message = message;
-        _messageIsError = error;
-    }
+        => int.TryParse(current, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) && number < int.MaxValue
+            ? (number + 1).ToString(CultureInfo.InvariantCulture) : $"{current}-next";
 
     public async ValueTask DisposeAsync()
     {
-        if (_module is not null)
+        if (_lifetime.IsCancellationRequested)
+            return;
+        _generation++;
+        try
         {
-            try
-            {
-                await _module.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (JSDisconnectedException)
-            {
-            }
+            await _lifetime.CancelAsync();
+            if (_moduleTask is not null && !_moduleTask.IsFaulted && !_moduleTask.IsCanceled)
+                await (await _moduleTask).DisposeAsync();
+        }
+        catch (Exception exception) when (exception is JSException or JSDisconnectedException or ObjectDisposedException ||
+            exception is OperationCanceledException && _lifetime.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _lifetime.Dispose();
         }
     }
 }

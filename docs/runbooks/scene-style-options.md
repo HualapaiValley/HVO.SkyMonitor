@@ -40,3 +40,13 @@ Packed Mono8 composition uses the red channel, matching the existing colour
 contract. Display composition promotes a monochrome base to RGB so chosen
 colours survive. RGB input remains RGB. Layer selection and opacity continue
 through the existing manifest/materializer controls.
+
+## Scene depth and constellation selection
+
+Use **Pipeline → Scene settings** at `/operations/pipeline/scene-settings` for
+the Scene layer stellar magnitude cutoff and constellation selection. The
+presentation subset filters the active constellation set used by the pipeline
+and VirtualSky. Leaving the subset unset allows all active figures. Selecting
+a subset with no overlap produces zero figure lines. Scene layer styling and
+the layer visibility control remain part of the graph. Observatory shows the
+running active set and links to the settings editor.

@@ -85,6 +85,8 @@
             }
         </ul>
     }
+    @if (!UseBuilderPreview)
+    {
     <section class="frozen-preview" aria-label="Frozen Frame Facts preview">
         <h4>Frozen-fact preview</h4>
         <p>@(_loadingFacts ? "Loading retained facts. Preview is available after validation finishes." : _loaded ? "Using the loaded retained snapshot. It stays fixed while you edit." : "No retained facts loaded: every scalar is MISSING. This is not a live capture preview.")</p>
@@ -103,4 +105,5 @@
             </div>
         }
     </section>
+    }
 </div>

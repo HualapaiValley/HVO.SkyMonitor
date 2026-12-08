@@ -225,6 +225,9 @@ internal static partial class CameraAgentSettingsCatalogue
             "The coordinates and time zone schedules, projection and capture evidence use. A change is recorded as a new " +
             "local version that activates at the next CameraAgent start. Values a change leaves out keep the coordinates that govern the next start.",
             DeploymentLocationStore, [Latitude, Longitude, Elevation, TimeZone]),
+        new(SceneContentGroup, "Scene settings",
+            "Star-field depth, active constellations and presentation subset.",
+            SettingsFileStore, SceneContentDefinitions),
         new(SkyMapGroup, "Sky map",
             "The catalog depth the sky map and virtual sky captures project.",
             SettingsFileStore, [MaximumSceneObjects]),

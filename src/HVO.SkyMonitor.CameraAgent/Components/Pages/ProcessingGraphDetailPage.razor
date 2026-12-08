@@ -71,7 +71,7 @@
                     <li class="@(step.Enabled == false ? "definition-node--disabled" : null)">
                         <div class="definition-node__head">
                             <strong>@nodeId</strong>
-                            <a class="definition-node__link" href="@ProcessingNodeConfigPage.NodeConfigHref(_detail.State.RevisionId, nodeId)">@(builtIn ? "Inspect built-in stage" : descriptor is not null ? "Configure" : "Inspect")</a>
+                            <a class="definition-node__link" href="@ProcessingGraphEditorPage.NodeHref(_detail.State.RevisionId, nodeId)">@(builtIn ? "Inspect built-in stage" : descriptor is not null ? "Configure" : "Inspect")</a>
                         </div>
                         <span>@step.Type / @(builtIn ? "built-in stage" : step.Required ? "required" : "optional") / @(step.Enabled == false ? "disabled" : "enabled")@(step.Order is { } order ? $" / order {order}" : "")</span>
                         <small>@(step.DependsOn is { Count: > 0 } ? $"depends on {string.Join(", ", step.DependsOn)}" : "no declared dependencies") · <span title="@descriptor?.DescriptorId">@descriptorLabel</span></small>

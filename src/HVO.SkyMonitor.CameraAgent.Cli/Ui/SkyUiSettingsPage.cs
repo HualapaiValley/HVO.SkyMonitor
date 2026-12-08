@@ -144,6 +144,11 @@ internal sealed class SkyUiSettingsPage : SkyUiPage
             lines.Add(new($"Pending   {SkySettingText.Describe(pending)}, saved and not in effect yet", HvoTone.Info));
         }
 
+        if (field.Group.State?.SceneContent?.RestartRequired == true)
+        {
+            lines.Add(new("Restart CameraAgent to apply the saved capture settings.", HvoTone.Info));
+        }
+
         _about.Show(lines, preserveScroll: _aboutKey == field.Key);
         _aboutKey = field.Key;
         _change.Enabled = SkyUiSettingChange.CanChange(Ui, field.Key);
@@ -188,7 +193,7 @@ internal static class SkyUiSettingChange
         if (setting.Type == SkySettingsContract.EnumType && field.Choices is { Count: > 0 } allowed)
         {
             choices = [.. allowed.Select(option => option.Label == option.Value ? option.Value : $"{option.Value}  {option.Label}"), .. setting.Nullable ? new[] { "(none)" } : []];
-            var current = field.State?.Value is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+            var current = field.ValueToEdit is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
             choice = Math.Max(0, allowed.ToList().FindIndex(option => option.Value == current));
         }
 
@@ -298,16 +303,19 @@ internal static class SkyUiSettingChange
             SkySettingsContract.IntegerType => value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out _),
             SkySettingsContract.NumberType => value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number) && double.IsFinite(number),
             SkySettingsContract.StringType or SkySettingsContract.EnumType => value.ValueKind == JsonValueKind.String,
+            SkySettingsContract.StringListType => value.ValueKind == JsonValueKind.Array &&
+                value.GetArrayLength() <= (descriptor.MaximumLength ?? int.MaxValue) &&
+                value.EnumerateArray().All(static item => item.ValueKind == JsonValueKind.String),
             _ => false
         };
 
     private static SkyProtocolException IncompleteReceipt()
         => new("CameraAgent returned an incomplete or unknown settings receipt. Read the settings again to check what took effect.");
 
-    private static string Initial(SkySettingField field) => field.State?.Value switch
+    private static string Initial(SkySettingField field) => field.ValueToEdit switch
     {
         { ValueKind: JsonValueKind.String } text => text.GetString() ?? string.Empty,
-        { ValueKind: JsonValueKind.Number } number => number.GetRawText(),
+        { ValueKind: JsonValueKind.Number or JsonValueKind.Array } value => value.GetRawText(),
         _ => string.Empty
     };
 
