@@ -1,0 +1,79 @@
+{
+  "issue": 2396,
+  "route": "/operations/pipeline/graphs/new",
+  "fixture": "CameraAgentKestrelFixture",
+  "installerDefaults": "installer-defaults-5",
+  "test": "PipelineBuilderUsesInstallerDefaultsAndRealAutomationsAsync",
+  "browser": {
+    "engine": "Chromium",
+    "version": "159.0.8154.6",
+    "playwright": "1.65.1",
+    "headless": true
+  },
+  "platform": "Linux ARM64",
+  "viewport": {
+    "width": 1440,
+    "height": 900,
+    "deviceScaleFactor": 1
+  },
+  "sdk": "10.0.402",
+  "byteIdenticalRecapture": true,
+  "reproductionCommand": "mkdir -p /tmp/hvo-s4\nchmod 0700 /tmp/hvo-s4\nexport TMPDIR=/tmp/hvo-s4 MSBUILDDISABLENODEREUSE=1\nproject=tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj\nflock /tmp/hvo-heavy-gate.lock dotnet build \"$project\" -c Release -warnaserror -p:UseSharedCompilation=false\nplaywright=tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/bin/Release/net10.0/.playwright\n\"$playwright/node/linux-arm64/node\" \"$playwright/package/cli.js\" install chromium\nHVO_PIPELINE_BUILDER_SCREENSHOTS=\"$PWD/docs/validation/pipeline-builder-2396\" \\\n  flock /tmp/hvo-heavy-gate.lock dotnet test \"$project\" --no-build -c Release \\\n    -p:UseSharedCompilation=false --filter 'FullyQualifiedName~PipelineBuilderUsesInstallerDefaultsAndRealAutomations'",
+  "screenshots": [
+    {
+      "file": "01-default-canvas-overview.png",
+      "sha256": "48147e29452a2ae0f0d121284d807582e3daa20790decbf7a7af8ed65f08ff8d",
+      "bytes": 242104
+    },
+    {
+      "file": "02-palette-and-search.png",
+      "sha256": "f9f4d6c0e7bb554550d8ccddd870a027bad80af3f42e9957030db396179d926e",
+      "bytes": 233577
+    },
+    {
+      "file": "03-presentation-group-layers.png",
+      "sha256": "71881972f8bbf970d2b10a6ccfbd23097bd6f72f306d85a0ba0483b440491813",
+      "bytes": 238261
+    },
+    {
+      "file": "04-projected-scene-embedded-settings.png",
+      "sha256": "555e23b54f6a22451e9fbafa8a27a8b64c21772b7acbc23039dc7def83bd9a83",
+      "bytes": 262601
+    },
+    {
+      "file": "05-overlay-approximate-preview.png",
+      "sha256": "f5d274868c5f2bad5ebd15e942833923e4738a72ad898648e006c94b9cbb5c25",
+      "bytes": 269754
+    },
+    {
+      "file": "06-frame-facts-inspector-preview.png",
+      "sha256": "3baa18f8fc5ed70f7057a3915251d5021545ad1b18e12ccfec7da35b843f3c5e",
+      "bytes": 282518
+    },
+    {
+      "file": "07-host-module-settings-lane.png",
+      "sha256": "69b47ddbfec122f7c963539efbda702cdda4cf1726550ec405d4cc739d41fab2",
+      "bytes": 248336
+    },
+    {
+      "file": "08-used-by-chips-and-break-warning.png",
+      "sha256": "3996205e2000d3fec650a859fd970b59a734ea47166e0cc7e98e272e51346098",
+      "bytes": 277711
+    },
+    {
+      "file": "09-validation-overlap-and-disabled-dep.png",
+      "sha256": "814e23ab1ac6164eae19627fea2812436c8000578c6b4da8756492a513d89e18",
+      "bytes": 248847
+    },
+    {
+      "file": "10-retired-module-import-notice.png",
+      "sha256": "f71cb06c0fc93a07c155887dc3c7edb00e1e7a34b950bc30e15bfa42fc0eba97",
+      "bytes": 254669
+    },
+    {
+      "file": "11-export-import-and-preview-diff.png",
+      "sha256": "06f873a97f073f89a23d4e704ec6e52316a7bc2b89264de510208e71578eae8f",
+      "bytes": 276536
+    }
+  ]
+}

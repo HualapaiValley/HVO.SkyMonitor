@@ -432,7 +432,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     }
 
     [TestMethod]
-    public void InspectorExtensionsAndConfiguredSchedulePinsRenderFromServices()
+    public void InspectorExtensionsRenderAndHostOptionsAloneDoNotInventUsage()
     {
         using var context = new BunitContext();
         var extension = new InspectorExtension();
@@ -448,9 +448,7 @@ public sealed partial class ProcessingGraphEditorPageTests
         Assert.IsNotNull(extension.LastContext?.Options);
         Assert.IsFalse(extension.LastContext.ReadOnly);
         Assert.IsTrue(extension.LastContext.Changed.HasDelegate);
-        Assert.HasCount(1, cut.FindAll("[data-node-id='$raw'] .product-pin"));
-        Assert.HasCount(2, cut.FindAll("[data-node-id='CombinedPreview'] .product-pin"));
-        Assert.IsEmpty(ConfiguredScheduledProductPins.From(new() { NightlyProducts = new() { Enabled = true, SourceNodeId = "" } }));
+        Assert.IsEmpty(cut.FindAll(".product-pin"));
 
         cut.Find("[data-node-id='$raw'] .select-node").Click();
         Assert.IsEmpty(cut.FindAll(".builder-inspector output"));

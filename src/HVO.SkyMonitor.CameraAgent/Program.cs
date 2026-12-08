@@ -412,6 +412,7 @@ public class Program
         builder.Services.AddScoped<CameraAgentAutomationUiService>();
         builder.Services.AddScoped<ICameraAgentAutomationUiService>(static provider => provider.GetRequiredService<CameraAgentAutomationUiService>());
         builder.Services.AddScoped<CameraAgentAutomationProducts>();
+        builder.Services.AddScoped<IScheduledProductPinProvider>(static services => services.GetRequiredService<CameraAgentAutomationProducts>());
         builder.Services.AddScoped<ICameraAgentTransientUiService, CameraAgentTransientUiService>();
         builder.Services.AddScoped<ICameraAgentArchiveCardUiService, CameraAgentArchiveCardUiService>();
         builder.Services.AddScoped<ICameraAgentEventEvidenceUiService, CameraAgentEventEvidenceUiService>();

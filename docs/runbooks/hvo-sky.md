@@ -258,6 +258,12 @@ sidecar is echoed by preview. Keep the source JSON to retain that layout for edi
 exports contain the executable graph. For disabled inputs required by enabled nodes, `--json` reports HTTP 422,
 code `processing-graph.disabled-required-dependency`, the dependency policy and each disabled node's blocking dependents.
 
+In the terminal UI, **F2 Settings** uses the same settings catalogue as the web builder's instance settings lane.
+Its **Change** form saves host-module settings independently of graph revisions. Use `hvo-sky pipeline` for
+graph revision operations from the terminal. An interactive graph builder in the terminal UI is tracked in [#2428].
+
+[#2428]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2428
+
 ### Automations
 
 `hvo-sky automation list` shows definitions and their next runs. `automation show ID --json`

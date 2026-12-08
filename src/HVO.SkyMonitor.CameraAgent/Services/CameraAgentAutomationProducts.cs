@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
@@ -18,11 +19,15 @@ internal sealed record CameraAgentAutomationNodeUsage(
     string NodeId, string DefinitionId, string Name, string Product, bool Enabled, string Href);
 
 internal sealed record CameraAgentAutomationGraphUsage(
-    string? GraphRevisionId, IReadOnlyList<CameraAgentAutomationNodeUsage> Usages);
+    string? GraphRevisionId, IReadOnlyList<CameraAgentAutomationNodeUsage> Usages)
+{
+    // Draft diagnostics are builder state. The usage API describes only the active graph.
+    internal IReadOnlyList<ScheduledStillSource> StillSources { get; init; } = [];
+}
 
 internal sealed class CameraAgentAutomationProducts(
     NightlyProductSourceCatalogue sourceCatalogue, IOptions<CameraAgentHostOptions> hostOptions,
-    ILocalAutomationStore automations, CaptureAdmissionCoordinator capture, IConfiguration configuration)
+    ILocalAutomationStore automations, CaptureAdmissionCoordinator capture, IConfiguration configuration) : IScheduledProductPinProvider
 {
     public async ValueTask<CameraAgentAutomationProductsState> ReadAsync(CancellationToken cancellationToken)
     {
@@ -31,7 +36,7 @@ internal sealed class CameraAgentAutomationProducts(
         var problem = options.Enabled && ActiveSource(options, sourceState) is null
             ? "The running still preset differs from the active graph or rig. Select a compatible source and review the new pin."
             : null;
-        var pending = configuration.GetSection(CameraAgentSettingsCatalogue.NightlySection).Get<NightlyProductOptions>() ?? new();
+        var pending = ReadConfiguredStills();
         var required = bool.TryParse(configuration["CameraAgent:TransientDetection:Required"], out var value) && value;
         var drainBlock = required ? CameraAgentSettingsService.MeteorRequiredGuidance
             : await capture.ReadMeteorDrainBlockAsync(cancellationToken).ConfigureAwait(false);
@@ -48,30 +53,54 @@ internal sealed class CameraAgentAutomationProducts(
     {
         var sourceState = await sourceCatalogue.ReadAsync(cancellationToken).ConfigureAwait(false);
         var state = await automations.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        return ProjectUsage(sourceState, state, hostOptions.Value);
+        return ProjectUsage(sourceState, state, hostOptions.Value, ReadConfiguredStills());
     }
 
+    public ValueTask<IReadOnlyList<NightlyProductSourceChoice>?> ReadDraftSourcesAsync(
+        CapturePipelineConfig pipeline, CancellationToken cancellationToken)
+        => sourceCatalogue.ReadDraftSourcesAsync(pipeline, cancellationToken);
+
+    private NightlyProductOptions ReadConfiguredStills()
+        => configuration.GetSection(CameraAgentSettingsCatalogue.NightlySection).Get<NightlyProductOptions>() ?? new();
+
     internal static CameraAgentAutomationGraphUsage ProjectUsage(
-        NightlyProductSourceCatalogueState sourceState, LocalAutomationOperatorState state, CameraAgentHostOptions options)
+        NightlyProductSourceCatalogueState sourceState, LocalAutomationOperatorState state, CameraAgentHostOptions options,
+        NightlyProductOptions? configuredStills = null)
     {
         var stillSource = ActiveSource(options.NightlyProducts, sourceState);
         var entries = new List<CameraAgentAutomationNodeUsage>();
-        foreach (var definition in state.Definitions.Where(static definition => definition.RegistryRejection is null))
+        var bindings = new List<ScheduledStillSource>();
+        foreach (var definition in state.Definitions)
         {
             var task = definition.Definition;
-            if (task.TaskKind == LocalAutomationTaskKind.TimeLapseGeneration && options.TimeLapses.Enabled &&
+            if (definition.RegistryRejection is null &&
+                task.TaskKind == LocalAutomationTaskKind.TimeLapseGeneration && options.TimeLapses.Enabled &&
                 task.TaskTarget == options.TimeLapses.Target &&
                 string.Equals(options.TimeLapses.RigProfileSha256, sourceState.RigProfileSha256, StringComparison.OrdinalIgnoreCase))
                 entries.Add(ToUsage("$raw", "Time-lapse"));
-            else if (task.TaskKind == LocalAutomationTaskKind.StillImageGeneration && stillSource is not null &&
-                NightlyProductPreset.TryParseTarget(task.TaskTarget, out var kind) && kind != NightlyProductKind.DailySummary &&
-                NightlyProductPreset.Matches(task.TaskTarget, kind, options.NightlyProducts))
-                entries.Add(ToUsage(stillSource.NodeId, CameraAgentSettingsService.ProductName(kind)));
+            else if (task.TaskKind == LocalAutomationTaskKind.StillImageGeneration &&
+                NightlyProductPreset.TryParseTarget(task.TaskTarget, out var kind) && kind != NightlyProductKind.DailySummary)
+            {
+                var product = CameraAgentSettingsService.ProductName(kind);
+                var running = options.NightlyProducts;
+                if (running.Enabled && running.SourceNodeId is { Length: > 0 } node &&
+                    NightlyProductPreset.Matches(task.TaskTarget, kind, running))
+                {
+                    var usage = ToUsage(node, product);
+                    if (definition.RegistryRejection is null && stillSource is not null)
+                        entries.Add(usage);
+                    if (task.Enabled)
+                        bindings.Add(new(usage, running, PendingRestart: false));
+                }
+                else if (task.Enabled && configuredStills is { Enabled: true, SourceNodeId: { Length: > 0 } pendingNode } &&
+                    NightlyProductPreset.Matches(task.TaskTarget, kind, configuredStills))
+                    bindings.Add(new(ToUsage(pendingNode, product), configuredStills, PendingRestart: true));
+            }
 
             CameraAgentAutomationNodeUsage ToUsage(string nodeId, string product) =>
                 new(nodeId, task.DefinitionId, task.Name, product, task.Enabled, CameraAgentSettingsService.DefinitionHref(task.DefinitionId));
         }
-        return new(sourceState.GraphRevisionId, entries);
+        return new(sourceState.GraphRevisionId, entries) { StillSources = bindings };
     }
 
     internal static LocalAutomationProducerPreset? RebindChoice(
@@ -90,9 +119,5 @@ internal sealed class CameraAgentAutomationProducts(
     }
 
     private static NightlyProductSourceChoice? ActiveSource(NightlyProductOptions preset, NightlyProductSourceCatalogueState catalogue)
-        => !preset.Enabled ? null : catalogue.Sources.SingleOrDefault(candidate =>
-            candidate.NodeId == preset.SourceNodeId &&
-            (preset.SourceOutputVariant is null || candidate.OutputVariant == preset.SourceOutputVariant) &&
-            string.Equals(candidate.RecipeIdentitySha256, preset.SourceRecipeIdentitySha256, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(candidate.RigProfileSha256, preset.RigProfileSha256, StringComparison.OrdinalIgnoreCase));
+        => !preset.Enabled ? null : catalogue.Sources.SingleOrDefault(candidate => ScheduledStillSource.Matches(preset, candidate));
 }

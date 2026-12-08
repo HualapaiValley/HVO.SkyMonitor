@@ -2757,7 +2757,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = "Pipeline builder", Level = 1 })).ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await TabToAsync(page, "input", "Graph name").ConfigureAwait(false);
-        await page.Keyboard.PressAsync("Control+A").ConfigureAwait(false);
+        await page.Keyboard.PressAsync("ControlOrMeta+A").ConfigureAwait(false);
         await page.Keyboard.TypeAsync("keyboard-graph").ConfigureAwait(false);
         await page.Keyboard.PressAsync("Tab").ConfigureAwait(false);
         await Assertions.Expect(page.Locator(".band-spine")).ToBeVisibleAsync().ConfigureAwait(false);

@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -31,6 +32,27 @@ public sealed class NightlyProductSourceCatalogue(
 
         var plan = factory.PreviewRetainedPlan(profile with { Pipeline = revision.Pipeline });
         return new(registry.ActiveRevisionId, rigIdentity, Project(plan, profile.Rig, registry.ActiveRevisionId, rigIdentity));
+    }
+
+    /// <summary>Checks a draft against the same published still-source contract as the active graph.</summary>
+    public async ValueTask<IReadOnlyList<NightlyProductSourceChoice>?> ReadDraftSourcesAsync(
+        CapturePipelineConfig pipeline, CancellationToken cancellationToken)
+    {
+        if (!configuration.IsConfigured)
+            return null;
+
+        var profile = await configuration.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var candidate = IProcessingGraphOperations.PrepareAuthoredDraft(profile with { Pipeline = pipeline });
+            var plan = factory.PreviewPlan(candidate);
+            return Project(plan, profile.Rig, string.Empty, RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig));
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or ValidationException or ArgumentException)
+        {
+            // Graph validation reports compilation errors. An uncompiled draft has no verified source catalogue.
+            return null;
+        }
     }
 
     internal static IReadOnlyList<NightlyProductSourceChoice> Project(
