@@ -52,7 +52,11 @@ sufficient available space. Installer and operator pause controls still apply.
    pressure, use `maximumAge` and set `expireUnderPressure: false` for each
    affected role. A true pressure flag can make even a new publication due
    while admission is paused for disk pressure. Age-based expiry can also
-   run at normal headroom.
+   run at normal headroom. For `maximumAge`, Silo uses catalog publication
+   time, taking `MAX(published_utc_ticks)` across all publications of each
+   artifact revision. A repeated publication can move that revision's cutoff
+   later, and every reference to a shared version must be due. Capture time
+   and file mtime are unrelated to this age check.
 3. Use the exact role names reported in the dry run. For these capture products, use
    `AnnotatedPreview`, `Combined`, `Preview`, `Calibrated` and `raw`.
    Review matching capture profiles because they override role rules. Set
@@ -68,16 +72,23 @@ sufficient available space. Installer and operator pause controls still apply.
    available filesystem space. When headroom recovers, restore the original
    policy or apply the intended ongoing policy.
 
-The sweep's `CameraAgent Silo retention evaluation` log reports when the
-initial eligible count, pressure state, result or skip counts change. Each
-skipped version contributes one reason. Common reasons are `pin`,
-`metadata-hold`, `runtime-hold`, `last-copy`, `role-without-rule`, and
-`younger-than-maximum-age`. A version can count as initially eligible and
-then be skipped when the sweep checks it for deletion. Reasons such as
-`publication-busy`, `catalog-changed`, or `survivor-unavailable` identify
-that later check. A state such as `expiry-held` can stop the sweep before
-it enumerates versions. `awaiting-physical-reclamation` means the sweep
-needs to see more physical space reclaimed before issuing another delete.
+The sweep emits `CameraAgent Silo retention evaluation` at Information level
+on the first evaluation, after a sweep that ended before evaluating versions,
+and whenever the result, pressure state, initial eligible count or set of
+skip reasons changes. Each entry includes current counts for all active reasons.
+Count changes within the same set of reasons alone are suppressed.
+
+Initial plan skips use reasons such as `pin`, `metadata-hold`, `runtime-hold`,
+`last-copy`, `role-without-rule`, and `younger-than-maximum-age`. Reasons
+prefixed with `fence:` describe versions that were initially eligible and
+then skipped while preparing, rechecking or issuing deletion. Examples
+include `fence:pin`, `fence:expiry-held`, `fence:maintenance-held`,
+`fence:publication-busy`, `fence:storage-lifecycle-busy`,
+`fence:catalog-changed`, and `fence:survivor-unavailable`. Those versions
+already count toward initial eligibility. A sweep can also stop before it
+enumerates versions and report a state such as `expiry-held`.
+`awaiting-physical-reclamation` means the sweep needs to see more physical
+space reclaimed before issuing another delete.
 
 In #2451, the preview used a one-day `maximumAge` and the applied policy used
 `1.14:22:00`. At the same evaluation time, versions aged 24 hours up to
