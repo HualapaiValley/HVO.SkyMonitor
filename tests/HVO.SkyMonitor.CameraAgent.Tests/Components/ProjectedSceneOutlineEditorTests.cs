@@ -5,6 +5,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.AspNetCore.Components;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -16,7 +17,7 @@ public sealed class ProjectedSceneOutlineEditorTests
     private const string Maximum = "#node-options-0-deepSkyMaximumOutlines";
     private const string Preferred = "#node-options-0-deepSkyPreferredOutlineLevel";
     private const string Reset = "#node-options-0-reset-defaults";
-    private const string Save = "button.btn-primary";
+    private const string Save = "#builder-save";
 
     [TestMethod]
     public void AbsentContourOptionsShowCodeDefaultsWithoutCreatingADraft()
@@ -30,7 +31,7 @@ public sealed class ProjectedSceneOutlineEditorTests
         StringAssert.Contains(cut.Find(Maximum + "-help").TextContent, "expected positions", StringComparison.Ordinal);
         StringAssert.Contains(cut.Find(Preferred + "-help").TextContent, "Default: Widest level (1)", StringComparison.Ordinal);
         Assert.IsTrue(cut.Find(Reset).HasAttribute("disabled"));
-        cut.Find("form").Submit();
+        cut.ValidateBuilder();
         Assert.IsTrue(cut.Find(Save).HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
@@ -48,7 +49,7 @@ public sealed class ProjectedSceneOutlineEditorTests
         Assert.AreEqual("0", cut.Find(Maximum).GetAttribute("value"));
         Assert.AreEqual(string.Empty, cut.Find(Preferred).GetAttribute("value") ?? string.Empty);
         Assert.IsTrue(cut.Find(Reset).HasAttribute("disabled"));
-        cut.Find("form").Submit();
+        cut.ValidateBuilder();
         cut.Find(Save).Click();
 
         Assert.AreEqual("""{ "deepSkyMaximumOutlines": 0, "deepSkyPreferredOutlineLevel": null, "future": [1e+02] }""",
@@ -76,11 +77,11 @@ public sealed class ProjectedSceneOutlineEditorTests
         };
         var cut = Open(context, "rev-active");
         cut.Find(Maximum).Change("1");
-        cut.Find("form").Submit();
+        cut.ValidateBuilder();
         Assert.IsFalse(cut.Find(Save).HasAttribute("disabled"));
 
         cut.Find(selector).Change(value);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder(expectEnabled: false);
 
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
         Assert.AreEqual(1, previews);
@@ -97,7 +98,7 @@ public sealed class ProjectedSceneOutlineEditorTests
         var cut = Open(context, "rev-active");
         cut.Find(Maximum).Change("32");
         cut.Find(Preferred).Change("3");
-        cut.Find("form").Submit();
+        cut.ValidateBuilder();
         cut.Find(Save).Click();
 
         var created = service.Created.Single();
@@ -112,15 +113,16 @@ public sealed class ProjectedSceneOutlineEditorTests
         var reopened = Open(context, "rev-new");
         Assert.AreEqual("32", reopened.Find(Maximum).GetAttribute("value"));
         Assert.AreEqual("3", reopened.Find(Preferred).GetAttribute("value"));
-        reopened.Find("form").Submit();
+        reopened.ValidateBuilder();
         Assert.IsTrue(reopened.Find(Save).HasAttribute("disabled"));
         Assert.HasCount(1, service.Created);
     }
 
-    private static IRenderedComponent<ProcessingNodeConfigPage> Open(BunitContext context, string revisionId) =>
-        context.Render<ProcessingNodeConfigPage>(parameters => parameters
-            .Add(static page => page.RevisionId, revisionId)
-            .Add(static page => page.NodeId, "scene"));
+    private static IRenderedComponent<ProcessingGraphEditorPage> Open(BunitContext context, string revisionId)
+    {
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo(ProcessingGraphEditorPage.NodeHref(revisionId, "scene"));
+        return context.Render<ProcessingGraphEditorPage>();
+    }
 
     private static ProcessingExecutionPagesTests.GraphUiService Configure(BunitContext context, string? source)
     {
@@ -131,7 +133,7 @@ public sealed class ProjectedSceneOutlineEditorTests
         var pipeline = new CapturePipelineConfig([
             new("ProjectedScene", "scene", 10, document?.RootElement.Clone(), ["$raw"])
         ]);
-        var original = new CameraAgentProcessingGraphRevisionDetail(active, pipeline, null, null);
+        var original = new CameraAgentProcessingGraphRevisionDetail(active, PipelineBuilderTestSetup.WithSpine(pipeline), null, null);
         var revisions = new Dictionary<string, CameraAgentProcessingGraphRevisionDetail>(StringComparer.Ordinal)
         {
             [active.RevisionId] = original
@@ -139,7 +141,7 @@ public sealed class ProjectedSceneOutlineEditorTests
         var service = new ProcessingExecutionPagesTests.GraphUiService
         {
             Registry = registry,
-            StepAliases = ["ProjectedScene"],
+            StepAliases = PipelineBuilderTestSetup.Aliases,
             RevisionDetail = original,
             RevisionDetailHandler = (id, _) => ValueTask.FromResult(
                 OperatorUiResult<CameraAgentProcessingGraphRevisionDetail>.Success(revisions[id])),

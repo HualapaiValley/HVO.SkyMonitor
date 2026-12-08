@@ -165,6 +165,32 @@ internal static class ProcessingNodeSectionRegistry
         return ReferenceEquals(node, first) || index < 0 ? section : $"{section}-{index}";
     }
 
+    public static string FeatureForOption(string alias, ProcessingOptionDescriptor option)
+    {
+        var key = option.Key;
+        if (alias is SceneStylePresentation.StepAlias or "ProjectedScene")
+        {
+            if (key.Contains("deepSky", StringComparison.OrdinalIgnoreCase)) return "Deep sky";
+            if (key.Contains("constellation", StringComparison.OrdinalIgnoreCase)) return "Constellations";
+            if (key.Contains("cardinal", StringComparison.OrdinalIgnoreCase)) return "Cardinals";
+            if (key.Contains("imageCircle", StringComparison.OrdinalIgnoreCase)) return "Image circle";
+            if (key.Contains("expected", StringComparison.OrdinalIgnoreCase)) return "Expected, not detected";
+            if (key.Contains("solarSystem", StringComparison.OrdinalIgnoreCase)) return "Solar system";
+            if (key.Contains("Variant", StringComparison.Ordinal)) return "Routing";
+            return "Stars";
+        }
+        if (option.ParentMember is { } parent)
+            return parent;
+        if (key.Contains("Variant", StringComparison.Ordinal) || key.EndsWith("Id", StringComparison.Ordinal))
+            return "Routing";
+        if (key.EndsWith("Pixels", StringComparison.Ordinal) || key.StartsWith("grid", StringComparison.Ordinal))
+            return "Canvas and grid";
+        if (option.Kind is ProcessingOptionKind.Color or ProcessingOptionKind.Font or ProcessingOptionKind.Glyph ||
+            key.StartsWith("draw", StringComparison.Ordinal) || key.Contains("Thickness", StringComparison.Ordinal))
+            return "Style";
+        return "Settings";
+    }
+
     public static BuiltInStageSummary DescribeBuiltInStage(string stepAlias)
     {
         if (string.Equals(stepAlias, ExposureMeasurementProducts.StepAlias, StringComparison.OrdinalIgnoreCase))

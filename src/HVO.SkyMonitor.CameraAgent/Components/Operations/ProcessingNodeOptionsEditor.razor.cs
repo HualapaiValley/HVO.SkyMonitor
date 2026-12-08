@@ -16,6 +16,7 @@ public sealed partial class ProcessingNodeOptionsEditor : ComponentBase
     [Parameter] public EventCallback Changed { get; set; }
     [Parameter] public bool? NodeEnabled { get; set; }
     [Parameter] public EventCallback<bool> NodeEnabledChanged { get; set; }
+    [Parameter] public IReadOnlySet<string>? Fields { get; set; }
     [Parameter] public bool ShowResetToDefaults { get; set; }
     [Parameter] public string? DeepSkyAnchorId { get; set; }
 
@@ -37,7 +38,6 @@ public sealed partial class ProcessingNodeOptionsEditor : ComponentBase
             {
                 await NodeEnabledChanged.InvokeAsync(value).ConfigureAwait(false);
             }
-            await Changed.InvokeAsync().ConfigureAwait(false);
         }
         else
         {

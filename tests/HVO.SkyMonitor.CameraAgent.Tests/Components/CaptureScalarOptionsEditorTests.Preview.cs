@@ -13,7 +13,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, alias, """{ "FixedTransfer":null, "BlackPercentile":0.25, "future":[1e+02] }""");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.IsNotNull(cut.Find("#" + section));
         foreach (var field in new[] { "enabled", "recipeVersion", "outputVariant", "blackPercentile", "whitePercentile", "asinhStrength" })
         {
@@ -29,8 +29,8 @@ public sealed partial class CaptureScalarOptionsEditorTests
         cut.Find("#node-options-0-asinhStrength").Change("8");
         cut.Find("#node-options-0-recipeVersion").Change("retained-label");
         cut.Find("#node-options-0-outputVariant").Change("preview-custom");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var options = service.Created.Single().Pipeline.Steps[0].Options!.Value;
         Assert.AreEqual(0.1, options.GetProperty("BlackPercentile").GetDouble());
         Assert.AreEqual(0.99, options.GetProperty("whitePercentile").GetDouble());
@@ -51,17 +51,17 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         const string source = """{ "FixedTransfer": { "BlackLevel":1e+02, "WhiteLevel":4095, "Gamma":1.2, "future":[1e+02] }, "blackPercentile":0.25, "AsinhStrength":8, "future":true }""";
         var service = Configure(context, alias, source);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var fixturePath = Path.Combine(TestContext.TestResultsDirectory!, "fixed-" + alias + "-options.html");
         File.WriteAllText(fixturePath, "<!doctype html><html lang='en' data-theme='hvo-dark'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Fixed preview options fixture</title><body data-theme='hvo-dark'>" + cut.Markup + "</body></html>");
         TestContext.AddResultFile(fixturePath);
         StringAssert.Contains(cut.Find(".node-options-help").TextContent, "Fixed transfer is active", StringComparison.Ordinal);
         Assert.IsEmpty(cut.FindAll("input[id*='Percentile'],input[id*='asinhStrength'],input[id*='fixedTransfer']"));
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-outputVariant").Change("fixed-custom");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var options = service.Created.Single().Pipeline.Steps[0].Options!.Value;
         Assert.AreEqual(source[..^2] + ",\"outputVariant\":\"fixed-custom\" }", options.GetRawText());
         Assert.IsEmpty(service.Commands);
@@ -81,14 +81,14 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, alias, null);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-outputVariant").Change("edited");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + field).Change(value);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
 
@@ -101,7 +101,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         using var context = new BunitContext();
         var source = "{ \"future\":[1e+02]" + (resize is null ? "" : ", \"MaximumDimension\":" + resize) + " }";
         var service = Configure(context, "JpegEncoding", source);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var fixturePath = Path.Combine(TestContext.TestResultsDirectory!, "jpeg-options.html");
         File.WriteAllText(fixturePath, "<!doctype html><html lang='en' data-theme='hvo-dark'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>JPEG options fixture</title><body data-theme='hvo-dark'>" + cut.Markup + "</body></html>");
         TestContext.AddResultFile(fixturePath);
@@ -110,11 +110,11 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.IsNotEmpty(cut.Find("label[for='node-options-0-jpegQuality']").TextContent);
         cut.Find("#node-options-0-jpegQuality").Change("60");
         cut.Find("#node-options-0-jpegQuality").Change("80");
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-jpegQuality").Change("60");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         Assert.AreEqual(source[..^2] + ",\"jpegQuality\":60 }", service.Created.Single().Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.AreEqual(source, service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.IsEmpty(service.Commands);

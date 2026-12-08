@@ -47,12 +47,12 @@ public sealed class ConstellationOptionsEditorTests
     {
         using var context = new BunitContext();
         Configure(context, """{"constellationLineRed":255,"constellationLineGreen":0,"constellationLineBlue":0,"constellationLineThickness":0}""");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context);
         Assert.AreEqual("#ff0000", cut.Find("#node-options-0-constellationLineColor").GetAttribute("value"));
         Assert.AreEqual(ProcessingOptionReasonCodes.OutOfRange, cut.Find(".option-errors li").GetAttribute("data-reason-code"));
         cut.Find("#node-options-0-constellationLineThickness").Change("3");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(cut.FindAll(".option-errors"));
     }
 
@@ -62,14 +62,14 @@ public sealed class ConstellationOptionsEditorTests
         using var context = new BunitContext();
         var service = Configure(context, """{ "ConstellationLineRed":96, "future":{"keep":[1, 2]}, "constellationLineThickness":2 }""");
         var source = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
 
-        Assert.AreEqual("#60a0ff", cut.Find("input[type=color]").GetAttribute("value"));
-        cut.Find("input[type=color]").Change("#12ab34");
+        Assert.AreEqual("#60a0ff", cut.Find("#constellations input[type=color]").GetAttribute("value"));
+        cut.Find("#constellations input[type=color]").Change("#12ab34");
         Assert.AreEqual("#12ab34", cut.Find("#node-options-0-constellationLineColor").GetAttribute("value"));
         cut.Find("#node-options-0-constellationLineThickness").Change("5");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
 
         var created = service.Created.Single();
         Assert.AreEqual("2", created.Revision);
@@ -82,7 +82,7 @@ public sealed class ConstellationOptionsEditorTests
         Assert.AreEqual("{\"keep\":[1, 2]}", options.GetProperty("future").GetRawText());
         Assert.AreEqual(source, service.RevisionDetail.Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.IsEmpty(service.Commands, "Saving must not validate or activate the draft implicitly.");
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/rev-new']"));
     }
 
@@ -93,16 +93,16 @@ public sealed class ConstellationOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, json);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
 
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
-        StringAssert.Contains(cut.Find(".editor-banner").TextContent, "No graph changes.", StringComparison.Ordinal);
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
+        StringAssert.Contains(cut.Find(".validation-bar").TextContent, "No graph changes.", StringComparison.Ordinal);
         cut.Find("#node-options-0-constellationLineThickness").Change("7");
         cut.Find("#node-options-0-constellationLineThickness").Change("2");
         cut.Find("#node-options-0-constellationLineColor").Change("#60A0FF");
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
         Assert.AreEqual(json, service.RevisionDetail!.Pipeline.Steps[0].Options?.GetRawText());
     }
@@ -118,16 +118,16 @@ public sealed class ConstellationOptionsEditorTests
         var service = Configure(context, null);
         var previews = 0;
         service.Preview = pipeline => { previews++; return Plan(pipeline); };
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-constellationLineThickness").Change("4");
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
 
         cut.Find("#node-options-0-constellationLineThickness").Change(value);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder(expectEnabled: false);
 
         Assert.AreEqual(code, cut.Find(".option-errors li").GetAttribute("data-reason-code"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.AreEqual(1, previews);
         Assert.IsEmpty(service.Created);
     }
@@ -137,17 +137,17 @@ public sealed class ConstellationOptionsEditorTests
     {
         using var context = new BunitContext();
         Configure(context, null);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context);
         foreach (var invalid in InvalidColours)
         {
             cut.Find("#node-options-0-constellationLineColor").Change(invalid);
-            cut.Find("form").Submit();
+            cut.ValidateBuilder(expectEnabled: false);
             Assert.AreEqual(ProcessingOptionReasonCodes.WrongType, cut.Find(".option-errors li").GetAttribute("data-reason-code"));
         }
         cut.Find("#node-options-0-constellationLineColor").Change("#ff0000");
         Assert.IsEmpty(cut.FindAll(".option-errors"));
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
     }
 
     [TestMethod]
@@ -156,9 +156,9 @@ public sealed class ConstellationOptionsEditorTests
         using var context = new BunitContext();
         Configure(context, null);
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=constellations#constellations");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context);
         Assert.IsNotNull(cut.Find("#constellations input[type=color]"));
-        StringAssert.Contains(cut.Find("p[role=note]").TextContent, "rev-active", StringComparison.Ordinal);
+        Assert.IsNotNull(cut.Find(".canvas-node[data-node-id='scene'].selected"));
     }
 
     [TestMethod]
@@ -167,7 +167,7 @@ public sealed class ConstellationOptionsEditorTests
         using var context = new BunitContext();
         var service = Configure(context, """{ "constellationIds":["Ori"], "markerRed":44, "labelBlue":17, "cardinalGreen":128, "future": [ 1.50 ] }""");
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.IsNotNull(cut.Find("#scene-overlay"));
         foreach (var input in cut.FindAll(".node-options input[id]"))
         {
@@ -181,8 +181,8 @@ public sealed class ConstellationOptionsEditorTests
         cut.Find("#node-options-0-maximumLabelCharacters").Change("16");
         cut.Find("#node-options-0-maximumLabelMagnitude").Change("-1.25");
         cut.Find("#node-options-0-cardinalScale").Change("4");
-        cut.Find("form").Submit();
-        cut.Find("button.btn-primary").Click();
+        cut.ValidateBuilder();
+        cut.Find("#builder-save").Click();
         var saved = service.Created.Single().Pipeline.Steps[0].Options!.Value;
         Assert.IsFalse(saved.GetProperty("drawMarkers").GetBoolean());
         Assert.IsFalse(saved.GetProperty("drawLabels").GetBoolean());
@@ -207,7 +207,7 @@ public sealed class ConstellationOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, null);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         foreach (var member in new[] { "drawMarkers", "drawLabels", "drawConstellationLines", "drawImageCircle", "drawCardinalDirections" })
         {
             cut.Find("#node-options-0-" + member).Change(false);
@@ -218,8 +218,8 @@ public sealed class ConstellationOptionsEditorTests
             cut.Find("#node-options-0-" + member).Change("1");
             cut.Find("#node-options-0-" + member).Change(original);
         }
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
         Assert.IsNull(service.RevisionDetail!.Pipeline.Steps[0].Options);
     }
@@ -237,7 +237,7 @@ public sealed class ConstellationOptionsEditorTests
             service.RegistryFailure = OperatorUiResult<ProcessingGraphRegistryState>.Failure(OperatorUiResultKind.Unauthorized, "Denied");
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         navigation.NavigateTo("/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay");
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         StringAssert.EndsWith(navigation.Uri, "/Account/AccessDenied", StringComparison.Ordinal);
         Assert.IsEmpty(cut.FindAll(".node-options"));
         Assert.IsEmpty(service.Created);
@@ -251,16 +251,18 @@ public sealed class ConstellationOptionsEditorTests
         var scene = service.RevisionDetail!.Pipeline.Steps[0];
         service.RevisionDetail = service.RevisionDetail with { Pipeline = new CapturePipelineConfig([]) };
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay");
-        var missing = context.Render<ProcessingGraphEditorPage>();
+        var missing = PipelineBuilderTestSetup.RenderBuilder(context, service);
         StringAssert.Contains(missing.Markup, "no supported scene overlay node", StringComparison.Ordinal);
         missing.Dispose();
         service.RevisionDetail = service.RevisionDetail with
         {
             Pipeline = new CapturePipelineConfig([scene, scene with { Id = "second", Order = 20 }])
         };
-        var repeated = context.Render<ProcessingGraphEditorPage>();
-        foreach (var id in new[] { "scene-overlay", "scene-overlay-1", "constellations", "constellations-1" })
-            Assert.HasCount(1, repeated.FindAll("#" + id));
+        var repeated = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        Assert.HasCount(1, repeated.FindAll("#scene-overlay"));
+        repeated.Find(".canvas-node[data-node-id='second'] .select-node").Click();
+        Assert.HasCount(1, repeated.FindAll("#scene-overlay"));
+        Assert.IsNotNull(repeated.Find("#constellations #node-options-1-constellationLineThickness"));
     }
 
     [TestMethod]
@@ -274,14 +276,14 @@ public sealed class ConstellationOptionsEditorTests
     {
         using var context = new BunitContext();
         var service = Configure(context, null);
-        var cut = context.Render<ProcessingGraphEditorPage>();
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-drawMarkers").Change(false);
-        cut.Find("form").Submit();
-        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        cut.ValidateBuilder();
+        Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
         cut.Find("#node-options-0-" + member).Change(input);
-        cut.Find("form").Submit();
+        cut.ValidateBuilder(expectEnabled: false);
         Assert.IsNotEmpty(cut.FindAll(".option-errors li"));
-        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
         Assert.IsEmpty(service.Created);
     }
 

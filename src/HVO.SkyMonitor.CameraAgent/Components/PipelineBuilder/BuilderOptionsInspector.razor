@@ -1,0 +1,42 @@
+@using HVO.SkyMonitor.CameraAgent.Services
+@using HVO.SkyMonitor.Processing
+
+<div class="builder-options">
+    @if (Form.Descriptor.StepAlias == FrameFactsPresentation.StepAlias)
+    {
+        <details id="frame-facts" open="@(_expanded || (!_collapsed && SelectedSection == "frame-facts"))" @key="_accordionGeneration">
+            <summary>Corner templates &amp; typography</summary>
+            <FrameFactsOptionsEditor Form="Form" IdPrefix="@IdPrefix" Changed="Changed" ShowResetToDefaults="true" UseBuilderPreview="true" />
+        </details>
+    }
+    else
+    {
+        <p class="node-options-help">@Form.Descriptor.Help</p>
+        <div class="options-actions">
+            <button type="button" @onclick="() => Expand(true)">Expand</button>
+            <button type="button" @onclick="() => Expand(false)">Collapse</button>
+            <button type="button" id="@(IdPrefix + "-reset-defaults")" disabled="@(!Form.HasNonDefaultValuesExcluding(NodeEnabledKeys))" @onclick="ResetAsync">Reset to code defaults</button>
+        </div>
+        <div @key="_accordionGeneration">
+            @foreach (var group in Groups())
+            {
+                var anchor = Anchor(group.Key);
+                <details id="@anchor" open="@(_expanded || (!_collapsed && IsSelected(anchor)))">
+                    <summary>@group.Key</summary>
+                    <ProcessingNodeOptionsEditor Form="Form" IdPrefix="@IdPrefix" Changed="Changed"
+                                                 Fields="@(group.Select(static option => option.Key).ToHashSet(StringComparer.Ordinal))"
+                                                 NodeEnabled="NodeEnabled" NodeEnabledChanged="NodeEnabledChanged" />
+                </details>
+            }
+        </div>
+        @if (Form.Diagnostics.Count > 0)
+        {
+            <ul class="option-errors" role="alert">
+                @foreach (var diagnostic in Form.Diagnostics)
+                {
+                    <li data-reason-code="@diagnostic.Code">@diagnostic.Path: @diagnostic.Message</li>
+                }
+            </ul>
+        }
+    }
+</div>
