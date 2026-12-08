@@ -1627,7 +1627,7 @@ public sealed partial class InstallerFlowTests
         public Task<string> ReadInstallationStateAsync(string verificationToken, CancellationToken cancellationToken)
             => Task.FromResult(CurrentInstallationState);
 
-        public Task<string> VerifyInstallationAsync(
+        public Task<VerifiedInstallation> VerifyInstallationAsync(
             string verificationToken,
             InstallationVerificationExpectation expectation,
             CancellationToken cancellationToken)
@@ -1642,7 +1642,7 @@ public sealed partial class InstallerFlowTests
                 expectation.OwnerBootstrapState,
                 CurrentInstallationState,
                 expectation.AllowCompletedPasswordReplacement));
-            return Task.FromResult(CurrentInstallationState);
+            return Task.FromResult(new VerifiedInstallation(CurrentInstallationState, expectation.DeploymentLocationVersion, expectation.DeploymentLocationSha256));
         }
     }
 
@@ -1940,11 +1940,11 @@ public sealed partial class InstallerFlowTests
         public Task<string> ReadInstallationStateAsync(string verificationToken, CancellationToken cancellationToken)
             => Task.FromResult("owner-password-change-required");
 
-        public Task<string> VerifyInstallationAsync(
+        public Task<VerifiedInstallation> VerifyInstallationAsync(
             string verificationToken,
             InstallationVerificationExpectation expectation,
             CancellationToken cancellationToken)
-            => Task.FromResult("owner-password-change-required");
+            => Task.FromResult(new VerifiedInstallation("owner-password-change-required", expectation.DeploymentLocationVersion, expectation.DeploymentLocationSha256));
     }
 
 }

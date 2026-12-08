@@ -56,7 +56,7 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
     }
 
     [TestMethod]
-    public async Task ArbitraryValidationExceptionDoesNotExposePrivateMessages()
+    public async Task NonStorageValidationExceptionReturnsSafeUnprocessableResponse()
     {
         var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
         operations.Setup(value => value.CreateRevisionAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CapturePipelineConfig>(),
@@ -65,7 +65,7 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
         await using var app = CreateApp(operations.Object, Mock.Of<ICameraAgentArtifactService>());
         var (status, body) = await InvokeForBodyAsync(app, "CreateCameraAgentProcessingGraphRevision", HttpMethods.Post,
             new { name = "test", revision = "1", pipeline = CapturePipelineConfig.Empty }).ConfigureAwait(false);
-        Assert.AreEqual(StatusCodes.Status500InternalServerError, status);
+        Assert.AreEqual(StatusCodes.Status422UnprocessableEntity, status);
         Assert.IsFalse(body.Contains("private-validation-sentinel", StringComparison.Ordinal));
     }
 }

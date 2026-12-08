@@ -65,30 +65,30 @@ public sealed partial class VirtualSkyCloudScenarioTests
                     operations, provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), accessor, null, TimeProvider.System,
                     NullLogger<CameraAgentProcessingGraphUiService>.Instance));
                 var navigation = context.Services.GetRequiredService<NavigationManager>();
-                navigation.NavigateTo("/operations/pipeline/graphs/new?from=" + sourceId);
+                navigation.NavigateTo(ProcessingGraphEditorPage.NodeHref(sourceId, "mixed"));
                 var cut = context.Render<ProcessingGraphEditorPage>();
-                const string selector = "#node-options-1-windowSize";
+                await AcknowledgeBuilderRepairsAsync(cut).ConfigureAwait(false);
+                const string selector = ".builder-inspector input[id$='-windowSize']";
                 await cut.WaitForElement(selector).ChangeAsync("8").ConfigureAwait(false);
-                await cut.Find("form").SubmitAsync().ConfigureAwait(false);
-                Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+                await cut.Find("#builder-validate").ClickAsync().ConfigureAwait(false);
+                Assert.IsFalse(cut.Find("#builder-save").HasAttribute("disabled"));
                 await cut.Find(selector).ChangeAsync("0").ConfigureAwait(false);
-                await cut.Find("form").SubmitAsync().ConfigureAwait(false);
-                Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"));
+                Assert.IsTrue(cut.Find("#builder-save").HasAttribute("disabled"));
                 Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
                 await cut.Find(selector).ChangeAsync("8").ConfigureAwait(false);
-                await cut.Find("form").SubmitAsync().ConfigureAwait(false);
-                await cut.Find("button.btn-primary").ClickAsync().ConfigureAwait(false);
-                cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "saved as an immutable revision", StringComparison.Ordinal));
+                await cut.Find("#builder-validate").ClickAsync().ConfigureAwait(false);
+                await cut.Find("#builder-save").ClickAsync().ConfigureAwait(false);
+                cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "Saved as an immutable draft.", StringComparison.Ordinal));
                 var registry = await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false);
                 Assert.AreEqual(sourceId, registry.ActiveRevisionId);
                 var saved = registry.Revisions.Single(revision => revision.RevisionId != sourceId);
                 savedId = saved.RevisionId;
                 cut.Dispose();
-                navigation.NavigateTo("/operations/pipeline/graphs/new?from=" + savedId);
+                navigation.NavigateTo(ProcessingGraphEditorPage.NodeHref(savedId, "mixed"));
                 var reload = context.Render<ProcessingGraphEditorPage>();
                 reload.WaitForAssertion(() => Assert.AreEqual("8", reload.Find(selector).GetAttribute("value")));
-                await reload.Find("form").SubmitAsync().ConfigureAwait(false);
-                Assert.IsTrue(reload.Find("button.btn-primary").HasAttribute("disabled"));
+                await reload.Find("#builder-validate").ClickAsync().ConfigureAwait(false);
+                Assert.IsTrue(reload.Find("#builder-save").HasAttribute("disabled"));
                 await Assert.ThrowsExactlyAsync<ProcessingGraphStoreConflictException>(async () =>
                     await operations.ActivateRevisionAsync(savedId, initial.StateVersion, "early", "test", null, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
                 await operations.ValidateRevisionAsync(savedId, "validate", "test", null, CancellationToken.None).ConfigureAwait(false);
@@ -110,6 +110,15 @@ public sealed partial class VirtualSkyCloudScenarioTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    private static async Task AcknowledgeBuilderRepairsAsync(IRenderedComponent<ProcessingGraphEditorPage> builder)
+    {
+        builder.WaitForElement(".canvas-node");
+        var repair = builder.FindAll(".validation-details button").SingleOrDefault(static button =>
+            button.TextContent == "Acknowledge restored spine");
+        if (repair is not null)
+            await repair.ClickAsync().ConfigureAwait(false);
     }
 
     private sealed class MixedOptionsAuthenticationStateProvider(ClaimsPrincipal owner) : AuthenticationStateProvider

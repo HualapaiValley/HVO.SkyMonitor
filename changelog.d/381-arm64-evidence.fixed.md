@@ -1,0 +1,1 @@
+- Retain ARM64 advisory qualification host samples, phase timings, and per-test progress when a run is interrupted. Refs #381

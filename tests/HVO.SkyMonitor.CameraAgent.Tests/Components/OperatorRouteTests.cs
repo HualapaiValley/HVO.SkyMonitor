@@ -40,6 +40,7 @@ public sealed class OperatorRouteTests
             typeof(SoftwarePage),
             typeof(SpaceWeatherPage),
             typeof(PipelineSummaryPage),
+            typeof(SceneSettingsPage),
             typeof(AutomationsPage),
             typeof(CameraRigPage),
             typeof(StoragePage),
@@ -49,7 +50,6 @@ public sealed class OperatorRouteTests
             typeof(ProcessingGraphsPage),
             typeof(ProcessingGraphDetailPage),
             typeof(ProcessingGraphEditorPage),
-            typeof(ProcessingNodeConfigPage),
             typeof(FramesController)
         })
         {
@@ -105,12 +105,14 @@ public sealed class OperatorRouteTests
             ("/transients/candidate-id", "Events"),
             ("/transients?from=2026-09-23", "Events"),
             ("/operations/pipeline", "Operations"),
+            ("/operations/pipeline/scene-settings", "Operations"),
             ("/operations/automations", "Operations"),
             ("/operations/schedule", "Operations"),
             ("/operations/camera", "Operations"),
             ("/operations/data", "Operations"),
             ("/operations/storage", "Operations"),
             ("/operations/site", "Operations"),
+            ("/observatory", "Operations"),
             ("/operations/sky-map", "Operations"),
             ("/operations/pipeline/executions", "Operations"),
             ("/operations/health", "Operations"),
@@ -149,20 +151,15 @@ public sealed class OperatorRouteTests
             (typeof(SpaceWeatherPage), ["/operations/space-weather"]),
             (typeof(QuarantinePage), ["/operations/quarantine"]),
             (typeof(PipelineSummaryPage), ["/operations/pipeline"]),
+            (typeof(SceneSettingsPage), ["/operations/pipeline/scene-settings"]),
             (typeof(AutomationsPage), ["/operations/automations"]),
             (typeof(CameraRigPage), ["/operations/camera"]),
             (typeof(StoragePage), ["/operations/storage", "/operations/data"]),
-            (typeof(ObservatoryLocationPage), ["/operations/site", "/operations/sky-map"]),
+            (typeof(ObservatoryLocationPage), ["/operations/site", "/operations/sky-map", "/observatory"]),
             (typeof(ProcessingExecutionsPage), ["/operations/pipeline/executions"]),
             (typeof(ProcessingGraphsPage), ["/operations/pipeline/graphs"]),
             (typeof(ProcessingGraphDetailPage), ["/operations/pipeline/graphs/{RevisionId}"]),
             (typeof(ProcessingGraphEditorPage), ["/operations/pipeline/graphs/new"]),
-            (typeof(ProcessingNodeConfigPage), [
-                "/operations/pipeline/graphs/{RevisionId}/node",
-                "/operations/pipeline/configure",
-                "/operations/pipeline/graphs/{RevisionId}/nodes/{NodeId}",
-                "/operations/pipeline/configure/{NodeId}"
-            ]),
         })
         {
             var layout = type.GetCustomAttribute<LayoutAttribute>();

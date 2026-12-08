@@ -2660,7 +2660,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             ("/operations/site", "Observatory & location"),
             ("/operations/pipeline/executions", "Processing executions"),
             ("/operations/pipeline/graphs", "Named graphs"),
-            ("/operations/pipeline/graphs/new", "Draft graph"),
+            ("/operations/pipeline/graphs/new", "Pipeline builder"),
             ("/Account/Login", "Log in"),
             ("/Account/Recovery", "Recover owner access"),
             ("/Account/Manage", "Profile"),
@@ -2742,7 +2742,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
 
-        await using var host = await CameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false);
+        await using var host = await CameraAgentKestrelFixture.CreateAsync(prepareRoot: ConfigureBuilderPipelineAsync).ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new BrowserNewContextOptions
@@ -2753,47 +2753,24 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var page = await context.NewPageAsync().ConfigureAwait(false);
         await LoginAsync(page, CameraAgentKestrelFixture.OwnerEmail, CameraAgentKestrelFixture.OwnerPassword).ConfigureAwait(false);
 
-        // VirtualSky captures require their canonical scene node; keep that guard in the keyboard draft.
-        // Draft: name and revision, registered nodes, preview, and the diagram's keyboard path.
         await page.GotoAsync("/operations/pipeline/graphs/new").ConfigureAwait(false);
-        await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = "Draft graph", Level = 1 })).ConfigureAwait(false);
+        await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = "Pipeline builder", Level = 1 })).ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await TabToAsync(page, "input", "Graph name").ConfigureAwait(false);
+        await page.Keyboard.PressAsync("Control+A").ConfigureAwait(false);
         await page.Keyboard.TypeAsync("keyboard-graph").ConfigureAwait(false);
-        await TabToAsync(page, "input", "Revision label").ConfigureAwait(false);
-        await page.Keyboard.TypeAsync("1").ConfigureAwait(false);
-        await TabToAsync(page, "select", "New node type").ConfigureAwait(false);
-        await page.Keyboard.TypeAsync("ProjectedScene").ConfigureAwait(false);
-        await TabToAsync(page, "button", "Add node").ConfigureAwait(false);
-        await page.Keyboard.PressAsync("Enter").ConfigureAwait(false);
-        await VisibleAsync(page.Locator(".node-row").First).ConfigureAwait(false);
-        // Pick the preview step by typeahead on the focused select, then add it.
-        await TabToAsync(page, "select", "New node type").ConfigureAwait(false);
-        await page.Keyboard.TypeAsync("Preview").ConfigureAwait(false);
-        await TabToAsync(page, "button", "Add node").ConfigureAwait(false);
-        await page.Keyboard.PressAsync("Enter").ConfigureAwait(false);
-        await page.WaitForFunctionAsync("() => document.querySelectorAll('.node-row').length === 2").ConfigureAwait(false);
-        await TabToAsync(page, "button", "Preview plan").ConfigureAwait(false);
-        await page.Keyboard.PressAsync("Enter").ConfigureAwait(false);
-        var diagram = page.Locator("svg[role='group']");
-        await page.Locator("svg[role='group'], .editor-banner").First.WaitForAsync().ConfigureAwait(false);
-        var banners = string.Join(" | ", await page.Locator(".editor-banner").AllInnerTextsAsync().ConfigureAwait(false));
-        var rows = await page.Locator(".node-row").CountAsync().ConfigureAwait(false);
-        var nodeTypes = await page.EvaluateAsync<string>("() => [...document.querySelectorAll('.node-row select[aria-label=\"Node type\"]')].map(select => select.value).join(',')").ConfigureAwait(false);
-        Assert.IsGreaterThan(0, await diagram.CountAsync().ConfigureAwait(false), $"Preview did not render a diagram: {banners}; rows={rows}; types={nodeTypes}");
-        await VisibleAsync(diagram).ConfigureAwait(false);
-        Assert.IsGreaterThan(0, await page.Locator("svg desc").CountAsync().ConfigureAwait(false));
-        Assert.IsFalse(await page.GetByRole(AriaRole.Button, new() { Name = "Save immutable draft" }).IsDisabledAsync().ConfigureAwait(false));
-
-        // A diagram node is reachable by Tab and Enter moves focus to its editable row.
-        await TabToAsync(page, "g", null).ConfigureAwait(false);
-        await page.Keyboard.PressAsync("Enter").ConfigureAwait(false);
-        await page.WaitForFunctionAsync("() => (document.activeElement?.id || '').startsWith('graph-node-')").ConfigureAwait(false);
-
-        // Save the draft; it appears on the named graphs list with a validate action reachable by keyboard.
-        await page.GetByRole(AriaRole.Button, new() { Name = "Save immutable draft" }).FocusAsync().ConfigureAwait(false);
-        await page.Keyboard.PressAsync("Enter").ConfigureAwait(false);
-        await VisibleAsync(page.GetByText("saved as an immutable revision")).ConfigureAwait(false);
+        await page.Keyboard.PressAsync("Tab").ConfigureAwait(false);
+        await Assertions.Expect(page.Locator(".band-spine")).ToBeVisibleAsync().ConfigureAwait(false);
+        await Assertions.Expect(page.Locator(".canvas-node.locked").First).ToBeVisibleAsync().ConfigureAwait(false);
+        var palette = page.GetByRole(AriaRole.Textbox, new() { Name = "Search optional modules" });
+        await palette.FillAsync("ImageQuality").ConfigureAwait(false);
+        var quality = page.Locator("button[data-module='ImageQuality']");
+        await quality.PressAsync("Enter").ConfigureAwait(false);
+        await VisibleAsync(page.Locator(".builder-inspector").GetByRole(AriaRole.Heading, new() { Name = "Image quality" })).ConfigureAwait(false);
+        await page.Locator("#builder-validate").PressAsync("Enter").ConfigureAwait(false);
+        await VisibleAsync(page.GetByText("The graph compiles.", new() { Exact = true })).ConfigureAwait(false);
+        await page.Locator("#builder-save").PressAsync("Enter").ConfigureAwait(false);
+        await VisibleAsync(page.GetByText("Saved as an immutable draft.", new() { Exact = true })).ConfigureAwait(false);
         await page.GotoAsync("/operations/pipeline/graphs").ConfigureAwait(false);
         await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = "Named graphs", Level = 1 })).ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);

@@ -7,7 +7,7 @@ name: Integration Pre-release
 #   image jobs    build amd64 and arm64 natively on GitHub-hosted runners, after the gate/qualification
 #   build         verify and combine their OCI archives, then build every release file from the tagged commit, read-only (scripts/release:assets)
 #   draft         push the image by its version tag, attest the image and every file, and create a draft pre-release
-#   install-test  install and upgrade a throwaway instance from the draft's files, on the dedicated arm64 runner
+#   install-test  install and upgrade fresh, location-changed and first-boot-paused instances on linux-x64 and linux-arm64
 #   publish       check the draft still holds the tested files, then publish it as a pre-release
 #
 # A pre-release never moves latest: the image is pushed under its version tag alone, and the release is created and
@@ -284,12 +284,19 @@ jobs:
           overwrite: true
 
   install-test:
-    name: Pre-release / Install and Upgrade (arm64)
+    name: Pre-release / Install and Upgrade
     needs: [gate, draft]
-    # Tag pushes alone; this runner never runs a pull request's code.
+    # Tag pushes alone; the arm64 runner never runs a pull request's code.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: [self-hosted, linux, ARM64, hvo-skymonitor-arm64]
-    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+          - platform: linux-arm64
+    runs-on: ${{ fromJSON(matrix.platform == 'linux-arm64' && '["self-hosted", "linux", "ARM64", "hvo-skymonitor-arm64"]' || '"ubuntu-24.04"') }}
+    # Three sequential installs, upgrades and cleanups, including a Silo backup on the native ARM64 runner.
+    timeout-minutes: 150
     permissions:
       contents: read
       packages: read
@@ -304,7 +311,7 @@ jobs:
         with:
           name: prerelease-draft-${{ github.run_id }}
           path: ${{ runner.temp }}/prerelease-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Install from the offline archive, then upgrade by digest from the registry
+      - name: Qualify fresh, location-changed, and first-boot-paused upgrades
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ runner.temp }}/prerelease-${{ github.run_id }}-${{ github.run_attempt }}
@@ -314,6 +321,8 @@ jobs:
           mkdir -m 700 "$DOCKER_CONFIG"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GH_TOKEN
+          # The harness prints redacted failure diagnostics before removing the disposable instance.
           ./scripts/test:release-install --release "$RELEASE" --upgrade-source registry
       - name: Remove the draft's files
         if: always()

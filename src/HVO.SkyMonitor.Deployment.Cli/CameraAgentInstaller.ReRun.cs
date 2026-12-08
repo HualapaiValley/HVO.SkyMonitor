@@ -348,6 +348,7 @@ internal sealed partial class CameraAgentInstaller
         AcquiredImage? release,
         uint uid,
         uint gid,
+        Func<string, string, CatalogInstallationIdentity> validateInstalledCatalog,
         CancellationToken cancellationToken)
     {
         var manifest = retained.Manifest ?? throw new InstallerException("A completed installation requires its retained instance manifest.");
@@ -449,7 +450,7 @@ internal sealed partial class CameraAgentInstaller
         }
 
         paths = paths.WithCatalog(manifest.Catalog.CatalogId);
-        var catalog = CatalogInstaller.ValidateExisting(request.CatalogBundle!, paths.CatalogRoot);
+        var catalog = validateInstalledCatalog(request.CatalogBundle!, paths.CatalogRoot);
         if (catalog.CatalogId != manifest.Catalog.CatalogId || catalog.PackageVersion != manifest.Catalog.PackageVersion)
         {
             throw InstallerException.Refused(
@@ -523,6 +524,13 @@ internal sealed partial class CameraAgentInstaller
             request, paths, instanceId, manifest.InstallationId, applicationIdentity, uid, gid, verificationToken,
             lifecycleControlToken, recorded.Files, model, catalog, image, daemon, manifest, manifest.Resources,
             keepPreviousStateSnapshot: true);
+        // The protected owner endpoint verifies the current location version and hash. Keep the retained values
+        // for the immutable manifest comparison because the app can update the location after installation.
+        candidate = candidate with
+        {
+            DeploymentLocationVersion = manifest.DeploymentLocationVersion,
+            DeploymentLocationSha256 = manifest.DeploymentLocationSha256
+        };
         if (candidate != manifest)
         {
             throw new InstallerException("The completed installation differs from its retained immutable manifest.");
@@ -627,17 +635,17 @@ internal sealed partial class CameraAgentInstaller
         uint uid,
         uint gid,
         IReadOnlyList<InstallationWarning> warnings,
+        Func<string, string, CatalogInstallationIdentity> validateInstalledCatalog,
         CancellationToken cancellationToken)
     {
-        var instance = await AssessCompletedAsync(request, retained, paths, instanceId, docker, release, uid, gid, cancellationToken)
+        var instance = await AssessCompletedAsync(request, retained, paths, instanceId, docker, release, uid, gid, validateInstalledCatalog, cancellationToken)
             .ConfigureAwait(false);
         return instance.Result with { Outcome = InstallationOutcome.Planned, Warnings = warnings, Plan = ReRunPlan(instance) };
     }
 
     /// <summary>
-    /// Re-runs a completed installation. After the shared checks it verifies the instance where it stands; with nothing
-    /// to change it returns there, having written nothing and started nothing. Otherwise it changes only what differs
-    /// from the answers: the container and its Compose files, then the manifest, the result and the install record.
+    /// Re-runs a completed installation. After the shared checks it verifies the instance where it stands and records
+    /// a newer verified location. A re-run deploys only when the container or its configuration needs to change.
     /// </summary>
     private static async Task<InstallationResult> ReRunAsync(
         InstallRequest request,
@@ -650,6 +658,7 @@ internal sealed partial class CameraAgentInstaller
         uint uid,
         uint gid,
         Func<Uri, IOwnerBootstrapClient> ownerClientFactory,
+        Func<string, string, CatalogInstallationIdentity> validateInstalledCatalog,
         CancellationToken cancellationToken)
     {
         // A completed instance already has its folders and locks, so a re-run prepares nothing.
@@ -661,7 +670,7 @@ internal sealed partial class CameraAgentInstaller
             throw new InstallerException("The installation changed while this re-run was starting; run it again.");
         }
         EnsureInstanceRootCanBeOwned(paths, hasState: true);
-        var instance = await AssessCompletedAsync(request, retained, paths, instanceId, docker, release, uid, gid, cancellationToken)
+        var instance = await AssessCompletedAsync(request, retained, paths, instanceId, docker, release, uid, gid, validateInstalledCatalog, cancellationToken)
             .ConfigureAwait(false);
         if (instance.Daemon != preflightDaemon)
         {
@@ -669,20 +678,24 @@ internal sealed partial class CameraAgentInstaller
         }
         paths = instance.Paths;
         var owner = ownerClientFactory(PublicUri(request));
+        var manifest = instance.Manifest;
         // An instance whose files and container are what its records describe is verified where it stands before
         // anything changes, a limits change included. An adoption of newer defaults is verified on the configuration it
         // adopts instead: its container may still run one a failed restore could not take back, which Docker cannot show
         // and only the recreate settles (Refs #1779).
         if (!instance.FilesDiffer && !instance.ContainerDiffers && !instance.Adopts)
         {
-            await VerifyAsync(request, instance, instance.Compose, owner, docker, uid, gid, cancellationToken).ConfigureAwait(false);
+            var verified = await VerifyAsync(request, instance, instance.Compose, owner, docker, uid, gid, cancellationToken)
+                .ConfigureAwait(false);
+            if (!instance.NeedsDeploy)
+                manifest = await CameraAgentLifecycleManager.CommitVerifiedLocationAsync(paths, manifest, verified, cancellationToken)
+                    .ConfigureAwait(false);
         }
         if (!instance.HasChanges)
         {
             return instance.Result with { Warnings = warnings, Plan = ReRunPlan(instance) };
         }
 
-        var manifest = instance.Manifest;
         if (instance.NeedsDeploy)
         {
             manifest = await ChangeContainerAsync(request, instance, owner, docker, uid, gid, cancellationToken).ConfigureAwait(false);
@@ -734,21 +747,22 @@ internal sealed partial class CameraAgentInstaller
         var committed = false;
         try
         {
-            var (model, configurationSha256) = await DeployAsync(instance.Target, instance.Generation, forward: true, cancellationToken)
+            var (model, configurationSha256, verified) = await DeployAsync(instance.Target, instance.Generation, forward: true, cancellationToken)
                 .ConfigureAwait(false);
             StepCompleted("limits-verified");
             cancellationToken.ThrowIfCancellationRequested();
             if (!instance.Commits)
             {
                 return model == recorded.ComposeModelSha256
-                    ? recorded
+                    ? await CameraAgentLifecycleManager.CommitVerifiedLocationAsync(instance.Paths, recorded, verified, cancellationToken)
+                        .ConfigureAwait(false)
                     : throw new InstallerException("The completed installation differs from its retained immutable manifest.");
             }
             if (configurationSha256 != instance.ConfigurationSha256)
             {
                 throw new InstallerException("The written camera configuration is not the one the re-run planned.");
             }
-            var changed = recorded with
+            var changed = verified.ApplyLocationTo(recorded) with
             {
                 Resources = instance.Target,
                 ComposeModelSha256 = model,
@@ -794,7 +808,7 @@ internal sealed partial class CameraAgentInstaller
         // Writes the files for limits and a configuration generation, starts the instance from them and verifies it there.
         // A rewrite of the configuration recreates the container (CompletedInstance.RecreatesContainer); the restore of
         // one does too, since it rewrites the file again.
-        async Task<(string Model, string ConfigurationSha256)> DeployAsync(
+        async Task<(string Model, string ConfigurationSha256, VerifiedInstallation Verified)> DeployAsync(
             ContainerResourceLimits? limits,
             CameraConfigurationGeneration generation,
             bool forward,
@@ -826,13 +840,13 @@ internal sealed partial class CameraAgentInstaller
                     instance.RecreatesContainer ? ["up", "--detach", "--force-recreate", "--remove-orphans"] : ["up", "--detach", "--remove-orphans"],
                     token)
                 .ConfigureAwait(false);
-            await VerifyAsync(request, instance, compose, owner, docker, uid, gid, token).ConfigureAwait(false);
-            return (ComposeDeployment.ComputeSha256(rendered.StandardOutput), compose.ConfigurationSha256);
+            var verified = await VerifyAsync(request, instance, compose, owner, docker, uid, gid, token).ConfigureAwait(false);
+            return (ComposeDeployment.ComputeSha256(rendered.StandardOutput), compose.ConfigurationSha256, verified);
         }
     }
 
     /// <summary>Waits for the instance to be healthy and verifies its container and its installation identity.</summary>
-    private static async Task VerifyAsync(
+    private static async Task<VerifiedInstallation> VerifyAsync(
         InstallRequest request,
         CompletedInstance instance,
         ComposeFiles compose,
@@ -845,7 +859,7 @@ internal sealed partial class CameraAgentInstaller
         await owner.WaitForHealthAsync(ProductionCatalog.Get(instance.Catalog.CatalogId), cancellationToken).ConfigureAwait(false);
         await docker.VerifyContainerAsync(compose, instance.Paths, instance.Image, uid, gid, cancellationToken,
             instance.Manifest.DeepSkyCatalog?.InstallRoot).ConfigureAwait(false);
-        await owner.VerifyInstallationAsync(
+        return await owner.VerifyInstallationAsync(
                 instance.VerificationToken,
                 new InstallationVerificationExpectation(
                     instance.ApplicationIdentity.ToString("D"),
@@ -859,7 +873,8 @@ internal sealed partial class CameraAgentInstaller
                     instance.Manifest.DeploymentLocationSha256,
                     (ContractReplayProfile)request.ReplayProfile,
                     instance.Catalog,
-                    AllowCompletedPasswordReplacement: true, DeepSkyCatalog: instance.Manifest.DeepSkyCatalog),
+                    AllowCompletedPasswordReplacement: true, DeepSkyCatalog: instance.Manifest.DeepSkyCatalog,
+                    AllowNewerDeploymentLocation: true),
                 cancellationToken)
             .ConfigureAwait(false);
     }

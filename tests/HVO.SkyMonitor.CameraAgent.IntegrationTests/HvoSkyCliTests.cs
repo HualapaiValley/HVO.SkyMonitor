@@ -22,7 +22,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 public sealed class HvoSkyCliTests
 {
     private const string Url = "http://localhost/";
-    private static readonly string[] GroupOrder = ["site", "location", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather"];
+    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather"];
 
     [TestMethod]
     [DoNotParallelize]
@@ -107,11 +107,28 @@ public sealed class HvoSkyCliTests
 
             var show = await RunAsync("config", "show", "--json").ConfigureAwait(false);
             Assert.AreEqual(0, show.Code, show.Error);
+            var sceneFile = Path.Combine(home, "scene-settings.json");
             using (var json = JsonDocument.Parse(show.Out))
             {
+                var groups = json.RootElement.GetProperty("groups").EnumerateArray().ToArray();
                 CollectionAssert.AreEqual(
-                    GroupOrder,
-                    json.RootElement.GetProperty("groups").EnumerateArray().Select(static group => group.GetProperty("name").GetString()).ToArray());
+                    GroupOrder, groups.Select(static group => group.GetProperty("name").GetString()).ToArray());
+                var scene = groups.Single(static group => group.GetProperty("name").GetString() == "sceneContent");
+                var values = scene.GetProperty("settings").EnumerateArray()
+                    .ToDictionary(static item => item.GetProperty("key").GetString()!, static item => item.GetProperty("value"), StringComparer.Ordinal);
+                await File.WriteAllTextAsync(sceneFile, JsonSerializer.Serialize(new { schemaVersion = 1, settings = values })).ConfigureAwait(false);
+            }
+
+            var diff = await RunAsync("config", "diff", sceneFile, "--json").ConfigureAwait(false);
+            var dryRun = await RunAsync("config", "apply", sceneFile, "--dry-run", "--json").ConfigureAwait(false);
+            Assert.AreEqual(0, diff.Code, diff.Out + diff.Error);
+            Assert.AreEqual(0, dryRun.Code, dryRun.Out + dryRun.Error);
+            using (var expected = JsonDocument.Parse(diff.Out))
+            using (var applied = JsonDocument.Parse(dryRun.Out))
+            {
+                Assert.AreEqual(0, expected.RootElement.GetProperty("changes").GetArrayLength());
+                Assert.AreEqual(0, applied.RootElement.GetProperty("changes").GetArrayLength());
+                Assert.IsFalse(applied.RootElement.GetProperty("sent").GetBoolean());
             }
 
             var get = await RunAsync("config", "get", "maximumObjects").ConfigureAwait(false);
@@ -119,6 +136,16 @@ public sealed class HvoSkyCliTests
             StringAssert.Contains(get.Out, "skyMap.maximumObjects", StringComparison.Ordinal);
 
             // This host loads no operator settings file, so the settings-file groups are read-only: refused before sending.
+            var preview = await RunAsync("config", "preview", "sceneContent", "sceneContent.depthPreset=Deep",
+                """sceneContent.constellationIds=["ORI","CYG"]""", "--json").ConfigureAwait(false);
+            Assert.AreEqual(0, preview.Code, preview.Error);
+            using (var proposed = JsonDocument.Parse(preview.Out))
+            {
+                Assert.AreEqual(5000, proposed.RootElement.GetProperty("projectedSceneMaximumResults").GetInt32());
+                Assert.AreEqual(2, proposed.RootElement.GetProperty("constellationIds").GetArrayLength());
+                Assert.IsTrue(proposed.RootElement.GetProperty("virtualSkyCatalogMatches").TryGetInt32(out _));
+            }
+
             var set = await RunAsync("config", "set", "skyMap.maximumObjects=401").ConfigureAwait(false);
             Assert.AreEqual(3, set.Code, set.Out + set.Error);
 

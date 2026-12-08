@@ -1534,7 +1534,7 @@ public sealed class StandaloneW6DockerAcceptanceTests
             ("/operations/storage", "Storage & retention"),
             ("/operations/pipeline/executions", "Processing executions"),
             ("/operations/pipeline/graphs", "Named graphs"),
-            ("/operations/pipeline/graphs/new", "Draft graph")
+            ("/operations/pipeline/graphs/new", "Pipeline builder")
         })
         {
             await page.GotoAsync(route).ConfigureAwait(false);

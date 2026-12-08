@@ -691,37 +691,31 @@ not as new HYG 4.4 band/epoch semantics or a completeness guarantee for a real
 camera. PSF size does not change with source magnitude.
 
 The ordinary VirtualSky renderer defaults to 2,000 candidates per exposure.
-Use `hvo-sky config set virtualSky.rendererCandidateCap=2000` to set an
-independent, version-checked limit from 1 through 100,000. CameraAgent stores it
-as `CameraAgent:VirtualSky:RendererCandidateCap` and reads it for the next exposure.
-Clear it with `hvo-sky config set virtualSky.rendererCandidateCap=` to inherit
-an explicit `CameraAgent:SkyMap:MaximumObjects` or the profile's
-`module.options.maximumResults`. The sky map keeps its own
-200-object default. The geometry walks the complete merged magnitude and
-constellation-endpoint query
-in magnitude-then-ID order and keeps the brightest stars whose PSF support
-crosses the frame during the exposure, up to the limit; past it, only
-constellation endpoint stars are still evaluated. Solar-system bodies and the
-resolved Sun and Moon disks are never counted. This is a magnitude rank, not an
-instantaneous spatial cut, so a fainter star never displaces a brighter one
-entering the sensor, and a query within the limit gives exactly the exhaustive
-result. The effective limit is recorded as `stellarMaximumCandidates`, the mode
-as `stellarCandidateSelection`, and the limit enters the scene identity through
-the catalog query. A profile that needs full catalog depth sets
-`"stellarCandidateSelection": "Exhaustive"`: it ignores the operator limit,
-uses the 32,768-candidate `maximumResults` safety bound instead of silently
-retaining the brightest 300 or 2,000, and exhaustion explicitly refuses the
-exposure. Transient star masks always use exhaustive selection. Every bundled
-qualification, comparison and measurement profile opts out this way, so its
-depth never depends on a host setting: the W1/W2 canonical workloads
-(`virtual-asi174.full.json`, `virtual-asi178mc.full.json`), the other
-`virtual-*.full.json` characterization profiles, the W6 controls
-(`cameraagent.standalone-w6.json`, `cameraagent.standalone-w6-mono8.json`),
-the split-host `*.full.json` modules, `cameraagent.asi178mc-comparison.json`
-and the `virtual-asi174-mono8-roi-bin4.json` readout fixture. The
-operator-facing `cameraagent.sample.json` sets a camera profile limit of 2,000.
-The standalone production smoke profile sets 32,768. An explicit host renderer
-limit or legacy sky-map override takes precedence for either profile.
+Use **Pipeline → Scene settings** at `/operations/pipeline/scene-settings` or
+the `sceneContent` group in `hvo-sky`. One depth setting controls these limits:
+
+| Preset | Sky-map objects | VirtualSky magnitude / candidates | ProjectedScene magnitude / results | Scene layer stellar cutoff |
+| --- | ---: | --- | --- | ---: |
+| Fast | 80 | Ranked 5.5 / 80 | 5.5 / 150 | 2.0 |
+| Standard | 200 | Ranked 6.5 / 2,000 | 6.5 / 300 | 2.5 |
+| Deep | 1,500 | Ranked 8.0 / 2,000 | 8.0 / 5,000 | 3.0 |
+| Exhaustive | 5,000 | Exhaustive 8.5 / 65,536 | 8.5 / 8,000 | 3.5 |
+
+The sky-map object limit applies on the next projection. Restart CameraAgent
+when the receipt reports a pending change for capture. Until a unified profile
+is saved and applied, CameraAgent follows the existing per-camera and graph
+values and shows them in Scene settings. Renderer sensitivity can admit fewer
+stars than the catalog magnitude bound allows. Ranked selection admits the
+brightest stars with support in the exposure, plus enabled figure endpoints.
+Exhaustive evaluates the magnitude selection and refuses a capture when its
+candidate budget is exceeded. The authoritative projected scene retains only
+stars admitted by the renderer and uses its own configured query bounds.
+Reference astrometry and meteor masks use their own configurations.
+
+The same active constellation list drives pipeline scene queries and VirtualSky.
+The choices are None, Installer default (6), Northern (24), All 88, and Custom.
+The separately labeled presentation subset limits the figures drawn to its
+intersection with the active set.
 
 `stellar-exposure-iau1976-bounded-midpoint-v1` projects the complete bounded
 selection over the exact celestial interval, including off-frame centers whose
@@ -1075,10 +1069,10 @@ repeat catalog selection or coordinate conversion.
 ### Physical capture queries and graph activation
 
 For a newly acquired physical frame, CameraAgent selects the active immutable
-processing graph before optional projected-scene staging. Its enabled
-`ProjectedScene` node supplies `MaximumMagnitude`, `MaximumResults` and
-`IncludeConstellationEndpointStars`, along with its existing astronomy version,
-constellation, solar-system and curated-annotation selections. The result limit
+processing graph before optional projected-scene staging. The scene profile
+supplies stellar magnitude and result limits and the active constellation set.
+The `ProjectedScene` node supplies `IncludeConstellationEndpointStars` along
+with its existing astronomy version, solar-system and curated-annotation selections. The result limit
 bounds the magnitude-selected stars after visibility filtering; explicitly
 included constellation endpoints and solar-system bodies are additional objects.
 Draft and validated but inactive revisions have no effect. Activation or rollback
@@ -1099,13 +1093,10 @@ existing recovery behavior; there is no layout, database schema or upgrade chang
 This stays on the existing primitives retained by #1607 and the #1615 reassessment
 under #1606; it does not change checkpoint or installation recovery.
 
-VirtualSky selects its render query from **module settings** and the existing
-scene-object bound. Its captured/rendered scene stays authoritative even when
-graph query options differ. The host never requeries or rewrites it. Committed
-projected scenes, captions and archived replay use retained scene evidence.
-Replay never makes a new catalog query. The ProjectedScene option
-editor in #1619 must describe this physical-query/module-settings boundary and
-does not edit VirtualSky module settings.
+VirtualSky renders from the effective scene profile after restart. Its
+ProjectedScene product uses the pipeline depth query and keeps the renderer's
+authority over which stars contributed to the image. Committed projected
+scenes, captions and archived replay use retained scene evidence.
 
 ## Annotation Invariants
 

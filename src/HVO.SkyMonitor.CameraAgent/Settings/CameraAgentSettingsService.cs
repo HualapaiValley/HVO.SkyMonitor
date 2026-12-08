@@ -66,8 +66,12 @@ internal sealed partial class CameraAgentSettingsService(
     CameraAgentOperatorTelemetry telemetry,
     ILogger<CameraAgentSettingsService> logger,
     OperatorSettingsFile? settingsFile = null,
-    Microsoft.Extensions.Options.IOptions<CameraAgentHostOptions>? hostOptions = null)
+    Microsoft.Extensions.Options.IOptions<CameraAgentHostOptions>? hostOptions = null,
+    SceneContentSettings? sceneContent = null,
+    HVO.SkyMonitor.Astronomy.ICelestialCatalog? celestialCatalog = null,
+    HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.IProcessingGraphOperations? graphs = null)
 {
+    private readonly ISceneObjectBound _legacySceneBound = sceneObjectBound;
     private const string VirtualSkyModule = "VirtualSky";
     private const string NoSettingsFileReason =
         "This host loads no operator settings file, so settings are changed in its own configuration instead.";
@@ -177,6 +181,8 @@ internal sealed partial class CameraAgentSettingsService(
                 CameraAgentSettingsCatalogue.OrbitalElementsGroup or CameraAgentSettingsCatalogue.SatellitePlanningGroup
                     or CameraAgentSettingsCatalogue.SpaceWeatherGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
                     => await WriteFeatureAsync(found, values, current.Version, actor, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SceneContentGroup => await WriteSceneContentAsync(found, current, values, actor,
+                    cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SiteGroup => await WriteSiteAsync(found, values, current.Version, actor,
                     cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SkyMapGroup => await WriteFileIntegerAsync(found,
@@ -265,15 +271,18 @@ internal sealed partial class CameraAgentSettingsService(
                 CameraAgentSettingsCatalogue.OrbitalElementsGroup or CameraAgentSettingsCatalogue.SatellitePlanningGroup
                     or CameraAgentSettingsCatalogue.SpaceWeatherGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
                     => await ReadFeatureAsync(group, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SceneContentGroup => await ReadSceneContentAsync(group, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SkyMapGroup or CameraAgentSettingsCatalogue.VirtualSkyGroup when sceneContent is not null
+                    => await ReadLegacySceneLimitAsync(group, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SiteGroup => await ReadSiteAsync(group, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SkyMapGroup => await ReadFileIntegerAsync(group,
-                    CameraAgentSettingsCatalogue.MaximumSceneObjects, sceneObjectBound.Current, cancellationToken)
+                    CameraAgentSettingsCatalogue.MaximumSceneObjects, _legacySceneBound.Current, cancellationToken)
                     .ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.CurrentSkyGroup => await ReadFileIntegerAsync(group,
                     CameraAgentSettingsCatalogue.MinimumRefreshInterval, currentSkyRefresh.Seconds, cancellationToken)
                     .ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.VirtualSkyGroup => await ReadFileIntegerAsync(group,
-                    CameraAgentSettingsCatalogue.RendererCandidateCap, sceneObjectBound.ConfiguredRendererCandidateCap, cancellationToken)
+                    CameraAgentSettingsCatalogue.RendererCandidateCap, _legacySceneBound.ConfiguredRendererCandidateCap, cancellationToken)
                     .ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.LocationGroup => ReadLocation(group),
                 CameraAgentSettingsCatalogue.CameraGroup => await ReadCameraAsync(group, cancellationToken).ConfigureAwait(false),

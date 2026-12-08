@@ -318,8 +318,10 @@ internal sealed partial class CameraAgentLifecycleManager
     }
 
     private static SqliteConnection OpenSiloStateDatabase(string state, string relative)
+        => OpenStateDatabase(CameraAgentStateSnapshot.StorePath(state, relative));
+
+    private static SqliteConnection OpenStateDatabase(string path)
     {
-        var path = CameraAgentStateSnapshot.StorePath(state, relative);
         // SQLite resolves the current database and any committed WAL.
         var db = new SqliteConnection(new SqliteConnectionStringBuilder
         {

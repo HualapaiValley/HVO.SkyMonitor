@@ -191,7 +191,6 @@ Copy these from `HVO.SkyMonitor` and adjust the marked lines.
 | `.github/workflows/agentcontrol.yml` | `verify-identity`, `post-review` as the App | nothing; it reads owner/repo from context |
 | `.github/workflows/promote-main.yml` | nightly draft promotion PR, 02:00 America/Phoenix; reviewed promotion becomes ready for planned full qualification | the aggregate check name if the green-run check is extended to `main`'s pipeline |
 | `.github/ISSUE_TEMPLATE/development-v1.yml`, `.github/PULL_REQUEST_TEMPLATE/development-v1.md` | issue form and PR template | project-specific fields |
-| `.github/dependabot.yml` | no `target-branch`, so it follows the default | ecosystems |
 | `scripts/review:v1` | emits review request / correction / converged skeletons with exact ranges | nothing |
 | `.agentcontrol/reviews/README.md` | where bot-posted review bodies are staged | nothing |
 | `docs/runbooks/development-v1-review.md` | the review process | nothing |

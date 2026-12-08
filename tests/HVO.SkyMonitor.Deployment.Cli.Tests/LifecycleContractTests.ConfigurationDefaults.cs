@@ -82,7 +82,7 @@ public sealed partial class LifecycleContractTests
     /// <summary>The CameraAgent lifecycle API as <see cref="FakeLifecycleClient"/> answers it, without its fixed token.</summary>
     private sealed class InstalledRootLifecycleClient : ICameraAgentLifecycleClient
     {
-        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken)
+        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken, long? expectedVersion = null)
             => Task.FromResult(new LifecycleContinuity("Paused", 42, 100, 0, 0, 0, 0, 0, 0));
 
         public Task<LifecycleContinuity> ConfirmDrainedAsync(string verificationToken, CancellationToken cancellationToken)

@@ -1,5 +1,6 @@
 @inherits SiteTimeComponent
 @page "/operations/site"
+@page "/observatory"
 @page "/operations/sky-map"
 @layout OperationsLayout
 @using HVO.SkyMonitor.CameraAgent.Authorization
@@ -16,6 +17,7 @@
 <OperationsPageHeading Eyebrow="Setup / geometry authority" Title="@("Observatory & location")" HeadingId="site-heading"
                        Description="Manage the observer coordinates, site profile, and local sky preview.">
     <Actions>
+        <a class="button secondary" href="/operations/pipeline/scene-settings">Pipeline → Scene settings</a>
         @* An icon keeps the prototype's two-action heading on one line with the title; the label names it for assistive technology. *@
         <button type="button" class="icon-button" aria-label="Refresh" title="Refresh" disabled="@(_loading || _busy)" @onclick="LoadAsync">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
@@ -154,9 +156,10 @@ else
                 <div><dt>Version</dt><dd>@_state.Catalog.Version</dd></div>
                 <div><dt>Limiting magnitude</dt><dd>@Number(_state.MaximumMagnitude, 1)</dd></div>
                 <div><dt>Scene object limit</dt><dd>@_state.MaximumObjects.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) brightest</dd></div>
+                <div class="full"><dt>Active constellation set</dt><dd id="site-active-constellations">@(_activeConstellations is null ? "Unavailable" : _activeConstellations.Length == 0 ? "None" : string.Join(", ", _activeConstellations))</dd></div>
                 <div class="full"><dt>License</dt><dd>@_state.Catalog.License</dd></div>
             </dl>
-            <p class="site-note">Only the active catalog is shown. Other installed versions are selected on the host with <code>hvo-sky-install catalog select</code>, which restarts CameraAgent on the chosen version. The object limit is set under Operator settings below. It bounds the brightest stars on this sky map and in virtual sky captures, except a camera profile marked exhaustive, which keeps its own full catalog depth; constellation figure stars and planets are always added on top.</p>
+            <p class="site-note">Only the active catalog is shown. Other installed versions are selected on the host with <code>hvo-sky-install catalog select</code>, which restarts CameraAgent on the chosen version. The Scene settings editor manages star-field depth and the active constellation set.</p>
         </section>
 
         <section class="ops-panel" aria-labelledby="site-rig-heading">
@@ -186,7 +189,7 @@ else
         </form>
         @if (_state.ObjectsAtBound)
         {
-            <div class="ops-note-banner compact"><span class="status-icon warning" aria-hidden="true"></span><span>Only the @_state.MaximumObjects.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) brightest objects are projected. Raise the object limit under Operator settings to include fainter ones.</span></div>
+            <div class="ops-note-banner compact"><span class="status-icon warning" aria-hidden="true"></span><span>Only the @_state.MaximumObjects.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) brightest objects are projected. Change the object limit in <a href="/operations/pipeline/scene-settings">Scene settings</a>.</span></div>
         }
         @if (_state.Objects.Count == 0)
         {
@@ -257,14 +260,14 @@ else
                         <button type="button" class="text-button" disabled="@(SelectedObject is null)" @onclick="ClearSelection">Clear label</button>
                     </div>
                     <div class="site-figures-heading">
-                        <h3 id="site-figures-heading">Constellations</h3>
+                        <h3 id="site-figures-heading">Sky-map figure preview</h3>
                         <button type="button" class="text-button" disabled="@(_figures.Count == 0)" @onclick="ClearFigures">Clear figures</button>
                     </div>
                     @if (ConstellationChoices is { Count: > 0 } choices)
                     {
                         <p class="site-note site-figures-note">@(_state.Constellations.Count == 0
                             ? "No constellation figure crosses the image at this instant."
-                            : "Select figures to draw their lines on the plot. Figures outside the image at this instant are unavailable.")</p>
+                            : "Toggle figures on this plot. Capture figures are managed in Scene settings.")</p>
                         <div class="site-constellations" role="group" aria-labelledby="site-figures-heading">
                             @foreach (var choice in choices)
                             {
@@ -353,22 +356,6 @@ else
                 {
                     <p class="site-note">@settingsProblem</p>
                 }
-                @if (_site.ObjectLimit is { } objectLimit)
-                {
-                    <fieldset class="site-settings-form" disabled="@(_busy || _loading || _site.Profile.Problem is not null)">
-                        <legend class="visually-hidden">@ObjectLimit.Title</legend>
-                        <label class="ops-field">@ObjectLimitLabel<input id="site-object-limit" inputmode="numeric" autocomplete="off" placeholder="@ObjectLimitPlaceholder" @bind="_objectLimitInput" @bind:after="ObjectLimitFormChanged" /></label>
-                        <div class="site-settings-actions">
-                            <button type="button" class="button secondary" @onclick="() => SaveObjectLimitAsync(useDefault: false)">Save limit</button>
-                            <button type="button" class="text-button" disabled="@(objectLimit.SavedValue is null)" @onclick="() => SaveObjectLimitAsync(useDefault: true)">Use default</button>
-                        </div>
-                    </fieldset>
-                    <p class="site-note">The scene object limit is how many of the brightest catalog stars the sky map shows and a virtual sky capture draws and labels. Visible constellation figure stars and solar-system bodies are always included beyond it. Lower values make images faster; raise it for a deeper star field. A camera profile set to <code>"stellarCandidateSelection": "Exhaustive"</code>, such as a qualification or measurement profile, ignores this limit and keeps its own full catalog depth, so changing it does not alter that profile's captures.</p>
-                    @if (objectLimit.Overridden)
-                    {
-                        <p class="site-note">Another setting source supplies the object limit, so the value saved here has no effect until that source no longer sets it.</p>
-                    }
-                }
                 @if (_site.CurrentSkyRefresh is { } currentSkyRefresh)
                 {
                     <fieldset class="site-settings-form" disabled="@(_busy || _loading || _site.Profile.Problem is not null)">
@@ -385,7 +372,7 @@ else
                         <p class="site-note">Another setting source supplies the minimum image refresh, so the value saved here has no effect until that source no longer sets it.</p>
                     }
                 }
-                <p class="site-note">Other settings can be added to this file by hand; it loads over the image's defaults and survives upgrades. On an installer deployment it is <code>state/identity/appsettings.local.json</code> in the instance directory. The object limit, the minimum image refresh and the site profile apply at once: the limit from the next sky map projection and the next capture of a camera profile that follows it (an exhaustive profile never does), and the refresh from Current Sky's next refresh. Most other settings take effect at the next CameraAgent start.</p>
+                <p class="site-note">Other settings can be added to this file by hand; it loads over the image's defaults and survives upgrades. On an installer deployment it is <code>state/identity/appsettings.local.json</code> in the instance directory. The minimum image refresh and site profile apply at once.</p>
             }
         </section>
     </div>

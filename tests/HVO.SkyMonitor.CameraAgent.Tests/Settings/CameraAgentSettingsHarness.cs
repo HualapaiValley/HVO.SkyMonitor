@@ -65,7 +65,8 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
         Action<ConfigurationManager>? configureOverrides = null,
         bool orbitalInitiallyEnabled = false,
         bool spaceWeatherInitiallyEnabled = false,
-        string? illuminationMode = null)
+        string? illuminationMode = null,
+        bool withSceneContent = false)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var root = Path.Combine(Path.GetTempPath(), "hvo-settings-harness", Guid.NewGuid().ToString("N"));
@@ -156,7 +157,7 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
                 new FixedConfigurationAccessor(configured ? camera : null),
                 harness.Own(new CameraAgentOperatorTelemetry()),
                 logger ?? NullLogger<CameraAgentSettingsService>.Instance,
-                settingsFile, hostOptions)
+                settingsFile, hostOptions, withSceneContent ? new SceneContentSettings(configuration) : null)
             {
                 BeforeStoreWriteAsync = beforeStoreWrite
             };

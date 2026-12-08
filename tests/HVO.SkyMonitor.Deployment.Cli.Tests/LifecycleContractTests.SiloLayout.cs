@@ -185,12 +185,16 @@ public sealed partial class LifecycleContractTests
     }
 
     private static void SeedSiloPause(LifecycleFixture fixture, string key, string actor, long version)
-        => ExecuteSql(RawIngressPath(fixture.Paths), FormattableString.Invariant($"""
+        => RecordChangedPause(fixture.Paths, key, actor, version);
+
+    private static void RecordChangedPause(
+        InstallationPaths paths, string key, string actor, long version, string? reason = null, long? expectedVersion = null)
+        => ExecuteSql(RawIngressPath(paths), FormattableString.Invariant($"""
             UPDATE capture_control_state SET state = 'paused', version = {version} WHERE state_key = 1;
             INSERT INTO capture_control_commands
-              (idempotency_key, target_state, expected_version, actor, payload_sha256, status, result_state, result_version,
+              (idempotency_key, target_state, expected_version, actor, reason, payload_sha256, status, result_state, result_version,
                changed, requested_unix_ms, completed_unix_ms)
-            VALUES ('{key}', 'paused', {version - 1}, '{actor}', '{new string('0', 64)}', 'completed', 'paused', {version}, 1, 1, 2);
+            VALUES ('{key}', 'paused', {expectedVersion ?? version - 1}, '{actor}', '{reason}', '{new string('0', 64)}', 'completed', 'paused', {version}, 1, 1, 2);
             """));
 
     private static Task<LifecycleResult> RunSiloLifecycleAsync(

@@ -41,9 +41,10 @@ internal sealed record SkySettingField(SkySettingDescriptor Setting, SkySettingS
         : SkySettingText.Describe(State?.Value);
 
     /// <summary>Restart edits use the staged choice; other edits, including schedule activation, use the active value.</summary>
-    public JsonElement? ValueToEdit => Setting.AppliesAfterRestart
-        ? State?.PendingValue ?? State?.Value
-        : State?.Value;
+    public JsonElement? ValueToEdit => Key == "sceneContent.presentationConstellationIds" &&
+        Group.State?.SceneContent is { HasSavedProfile: true } scene
+        ? JsonSerializer.SerializeToElement(scene.SavedPresentationConstellationIds)
+        : Setting.AppliesAfterRestart ? State?.PendingValue ?? State?.Value : State?.Value;
 }
 
 /// <summary>One settings group: its catalogue entry, its state (with the version a change sends back) and its fields.</summary>
@@ -161,6 +162,7 @@ internal sealed class SkySettingsForm
             SkySettingsContract.NumberType => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number)
                 ? CheckNumber(field, number, JsonSerializer.SerializeToElement(number))
                 : throw new SkySettingValueException($"{setting.Key} takes a number, such as 35.2."),
+            SkySettingsContract.StringListType => ParseList(field, text),
             _ => Check(field, JsonSerializer.SerializeToElement(text))
         };
     }
@@ -186,6 +188,17 @@ internal sealed class SkySettingsForm
                 return setting.MaximumLength is { } longest && text.Length > longest
                     ? throw new SkySettingValueException($"{setting.Key} takes at most {longest} characters.")
                     : value;
+            case JsonValueKind.Array when setting.Type == SkySettingsContract.StringListType:
+                if (value.GetArrayLength() <= (setting.MaximumLength ?? int.MaxValue) &&
+                    value.EnumerateArray().All(static item => item.ValueKind == JsonValueKind.String))
+                {
+                    var ids = value.EnumerateArray().Select(static item => item.GetString()!.Trim().ToUpperInvariant()).ToArray();
+                    if (ids.All(static item => item.Length == 3 && item.All(char.IsAsciiLetterUpper)) &&
+                        ids.Distinct(StringComparer.Ordinal).Count() == ids.Length &&
+                        (field.Choices is null || ids.All(id => field.Choices.Any(choice => choice.Value == id))))
+                        return JsonSerializer.SerializeToElement(ids.Order(StringComparer.Ordinal).ToArray());
+                }
+                throw new SkySettingValueException($"{setting.Key} takes unique IAU abbreviations in a JSON array.");
             case JsonValueKind.String when setting.Type == SkySettingsContract.EnumType:
                 var choice = field.Choices?.FirstOrDefault(candidate =>
                     string.Equals(candidate.Value, value.GetString(), StringComparison.OrdinalIgnoreCase));
@@ -195,6 +208,19 @@ internal sealed class SkySettingsForm
                         $"{setting.Key} takes one of: {string.Join(", ", field.Choices?.Select(static candidate => candidate.Value) ?? [])}.");
             default:
                 throw new SkySettingValueException($"{setting.Key} takes {DescribeType(setting)}.");
+        }
+    }
+
+    private static JsonElement ParseList(SkySettingField field, string text)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(text);
+            return Check(field, json.RootElement);
+        }
+        catch (JsonException)
+        {
+            throw new SkySettingValueException($"{field.Key} takes a JSON array, such as [\"CYG\",\"ORI\"].");
         }
     }
 
@@ -231,6 +257,7 @@ internal sealed class SkySettingsForm
         SkySettingsContract.IntegerType => "a whole number",
         SkySettingsContract.NumberType => "a number",
         SkySettingsContract.EnumType => "one of its allowed values, as text",
+        SkySettingsContract.StringListType => "a JSON array of strings",
         _ => "text"
     };
 }
@@ -267,6 +294,7 @@ internal static class SkySettingText
         var rule = setting.Type switch
         {
             SkySettingsContract.IntegerType or SkySettingsContract.NumberType => DescribeRange(setting),
+            SkySettingsContract.StringListType => "a JSON array of unique IAU abbreviations",
             SkySettingsContract.EnumType => field.Choices is { Count: > 0 } choices
                 ? "one of " + string.Join(", ", choices.Select(static choice => choice.Value))
                 : "one of the values CameraAgent lists",

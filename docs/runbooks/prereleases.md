@@ -63,12 +63,13 @@ The workflow defaults to `contents: read`. Each job asks only for what it needs:
 | Image (amd64), Image (arm64) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `contents: read` | After Gate, build each platform natively with the shared `release-image.yml`, pinned Buildx/BuildKit and no QEMU; upload each OCI archive and return its SHA-256 as a job output |
 | Build | GitHub-hosted | `contents: read` | After both image jobs, `scripts/release:combine-images` verifies the transferred archives against those job-output digests and checks every OCI blob before combining the index. `scripts/release:assets --prebuilt-image` creates the existing installers, runtime clients, catalog, per-platform offline archives, labels, `release.json` and `SHA256SUMS` |
 | Draft | GitHub-hosted | `contents`, `packages`, `id-token` and `attestations: write` | The files must name the tagged release and its created time, and `scripts/release:check-image-labels` checks the image archive's labels against `release.json` again. `scripts/release:prerelease-check unreleased` refuses if a release or draft already has the tag. It reads every page of the releases list, and a list it cannot read for certain fails the job rather than count as no release. `scripts/release:push-image` pushes the archive under its version tag, refuses a tag the registry already has for another image, and checks the registry serves the archive's digest. The job then attests the image and every file, verifies the image's attestation, creates a **draft** pre-release with `--latest=false`, and reads its files back |
-| Install and Upgrade (arm64) | `[self-hosted, linux, ARM64, hvo-skymonitor-arm64]` (`github-runner-pi-01`) | `contents: read`, `packages: read` | Tag pushes only. `scripts/test:release-install` checks the draft's files and then works on a throwaway instance. It installs from the arm64 offline archive, moves the instance to a stand-in image, upgrades it from the release by digest from the registry (read first with `docker buildx imagetools inspect`), and checks that a second upgrade is refused. Then it uninstalls. However far it got, it removes the containers, the stand-in image, the release image it loaded or pulled (registered before the install, unless the runner held it already) and its temporary root. The registry login lives in a per-run Docker configuration that is deleted afterwards |
+| Install and Upgrade (linux-x64, linux-arm64) | `ubuntu-24.04`, and `[self-hosted, linux, ARM64, hvo-skymonitor-arm64]` (`github-runner-pi-01`) | `contents: read`, `packages: read` | Tag pushes only. Each platform has 150 minutes to run all three upgrade scenarios against the draft's files. The registry login lives in a per-run Docker configuration that is deleted afterwards |
 | Publish | GitHub-hosted | `contents: write`, `attestations: read` | `scripts/release:prerelease-check draft` checks that exactly one release has the tag and that it is still a draft pre-release. The job checks the draft still holds exactly the files that were tested, and that each file's attestation names this workflow, tag and commit. `scripts/release:prerelease-check attested` checks that the image has an attestation of this repository on record: a record counts only when its `repository_id` is this repository's and its `bundle_url` is an absolute HTTPS URL with a host and a path (GitHub's answer carries a null inline bundle beside it), so an empty or malformed record does not, and an answer with inline bundles only stops publication. Then `scripts/release:publish-prerelease` publishes the draft as a pre-release with `--latest=false` and checks `releases/latest` did not move. Every read is strict: only GitHub's own 404 counts as there being no latest release, and a read that fails, is cut short, or is empty, repeated or malformed stops before publishing, or fails the job after it |
 
 The self-hosted runner never holds a token that can write. It runs only after the gate has admitted a commit that is
-already on `development/v1`. The install test uses its own instance ID, container, network and port (55420), and a
-temporary product root. It removes the images it added and leaves alone the ones that were there before.
+already on `development/v1`. On each architecture the install test runs three isolated scenarios with separate
+instance IDs, containers, networks and temporary product roots. The scenarios reuse loopback port 55420 in
+sequence. The test removes the images it added and preserves pre-existing images.
 
 ### Native build timing and first-run validation
 
@@ -270,6 +271,17 @@ scripts/release:assets --version "$(scripts/release:version)-dev.0" --platforms 
 scripts/test:release-install --release /tmp/hvo-release --upgrade-source archive
 ```
 
+By default, `scripts/test:release-install` runs all three scenarios in sequence. Each installs a separate
+throwaway instance from the platform's offline archive, moves it to a stand-in image, upgrades it from the
+draft, checks that a repeat upgrade is refused, and uninstalls. The location scenario changes latitude through
+the Settings API, restarts CameraAgent, and compares the upgraded installer manifest with the version and hash
+CameraAgent reported before upgrade. The fresh and location-changed scenarios verify capture is running after
+first resume, after the upgrade, and after the repeat refusal. The first-boot scenario backs up and upgrades without
+a first resume, checking that capture stays paused and both lifecycle journals are completed. Each scenario removes its
+containers, networks, and product root. On failure the test logs redacted scenario results and container log
+tails before cleanup. It removes the images it added after the run.
+
+Use `--scenario fresh`, `--scenario location-changed`, or `--scenario first-boot-paused` to reproduce one case.
 Set `HVO_RELEASE_INSTALL_TMPDIR` to a short, writable parent on executable local ext4 to choose where the test
 creates its throwaway root. By default it tries `$TMPDIR` (default `/tmp`), `/var/tmp`, and `/tmp` in order,
 skipping duplicates. A parent must leave room in the physical pathname for the instance's `owner.sock`.

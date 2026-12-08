@@ -37,6 +37,8 @@ public sealed class OperationsLayoutTests
         Assert.AreEqual("overview", OperationsSectionCatalog.Resolve("/operations/")!.Slug);
         Assert.AreEqual("storage", OperationsSectionCatalog.Resolve("/operations/quarantine")!.Slug);
         Assert.AreEqual("schedule", OperationsSectionCatalog.Resolve("/schedule")!.Slug);
+        Assert.AreEqual("site", OperationsSectionCatalog.Resolve("/observatory")!.Slug);
+        Assert.AreEqual("pipeline", OperationsSectionCatalog.Resolve("/operations/pipeline/scene-settings")!.Slug);
         Assert.IsNull(OperationsSectionCatalog.Resolve("/devices/bootstrap"));
         Assert.IsNull(OperationsSectionCatalog.Resolve("/devices"));
         Assert.AreEqual("health", OperationsSectionCatalog.Resolve("/operations/system")!.Slug);

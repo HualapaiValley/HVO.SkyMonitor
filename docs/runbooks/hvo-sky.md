@@ -125,6 +125,7 @@ nothing about CameraAgent's state. A key CameraAgent refuses (HTTP 401 or 403) e
 | `status [--watch [--interval S]]` | Read | The instance's status: capture control, the camera, the raw-ingress, lane and processing queues, and storage. `--json` is CameraAgent's operations summary as it is. `--watch` reads it again every `--interval` seconds (default 2) and writes one line per change, and a line when CameraAgent stops or starts answering, until Ctrl+C; **`status --watch`**, above this table, gives its deadline and exit codes. A line ends `(stale)` when CameraAgent last observed that part more than 5 minutes ago, `(not observed yet)` when it has not observed it, and `(disabled)` when it is switched off. `Capture` is CameraAgent's live pause-or-run state and is never stale. |
 | `info` | Read | `hvo-sky`'s own version, then CameraAgent's version, runtime, start time, catalog, whether it can restart itself, and the key in use and where it came from. |
 | `config show [GROUP]` | Read | The settings by group, from CameraAgent's settings catalogue: each value, where it comes from, and whether it can be changed here. |
+| `config preview sceneContent [KEY=VALUE...]` | Read | Resolve a scene profile with installed catalog counts, relative processing cost, and the restart requirement. |
 | `config get KEY` | Read | One setting: value, default, source, what it accepts, when a change applies, what it affects, and why it is read-only when it is. `KEY` is the full key, or the part after the group when that is unique. |
 | `config set KEY=VALUE... [--reason R] [--dry-run] [--force]` | ReadWrite | Changes settings of one group. Each value is checked against the catalogue first (exit 2 and nothing sent when it is refused), and the group is sent with the version read, so a change made meanwhile is refused as a conflict rather than overwritten. An empty value clears a setting that may be empty. |
 | `config diff FILE` | Read | How a settings file differs from the instance's settings. Nothing is sent. |
@@ -136,6 +137,9 @@ nothing about CameraAgent's state. A key CameraAgent refuses (HTTP 401 or 403) e
 | `schedule show` | Read | The active and staged schedule revisions, whether capture is admitted now and when that changes, overrides, and the next capture windows. |
 | `schedule stage FILE [--basis REV] [--reason R]` | ReadWrite | Stages a schedule revision from a capture profile: the `profile` of a revision as `schedule show --json` gives it, edited. `--basis` names the revision whose module and step options it keeps (default the active one). |
 | `schedule apply [REVISION] [--reason R]` | ReadWrite | Activates the staged revision, or the one named, at the next capture boundary. An older revision goes back by rollback. Which one it is comes from the revision numbers CameraAgent lists; a revision it does not list is refused (exit 3). |
+| `pipeline list`, `show REVISION`, `export REVISION`, `catalog` | Read | Inspect graph revisions and the processing step catalog. |
+| `pipeline preview FILE`, `validate --file FILE` | Read | Compile a graph candidate and report the effective plan. |
+| `pipeline create FILE`, `validate REVISION`, `activate REVISION`, `rollback REVISION`, `retire REVISION` | ReadWrite | Create, validate, select, restore or retire a stored graph revision. |
 | `login`, `logout` | none | See [Signing in](#signing-in). |
 | `ui` | Read; ReadWrite to change | The full-screen terminal interface: see [The terminal interface](#the-terminal-interface). |
 
@@ -145,6 +149,19 @@ The settings are the ones CameraAgent's catalogue describes
 ([cameraagent-operator-settings-v1.md](../contracts/cameraagent-operator-settings-v1.md)): the site profile, the
 deployment location, the sky map's object limit, the virtual sky's lighting and the active schedule revision. Paths,
 listeners and credentials are not settings; the installer owns them.
+
+Use `config show sceneContent` for running and pending settings. To preview
+Exhaustive depth with all constellations, then save a custom active list:
+
+```bash
+hvo-sky config preview sceneContent sceneContent.depthPreset=Exhaustive sceneContent.constellationPreset=All
+hvo-sky config set sceneContent.depthPreset=Deep 'sceneContent.constellationIds=["CYG","LYR","ORI"]' --json
+```
+
+In F2, open **Scene settings** and choose **Change** on a preset, advanced
+value, or list. Lists use JSON array syntax in both terminal interfaces.
+For the presentation subset, `[]` draws zero figures and an empty value
+clears the restriction. The receipt reports whether a restart is needed.
 
 - **One group at a time.** A group is the unit of one write. `config set` refuses settings of two groups (exit 2).
 - **Read-only settings.** A setting that an environment variable, a secrets file or another source above the settings
@@ -159,7 +176,7 @@ listeners and credentials are not settings; the installer owns them.
   or misspelt key, or a value of the wrong type is an error (exit 2), before anything is sent:
 
   ```json
-  {"schemaVersion": 1, "settings": {"skyMap.maximumObjects": 500, "site.observatoryName": "Hualapai Valley"}}
+  {"schemaVersion": 1, "settings": {"sceneContent.skyMapMaximumObjects": 500, "site.observatoryName": "Hualapai Valley"}}
   ```
 
   `config show --json` gives every value. This writes a file of the settings you may change:
@@ -205,6 +222,41 @@ Pause acquisition and finish in-flight processing before changing a capture
 profile's Storage publication settings. Activate the matching graph before
 resuming. See [Storage and replay recovery](capture-node-options.md) and
 [CameraAgent retention](cameraagent-retention.md#capture-and-product-retention).
+
+### Processing graphs
+
+`pipeline list` reports the current active revision ID, lifecycle for each stored revision, and registry version.
+`pipeline show REVISION` returns the lifecycle timestamps and checksums, the stored `pipeline`, and the canonical
+compiled `definition` with its node versions, dependencies, inputs and outputs. `pipeline catalog` reports each
+registered module's option schema, default order, auto-inclusion, and capabilities such as windowed input and
+system-managed status. It also returns required and optional edges in the configured graph. `show`, `catalog`,
+`export`, `preview` and `validate --file` write JSON by default.
+
+```bash
+hvo-sky pipeline export "$revision_id" > graph.json
+hvo-sky pipeline preview graph.json
+hvo-sky pipeline validate --file - < graph.json
+hvo-sky pipeline create graph.json --name my-graph --revision 2 --json
+hvo-sky pipeline validate "$draft_id"
+hvo-sky pipeline activate "$draft_id" --reason 'Select the validated graph'
+hvo-sky pipeline rollback "$revision_id"
+hvo-sky pipeline retire "$draft_id"
+```
+
+Use an exported document with `name`, `revision` and `pipeline`, or a standalone pipeline object with `steps`,
+`schemaVersion` and `dependencyPolicy`. For a standalone pipeline, supply `--name` and `--revision` at creation.
+These flags also override the identity in an export when creating a distinct revision. Use `-` in place of a file
+to read redirected standard input. Creation saves a draft. Stored revision validation records the lifecycle change.
+Activation, rollback and retirement read the registry version before sending a change. Supply `--expected-version`
+to require a previously observed version. A version conflict exits 3 and leaves the newer selection in place.
+
+Preview and candidate validation compile against the CameraAgent profile and return desired and effective nodes,
+plan hashes and required or optional dependency edges. Preview leaves the registry and active graph intact.
+If a `Splitter` is present in `pipeline.steps`, it must be enabled, take one routing input, and can feed multiple
+consumers. Preview and create replace references to it with direct `dependsOn` edges. A top-level `x-builderLayout`
+sidecar is echoed by preview. Keep the source JSON to retain that layout for editing, since saved revisions and
+exports contain the executable graph. For disabled inputs required by enabled nodes, `--json` reports HTTP 422,
+code `processing-graph.disabled-required-dependency`, the dependency policy and each disabled node's blocking dependents.
 
 ## The terminal interface
 
@@ -322,6 +374,12 @@ Everything is under `/api/v1/operations`, where CameraAgent accepts an owner API
 | `POST restart` | mutate; a browser session also needs an antiforgery token | `restart`, `rig apply` |
 | `GET rig-profiles`, `GET rig-profiles/preview/{revision}`, `POST rig-profiles/stage` | read; mutate to stage | `rig` |
 | `GET schedule`, `POST schedule/stage`, `POST schedule/activate`, `POST schedule/rollback` | read; mutate to change | `schedule` |
+| `GET processing-graphs`, `GET processing-graphs/revisions/{revisionId}`, `GET processing-graphs/catalog`, `POST processing-graphs/preview` | read | `pipeline list`, `show`, `export`, `catalog`, `preview`, `validate --file` |
+| `POST processing-graphs/revisions`, `POST processing-graphs/revisions/{revisionId}/{validate,activate,rollback,retire}` | mutate | `pipeline create`, `validate REVISION`, `activate`, `rollback`, `retire` |
+
+The graph preview route takes a JSON object with `pipeline` and optional `x-builderLayout`, and returns `plan` and
+the supplied layout. Revision reads return `state`, `pipeline` and `definition`. An unknown well-formed revision ID
+returns HTTP 404. Malformed identifiers return HTTP 400.
 
 `GET info` returns `schemaVersion` (1), `application` (`name`, `version`, `revision`, and `informationalVersion`, the
 `<version>+<commit>` build identity), `host` (`runtime`, `runtimeIdentifier`, `processStartedUtc`, `uptimeSeconds`),

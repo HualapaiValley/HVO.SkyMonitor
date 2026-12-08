@@ -191,7 +191,8 @@ internal sealed partial class RawCaptureIngress : ICenteredExposureRuntimeReader
             linearNodeId is null ? null : (calibrationOptions ?? new CalibrationProcessingStepOptions()).OutputVariant,
             pinnedCalibration, deviceIdentity, schedule)
         {
-            AdmissionStateVersion = admissionStateVersion
+            AdmissionStateVersion = admissionStateVersion,
+            CenteredPredictionOptions = revision.CenteredPredictionOptions
         };
         var hash = PayloadChecksum.ComputeSha256(snapshot.Serialize());
         if (pending is not null && pending.RunHash == hash && !admissionInterrupted)

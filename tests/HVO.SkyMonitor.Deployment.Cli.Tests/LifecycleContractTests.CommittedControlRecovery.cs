@@ -25,7 +25,7 @@ public sealed partial class LifecycleContractTests
         var ordinary = new FakeLifecycleClient();
         if (kind == LifecycleOperationKind.Rollback)
         {
-            ordinary.RejectNextResume = true;
+            ordinary.WithRunningCapture(fixture.Paths).RejectNextResume = true;
             await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentLifecycleManager.ExecuteAsync(
                 fixture.Request(LifecycleOperationKind.Upgrade) with
                 { ImageReference = candidate, NoDownload = true }, fixture.Runner,
@@ -317,10 +317,10 @@ public sealed partial class LifecycleContractTests
     private sealed class FencedDeploymentLifecycle(FakeLifecycleClient inner, RetainedControlProjection projection) : ICameraAgentLifecycleClient
     {
         internal bool FailDrain;
-        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid id, string token, CancellationToken ct)
+        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid id, string token, CancellationToken ct, long? expectedVersion = null)
         {
             if (FailDrain) { FailDrain = false; throw new InstallerException("injected drain failure"); }
-            return inner.PauseAndDrainAsync(id, token, ct);
+            return inner.PauseAndDrainAsync(id, token, ct, expectedVersion);
         }
         public Task<LifecycleContinuity> ConfirmDrainedAsync(string token, CancellationToken ct) => inner.ConfirmDrainedAsync(token, ct);
         public Task<LifecycleContinuity> ReadContinuityAsync(string token, CancellationToken ct) => inner.ReadContinuityAsync(token, ct);

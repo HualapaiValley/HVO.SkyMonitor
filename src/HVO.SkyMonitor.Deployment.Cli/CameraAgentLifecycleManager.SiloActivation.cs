@@ -53,7 +53,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var retainedResult = NormalizeSiloOwnerBootstrapState(await ArchivedRecordAsync(captured, InstallationResultEntry,
             DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false));
         if (retainedResult.OwnerBootstrapState != InstallTimeOwnerBootstrapState)
-            throw new InvalidOperationException("The retained installation result has an unsupported owner bootstrap state.");
+            throw InstallerException.Refused("The retained installation result has an unsupported owner bootstrap state.");
         var daemon = await RequireTargetAsync().ConfigureAwait(false);
         ValidateCanonicalManifest(retainedManifest, allowSiloLayout: true);
         if (retainedManifest.Silo is not { } retainedSilo || old is not null && retainedManifest.DockerDaemon.Id != old.SourceDaemonId ||
@@ -324,7 +324,7 @@ internal sealed partial class CameraAgentLifecycleManager
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
                 ["up", "--detach", "--no-deps", "cameraagent"], cancellationToken).ConfigureAwait(false);
         var owner = ownerClientFactory?.Invoke(result.Url) ?? new OwnerBootstrapClient(result.Url);
-        await VerifyCandidateAsync(owner, docker, compose, paths, manifest, result,
+        var verifiedInstallation = await VerifyCandidateAsync(owner, docker, compose, paths, manifest, result,
             manifest.Image, verificationToken, receipt.RuntimeUid, receipt.RuntimeGid, cancellationToken).ConfigureAwait(false);
         var pauseClient = pauseClientFactory?.Invoke(result.Url) ?? new SiloFirstBootClient(result.Url);
         var status = await pauseClient.ReadAsync(lifecycleToken, cancellationToken).ConfigureAwait(false);
@@ -337,6 +337,7 @@ internal sealed partial class CameraAgentLifecycleManager
         await RequireTargetAsync().ConfigureAwait(false);
 
         var completed = DateTimeOffset.UtcNow;
+        manifest = verifiedInstallation.ApplyLocationTo(manifest);
         await SafeFileSystem.WriteJsonAtomicAsync(paths.ManifestPath,
             manifest with { LastLifecycleOperationId = receipt.OperationId, UpdatedUtc = completed },
             DeploymentJsonContext.Default.InstanceManifest, cancellationToken).ConfigureAwait(false);

@@ -145,7 +145,7 @@ public sealed partial class LifecycleContractTests
         AssertDiagnostic1476Safe(output);
         AssertDiagnostic1476Safe(failure.Message);
         if (cleanupFails || restartFails) StringAssert.Contains(failure.Message, "--resume", StringComparison.Ordinal);
-        if (cleanupFails && !restartFails) StringAssert.Contains(failure.Message, "the instance was restarted and resumed", StringComparison.Ordinal);
+        if (cleanupFails && !restartFails) StringAssert.Contains(failure.Message, "the instance was restarted and its prior capture state restored", StringComparison.Ordinal);
     }
 
     [TestMethod]

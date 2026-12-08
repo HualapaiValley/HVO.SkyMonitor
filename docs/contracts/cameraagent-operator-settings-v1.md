@@ -16,9 +16,10 @@ names the store that keeps it, and a group is the unit of one write.
 | --- | --- | --- | --- |
 | `site` | `site.observatoryName`, `site.cameraName`, `site.ownerName`, `site.ownerContact` | operator settings file (`CameraAgent:Site`) | at once |
 | `location` | `location.latitudeDegrees`, `location.longitudeDegrees`, `location.elevationMeters`, `location.timeZoneId` | protected deployment-location history (a new manual version) | at the next CameraAgent start |
-| `skyMap` | `skyMap.maximumObjects` | operator settings file (`CameraAgent:SkyMap:MaximumObjects`) | at once |
+| `sceneContent` | Depth preset, advanced depth values, active constellations and presentation subset | operator settings file (`CameraAgent:SceneContent:Profile`) | sky-map limit at once, capture settings at restart |
+| `skyMap` | `skyMap.maximumObjects` | legacy configuration readout | read-only |
 | `camera` | `camera.skyLighting` (VirtualSky only) | a new camera revision and a staged rig revision | at the next CameraAgent start |
-| `virtualSky` | `virtualSky.rendererCandidateCap` | operator settings file (`CameraAgent:VirtualSky:RendererCandidateCap`) | at once |
+| `virtualSky` | `virtualSky.rendererCandidateCap` | legacy configuration readout | read-only |
 | `schedule` | `schedule.activeRevision` | capture schedule revisions | at the next capture boundary |
 | `currentSky` | `currentSky.minimumRefreshSeconds` | operator settings file (`CameraAgent:CurrentSky:MinimumRefreshSeconds`) | at once |
 | `orbitalElements` | `orbitalElements.enabled` | operator settings file (`CameraAgent:OrbitalElements:Enabled`) | at the next CameraAgent start |
@@ -29,7 +30,7 @@ names the store that keeps it, and a group is the unit of one write.
 The four `enabled` settings use the `Enum` type. Their wire values are the
 strings `"false"` (Off, the default) and `"true"` (On).
 
-Every setting carries `key`, `group`, `title`, `description`, `type` (`Integer`, `Number`, `String`, `Enum`),
+Every setting carries `key`, `group`, `title`, `description`, `type` (`Integer`, `Number`, `String`, `Enum`, `StringList`),
 `nullable`, `minimum`/`maximum` (numbers), `maximumLength` (text), `allowedValues` (enum value, label and
 description), `unit`, `default`, `readRole` and `writeRole`, `safety`, `application`, `appliesAfterRestart`, `secret`
 and, for a settings-file setting, its host `configurationKey`.
@@ -88,6 +89,52 @@ as it is now and never reapplies the old state. The location store's replay wind
 Refusals never echo a submitted value. A browser session must send an antiforgery token with a write; an API key
 needs none, because it travels only in the `Authorization` header, which a browser never adds to a cross-site
 request.
+
+## Scene content
+
+The editor is **Pipeline → Scene settings** at `/operations/pipeline/scene-settings`.
+Write it with `PUT /api/v1/operations/settings/sceneContent`. Use the group
+version from a read. A write resolves one profile and records it atomically in
+the operator settings file. The configuration provider loads it as one
+JSON-encoded string so a reload replaces the whole profile, including explicit
+empty lists.
+
+| Key suffix under `sceneContent` | JSON type and meaning |
+| --- | --- |
+| `depthPreset` | `Fast`, `Standard`, `Deep`, `Exhaustive`, `Custom` |
+| `skyMapMaximumObjects` | Integer, 1–5000 |
+| `virtualSkySelection` | `Ranked` or `Exhaustive` |
+| `virtualSkyMaximumMagnitude` | Number, −30 to 30 |
+| `virtualSkyMaximumCandidates` | Integer, 1–100000 |
+| `projectedSceneMaximumMagnitude` | Number, −30 to 30 |
+| `projectedSceneMaximumResults` | Integer, 1–10000 |
+| `maximumLabelMagnitude` | Number, −30 to 30 |
+| `constellationPreset` | `None`, `Installer`, `Northern`, `All`, `Custom` |
+| `constellationIds` | JSON array of unique IAU abbreviations, case insensitive on input |
+| `presentationConstellationIds` | JSON array of unique IAU abbreviations, or null to use the active set |
+
+A named preset fills its related fields. Explicit values in the same request
+override the preset fields. Reads identify presets by their resolved values.
+`Custom` keeps the advanced values supplied or already saved. The active ID
+list also drives VirtualSky. The presentation layer draws the intersection of
+the active set and its optional subset. An empty intersection draws zero
+figures. An explicit empty active list selects None.
+
+`POST /api/v1/operations/settings/sceneContent/preview` accepts a JSON object
+keyed by full setting names and returns the resolved limits, installed catalog
+matches, eligible figure IDs, relative cost, and whether the proposal changes a
+restart-bound value. An empty object previews the saved or running profile.
+Catalog counts are estimates before geometry, horizon and exposure sensitivity.
+
+The group includes `sceneContent` metadata with the running pipeline and
+VirtualSky constellation IDs, the running and saved presentation subset, and
+`restartRequired`. Before the first save, it identifies values read from
+legacy configuration. The two legacy groups stay readable for existing clients.
+A successful receipt includes the latest group and the recorded profile step.
+If capture settings differ from the running profile, the group reports a
+pending restart. An unchanged repeat can still report an existing pending
+restart in the group. New captures after restart bind the effective processing
+settings to their graph revision.
 
 ## API keys
 

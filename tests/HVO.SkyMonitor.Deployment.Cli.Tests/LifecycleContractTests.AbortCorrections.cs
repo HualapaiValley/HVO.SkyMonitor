@@ -14,7 +14,7 @@ public sealed partial class LifecycleContractTests
         using var fixture = await BackupFixtureAsync();
         var bulk = SeedBulk(fixture.Paths, filesPerTree: 2);
         var owner = QuarantinedOwner(fixture);
-        var lifecycle = new FakeLifecycleClient();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
         await FailRestartAfterTheArchiveIsWrittenAsync(fixture, lifecycle, owner, discardPartial: false);
         fixture.Runner.Reboot(fixture.Runner.ActiveImageId, wasRunning: false);
         var before = await File.ReadAllBytesAsync(fixture.Paths.LifecycleStatePath);

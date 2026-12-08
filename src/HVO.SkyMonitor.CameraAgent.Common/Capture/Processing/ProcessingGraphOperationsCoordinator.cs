@@ -30,6 +30,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     internal static string LocalPolicyNodeDescription => string.Join(
         " and ",
         LocalPolicyStepAliases.Order(StringComparer.OrdinalIgnoreCase));
+    private const string SceneContentGraphName = "scene-content";
     private const string RetiredPresentationGraphName = "retired-presentation-projection";
     private readonly ICaptureProcessingPipelineFactory _pipelineFactory;
     private readonly SqliteCaptureProcessingStore _store;
@@ -53,6 +54,8 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     private bool _configuredPipelineRetained;
     private SupersessionCheck? _supersessionCheck;
     private SceneCompatibilityCandidate? _sceneCompatibilityCandidate;
+    private SceneCompatibilityCandidate? _sceneContentCandidate;
+    private readonly SceneContentSettings? _sceneContent;
     private string? _configuredModuleType;
 
     public ProcessingGraphOperationsCoordinator(
@@ -64,7 +67,8 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         ICameraAgentConfigurationAccessor? configurationAccessor = null,
         Func<CameraModuleConfig?>? currentCaptureProfile = null,
         IEnumerable<ICenteredExposureGraphExtension>? centeredExtensions = null,
-        Func<IAstrometricCatalogSource?>? astrometricCatalog = null)
+        Func<IAstrometricCatalogSource?>? astrometricCatalog = null,
+        SceneContentSettings? sceneContent = null)
     {
         _pipelineFactory = pipelineFactory;
         _store = store;
@@ -74,6 +78,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         _configurationAccessor = configurationAccessor;
         _currentCaptureProfile = currentCaptureProfile;
         _astrometricCatalog = astrometricCatalog;
+        _sceneContent = sceneContent;
         _centeredExtensions = centeredExtensions?.ToArray() ?? [];
     }
 
@@ -185,21 +190,54 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         if (!retainedCapture && revisionId is null)
         {
             // New exposures can use the current projection of the graph. Recovery keeps the plan bound at admission.
+            var compilation = CaptureProcessingGraphCompilation.ActiveProfile;
             var ordinaryCapture = configuration.CenteredExposure is null;
             var legacyScene = ordinaryCapture ? LegacyVirtualSkySceneGraph.FindLegacyScene(configuration, revision.Pipeline) : null;
             if (CaptureProcessingPipelineFactory.HasRetiredPresentationKinds(revision.Pipeline) ||
                 legacyScene is not null || ordinaryCapture && revision.HasHistoricalAstrometryConsumerEdge())
             {
-                return await ResolveLiveCompatibilityRevisionAsync(configuration, revision, legacyScene, cancellationToken)
+                (revision, compilation) = await ResolveLiveCompatibilityRevisionAsync(configuration, revision, legacyScene, cancellationToken)
                     .ConfigureAwait(false);
             }
+            if (_sceneContent?.Running is { } content)
+                revision = await ResolveSceneContentRevisionAsync(configuration, revision, content, compilation, cancellationToken)
+                    .ConfigureAwait(false);
         }
+
         // Binding runs before raw publication and during recovery. Preserve raw evidence and its immutable graph;
         // the standard lane checks current Storage policy before executing any nodes instead of refusing capture.
         return revision;
     }
 
-    private ValueTask<ProcessingGraphRevisionSnapshot> ResolveLiveCompatibilityRevisionAsync(
+    private async ValueTask<ProcessingGraphRevisionSnapshot> ResolveSceneContentRevisionAsync(
+        CameraModuleConfig configuration,
+        ProcessingGraphRevisionSnapshot source,
+        SceneContentProfile profile,
+        CaptureProcessingGraphCompilation compilation,
+        CancellationToken cancellationToken)
+    {
+        var sourceId = source.State.RevisionId;
+        var cached = Volatile.Read(ref _sceneContentCandidate);
+        if (cached is null || cached.Search.SourceId != sourceId || cached.Compilation != compilation ||
+            !ReferenceEquals(cached.Configuration, configuration))
+        {
+            var pipeline = SceneContentPipeline.Apply(source.Pipeline, profile);
+            if (ReferenceEquals(pipeline, source.Pipeline)) return source;
+            var effective = configuration with { Pipeline = pipeline };
+            var expectations = new ConcurrentDictionary<string, ProcessingGraphRevisionSnapshot>(StringComparer.Ordinal);
+            cached = new(configuration, compilation, new SceneCompatibilityRevisionSearch(SceneContentGraphName, sourceId, name =>
+                expectations.GetOrAdd(name, revision => CreateSceneCompatibilitySnapshot(effective, SceneContentGraphName,
+                    revision, compilation))));
+            Volatile.Write(ref _sceneContentCandidate, cached);
+        }
+        var revision = await _store.EnsureSceneCompatibilityRevisionAsync(cached.Search, cancellationToken).ConfigureAwait(false);
+        return configuration.CenteredExposure is null ? revision : revision with
+        {
+            CenteredPredictionOptions = CaptureProjectedSceneStager.ResolveOptions(configuration with { Pipeline = source.Pipeline }) ?? new()
+        };
+    }
+
+    private async ValueTask<(ProcessingGraphRevisionSnapshot Revision, CaptureProcessingGraphCompilation Compilation)> ResolveLiveCompatibilityRevisionAsync(
         CameraModuleConfig configuration,
         ProcessingGraphRevisionSnapshot source,
         CaptureProcessingStepConfig? legacyScene,
@@ -219,16 +257,17 @@ internal sealed class ProcessingGraphOperationsCoordinator :
                 ? CaptureProcessingGraphCompilation.RetainedCapture
                 : CaptureProcessingGraphCompilation.ActiveProfile;
             if (legacyScene is null && !retiredPresentation && !CanUpgradeAstrometryConsumerPlan(migrated, source))
-                return ValueTask.FromResult(source);
+                return (source, CaptureProcessingGraphCompilation.ActiveProfile);
 
             var expectations = new ConcurrentDictionary<string, ProcessingGraphRevisionSnapshot>(StringComparer.Ordinal);
-            cached = new(configuration, new SceneCompatibilityRevisionSearch(graphName, sourceId, name =>
+            cached = new(configuration, compilation, new SceneCompatibilityRevisionSearch(graphName, sourceId, name =>
                 expectations.GetOrAdd(name, revision => CreateSceneCompatibilitySnapshot(migrated, graphName, revision, compilation))));
             Volatile.Write(ref _sceneCompatibilityCandidate, cached);
         }
 
         // Cache the compilation only. A previously skipped draft can be validated while the host is running.
-        return _store.EnsureSceneCompatibilityRevisionAsync(cached.Search, cancellationToken);
+        var revision = await _store.EnsureSceneCompatibilityRevisionAsync(cached.Search, cancellationToken).ConfigureAwait(false);
+        return (revision, cached.Compilation);
     }
 
     private ProcessingGraphRevisionSnapshot CreateSceneCompatibilitySnapshot(
@@ -310,6 +349,26 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         return profile is null
             ? await _store.ReadRegistryAsync(cancellationToken).ConfigureAwait(false)
             : await EnsureConfiguredBasicAsync(profile, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<CaptureProcessingPlanPreview?> ReadConfiguredPlanAsync(CancellationToken cancellationToken)
+    {
+        var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false);
+        return profile is null ? null : _pipelineFactory.PreviewRetainedPlan(ExpandConfiguredProfile(profile));
+    }
+
+    public async ValueTask<CaptureProcessingPlanPreview> PreviewRevisionAsync(
+        CapturePipelineConfig pipeline, CancellationToken cancellationToken)
+    {
+        EnsureExplicitPipeline(pipeline);
+        var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("A camera configuration must be initialized before previewing graph revisions.");
+        cancellationToken.ThrowIfCancellationRequested();
+        var authored = PrepareNamedDraft(profile, pipeline);
+        CaptureStoragePolicy.EnsureMatchesProfile(authored.Pipeline, profile.Pipeline);
+        var preview = _pipelineFactory.PreviewPlan(authored);
+        cancellationToken.ThrowIfCancellationRequested();
+        return preview;
     }
 
     internal async ValueTask<string?> FindActiveStoragePolicyMismatchAsync(CancellationToken cancellationToken)
@@ -472,8 +531,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         ValidateRevisionName(revision, nameof(revision));
         EnsureExplicitPipeline(pipeline);
         var profile = await ReadCurrentProfileAsync(baseConfiguration, cancellationToken).ConfigureAwait(false) ?? baseConfiguration;
-        var authored = IProcessingGraphOperations.PrepareAuthoredDraft(profile with { Pipeline = pipeline });
-        EnsureMeasurementProfile(authored.Pipeline, profile);
+        var authored = PrepareNamedDraft(profile, pipeline);
         var snapshot = CreateRevisionSnapshot(authored, name, revision, _timeProvider.GetUtcNow());
         sourceVersions?.EnsureRetainedProducers(snapshot.ReadNodeVersions());
         return await _store.InsertNamedRevisionAsync(snapshot, idempotencyKey, actor, reason, cancellationToken,
@@ -663,6 +721,16 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         CancellationToken cancellationToken)
         => (await FindRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false))?.Pipeline;
 
+    public async ValueTask<ProcessingGraphRevisionDefinition?> ReadRevisionDefinitionAsync(
+        string revisionId, CancellationToken cancellationToken)
+    {
+        var snapshot = await FindRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false);
+        if (snapshot is null) return null;
+
+        using var definition = JsonDocument.Parse(snapshot.DefinitionJson);
+        return new(snapshot.State, snapshot.Pipeline, definition.RootElement.Clone());
+    }
+
     private async ValueTask<ProcessingGraphRevisionSnapshot?> FindRevisionAsync(string revisionId, CancellationToken cancellationToken)
     {
         try
@@ -802,6 +870,13 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             projection.HeightPixels is < minimumDimension or > ProjectedSceneJson.MaximumDimensionPixels ||
             (long)projection.WidthPixels * projection.HeightPixels > StellarDetector.MaximumSupportedPixels)
             throw new InvalidOperationException("The configured readout dimensions fall outside the measured astrometry recipe bounds.");
+    }
+
+    private CameraModuleConfig PrepareNamedDraft(CameraModuleConfig profile, CapturePipelineConfig pipeline)
+    {
+        var authored = IProcessingGraphOperations.PrepareAuthoredDraft(profile with { Pipeline = pipeline });
+        EnsureMeasurementProfile(authored.Pipeline, profile);
+        return authored;
     }
 
     private void EnsureMeasurementProfile(CapturePipelineConfig pipeline, CameraModuleConfig configuration)
@@ -1061,6 +1136,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
 
     private sealed record SceneCompatibilityCandidate(
         CameraModuleConfig Configuration,
+        CaptureProcessingGraphCompilation Compilation,
         SceneCompatibilityRevisionSearch Search);
 
     private sealed class DisposableProcessingGraph(CaptureProcessingGraph value) : IDisposable

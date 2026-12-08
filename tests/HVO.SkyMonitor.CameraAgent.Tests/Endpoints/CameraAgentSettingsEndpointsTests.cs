@@ -59,9 +59,9 @@ public sealed class CameraAgentSettingsEndpointsTests
             .ConfigureAwait(false);
 
         Assert.AreEqual(StatusCodes.Status200OK, catalogue.Status);
-        Assert.AreEqual(11, JsonDocumentLength(catalogue.Body, "groups"));
+        Assert.AreEqual(12, JsonDocumentLength(catalogue.Body, "groups"));
         Assert.AreEqual(StatusCodes.Status200OK, values.Status);
-        Assert.AreEqual(11, JsonDocumentLength(values.Body, "groups"));
+        Assert.AreEqual(12, JsonDocumentLength(values.Body, "groups"));
         Assert.AreEqual(StatusCodes.Status404NotFound, unknown.Status);
     }
 

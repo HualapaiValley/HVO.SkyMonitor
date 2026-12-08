@@ -56,6 +56,31 @@ public sealed record ProcessingGraphRegistryState(
     long StateVersion,
     IReadOnlyList<ProcessingGraphRevisionState> Revisions);
 
+/// <summary>The lifecycle state and both definitions from one stored revision snapshot.</summary>
+public sealed record ProcessingGraphRevisionDefinition(
+    ProcessingGraphRevisionState State,
+    CapturePipelineConfig Pipeline,
+    JsonElement Definition);
+
+public sealed record ProcessingGraphModuleCapabilities(
+    bool SystemManaged,
+    bool TypedDependencies,
+    bool WindowedInput,
+    bool MultipleOutputs)
+{
+    public static ProcessingGraphModuleCapabilities Describe(CaptureProcessingStepRegistration registration)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        var type = registration.ImplementationType;
+        return new(
+            ExposureMeasurementProducts.IsSystemManagedStepAlias(registration.Alias),
+            typeof(IRequiredCaptureProcessingDependencies).IsAssignableFrom(type) ||
+                typeof(ICompoundCaptureProcessingGraphStep).IsAssignableFrom(type),
+            typeof(IWindowCaptureProcessingGraphStep).IsAssignableFrom(type),
+            typeof(IMultiOutputCaptureProcessingGraphStep).IsAssignableFrom(type));
+    }
+}
+
 /// <summary>The editable pipeline and its producer pins from the same immutable revision.</summary>
 public sealed record ProcessingGraphRevisionSource(
     ProcessingGraphRevisionState State,
@@ -354,6 +379,9 @@ internal sealed record ProcessingGraphRevisionSnapshot(
     byte[] FrozenPlanJson,
     ImmutableArray<ProcessingExecutionNodeSeed> Nodes)
 {
+    // Transferred into a new centered run snapshot; revision source and replay product identities are unchanged.
+    internal ProjectedSceneCaptureProcessingStepOptions? CenteredPredictionOptions { get; init; }
+
     internal ProcessingGraphNodeVersions ReadNodeVersions()
     {
         using var definition = JsonDocument.Parse(DefinitionJson);
@@ -509,6 +537,15 @@ public interface IProcessingGraphOperations
     CameraModuleConfig ExpandConfiguredProfile(CameraModuleConfig configuration) => configuration;
 
     ValueTask<ProcessingGraphRegistryState> GetRegistryAsync(CancellationToken cancellationToken);
+
+    ValueTask<ProcessingGraphRevisionDefinition?> ReadRevisionDefinitionAsync(
+        string revisionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    ValueTask<CaptureProcessingPlanPreview> PreviewRevisionAsync(
+        CapturePipelineConfig pipeline, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+    ValueTask<CaptureProcessingPlanPreview?> ReadConfiguredPlanAsync(CancellationToken cancellationToken)
+        => throw new NotSupportedException();
 
     ValueTask<ProcessingGraphRevisionState> CreateRevisionAsync(
         string name,

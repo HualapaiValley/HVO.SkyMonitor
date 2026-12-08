@@ -223,9 +223,18 @@ internal sealed partial class CameraAgentLifecycleManager
         if (running)
         {
             // The currently running agent must validate identity before any pause, stop or archive mutation.
-            _ = await service.Owner.ReadInstallationStateAsync(
-                verificationToken, CurrentInstallationExpectation(manifest, installationResult), cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                var verified = await service.Owner.ReadInstallationStateAsync(
+                    verificationToken, CurrentInstallationExpectation(manifest, installationResult), cancellationToken)
+                    .ConfigureAwait(false);
+                service = service with { Manifest = verified.ApplyLocationTo(manifest) };
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                await SettleRefusedOperationAsync(paths, operation, exception).ConfigureAwait(false);
+                throw;
+            }
         }
 
         // An earlier backup of this instance that was interrupted left its partial; it can never be restored, so it goes.
@@ -249,16 +258,17 @@ internal sealed partial class CameraAgentLifecycleManager
                     throw InstallerException.Formatted("The instance was started after the backup was admitted, so its restart was not checked against this host's limits. Run the backup again.");
                 }
                 await ValidateComposeAuthorityAsync(docker, compose, manifest, cancellationToken).ConfigureAwait(false);
-                // Recorded before the pause, so an interruption anywhere after it is resumed by starting and resuming
-                // the instance again; an instance that was not running is left as it was.
-                var before = await service.Lifecycle.ReadContinuityAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+                // Retain the original admission state before sending any capture command.
+                var before = await ReadInitializedSiloCaptureAsync(service.Lifecycle, lifecycleControlToken, LifecycleBudgets.Default, cancellationToken)
+                    .ConfigureAwait(false);
                 operation = await RecordAsync(paths, operation with
                 {
                     MutationStarted = true,
-                    PreMutationContinuity = ToBoundary(before)
+                    PreMutationContinuity = ToBoundary(before),
+                    CaptureWasRunning = CaptureWasRunning(before)
                 }, cancellationToken).ConfigureAwait(false);
                 drainAttempted = true;
-                var drained = await service.Lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken)
+                var drained = await DrainForLifecycleAsync(service.Lifecycle, operation.OperationId, lifecycleControlToken, before, cancellationToken)
                     .ConfigureAwait(false);
                 operation = await RecordAsync(paths, operation with
                 {
@@ -315,14 +325,14 @@ internal sealed partial class CameraAgentLifecycleManager
                 Phase = LifecycleOperationPhase.BackupRecorded,
                 BackupManifestSha256 = archiveSha256
             }, cancellationToken).ConfigureAwait(false);
-            if (operation.PreMutationContinuity is not null)
-            {
-                await service.RestartAsync(operation.OperationId, cancellationToken).ConfigureAwait(false);
-            }
+            var verifiedAfterRestart = operation.PreMutationContinuity is not null
+                ? await service.RestartAsync(operation, cancellationToken).ConfigureAwait(false) : null;
             var record = await CommitBackupArchiveAsync(vault, name, operation, service.Uid, service.Gid, error, request.Json, cancellationToken)
                 .ConfigureAwait(false);
             operation = await RecordAsync(paths, operation with { Phase = LifecycleOperationPhase.Committed }, cancellationToken)
                 .ConfigureAwait(false);
+            if (verifiedAfterRestart is not null)
+                manifest = await CommitVerifiedLocationAsync(paths, manifest, verifiedAfterRestart, cancellationToken).ConfigureAwait(false);
             operation = await CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
             return await BackupCompletedAsync(paths, manifest, vault, record, operation, daemon, running, request.Json, error)
                 .ConfigureAwait(false);
@@ -526,10 +536,8 @@ internal sealed partial class CameraAgentLifecycleManager
     {
         if (operation.Phase is LifecycleOperationPhase.BackupRecorded or LifecycleOperationPhase.Committed)
         {
-            if (operation.PreMutationContinuity is not null)
-            {
-                await service.RestartAsync(operation.OperationId, cancellationToken).ConfigureAwait(false);
-            }
+            var verifiedAfterRestart = operation.PreMutationContinuity is not null
+                ? await service.RestartAsync(operation, cancellationToken).ConfigureAwait(false) : null;
             if (operation.Phase == LifecycleOperationPhase.BackupRecorded &&
                 await vault.ReadRecordAsync(name, cancellationToken).ConfigureAwait(false) is null &&
                 !(await vault.ListPartialsAsync(manifest.InstanceId, cancellationToken).ConfigureAwait(false))
@@ -550,6 +558,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 operation = await RecordAsync(paths, operation with { Phase = LifecycleOperationPhase.Committed }, cancellationToken)
                     .ConfigureAwait(false);
             }
+            if (verifiedAfterRestart is not null)
+                manifest = await CommitVerifiedLocationAsync(paths, manifest, verifiedAfterRestart, cancellationToken).ConfigureAwait(false);
             operation = await CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
             return await BackupCompletedAsync(
                     paths, manifest, vault, record, operation, daemon, operation.PreMutationContinuity is not null, request.Json, error)
@@ -598,7 +608,7 @@ internal sealed partial class CameraAgentLifecycleManager
             {
                 try
                 {
-                    await service.RestartAsync(operation.OperationId, cancellationToken).ConfigureAwait(false);
+                    await service.RestartAsync(operation, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception failure) when (failure is not OutOfMemoryException)
                 {
@@ -614,7 +624,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var parts = new List<string> { cause };
         if (cleanupFailure is not null) parts.Add($"discarding its partial archive also failed ({CameraAgentStateDiagnostics.Failure(cleanupFailure)})");
         if (restartFailure is not null) parts.Add($"restarting the instance also failed ({CameraAgentStateDiagnostics.Failure(restartFailure)})");
-        else if (restarted) parts.Add("the instance was restarted and resumed");
+        else if (restarted) parts.Add("the instance was restarted and its prior capture state restored");
         return $"{string.Join("; ", parts)}. Rerun the backup with --resume to finish, or with --abort instead of --resume to discard the partial and stop blocking later commands.";
     }
 
@@ -781,7 +791,7 @@ internal sealed partial class CameraAgentLifecycleManager
 
     /// <summary>
     /// What a backup does to the instance's service: a running instance is paused, drained and stopped for the snapshot
-    /// and archive, then started, verified and resumed. Starting is idempotent, so a resumed backup always starts it.
+    /// and archive, then started, verified and returned to its prior capture state.
     /// </summary>
     private sealed record BackupService(
         InstallationPaths Paths,
@@ -805,23 +815,24 @@ internal sealed partial class CameraAgentLifecycleManager
 
         /// <summary>
         /// Starts the instance as Docker here can run it, as every lifecycle start does (#1357,
-        /// <see cref="StartOnThisHostAsync"/>), then verifies it and resumes capture. A host without CPU quota support was
+        /// <see cref="StartOnThisHostAsync"/>), then verifies it and restores capture admission. A host without CPU quota support was
         /// warned of, and its install log written, in <see cref="OperationRoot"/>, before the instance was stopped.
         /// </summary>
-        public async Task RestartAsync(Guid operationId, CancellationToken cancellationToken)
+        public async Task<VerifiedInstallation> RestartAsync(LifecycleOperationState operation, CancellationToken cancellationToken)
         {
             EnsureDaemon(Manifest.DockerDaemon, await Docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
             if (Manifest.Silo is { } silo)
                 await Docker.EnsureSiloDataRootExclusiveAsync(silo.DataRoot, SiloRuntimeProfile.ContainerNameFor(Manifest.InstanceId),
                     cancellationToken).ConfigureAwait(false);
             await StartOnThisHostAsync(Docker, Compose, HostLimits, OperationRoot, cancellationToken).ConfigureAwait(false);
-            await VerifyCandidateAsync(Owner, Docker, Compose, Paths, Manifest, Result, Manifest.Image, VerificationToken,
+            var verified = await VerifyCandidateAsync(Owner, Docker, Compose, Paths, Manifest, Result, Manifest.Image, VerificationToken,
                 Manifest.RuntimeUid, Manifest.RuntimeGid, cancellationToken,
                 allowQuarantinedReadiness: AllowQuarantinedReadiness).ConfigureAwait(false);
             if (Manifest.Silo is { } installed)
                 await SiloInstallation.VerifyAsync(Docker, Paths, Manifest.InstanceId, installed, Manifest.Image, cancellationToken)
                     .ConfigureAwait(false);
-            await Lifecycle.ResumeAsync(operationId, LifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            await RestoreCaptureAsync(Lifecycle, Paths, Manifest, operation, LifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            return verified;
         }
     }
 
