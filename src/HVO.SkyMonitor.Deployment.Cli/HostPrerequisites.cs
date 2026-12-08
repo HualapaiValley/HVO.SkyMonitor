@@ -8,7 +8,8 @@ namespace HVO.SkyMonitor.Deployment;
 /// <param name="MeasuredPath">The nearest existing ancestor that was measured.</param>
 /// <param name="FileSystem">An identity of the filesystem (its device), equal for two paths on the same filesystem.</param>
 /// <param name="AvailableBytes">Bytes available to the invoking user on that filesystem.</param>
-internal sealed record HostFileSystemMeasurement(string MeasuredPath, string FileSystem, long AvailableBytes);
+/// <param name="TotalBytes">Total filesystem capacity.</param>
+internal sealed record HostFileSystemMeasurement(string MeasuredPath, string FileSystem, long AvailableBytes, long TotalBytes = 0);
 
 /// <summary>The host facts the installation prerequisites read, separated so their evaluation is testable.</summary>
 internal interface IHostEnvironment
@@ -31,10 +32,12 @@ internal sealed class LinuxHostEnvironment : IHostEnvironment
     {
         var existing = NearestExistingAncestor(path);
         var identity = NativeLinux.GetTargetNodeIdentity(existing);
+        var drive = new DriveInfo(existing);
         return new HostFileSystemMeasurement(
             existing,
             string.Create(CultureInfo.InvariantCulture, $"{identity.DeviceMajor}:{identity.DeviceMinor}"),
-            AvailableBytes(existing));
+            drive.AvailableFreeSpace,
+            drive.TotalSize);
     }
 
     /// <summary>

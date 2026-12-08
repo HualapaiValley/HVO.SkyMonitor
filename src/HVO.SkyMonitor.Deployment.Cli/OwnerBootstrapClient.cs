@@ -113,6 +113,7 @@ internal sealed class OwnerBootstrapClient(
             Timeout = TimeSpan.FromSeconds(5)
         };
         string? latest = null;
+        string[] unhealthyChecks = [];
         try
         {
             while (true)
@@ -122,11 +123,12 @@ internal sealed class OwnerBootstrapClient(
                 {
                     using var alive = await client.GetAsync(new Uri("/alive", UriKind.Relative), probeToken).ConfigureAwait(false);
                     using var health = await client.GetAsync(new Uri("/health", UriKind.Relative), probeToken).ConfigureAwait(false);
-                    latest = await health.Content.ReadAsStringAsync(probeToken).ConfigureAwait(false);
+                    var body = await health.Content.ReadAsStringAsync(probeToken).ConfigureAwait(false);
                     probeToken.ThrowIfCancellationRequested();
                     if (alive.IsSuccessStatusCode && health.IsSuccessStatusCode)
                     {
-                        using var document = JsonDocument.Parse(latest);
+                        using var document = JsonDocument.Parse(body);
+                        unhealthyChecks = [];
                         if (document.RootElement.GetProperty("status").GetString() is "Healthy" or "Degraded" &&
                             QuarantinedReadiness.CatalogMatches(document.RootElement, expectedCatalog))
                         {
@@ -135,16 +137,25 @@ internal sealed class OwnerBootstrapClient(
                         }
                         latest = "CameraAgent readiness report or catalog identity does not match the instance.";
                     }
-                    else if (allowQuarantinedReadiness && alive.IsSuccessStatusCode &&
-                             health.StatusCode == HttpStatusCode.ServiceUnavailable)
+                    else if (health.StatusCode == HttpStatusCode.ServiceUnavailable)
                     {
-                        using var document = JsonDocument.Parse(latest);
-                        if (QuarantinedReadiness.TryAccept(document.RootElement, expectedCatalog, out var reason))
+                        using var document = JsonDocument.Parse(body);
+                        var checks = CameraAgentHealthReport.UnhealthyChecks(document.RootElement);
+                        if (checks.Length > 0) unhealthyChecks = checks;
+                        latest = "CameraAgent /health returned HTTP 503.";
+                        if (allowQuarantinedReadiness && alive.IsSuccessStatusCode)
                         {
-                            probeToken.ThrowIfCancellationRequested();
-                            return;
+                            if (QuarantinedReadiness.TryAccept(document.RootElement, expectedCatalog, out var reason))
+                            {
+                                probeToken.ThrowIfCancellationRequested();
+                                return;
+                            }
+                            latest = reason;
                         }
-                        latest = reason;
+                    }
+                    else
+                    {
+                        latest = $"CameraAgent /alive returned HTTP {(int)alive.StatusCode} and /health returned HTTP {(int)health.StatusCode}.";
                     }
                 }
                 catch (OperationCanceledException) when (!probeToken.IsCancellationRequested)
@@ -161,8 +172,15 @@ internal sealed class OwnerBootstrapClient(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || deadline.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InstallerException(
-                $"CameraAgent health did not become ready within {budget.TotalSeconds:g} seconds: {Redaction.SafeDiagnostic(latest ?? "No complete health report was received.")}");
+            var checks = unhealthyChecks.Length == 0
+                ? string.Empty
+                : $" Unhealthy checks: {string.Join(", ", unhealthyChecks.Select(CameraAgentStateDiagnostics.Identity))}.";
+            var diskPressureRecovery = unhealthyChecks.Contains(CameraAgentHealthReport.DiskPressureCheck, StringComparer.Ordinal)
+                ? " Check the affected volume and free space or grow it if capacity is low."
+                : string.Empty;
+            throw InstallerException.Formatted(
+                $"CameraAgent health did not become ready within {budget.TotalSeconds:g} seconds.{checks} " +
+                CameraAgentStateDiagnostics.Message(latest ?? "No complete health report was received.") + diskPressureRecovery);
         }
     }
 

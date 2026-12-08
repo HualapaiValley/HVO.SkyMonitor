@@ -23,16 +23,19 @@ public sealed partial class LifecycleContractTests
         [
             "CameraAgentStateSnapshot.cs", "CameraAgentLifecycleManager.Backup.cs",
             "CameraAgentLifecycleManager.Restore.cs", "BackupArchive.cs", "BackupInventory.cs", "RestoredCredentials.cs",
-            "BackupVault.cs", "CameraConfigurationRefusals.cs"
+            "BackupVault.cs", "CameraConfigurationRefusals.cs", "CameraAgentLifecycleManager.cs",
+            "CameraAgentLifecycleManager.UpgradeStorage.cs", "OwnerBootstrapClient.cs"
         ];
         var failures = new List<string>();
         foreach (var file in files)
         {
             var source = await File.ReadAllTextAsync(Path.Combine(root.FullName, "src", "HVO.SkyMonitor.Deployment.Cli", file));
             var rendered = 0;
-            // Include helper-returned archive refusals and composed recovery/cleanup/credential warnings as well as throws.
-            foreach (Match site in Regex.Matches(source,
-                         """new InstallerException\(|InstallerException\.(?:Formatted|RefusedFormatted|Refused)\(|throw Invalid\(|return \$"|parts\.Add\(|changes\.Add\(|new InstallationWarning\(|await ShowCredentialWarningAsync\(|var (?:warning|kept) = string.Create\(|return string.Create\(""",
+            // Include established archive and credential boundaries. The image paths carry their new formatted exceptions intact.
+            var sites = file is "CameraAgentLifecycleManager.cs" or "CameraAgentLifecycleManager.UpgradeStorage.cs" or "OwnerBootstrapClient.cs"
+                ? """InstallerException\.(?:Formatted|RefusedFormatted)\("""
+                : """new InstallerException\(|InstallerException\.(?:Formatted|RefusedFormatted|Refused)\(|throw Invalid\(|return \$"|parts\.Add\(|changes\.Add\(|new InstallationWarning\(|await ShowCredentialWarningAsync\(|var (?:warning|kept) = string.Create\(|return string.Create\(""";
+            foreach (Match site in Regex.Matches(source, sites,
                          RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
             {
                 var position = site.Index;
@@ -49,7 +52,7 @@ public sealed partial class LifecycleContractTests
                     Assert.IsFalse(position > 0 && source[position - 1] == '@' ||
                         source.AsSpan(position).StartsWith("\"\"\"", StringComparison.Ordinal),
                         "Extend the diagnostic sweep for verbatim or raw string syntax.");
-                    var message = Diagnostic1476Literal(source, ref position, out _);
+                    var message = Diagnostic1476Literal(source, ref position, out _, file);
                     rendered++;
                     var output = await RenderDiagnostic1476ErrorAsync(message, json, formatted);
                     if (output.TrimEnd('\r', '\n').Any(char.IsControl) ||
@@ -80,7 +83,7 @@ public sealed partial class LifecycleContractTests
     // This is a closed model of message interpolation, not a formatter-only test: every source-owned failure
     // template is discovered anew. New unclassified text expressions receive hostile input and fail the sweep.
     // The real SQLite, archive, filesystem and credential tests verify the actual runtime paths separately.
-    private static string Diagnostic1476Expression(string expression)
+    private static string Diagnostic1476Expression(string expression, string? file)
     {
         if ((expression.StartsWith("CameraAgentStateDiagnostics.Reason(", StringComparison.Ordinal) ||
              expression.StartsWith("CameraAgentStateDiagnostics.Field(", StringComparison.Ordinal) ||
@@ -104,6 +107,15 @@ public sealed partial class LifecycleContractTests
         if (expression.StartsWith("CameraAgentStateDiagnostics.CarryFailures(", StringComparison.Ordinal) &&
             Diagnostic1476WholeCall(expression))
             return CameraAgentStateDiagnostics.CarryFailures([(Diagnostic1476Describe(), HostileDiagnostic1476Name)]);
+
+        // The image workflow composes its retry command from a fixed verb and a GUID. Readiness and volume
+        // findings format the health check names and measured paths individually before joining them.
+        if (file == "CameraAgentLifecycleManager.cs" && expression == "ResumeImageCommand(request)" ||
+            file == "OwnerBootstrapClient.cs" && expression == "budget.TotalSeconds:g")
+            return "safe-scalar";
+        if (file == "OwnerBootstrapClient.cs" && expression == "checks" ||
+            file == "CameraAgentLifecycleManager.UpgradeStorage.cs" && expression == "string.Join(\" \", findings)")
+            return CameraAgentStateDiagnostics.Identity(HostileDiagnostic1476Name);
 
         // Scalar types cannot carry terminal text. 'what' is one of three private fixed capacity labels.
         if (expression is "instanceId:D" or "record.InstanceId:D" or "SchemaVersion" or "manifest.SchemaVersion" or
@@ -133,7 +145,7 @@ public sealed partial class LifecycleContractTests
         return false;
     }
 
-    private static string Diagnostic1476Literal(string source, ref int position, out bool interpolated)
+    private static string Diagnostic1476Literal(string source, ref int position, out bool interpolated, string? file = null)
     {
         interpolated = position > 0 && source[position - 1] == '$';
         var result = new StringBuilder();
@@ -171,7 +183,7 @@ public sealed partial class LifecycleContractTests
                     position++;
                 }
                 Assert.AreEqual(0, depth, "Unsupported diagnostic interpolation.");
-                result.Append(Diagnostic1476Expression(source[start..(position - 1)]));
+                result.Append(Diagnostic1476Expression(source[start..(position - 1)], file));
             }
             else result.Append(character);
         }
