@@ -274,12 +274,13 @@ public sealed class AutomationProductSettingsTests
 
         Assert.AreEqual(CameraAgentSettingsWriteOutcome.Applied, reverted.Outcome, reverted.Message);
         Assert.IsTrue(reverted.Group!.Settings.All(static field => field.PendingValue is null));
-        Assert.AreEqual("false", host.Configuration[section + ":Enabled"]);
-        Assert.IsNull(host.Configuration[section + ":SourceNodeId"]);
-        Assert.IsNull(host.Configuration[section + ":SourceRecipeIdentitySha256"]);
-        Assert.IsNull(host.Configuration[section + ":RigProfileSha256"]);
-        Assert.IsNull(host.Configuration[section + ":SourceOutputVariant"]);
-        Assert.IsNull(host.Configuration[section + ":SourceGraphRevisionId"]);
+        var configured = host.Configuration.GetSection(section).Get<NightlyProductOptions>()!;
+        Assert.IsFalse(configured.Enabled);
+        Assert.IsNull(configured.SourceNodeId);
+        Assert.IsNull(configured.SourceRecipeIdentitySha256);
+        Assert.IsNull(configured.RigProfileSha256);
+        Assert.IsNull(configured.SourceOutputVariant);
+        Assert.IsNull(configured.SourceGraphRevisionId);
     }
 
     [TestMethod]
