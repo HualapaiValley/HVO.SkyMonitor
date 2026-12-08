@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Installs a CameraAgent instance from a release's files, then upgrades it from the same release, against the real
-# Docker daemon of this host (install contract sections 4 to 6). The pre-release workflow runs it on the dedicated arm64
-# runner against the draft's files before the pre-release is published; run it locally against scripts/release:assets
-# output to reproduce that test.
-#
-#   scripts/test:release-install --release <folder> [--install-source archive|registry] [--upgrade-source archive|registry] [--port <port>]
+# Installs and upgrades disposable CameraAgents from the draft's release files on a local Docker daemon.
+# The default runs all three scenarios on the current architecture: fresh, location-changed and first-boot-paused.
 #
 # 1. SHA256SUMS checks the release's files, and the installer for this host reports the release's version and commit.
 # 2. Install from the release folder: the image is loaded from its offline archive (the default) or pulled by digest
@@ -15,14 +11,18 @@
 #    shows the release's notes, runs the release image and records the release again.
 # 5. Upgrading again to the same release is refused and changes nothing.
 #
-# Everything is under its own instance, product root, containers and port, and is removed afterwards, along with the
+# Each scenario gets a new instance and product root, with sequential reuse of the loopback port. Cleanup also removes
 # images the run added to Docker, however far it got: the release's image identities are registered for removal before
 # the install loads anything, unless Docker held them when the run began. HVO_INSTALLER_ALLOW_TEST_ROOT admits the
 # temporary product root. Set HVO_RELEASE_INSTALL_TMPDIR to choose its local ext4 parent.
 set -euo pipefail
 
 usage() {
-    sed -n '7p' "$0" | sed 's/^# \{0,1\}//' >&2
+    cat >&2 <<'USAGE'
+Usage: scripts/test:release-install --release <folder> [--install-source archive|registry]
+       [--upgrade-source archive|registry] [--port <port>]
+       [--scenario all|fresh|location-changed|first-boot-paused]
+USAGE
     exit 2
 }
 
@@ -31,13 +31,14 @@ fail() {
     exit 1
 }
 
-release="" install_source=archive upgrade_source=registry port=55420
+release="" install_source=archive upgrade_source=registry port=55420 selected_scenario=all
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --release) release="${2:-}"; shift 2 ;;
         --install-source) install_source="${2:-}"; shift 2 ;;
         --upgrade-source) upgrade_source="${2:-}"; shift 2 ;;
         --port) port="${2:-}"; shift 2 ;;
+        --scenario) [[ $# -ge 2 ]] || usage; selected_scenario="$2"; shift 2 ;;
         -h | --help) usage ;;
         *) usage ;;
     esac
@@ -46,13 +47,19 @@ done
 [[ "$install_source" == archive || "$install_source" == registry ]] || usage
 [[ "$upgrade_source" == archive || "$upgrade_source" == registry ]] || usage
 [[ "$port" =~ ^[0-9]{4,5}$ ]] || usage
-for tool in docker jq sha256sum tar findmnt realpath; do
+case "$selected_scenario" in
+    all) scenarios=(fresh location-changed first-boot-paused) ;;
+    fresh | location-changed | first-boot-paused) scenarios=("$selected_scenario") ;;
+    *) usage ;;
+esac
+for tool in docker jq curl sha256sum tar findmnt realpath; do
     command -v "$tool" >/dev/null || fail "$tool is required."
 done
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/deployment-installer-qualification.sh
 source "$repo_root/scripts/lib/deployment-installer-qualification.sh"
+hvo_installer_resolve_local_docker_endpoint
 release="$(cd "$release" && pwd -P)"
 
 case "$(uname -m)" in
@@ -109,60 +116,88 @@ else
     [[ -n "$parent" ]] || fail "no usable release-install parent in TMPDIR (${TMPDIR:-/tmp}), /var/tmp, or /tmp. Set HVO_RELEASE_INSTALL_TMPDIR to a writable, searchable directory on executable local ext4 with room for the owner.sock path."
 fi
 
-cleanup_root() {
-    chmod -R u+w "$root" >/dev/null 2>&1 || true
-    rm -rf -- "$root"
+remove_tree() {
+    chmod -R u+w "$@" >/dev/null 2>&1 || true
+    rm -rf -- "$@"
 }
 
 root="$(mktemp -d "${parent%/}/$root_name")" || fail "cannot create a private release-install root under '$parent'."
-trap cleanup_root EXIT
+trap 'remove_tree "$root"' EXIT
 trap 'exit 130' INT TERM
 chmod 700 "$root"
-instance_id="$(tr -d '\n' </proc/sys/kernel/random/uuid)"
-container="hvo-skymonitor-${instance_id//-/}"
+umask 077
+scenario="" phase="" container=""
+product="$root/product"
+run="$root/scenario"
 standin_container="hvo-release-test-standin-$$"
 baseline_tag="hvo-skymonitor-cameraagent:release-test-baseline-$$"
 baseline_image=""
-# shellcheck disable=SC2034 # Passed by name to the ownership-aware image helpers.
 declare -A startup_images=()
 # shellcheck disable=SC2034 # Filled by name through hvo_installer_register_owned_image_pair.
 declare -A owned_images=()
 hvo_installer_snapshot_image_ids startup_images
 
+cleanup_scenario() {
+    local remaining_containers remaining_networks
+    if [[ -n "$container" ]]; then
+        docker rm --force --volumes "$container" "$container-silo" "$container-replay" >/dev/null 2>&1 || true
+        docker network rm "${container}_default" "${container}_silo" >/dev/null 2>&1 || true
+        remaining_containers="$(docker container ls --all --quiet --filter "name=^/?${container}(-silo|-replay)?$")" || return 1
+        remaining_networks="$(docker network ls --quiet --filter "name=^${container}_(default|silo)$")" || return 1
+        [[ -z "$remaining_containers" && -z "$remaining_networks" ]] || return 1
+    fi
+    remove_tree "$product" "$run"
+}
+
 cleanup() {
-    set +e
-    set -u
-    docker rm --force "$container" "$container-silo" "$standin_container" >/dev/null 2>&1
-    docker network rm "${container}_default" "${container}_silo" >/dev/null 2>&1
-    docker image rm --force "$baseline_tag" >/dev/null 2>&1
-    [[ -z "$baseline_image" ]] || docker image rm --force "$baseline_image" >/dev/null 2>&1
+    local result=$? image resolved
+    if (( result != 0 )); then
+        printf 'test:release-install: %s failed at "%s" (exit %d).\n' "${scenario:-release setup}" "$phase" "$result" >&2
+        cleanup_scenario || printf 'test:release-install: could not clean up the temporary instance.\n' >&2
+    fi
+    docker rm --force --volumes "$standin_container" >/dev/null 2>&1 || true
+    docker image rm --force "$baseline_tag" >/dev/null 2>&1 || true
+    [[ -z "$baseline_image" ]] || docker image rm --force "$baseline_image" >/dev/null 2>&1 || true
     for image in "${!owned_images[@]}"; do
-        docker image rm --force "$image" >/dev/null 2>&1
+        if resolved="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null)" &&
+            [[ -z "${startup_images[$resolved]:-}" ]]; then
+            docker image rm --force "$image" >/dev/null 2>&1 || true
+        fi
     done
-    cleanup_root
+    remove_tree "$root" || fail "could not remove $root."
 }
 trap cleanup EXIT
 
-step() { printf '\n== %s\n' "$*" >&2; }
+step() {
+    phase="$*"
+    printf '\n== [%s] %s\n' "${scenario:-release setup}" "$phase" >&2
+}
 
 step "Checking the release's files"
 (cd "$release" && sha256sum --check --strict --quiet SHA256SUMS) || fail "SHA256SUMS does not match the release's files."
-manifest="$release/release.json"
-version="$(jq -er '.version' "$manifest")"
-commit="$(jq -er '.commit' "$manifest")"
-digest_reference="$(jq -er '.images.cameraAgent | .repository + "@" + .digest' "$manifest")"
+release_manifest="$release/release.json"
+version="$(jq -er '.version' "$release_manifest")"
+commit="$(jq -er '.commit' "$release_manifest")"
+digest_reference="$(jq -er '.images.cameraAgent | .repository + "@" + .digest' "$release_manifest")"
 mapfile -t release_ids < <(jq -er --arg platform "$platform" '.images.cameraAgent as $image
-    | $image.digest, ($image.offlineArchives[] | select(.platform == $platform) | .manifestDigest, .configDigest)' "$manifest")
+    | $image.digest, ($image.offlineArchives[] | select(.platform == $platform) | .manifestDigest, .configDigest)' "$release_manifest")
 [[ ${#release_ids[@]} -eq 3 ]] || fail "release.json has no offline archive for $platform."
 # Whatever the install loads or pulls is one of these, so it is removed on exit even when the install fails part-way;
 # an identity Docker already held when the run began is left alone.
 hvo_installer_register_owned_image_pair startup_images owned_images "${release_ids[0]}" "${release_ids[2]}"
 hvo_installer_register_owned_image_pair startup_images owned_images "${release_ids[1]}" "$digest_reference"
+# Silo is pulled separately during an archive install, before an instance may exist to report its image.
+mapfile -t silo_ids < <(jq -er --arg platform "$platform" '.images.silo as $image
+    | $image.digest, ($image.repository + "@" + $image.digest),
+      ($image.platforms[] | select(.platform == $platform) | .manifestDigest, .configDigest)' "$release_manifest")
+[[ ${#silo_ids[@]} -eq 4 ]] || fail "release.json has no pinned Silo image for $platform."
+hvo_installer_register_owned_image_pair startup_images owned_images "${silo_ids[0]}" "${silo_ids[3]}"
+hvo_installer_register_owned_image_pair startup_images owned_images "${silo_ids[2]}" "${silo_ids[1]}"
 installer="$root/hvo-sky-install"
 cp "$release/hvo-sky-install-$rid" "$installer"
 chmod 700 "$installer"
 [[ "$("$installer" --version)" == "$version+$commit" ]] || fail "the $rid installer is not $version+$commit."
-catalog_archive="$(jq -er '[.assets[] | select(.kind == "catalog" and (.name | startswith("openngc-") | not)) | .name] | if length == 1 then .[0] else error("one catalog") end' "$manifest")"
+catalog_archive="$(jq -er '[.assets[] | select(.kind == "catalog" and (.name | startswith("openngc-") | not)) | .name] | if length == 1 then .[0] else error("one catalog") end' "$release_manifest")"
 mkdir -m 700 "$root/catalog"
 tar -xzf "$release/$catalog_archive" -C "$root/catalog"
 catalog_bundle="$(find "$root/catalog" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' -print -quit)"
@@ -177,78 +212,224 @@ is_release_image() {
     return 1
 }
 
-record="$root/product/cameraagents/$instance_id/state/deployment/image-distribution.json"
+instance_command() {
+    "$installer" "$@" --instance-id "$instance_id" --product-root "$product" --json
+}
+
 assert_running() {
     local expected="$1" label="$2"
-    "$installer" status --instance-id "$instance_id" --product-root "$root/product" --json >"$root/$label.json"
-    [[ "$(jq -er '.outcome' "$root/$label.json")" == status ]] || fail "$label: the instance has drifted."
-    [[ "$(jq -er '.image.imageId' "$root/$label.json")" == "$expected" ]] || fail "$label: the instance does not run $expected."
-    [[ "$(jq -er '.running' "$root/$label.json")" == true && "$(jq -er '.healthy' "$root/$label.json")" == true ]] ||
+    instance_command status >"$run/$label.json"
+    [[ "$(jq -er '.outcome' "$run/$label.json")" == status ]] || fail "$label: the instance has drifted."
+    [[ "$(jq -er '.image.imageId' "$run/$label.json")" == "$expected" ]] || fail "$label: the instance does not run $expected."
+    jq -e '.running == true and .healthy == true' "$run/$label.json" >/dev/null ||
         fail "$label: the instance is not running and healthy."
 }
 
+http=(curl --disable --fail --silent --show-error --noproxy '*' --max-time 30)
+owner_email="release-test@example.test"
+url="http://127.0.0.1:$port"
+
+antiforgery_token() {
+    grep -oE 'name="__RequestVerificationToken"[^>]*value="[A-Za-z0-9_-]+"' | sed -nE '1s/.*value="([^"]+)"/\1/p'
+}
+
+change_location() {
+    local login="$url/Account/Login" replace="$url/Account/ReplaceTemporaryPassword"
+    local settings="$url/api/v1/operations/settings/location" cookie="$run/owner.cookies"
+    local password token code
+    local -a owner_http=("${http[@]}" --cookie "$cookie" --cookie-jar "$cookie")
+
+    password="$(jq -er '.passwordFile' "$run/install.json")"
+    [[ "$password" == "$instance_root"/config/owner-bootstrap/temporary-password && -s "$password" ]] ||
+        fail "the install did not retain the throwaway owner's temporary password."
+    # The installer writes one line. Keep both passwords in private files for curl's URL encoding.
+    password="$(<"$password")"
+    printf '%s' "$password" >"$run/temporary-password"
+    printf '%sZ9!' "$password" >"$run/replacement-password"
+    token="$("${owner_http[@]}" "$login" | antiforgery_token)"
+    [[ -n "$token" ]] || fail "the owner login page did not supply an antiforgery token."
+    code="$("${owner_http[@]}" --output /dev/null --write-out '%{http_code}' \
+        --data-urlencode "__RequestVerificationToken=$token" --data-urlencode "_handler=login" \
+        --data-urlencode "Input.Email=$owner_email" --data-urlencode "Input.Password@$run/temporary-password" \
+        --data-urlencode 'Input.RememberMe=false' "$login")" || fail "the throwaway owner sign-in request failed."
+    [[ "$code" == 302 || "$code" == 303 ]] || fail "the throwaway owner could not sign in (HTTP $code)."
+    token="$("${owner_http[@]}" "$replace" | antiforgery_token)"
+    [[ -n "$token" ]] || fail "the password replacement page did not supply an antiforgery token."
+    code="$("${owner_http[@]}" --output /dev/null --write-out '%{http_code}' \
+        --data-urlencode "__RequestVerificationToken=$token" --data-urlencode "_handler=replace-temporary-password" \
+        --data-urlencode "Input.CurrentPassword@$run/temporary-password" --data-urlencode "Input.NewPassword@$run/replacement-password" \
+        --data-urlencode "Input.ConfirmPassword@$run/replacement-password" "$replace")" ||
+        fail "the throwaway owner password replacement request failed."
+    [[ "$code" == 302 || "$code" == 303 ]] || fail "the throwaway owner could not replace the temporary password (HTTP $code)."
+    token="$("${owner_http[@]}" "$login" | antiforgery_token)"
+    [[ -n "$token" ]] || fail "the owner session did not supply a Settings antiforgery token."
+
+    "${owner_http[@]}" "$settings" | jq -e '
+        {expectedVersion: .version, values: {
+            "location.latitudeDegrees": (.settings[] | select(.key == "location.latitudeDegrees") | .value
+                | if type != "number" then error("invalid latitude") elif . > 0 then . - 1 else . + 1 end)
+        }}
+    ' >"$run/location-request.json"
+    if ! "${owner_http[@]}" --no-fail --fail-with-body --request PUT --header "RequestVerificationToken: $token" \
+        --header "Idempotency-Key: release-install-$instance_id" --header 'Content-Type: application/json' \
+        --data-binary "@$run/location-request.json" "$settings" >"$run/location-response.json"; then
+        jq -r '.title // empty' "$run/location-response.json" >&2 || true
+        fail "the Settings location PUT request failed."
+    fi
+    jq -e --slurpfile request "$run/location-request.json" '
+        .status == "PendingRestart" and any(.group.settings[];
+            .key == "location.latitudeDegrees" and .pendingValue == $request[0].values["location.latitudeDegrees"])
+    ' "$run/location-response.json" >/dev/null || fail "Settings did not stage the new deployment location."
+}
+
+read_changed_location() {
+    local verification_token="$instance_root/config/installation-verification/token"
+    # A manual location becomes active after restart. Read its identity from CameraAgent's protected verification
+    # before calling the installer, while its manifest still names the original identity.
+    docker restart "$container" >/dev/null
+    [[ -s "$verification_token" ]] || fail "the installation verification token is missing."
+    printf 'X-HVO-Installation-Token: %s\n' "$(<"$verification_token")" |
+        "${http[@]}" --retry 60 --retry-all-errors --retry-delay 2 --retry-max-time 120 --header @- \
+            --output "$run/changed-location.json" "$url/api/internal/owner-bootstrap/installation-verification"
+    # CameraAgent reports the canonical hash in uppercase hex. Compare the digest regardless of hex case.
+    jq -e --slurpfile installed "$instance_manifest" '
+        (.deploymentLocationId | type == "string" and length > 0)
+        and .deploymentLocationId == $installed[0].deploymentLocationId
+        and .deploymentLocationVersion == ($installed[0].deploymentLocationVersion + 1)
+        and (.deploymentLocationSha256 | test("^[a-fA-F0-9]{64}$"))
+        and (.deploymentLocationSha256 | ascii_downcase) != ($installed[0].deploymentLocationSha256 | ascii_downcase)
+    ' "$run/changed-location.json" >/dev/null || fail "the active location did not advance beyond the installer manifest."
+}
+
+assert_first_boot_pause() {
+    local label="$1"
+    instance_command cameraagent silo-verify >"$run/$label-pause.json"
+    jq -e '.firstBootPauseInForce == true and .firstResumeAccepted == false and .captureState == "paused"' \
+        "$run/$label-pause.json" >/dev/null || fail "$label: capture is no longer held by the original first-boot pause."
+}
+
+assert_lifecycle_completed() {
+    local kind="$1" result="$2"
+    jq -e --arg kind "$kind" --arg instance "$instance_id" --slurpfile result "$result" '
+        .kind == $kind and .instanceId == $instance
+        and (.operationId | type == "string" and length > 0) and .operationId == $result[0].operationId
+        and .phase == "Completed" and .status == "Completed" and .mutationStarted == false
+    ' "$product/operations/cameraagent-$instance_id.lifecycle.json" >/dev/null ||
+        fail "$kind left an incomplete lifecycle journal."
+}
+
+run_scenario() {
+    local release_image upgraded_image record archive archive_checksum
+    instance_id="$(tr -d '\n' </proc/sys/kernel/random/uuid)"
+    container="hvo-skymonitor-${instance_id//-/}"
+    instance_root="$product/cameraagents/$instance_id"
+    instance_manifest="$instance_root/instance-manifest.json"
+    record="$instance_root/state/deployment/image-distribution.json"
+    mkdir "$run"
+
+    step "Installing from the release ($install_source)"
+    instance_command cameraagent install --friendly-name "Release Test Camera" --owner-email "$owner_email" \
+        --bind-address 127.0.0.1 --port "$port" --catalog-bundle "$catalog_bundle" --release "$release" \
+        --image-source "$install_source" --generate-password >"$run/install.json"
+    release_image="$(jq -er '.image.imageId' "$run/install.json")"
+    is_release_image "$release_image" || fail "the install runs $release_image, which the release does not name."
+    [[ "$(jq -er '.image.source' "$run/install.json")" == "$install_source" ]] || fail "the install did not use the $install_source."
+    [[ "$(jq -er '.healthy' "$run/install.json")" == true ]] || fail "the installed instance is not healthy."
+    [[ "$(jq -er '.releaseVersion + " " + .source' "$record")" == "$version $install_source" ]] || fail "the install did not record the release."
+    assert_running "$release_image" install-status
+
+    if [[ "$scenario" == first-boot-paused ]]; then
+        step "Backing up with the first-boot pause in force"
+        assert_first_boot_pause install
+        instance_command cameraagent backup >"$run/backup.json"
+        [[ "$(jq -er '.outcome' "$run/backup.json")" == completed ]] || fail "the backup did not complete."
+        archive="$(jq -er '.backup.path' "$run/backup.json")"
+        [[ "${archive%/*}" == "$product/backups" && -f "$archive" && -s "$archive" ]] ||
+            fail "the backup did not commit an archive in the instance's vault."
+        archive_checksum="$(sha256sum <"$archive")"
+        [[ "${archive_checksum%% *}" == "$(jq -er '.backup.archiveSha256' "$run/backup.json")" ]] ||
+            fail "the committed backup archive does not match its reported checksum."
+        assert_lifecycle_completed Backup "$run/backup.json"
+        assert_first_boot_pause backup
+    else
+        step "Resuming capture for the first time"
+        instance_command cameraagent first-resume >"$run/first-resume.json"
+    fi
+
+    step "Moving the instance to a stand-in image"
+    if [[ -z "$baseline_image" ]]; then
+        # The stand-in is committed from a container that never runs. Its image is shared across the scenarios.
+        docker create --name "$standin_container" "$release_image" >/dev/null
+        docker commit --change 'LABEL io.hvo.skymonitor.release-test=baseline' "$standin_container" "$baseline_tag" >/dev/null
+        docker rm --volumes "$standin_container" >/dev/null
+        baseline_image="$(docker image inspect --format '{{.Id}}' "$baseline_tag")"
+    fi
+    instance_command cameraagent upgrade --image-ref "$baseline_image" --no-download >"$run/baseline.json"
+    [[ "$(jq -er '.outcome' "$run/baseline.json")" == completed ]] || fail "the move to the stand-in image did not complete."
+    [[ ! -e "$record" ]] || fail "the release record survived a move to an image no release names."
+    assert_running "$baseline_image" baseline-status
+
+    case "$scenario" in
+        location-changed)
+            step "Changing the deployment location through the Settings API"
+            change_location
+            step "Restarting and verifying the changed deployment location before upgrade"
+            read_changed_location
+            ;;
+        first-boot-paused)
+            assert_lifecycle_completed Upgrade "$run/baseline.json"
+            assert_first_boot_pause baseline
+            ;;
+    esac
+
+    step "Upgrading from the release ($upgrade_source)"
+    if ! instance_command cameraagent upgrade --release "$release" --image-source "$upgrade_source" \
+        >"$run/upgrade.json" 2>"$run/upgrade-events.jsonl"; then
+        cat "$run/upgrade-events.jsonl" >&2
+        fail "the release upgrade command failed."
+    fi
+    upgraded_image="$(jq -er '.image.imageId' "$run/upgrade.json")"
+    [[ "$(jq -er '.outcome' "$run/upgrade.json")" == completed ]] || fail "the upgrade from the release did not complete."
+    is_release_image "$upgraded_image" || fail "the upgrade runs $upgraded_image, which the release does not name."
+    [[ "$(jq -er '.image.source' "$run/upgrade.json")" == "$upgrade_source" ]] || fail "the upgrade did not use the $upgrade_source."
+    [[ "$(head -n 1 "$run/upgrade-events.jsonl" | jq -er '.event + " " + .upgradeNotes.targetVersion')" == "upgrade-notes $version" ]] ||
+        fail "the upgrade did not show the release's upgrade notes before it started."
+    [[ "$(jq -er '.releaseVersion + " " + .source' "$record")" == "$version $upgrade_source" ]] || fail "the upgrade did not record the release."
+    assert_running "$upgraded_image" upgrade-status
+
+    case "$scenario" in
+        location-changed)
+            jq -e --slurpfile observed "$run/changed-location.json" '
+                .deploymentLocationId == $observed[0].deploymentLocationId
+                and .deploymentLocationVersion == $observed[0].deploymentLocationVersion
+                and (.deploymentLocationSha256 | ascii_downcase) == ($observed[0].deploymentLocationSha256 | ascii_downcase)
+            ' "$instance_manifest" >/dev/null || fail "the upgraded manifest did not retain the changed location version and hash."
+            ;;
+        first-boot-paused)
+            assert_lifecycle_completed Upgrade "$run/upgrade.json"
+            assert_first_boot_pause upgrade
+            ;;
+    esac
+
+    step "Upgrading again to the same release"
+    if instance_command cameraagent upgrade --release "$release" --image-source "$upgrade_source" \
+        >"$run/repeat.json" 2>"$run/repeat-error.jsonl"; then
+        fail "an upgrade to the release the instance already runs was not refused."
+    fi
+    grep -Fq 'already active' "$run/repeat-error.jsonl" || fail "the repeated upgrade was refused for another reason."
+    assert_running "$upgraded_image" repeat-status
+
+    step "Uninstalling"
+    instance_command cameraagent uninstall >"$run/uninstall.json"
+    [[ "$(jq -er '.outcome' "$run/uninstall.json")" == completed ]] || fail "the uninstall did not complete."
+    step "Cleaning up the instance"
+    cleanup_scenario || fail "could not remove the temporary instance's containers, networks, or files."
+    container=""
+    printf '\n[%s] Release %s installed from the %s and upgraded from the %s on %s.\n' \
+        "$scenario" "$version" "$install_source" "$upgrade_source" "$platform"
+}
+
 export HVO_INSTALLER_ALLOW_TEST_ROOT=1
-
-step "Installing from the release ($install_source)"
-"$installer" cameraagent install \
-    --instance-id "$instance_id" \
-    --friendly-name "Release Test Camera" \
-    --owner-email "release-test@example.test" \
-    --bind-address 127.0.0.1 \
-    --port "$port" \
-    --product-root "$root/product" \
-    --catalog-bundle "$catalog_bundle" \
-    --release "$release" \
-    --image-source "$install_source" \
-    --generate-password \
-    --json >"$root/install.json"
-release_image="$(jq -er '.image.imageId' "$root/install.json")"
-is_release_image "$release_image" || fail "the install runs $release_image, which the release does not name."
-[[ "$(jq -er '.image.source' "$root/install.json")" == "$install_source" ]] || fail "the install did not use the $install_source."
-[[ "$(jq -er '.healthy' "$root/install.json")" == true ]] || fail "the installed instance is not healthy."
-[[ "$(jq -er '.releaseVersion + " " + .source' "$record")" == "$version $install_source" ]] || fail "the install did not record the release."
-assert_running "$release_image" install-status
-"$installer" cameraagent first-resume --instance-id "$instance_id" --product-root "$root/product" --json >"$root/first-resume.json"
-
-step "Moving the instance to a stand-in image"
-# Committed from a container that never runs, so it needs no build and leaves no build cache behind.
-docker create --name "$standin_container" "$release_image" >/dev/null
-docker commit --change 'LABEL io.hvo.skymonitor.release-test=baseline' "$standin_container" "$baseline_tag" >/dev/null
-docker rm "$standin_container" >/dev/null
-baseline_image="$(docker image inspect --format '{{.Id}}' "$baseline_tag")"
-"$installer" cameraagent upgrade \
-    --instance-id "$instance_id" --product-root "$root/product" \
-    --image-ref "$baseline_image" --no-download --json >"$root/baseline.json"
-[[ "$(jq -er '.outcome' "$root/baseline.json")" == completed ]] || fail "the move to the stand-in image did not complete."
-[[ ! -e "$record" ]] || fail "the release record survived a move to an image no release names."
-assert_running "$baseline_image" baseline-status
-
-step "Upgrading from the release ($upgrade_source)"
-"$installer" cameraagent upgrade \
-    --instance-id "$instance_id" --product-root "$root/product" \
-    --release "$release" --image-source "$upgrade_source" \
-    --json >"$root/upgrade.json" 2>"$root/upgrade-events.jsonl"
-upgraded_image="$(jq -er '.image.imageId' "$root/upgrade.json")"
-[[ "$(jq -er '.outcome' "$root/upgrade.json")" == completed ]] || fail "the upgrade from the release did not complete."
-is_release_image "$upgraded_image" || fail "the upgrade runs $upgraded_image, which the release does not name."
-[[ "$(jq -er '.image.source' "$root/upgrade.json")" == "$upgrade_source" ]] || fail "the upgrade did not use the $upgrade_source."
-[[ "$(head -n 1 "$root/upgrade-events.jsonl" | jq -er '.event + " " + .upgradeNotes.targetVersion')" == "upgrade-notes $version" ]] ||
-    fail "the upgrade did not show the release's upgrade notes before it started."
-[[ "$(jq -er '.releaseVersion + " " + .source' "$record")" == "$version $upgrade_source" ]] || fail "the upgrade did not record the release."
-assert_running "$upgraded_image" upgrade-status
-
-step "Upgrading again to the same release"
-if "$installer" cameraagent upgrade \
-    --instance-id "$instance_id" --product-root "$root/product" \
-    --release "$release" --image-source "$upgrade_source" \
-    --json >"$root/repeat.json" 2>"$root/repeat-error.jsonl"; then
-    fail "an upgrade to the release the instance already runs was not refused."
-fi
-grep -Fq 'already active' "$root/repeat-error.jsonl" || fail "the repeated upgrade was refused for another reason."
-assert_running "$upgraded_image" repeat-status
-
-step "Uninstalling"
-"$installer" cameraagent uninstall --instance-id "$instance_id" --product-root "$root/product" --json >"$root/uninstall.json"
-[[ "$(jq -er '.outcome' "$root/uninstall.json")" == completed ]] || fail "the uninstall did not complete."
-
-printf '\nRelease %s installed from the %s and upgraded from the %s on %s.\n' "$version" "$install_source" "$upgrade_source" "$platform"
+for scenario in "${scenarios[@]}"; do
+    run_scenario
+done
