@@ -413,7 +413,7 @@ internal sealed partial class CameraAgentLifecycleManager
                 throw new InstallerException("The committed image lifecycle records do not match the retained operation.");
             }
             var committedExpectedOwnerState = operation.ExpectedOwnerBootstrapState;
-            var verifiedOwnerState = await VerifyCandidateAsync(owner, docker, compose, paths, manifest, installationResult, manifest.Image,
+            var verified = await VerifyCandidateAsync(owner, docker, compose, paths, manifest, installationResult, manifest.Image,
                 verificationToken, uid, gid, cancellationToken,
                 committedExpectedOwnerState ?? installationResult.OwnerBootstrapState,
                 allowCompletedPasswordReplacement:
@@ -421,11 +421,11 @@ internal sealed partial class CameraAgentLifecycleManager
                 allowQuarantinedReadiness: request.AllowQuarantinedReadiness,
                 readinessTimeout: ImageChangeReadinessTimeout)
                 .ConfigureAwait(false);
-            if (verifiedOwnerState != committedExpectedOwnerState)
+            if (verified.OwnerBootstrapState != committedExpectedOwnerState)
             {
                 operation = await RecordAsync(
                     paths,
-                    operation with { ExpectedOwnerBootstrapState = verifiedOwnerState },
+                    operation with { ExpectedOwnerBootstrapState = verified.OwnerBootstrapState },
                     cancellationToken).ConfigureAwait(false);
             }
             // The commit is durable, so the retained release record is settled again here: a run that lost its final
@@ -433,7 +433,8 @@ internal sealed partial class CameraAgentLifecycleManager
             // naming a release the instance no longer runs.
             await SettleReleaseRecordAsync(paths, signedImage, manifest.Image, cancellationToken).ConfigureAwait(false);
             var committedLifecycle = CreateLifecycleClient(installationResult.Url, lifecycleClientFactory);
-            await committedLifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            manifest = await CommitVerifiedLocationAsync(paths, manifest, verified, cancellationToken).ConfigureAwait(false);
+            await RestoreCaptureAsync(committedLifecycle, paths, manifest, operation, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
             await SettleInstallRecordAsync(request, paths, manifest, operation.Kind, cancellationToken, signedImage?.VerifiedRelease).ConfigureAwait(false);
             operation = await CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
             return Result(operation.Kind, "completed", operation.OperationId, paths, manifest, manifest.DockerDaemon, true, true);
@@ -563,9 +564,11 @@ internal sealed partial class CameraAgentLifecycleManager
         var expectedOwnerState = operation.ExpectedOwnerBootstrapState;
         if (!operation.MutationStarted)
         {
-            var currentOwnerState = await owner.ReadInstallationStateAsync(
+            var verified = await owner.ReadInstallationStateAsync(
                 verificationToken, CurrentInstallationExpectation(manifest, installationResult), cancellationToken)
                 .ConfigureAwait(false);
+            manifest = verified.ApplyLocationTo(manifest);
+            var currentOwnerState = verified.OwnerBootstrapState;
             if (expectedOwnerState is null)
             {
                 if (!OwnerBootstrapClient.IsAllowedOwnerBootstrapState(
@@ -688,11 +691,13 @@ internal sealed partial class CameraAgentLifecycleManager
                     paths, manifest, operation, interrupted, request.Json, error, cancellationToken).ConfigureAwait(false);
             }
             await StartOnThisHostAsync(docker, compose, hostLimits, operationRoot, cancellationToken).ConfigureAwait(false);
-            var restoredOwnerState = await VerifyCandidateAsync(
+            var restored = await VerifyCandidateAsync(
                 owner, docker, compose, paths, manifest, installationResult, manifest.Image,
                 verificationToken, uid, gid, cancellationToken, expectedOwnerState, allowOwnerStateProgression,
                 allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
                 .ConfigureAwait(false);
+            manifest = restored.ApplyLocationTo(manifest);
+            var restoredOwnerState = restored.OwnerBootstrapState;
             if (restoredOwnerState != expectedOwnerState)
             {
                 expectedOwnerState = restoredOwnerState;
@@ -723,17 +728,21 @@ internal sealed partial class CameraAgentLifecycleManager
         // The recovery records become authoritative with the next journal entry, so the operation directory and every
         // directory above it to the product root are made durable first.
         SafeFileSystem.FlushDirectoryChain(operationRoot, paths.ProductRoot);
+        var before = await ReadInitializedSiloCaptureAsync(lifecycle, lifecycleControlToken, LifecycleBudgets.Default, cancellationToken)
+            .ConfigureAwait(false);
+        var captureWasRunning = operation.MutationStarted ? operation.CaptureWasRunning : CaptureWasRunning(before);
         operation = await RecordAsync(paths, operation with
         {
             Phase = LifecycleOperationPhase.Prepared,
-            MutationStarted = true
+            MutationStarted = true,
+            CaptureWasRunning = captureWasRunning
         }, cancellationToken).ConfigureAwait(false);
         var mutationStarted = true;
         var drainAttempted = false;
         try
         {
             drainAttempted = true;
-            var continuity = await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken)
+            var continuity = await DrainForLifecycleAsync(lifecycle, operation.OperationId, lifecycleControlToken, before, cancellationToken)
                 .ConfigureAwait(false);
             var drainedBoundary = ToBoundary(continuity);
             operation = await RecordAsync(paths, operation with
@@ -764,12 +773,13 @@ internal sealed partial class CameraAgentLifecycleManager
             }, cancellationToken).ConfigureAwait(false);
             EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
             await StartOnThisHostAsync(docker, candidateCompose, hostLimits, operationRoot, cancellationToken).ConfigureAwait(false);
-            var verifiedOwnerState = await VerifyCandidateAsync(
+            var verified = await VerifyCandidateAsync(
                 owner, docker, candidateCompose, paths, manifest, installationResult, candidate, verificationToken, uid, gid,
                 cancellationToken, expectedOwnerState, allowOwnerStateProgression,
                 allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
                 .ConfigureAwait(false);
-            expectedOwnerState = verifiedOwnerState;
+            manifest = verified.ApplyLocationTo(manifest);
+            expectedOwnerState = verified.OwnerBootstrapState;
             allowOwnerStateProgression = allowLegacyOwnerStateProgression ||
                                          expectedOwnerState == "owner-password-change-required";
             operation = await RecordAsync(paths, operation with
@@ -781,14 +791,15 @@ internal sealed partial class CameraAgentLifecycleManager
             EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
             await StartOnThisHostAsync(docker, candidateCompose, hostLimits, operationRoot, cancellationToken, restart: true)
                 .ConfigureAwait(false);
-            verifiedOwnerState = await VerifyCandidateAsync(
+            verified = await VerifyCandidateAsync(
                 owner, docker, candidateCompose, paths, manifest, installationResult, candidate, verificationToken, uid, gid,
                 cancellationToken, expectedOwnerState, allowOwnerStateProgression,
                 allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
                 .ConfigureAwait(false);
-            if (verifiedOwnerState != expectedOwnerState)
+            manifest = verified.ApplyLocationTo(manifest);
+            if (verified.OwnerBootstrapState != expectedOwnerState)
             {
-                expectedOwnerState = verifiedOwnerState;
+                expectedOwnerState = verified.OwnerBootstrapState;
                 allowOwnerStateProgression = allowLegacyOwnerStateProgression ||
                                              expectedOwnerState == "owner-password-change-required";
                 operation = await RecordAsync(
@@ -846,7 +857,7 @@ internal sealed partial class CameraAgentLifecycleManager
             // commit is durable and before the final resume, so a lost resume acknowledgement cannot separate the
             // two; the committed-resume branch above settles it again on --resume.
             await SettleReleaseRecordAsync(paths, signedImage, candidate, cancellationToken).ConfigureAwait(false);
-            await candidateLifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            await RestoreCaptureAsync(candidateLifecycle, paths, committed, operation, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
             // The install record follows the committed records; settled after capture resumes, so a record that cannot be
             // written never holds capture paused, and before completion, so --resume finishes it.
             await SettleInstallRecordAsync(request, paths, committed, operation.Kind, cancellationToken, signedImage?.VerifiedRelease).ConfigureAwait(false);
@@ -931,11 +942,12 @@ internal sealed partial class CameraAgentLifecycleManager
                     // Restoring the checkpoint and starting the predecessor can spend most of the preparation budget.
                     // Allow full semantic startup, protected proof, Docker verification and admission settlement after it.
                     using var settlement = new CancellationTokenSource(ImageRecoverySettlementTimeout);
-                    var restoredOwnerState = await VerifyCandidateAsync(
+                    var restored = await VerifyCandidateAsync(
                         owner, docker, compose, paths, manifest, installationResult, manifest.Image,
                         verificationToken, uid, gid, settlement.Token, expectedOwnerState, allowOwnerStateProgression,
                         allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
                         .ConfigureAwait(false);
+                    var restoredOwnerState = restored.OwnerBootstrapState;
                     if (restoredOwnerState != expectedOwnerState)
                     {
                         expectedOwnerState = restoredOwnerState;
@@ -946,7 +958,7 @@ internal sealed partial class CameraAgentLifecycleManager
                             operation with { ExpectedOwnerBootstrapState = expectedOwnerState },
                             settlement.Token).ConfigureAwait(false);
                     }
-                    await lifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, settlement.Token).ConfigureAwait(false);
+                    await RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleControlToken, settlement.Token).ConfigureAwait(false);
                     operation = operation with { Phase = LifecycleOperationPhase.Prepared, MutationStarted = false };
                 }
                 catch (Exception recoveryException)
@@ -1172,8 +1184,9 @@ internal sealed partial class CameraAgentLifecycleManager
                 manifest.LastLifecycleOperationId == retained.OperationId)
             {
                 var resumedOwner = ownerClientFactory?.Invoke(installationResult.Url) ?? new OwnerBootstrapClient(installationResult.Url);
-                await VerifyCandidateAsync(resumedOwner, docker, compose, paths, manifest, installationResult, manifest.Image,
+                var verified = await VerifyCandidateAsync(resumedOwner, docker, compose, paths, manifest, installationResult, manifest.Image,
                     verificationToken, manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken).ConfigureAwait(false);
+                manifest = await CommitVerifiedLocationAsync(paths, manifest, verified, cancellationToken).ConfigureAwait(false);
                 var resumedLifecycle = CreateLifecycleClient(installationResult.Url, lifecycleClientFactory);
                 if (retained.Phase != LifecycleOperationPhase.Committed)
                     retained = await RecordAsync(paths, retained with { Phase = LifecycleOperationPhase.Committed }, cancellationToken)
@@ -1200,7 +1213,7 @@ internal sealed partial class CameraAgentLifecycleManager
         await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
             ["up", "--detach", "--force-recreate", "--remove-orphans"], cancellationToken).ConfigureAwait(false);
         var owner = ownerClientFactory?.Invoke(installationResult.Url) ?? new OwnerBootstrapClient(installationResult.Url);
-        await VerifyCandidateAsync(
+        var verifiedInstallation = await VerifyCandidateAsync(
             owner, docker, compose, paths, manifest, installationResult, manifest.Image, verificationToken,
             manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken).ConfigureAwait(false);
         var lifecycle = CreateLifecycleClient(installationResult.Url, lifecycleClientFactory);
@@ -1209,7 +1222,7 @@ internal sealed partial class CameraAgentLifecycleManager
         // A Silo reinstall can finish an uninstall's pause only while the preceding
         // uninstall or this reinstall still owns the latest changed command.
         var resumeOwner = manifest.Silo is null ? null :
-            await ReadSiloReinstallPauseOwnerAsync(paths, postMutation.CaptureVersion, operation.OperationId,
+            await ReadSiloPauseOwnerAsync(paths, postMutation.CaptureVersion, operation.OperationId,
                 manifest.LastLifecycleOperationId, cancellationToken).ConfigureAwait(false);
         operation = await RecordAsync(paths, operation with
         {
@@ -1218,7 +1231,7 @@ internal sealed partial class CameraAgentLifecycleManager
             SiloReinstallResumeOwner = resumeOwner
         }, cancellationToken).ConfigureAwait(false);
         EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
-        var committed = manifest with
+        var committed = verifiedInstallation.ApplyLocationTo(manifest) with
         {
             LifecycleCondition = InstanceLifecycleCondition.Installed,
             LastLifecycleOperationId = operation.OperationId,
@@ -1247,6 +1260,44 @@ internal sealed partial class CameraAgentLifecycleManager
                 return await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
         }
         return await lifecycle.PauseAndDrainAsync(operationId, token, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static bool CaptureWasRunning(LifecycleContinuity state) => state.CaptureState switch
+    {
+        "Running" => true,
+        "Paused" or "PauseRequested" => false,
+        _ => throw new InstallerException($"CameraAgent reported capture control '{state.CaptureState}' before the lifecycle pause.")
+    };
+
+    internal static Task<LifecycleContinuity> DrainForLifecycleAsync(
+        ICameraAgentLifecycleClient lifecycle, Guid operationId, string token, LifecycleContinuity before, CancellationToken cancellationToken)
+        => CaptureWasRunning(before)
+            ? lifecycle.PauseAndDrainAsync(operationId, token, cancellationToken, expectedVersion: before.CaptureVersion)
+            : lifecycle.ConfirmDrainedAsync(token, cancellationToken);
+
+    internal static async Task RestoreCaptureAsync(
+        ICameraAgentLifecycleClient lifecycle, InstallationPaths paths, InstanceManifest manifest,
+        LifecycleOperationState operation, string token, CancellationToken cancellationToken)
+    {
+        if (operation.CaptureWasRunning is false)
+        {
+            await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        if (operation.CaptureWasRunning is null && manifest.Silo is not null)
+        {
+            // Older journals replaced the original capture state with the drained boundary.
+            // A changed pause owned by this operation is the durable evidence that capture was running.
+            var state = await ReadInitializedSiloCaptureAsync(lifecycle, token, LifecycleBudgets.Default, cancellationToken)
+                .ConfigureAwait(false);
+            if (CaptureWasRunning(state))
+                return;
+            state = await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
+            if (await ReadSiloPauseOwnerAsync(paths, state.CaptureVersion, operation.OperationId, null, cancellationToken)
+                    .ConfigureAwait(false) is null)
+                return;
+        }
+        await lifecycle.ResumeAsync(operation.OperationId, token, cancellationToken).ConfigureAwait(false);
     }
 
     internal static async Task<LifecycleContinuity> ReadInitializedSiloCaptureAsync(
@@ -1287,13 +1338,13 @@ internal sealed partial class CameraAgentLifecycleManager
             var state = await lifecycle.ReadContinuityAsync(token, cancellationToken).ConfigureAwait(false);
             if (state.CaptureState == "Paused" &&
                 state.CaptureVersion == operation.PostMutationContinuity?.CaptureVersion &&
-                await ReadSiloReinstallPauseOwnerAsync(paths, state.CaptureVersion, owner, null, cancellationToken)
+                await ReadSiloPauseOwnerAsync(paths, state.CaptureVersion, owner, null, cancellationToken)
                     .ConfigureAwait(false) == owner)
                 await lifecycle.ResumeAsync(owner, token, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private static async Task<Guid?> ReadSiloReinstallPauseOwnerAsync(
+    private static async Task<Guid?> ReadSiloPauseOwnerAsync(
         InstallationPaths paths, long version, Guid operationId, Guid? uninstallId, CancellationToken cancellationToken)
     {
         using var database = OpenSiloStateDatabase(paths.StateRoot, "raw/journal/raw-ingress.db");
@@ -1454,16 +1505,26 @@ internal sealed partial class CameraAgentLifecycleManager
             DateTimeOffset.UtcNow);
     }
 
-    private static InstallationVerificationExpectation CurrentInstallationExpectation(
+    internal static InstallationVerificationExpectation CurrentInstallationExpectation(
         InstanceManifest manifest, InstallationResult result)
         => new(
             manifest.ApplicationIdentity.ToString("D"), manifest.OwnerEmail, result.OwnerBootstrapState,
             manifest.ConfigurationSha256, manifest.RigProfileSha256, manifest.ScheduleSha256,
             manifest.DeploymentLocationId, manifest.DeploymentLocationVersion, manifest.DeploymentLocationSha256,
             manifest.ReplayProfile, manifest.Catalog, AllowCompletedPasswordReplacement: true,
-            DeepSkyCatalog: manifest.DeepSkyCatalog);
+            DeepSkyCatalog: manifest.DeepSkyCatalog, AllowNewerDeploymentLocation: true);
 
-    private static async Task<string> VerifyCandidateAsync(
+    internal static async Task<InstanceManifest> CommitVerifiedLocationAsync(
+        InstallationPaths paths, InstanceManifest manifest, VerifiedInstallation verified, CancellationToken cancellationToken)
+    {
+        var updated = verified.ApplyLocationTo(manifest);
+        if (updated != manifest)
+            await SafeFileSystem.WriteJsonAtomicAsync(paths.ManifestPath, updated, DeploymentJsonContext.Default.InstanceManifest, cancellationToken)
+                .ConfigureAwait(false);
+        return updated;
+    }
+
+    private static async Task<VerifiedInstallation> VerifyCandidateAsync(
         IOwnerBootstrapClient owner,
         DockerClient docker,
         ComposeFiles compose,
@@ -1483,18 +1544,16 @@ internal sealed partial class CameraAgentLifecycleManager
         await owner.WaitForHealthAsync(
             ProductionCatalog.Get(manifest.Catalog.CatalogId), cancellationToken, timeout: readinessTimeout,
             allowQuarantinedReadiness: allowQuarantinedReadiness).ConfigureAwait(false);
-        var verifiedOwnerState = await owner.VerifyInstallationAsync(
+        var verified = await owner.VerifyInstallationAsync(
             verificationToken,
-            new InstallationVerificationExpectation(
-                manifest.ApplicationIdentity.ToString("D"), manifest.OwnerEmail, ownerBootstrapState ?? result.OwnerBootstrapState,
-                manifest.ConfigurationSha256, manifest.RigProfileSha256, manifest.ScheduleSha256,
-                manifest.DeploymentLocationId, manifest.DeploymentLocationVersion, manifest.DeploymentLocationSha256,
-                manifest.ReplayProfile,
-                manifest.Catalog,
-                allowCompletedPasswordReplacement, manifest.DeepSkyCatalog),
+            CurrentInstallationExpectation(manifest, result) with
+            {
+                OwnerBootstrapState = ownerBootstrapState ?? result.OwnerBootstrapState,
+                AllowCompletedPasswordReplacement = allowCompletedPasswordReplacement
+            },
             cancellationToken).ConfigureAwait(false);
         await docker.VerifyContainerAsync(compose, paths, image, uid, gid, cancellationToken, manifest.DeepSkyCatalog?.InstallRoot).ConfigureAwait(false);
-        return verifiedOwnerState;
+        return verified;
     }
 
     /// <summary>
@@ -2263,7 +2322,7 @@ internal sealed partial class CameraAgentLifecycleManager
         return token;
     }
 
-    private static async Task<string> ReadInstallationVerificationTokenAsync(
+    internal static async Task<string> ReadInstallationVerificationTokenAsync(
         InstallationPaths paths,
         InstanceManifest manifest,
         CancellationToken cancellationToken)

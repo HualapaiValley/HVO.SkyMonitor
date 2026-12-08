@@ -239,7 +239,7 @@ public sealed partial class LifecycleContractTests
         {
             if (image == CandidateImageId) MigrateAsCandidate(fixture.Paths);
         };
-        var lifecycle = new FakeLifecycleClient { RejectNextResume = true };
+        var lifecycle = new FakeLifecycleClient { RejectNextResume = true }.WithRunningCapture();
         var owner = new FakeOwnerClient(fixture.ApplicationIdentity) { RejectNextVerification = true };
         await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentLifecycleManager.ExecuteAsync(
             UpgradeRequest(fixture), fixture.Runner, _ => lifecycle, _ => owner,

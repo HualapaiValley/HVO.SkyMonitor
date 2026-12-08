@@ -335,7 +335,7 @@ public sealed partial class LifecycleContractTests
             => Execute(RawIngressPath(paths),
                 $"UPDATE capture_control_state SET state = '{state}', version = version + 1 WHERE state_key = 1 AND state <> '{state}';");
 
-        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken)
+        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken, long? expectedVersion = null)
         {
             Move("paused");
             return Task.FromResult(ReadBoundary());

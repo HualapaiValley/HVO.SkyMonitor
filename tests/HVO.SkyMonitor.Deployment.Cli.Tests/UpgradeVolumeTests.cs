@@ -244,7 +244,7 @@ public sealed class UpgradeVolumeTests
             Guid operationId, Guid commandId, long expectedVersion, string verificationToken, CancellationToken cancellationToken)
             => throw new NotSupportedException();
 
-        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken)
+        public Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken, long? expectedVersion = null)
             => Task.FromResult(Paused());
 
         public Task<LifecycleContinuity> ConfirmDrainedAsync(string verificationToken, CancellationToken cancellationToken)
@@ -272,10 +272,10 @@ public sealed class UpgradeVolumeTests
         public Task<string> ReadInstallationStateAsync(string verificationToken, CancellationToken cancellationToken)
             => Task.FromResult("owner-password-change-required");
 
-        public Task<string> VerifyInstallationAsync(
+        public Task<VerifiedInstallation> VerifyInstallationAsync(
             string verificationToken, InstallationVerificationExpectation expectation, CancellationToken cancellationToken)
             => expectation.AgentId == expectedAgentId.ToString("D")
-                ? Task.FromResult("owner-password-change-required")
+                ? Task.FromResult(new VerifiedInstallation("owner-password-change-required", expectation.DeploymentLocationVersion, expectation.DeploymentLocationSha256))
                 : throw new InstallerException("unexpected application identity");
     }
 }

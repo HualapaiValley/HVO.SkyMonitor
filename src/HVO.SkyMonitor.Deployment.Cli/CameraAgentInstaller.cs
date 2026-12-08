@@ -205,11 +205,23 @@ internal sealed partial class CameraAgentInstaller
         {
             var sameInputs = RequestIdentityMatches(retained.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
             // A plan makes the run's refusals and reports what the run would verify; it starts no container (#1966 review).
-            return request.DryRun
-                ? SiloInstallation.PlanReRun(instanceId, sameInputs, completedManifest, completedResult, warnings)
-                : await SiloInstallation.ReRunAsync(docker, paths, instanceId, sameInputs, completedManifest, completedResult, warnings,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+            if (request.DryRun)
+                return SiloInstallation.PlanReRun(instanceId, sameInputs, completedManifest, completedResult, warnings);
+            using var reRunProductLock = OperationLock.Acquire(Path.Combine(paths.OperationsRoot, "deployment.lock"), cancellationToken: cancellationToken);
+            using var reRunInstanceLock = OperationLock.Acquire(Path.Combine(paths.InstanceRoot, ".deployment.lock"), cancellationToken: cancellationToken);
+            var current = await ReadRetainedAsync(paths, cancellationToken).ConfigureAwait(false);
+            if (current is not { Completed: true, Manifest: { } currentManifest, Result: { } currentResult })
+                throw new InstallerException("The installation changed while this re-run was starting; run it again.");
+            sameInputs = RequestIdentityMatches(current.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
+            var verifiedRuntime = await SiloInstallation.ReRunAsync(docker, paths, instanceId, sameInputs, currentManifest, currentResult, warnings, cancellationToken)
+                .ConfigureAwait(false);
+            var token = await CameraAgentLifecycleManager.ReadInstallationVerificationTokenAsync(paths, currentManifest, cancellationToken)
+                .ConfigureAwait(false);
+            var owner = ownerClientFactory(currentResult.Url);
+            var verified = await owner.VerifyInstallationAsync(
+                token, CameraAgentLifecycleManager.CurrentInstallationExpectation(currentManifest, currentResult), cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.CommitVerifiedLocationAsync(paths, currentManifest, verified, cancellationToken).ConfigureAwait(false);
+            return verifiedRuntime;
         }
         if (retained is { Completed: true })
         {

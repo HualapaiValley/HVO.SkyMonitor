@@ -95,8 +95,10 @@ internal static class DeepSkyCatalogSelection
         {
             if (manifest.DeepSkyCatalog != candidate || result.DeepSkyCatalog != candidate || manifest.LastLifecycleOperationId != operation.OperationId)
                 throw new InstallerException("Committed deep-sky selection differs from its retained operation.");
-            await VerifyAsync(manifest, result, compose, docker, ownerClientFactory, verificationToken, cancellationToken).ConfigureAwait(false);
-            await lifecycle.ResumeAsync(operation.OperationId, lifecycleToken, cancellationToken).ConfigureAwait(false);
+            var verified = await VerifyAsync(manifest, result, compose, docker, ownerClientFactory, verificationToken, cancellationToken).ConfigureAwait(false);
+            manifest = await CameraAgentLifecycleManager.CommitVerifiedLocationAsync(paths, manifest, verified, cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleToken, cancellationToken)
+                .ConfigureAwait(false);
             await CameraAgentLifecycleManager.CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
             return Result("completed", paths, manifest, operation.OperationId, candidate, request.Operation);
         }
@@ -104,12 +106,18 @@ internal static class DeepSkyCatalogSelection
         {
             (manifest, result) = await RestoreAsync(paths, compose, recoveryRoot, operation, docker, ownerClientFactory,
                 verificationToken, cancellationToken).ConfigureAwait(false);
-            await lifecycle.ResumeAsync(operation.OperationId, lifecycleToken, cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleToken, cancellationToken)
+                .ConfigureAwait(false);
             operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
             { MutationStarted = false, Phase = LifecycleOperationPhase.Prepared }, cancellationToken).ConfigureAwait(false);
         }
-        CatalogLifecycleManager.EnsureReplayCatalogIndependent(
-            await lifecycle.ReadContinuityAsync(lifecycleToken, cancellationToken).ConfigureAwait(false), request.Operation!.Value);
+        var owner = ownerClientFactory?.Invoke(result.Url) ?? new OwnerBootstrapClient(result.Url);
+        var current = await owner.ReadInstallationStateAsync(
+            verificationToken, CameraAgentLifecycleManager.CurrentInstallationExpectation(manifest, result), cancellationToken).ConfigureAwait(false);
+        manifest = current.ApplyLocationTo(manifest);
+        var before = await CameraAgentLifecycleManager.ReadInitializedSiloCaptureAsync(
+            lifecycle, lifecycleToken, LifecycleBudgets.Default, cancellationToken).ConfigureAwait(false);
+        CatalogLifecycleManager.EnsureReplayCatalogIndependent(before, request.Operation!.Value);
         Snapshot(paths.ManifestPath, Path.Combine(recoveryRoot, "manifest.json"));
         Snapshot(paths.ResultPath, Path.Combine(recoveryRoot, "result.json"));
         Snapshot(compose.ComposeFile, Path.Combine(recoveryRoot, "compose.yml"));
@@ -120,10 +128,15 @@ internal static class DeepSkyCatalogSelection
             SafeFileSystem.WriteTextAtomic(Path.Combine(recoveryRoot, setting), File.Exists(source) ? "1" + Read(source) : "0");
         }
         operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
-        { MutationStarted = true, Phase = LifecycleOperationPhase.Prepared }, cancellationToken).ConfigureAwait(false);
+        {
+            MutationStarted = true,
+            Phase = LifecycleOperationPhase.Prepared,
+            CaptureWasRunning = CameraAgentLifecycleManager.CaptureWasRunning(before)
+        }, cancellationToken).ConfigureAwait(false);
         try
         {
-            var drained = await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleToken, cancellationToken).ConfigureAwait(false);
+            var drained = await CameraAgentLifecycleManager.DrainForLifecycleAsync(
+                lifecycle, operation.OperationId, lifecycleToken, before, cancellationToken).ConfigureAwait(false);
             if (drained.ProcessingPending > 0)
                 throw new InstallerException("Deep-sky selection refused while capture processing is pending; retry after processing drains.");
             operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
@@ -149,9 +162,13 @@ internal static class DeepSkyCatalogSelection
                 UpdatedUtc = DateTimeOffset.UtcNow
             };
             var updatedResult = result with { DeepSkyCatalog = candidate, ComposeModelSha256 = modelSha256 };
-            await VerifyAsync(committed, updatedResult, compose, docker, ownerClientFactory, verificationToken, cancellationToken).ConfigureAwait(false);
+            var verified = await VerifyAsync(committed, updatedResult, compose, docker, ownerClientFactory, verificationToken, cancellationToken)
+                .ConfigureAwait(false);
+            committed = verified.ApplyLocationTo(committed);
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["restart"], cancellationToken).ConfigureAwait(false);
-            await VerifyAsync(committed, updatedResult, compose, docker, ownerClientFactory, verificationToken, cancellationToken).ConfigureAwait(false);
+            verified = await VerifyAsync(committed, updatedResult, compose, docker, ownerClientFactory, verificationToken, cancellationToken)
+                .ConfigureAwait(false);
+            committed = verified.ApplyLocationTo(committed);
             var after = await lifecycle.ConfirmDrainedAsync(lifecycleToken, cancellationToken).ConfigureAwait(false);
             if (after.CaptureSequence < drained.CaptureSequence)
                 throw new InstallerException("Deep-sky selection did not preserve the durable capture-sequence boundary.");
@@ -164,7 +181,8 @@ internal static class DeepSkyCatalogSelection
             await SafeFileSystem.WriteJsonAtomicAsync(paths.ResultPath, updatedResult, DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false);
             operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
             { Phase = LifecycleOperationPhase.Committed }, cancellationToken).ConfigureAwait(false);
-            await lifecycle.ResumeAsync(operation.OperationId, lifecycleToken, cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, committed, operation, lifecycleToken, cancellationToken)
+                .ConfigureAwait(false);
             await CameraAgentLifecycleManager.CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
             return Result("completed", paths, committed, operation.OperationId, candidate, request.Operation);
         }
@@ -176,7 +194,8 @@ internal static class DeepSkyCatalogSelection
             try
             {
                 await RestoreAsync(paths, compose, recoveryRoot, operation, docker, ownerClientFactory, verificationToken, recovery.Token).ConfigureAwait(false);
-                await lifecycle.ResumeAsync(operation.OperationId, lifecycleToken, recovery.Token).ConfigureAwait(false);
+                await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleToken, recovery.Token)
+                    .ConfigureAwait(false);
                 operation = operation with { MutationStarted = false, Phase = LifecycleOperationPhase.Prepared };
             }
             catch (Exception recoveryException)
@@ -229,7 +248,7 @@ internal static class DeepSkyCatalogSelection
         return original;
     }
 
-    private static async Task VerifyAsync(InstanceManifest manifest, InstallationResult result, ComposeFiles compose,
+    private static async Task<VerifiedInstallation> VerifyAsync(InstanceManifest manifest, InstallationResult result, ComposeFiles compose,
         DockerClient docker, Func<Uri, IOwnerBootstrapClient>? ownerFactory, string verificationToken, CancellationToken cancellationToken)
     {
         await CameraAgentLifecycleManager.ValidateComposeAuthorityAsync(docker, compose, manifest, cancellationToken).ConfigureAwait(false);
@@ -237,12 +256,8 @@ internal static class DeepSkyCatalogSelection
         await owner.WaitForHealthAsync(ProductionCatalog.Get(manifest.Catalog.CatalogId), cancellationToken).ConfigureAwait(false);
         await docker.VerifyContainerAsync(compose, InstallationPaths.Create(manifest.ProductRoot, manifest.InstanceId, manifest.Catalog.CatalogId),
             manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken, manifest.DeepSkyCatalog?.InstallRoot).ConfigureAwait(false);
-        await owner.VerifyInstallationAsync(verificationToken, new(
-            manifest.ApplicationIdentity.ToString("D"), manifest.OwnerEmail, result.OwnerBootstrapState,
-            manifest.ConfigurationSha256, manifest.RigProfileSha256, manifest.ScheduleSha256,
-            manifest.DeploymentLocationId, manifest.DeploymentLocationVersion, manifest.DeploymentLocationSha256,
-            manifest.ReplayProfile, manifest.Catalog, AllowCompletedPasswordReplacement: true,
-            DeepSkyCatalog: manifest.DeepSkyCatalog), cancellationToken).ConfigureAwait(false);
+        return await owner.VerifyInstallationAsync(
+            verificationToken, CameraAgentLifecycleManager.CurrentInstallationExpectation(manifest, result), cancellationToken).ConfigureAwait(false);
     }
 
     private static string SettingPath(InstallationPaths paths, string setting) => Path.Combine(paths.ConfigRoot, "secrets", "DeepSkyCatalog__" + setting);

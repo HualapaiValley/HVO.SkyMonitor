@@ -255,10 +255,12 @@ internal static class CatalogLifecycleManager
             {
                 throw new InstallerException("The committed catalog lifecycle records do not match the retained operation.");
             }
-            await VerifyAsync(manifest, installationResult, manifest.Catalog, compose, paths, docker, ownerClientFactory,
+            var verified = await VerifyAsync(manifest, installationResult, manifest.Catalog, compose, paths, docker, ownerClientFactory,
                     verificationToken, cancellationToken)
                 .ConfigureAwait(false);
-            await lifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            manifest = await CameraAgentLifecycleManager.CommitVerifiedLocationAsync(paths, manifest, verified, cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleControlToken, cancellationToken)
+                .ConfigureAwait(false);
             operation = await CameraAgentLifecycleManager.CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
             return Result(request.Operation, "completed", operation.OperationId, paths, manifest.Catalog, manifest);
         }
@@ -274,31 +276,37 @@ internal static class CatalogLifecycleManager
             await VerifyAsync(manifest, installationResult, originalCatalog, compose, paths, docker,
                     ownerClientFactory, verificationToken, cancellationToken)
                 .ConfigureAwait(false);
-            await lifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleControlToken, cancellationToken)
+                .ConfigureAwait(false);
             operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
             {
                 MutationStarted = false,
                 Phase = LifecycleOperationPhase.Prepared
             }, cancellationToken).ConfigureAwait(false);
         }
-        // An interrupted selection is restored above before this check, so refusing never strands a half-switched
-        // catalog. The declaration comes from the running container, which is not compared with the retained image that
-        // every remount after this point, including failure recovery, recreates; the runbook documents that residual.
-        EnsureReplayCatalogIndependent(
-            await lifecycle.ReadContinuityAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false),
-            request.Operation!.Value);
+        // An interrupted selection is restored above before checking the current installation.
+        var owner = ownerClientFactory?.Invoke(installationResult.Url) ?? new OwnerBootstrapClient(installationResult.Url);
+        var current = await owner.ReadInstallationStateAsync(
+            verificationToken, CameraAgentLifecycleManager.CurrentInstallationExpectation(manifest, installationResult), cancellationToken)
+            .ConfigureAwait(false);
+        manifest = current.ApplyLocationTo(manifest);
+        var before = await CameraAgentLifecycleManager.ReadInitializedSiloCaptureAsync(
+            lifecycle, lifecycleControlToken, LifecycleBudgets.Default, cancellationToken).ConfigureAwait(false);
+        EnsureReplayCatalogIndependent(before, request.Operation!.Value);
         SafeFileSystem.WriteTextAtomic(previousSettingPath, originalSetting);
         SafeFileSystem.WriteTextAtomic(previousManifestPath, await File.ReadAllTextAsync(paths.ManifestPath, cancellationToken).ConfigureAwait(false));
         SafeFileSystem.WriteTextAtomic(previousResultPath, await File.ReadAllTextAsync(paths.ResultPath, cancellationToken).ConfigureAwait(false));
         operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
         {
             Phase = LifecycleOperationPhase.Prepared,
-            MutationStarted = true
+            MutationStarted = true,
+            CaptureWasRunning = CameraAgentLifecycleManager.CaptureWasRunning(before)
         }, cancellationToken).ConfigureAwait(false);
         string? processingRefusal = null;
         try
         {
-            var continuity = await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            var continuity = await CameraAgentLifecycleManager.DrainForLifecycleAsync(
+                lifecycle, operation.OperationId, lifecycleControlToken, before, cancellationToken).ConfigureAwait(false);
             // A capture-processing node that has not committed regenerates its annotated derivative from whichever
             // catalog is mounted when it retries. A different catalog would change the retained scene identity.
             // Refuse the switch until processing drains, including work awaiting retry.
@@ -323,17 +331,18 @@ internal static class CatalogLifecycleManager
                 manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
                 ["up", "--detach", "--force-recreate", "--remove-orphans"], cancellationToken).ConfigureAwait(false);
-            await VerifyAsync(manifest, installationResult, candidate, compose, paths, docker, ownerClientFactory,
+            var verified = await VerifyAsync(manifest, installationResult, candidate, compose, paths, docker, ownerClientFactory,
                     verificationToken, cancellationToken)
                 .ConfigureAwait(false);
+            manifest = verified.ApplyLocationTo(manifest);
             CameraAgentLifecycleManager.EnsureDaemon(
                 manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["restart"], cancellationToken)
                 .ConfigureAwait(false);
-            await VerifyAsync(manifest, installationResult, candidate, compose, paths, docker, ownerClientFactory,
+            verified = await VerifyAsync(manifest, installationResult, candidate, compose, paths, docker, ownerClientFactory,
                     verificationToken, cancellationToken)
                 .ConfigureAwait(false);
-            var committed = manifest with
+            var committed = verified.ApplyLocationTo(manifest) with
             {
                 Catalog = candidate,
                 PreviousCatalog = manifest.Catalog,
@@ -362,7 +371,8 @@ internal static class CatalogLifecycleManager
                 cancellationToken).ConfigureAwait(false);
             operation = await CameraAgentLifecycleManager.RecordAsync(
                 paths, operation with { Phase = LifecycleOperationPhase.Committed }, cancellationToken).ConfigureAwait(false);
-            await lifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+            await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, committed, operation, lifecycleControlToken, cancellationToken)
+                .ConfigureAwait(false);
             await CameraAgentLifecycleManager.CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
             return Result(request.Operation, "completed", operation.OperationId, paths, candidate, committed);
         }
@@ -389,7 +399,8 @@ internal static class CatalogLifecycleManager
                 await VerifyAsync(manifest, installationResult, manifest.Catalog, compose, paths, docker,
                         ownerClientFactory, verificationToken, recovery.Token)
                     .ConfigureAwait(false);
-                await lifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, recovery.Token).ConfigureAwait(false);
+                await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleControlToken, recovery.Token)
+                    .ConfigureAwait(false);
                 operation = operation with
                 {
                     Phase = LifecycleOperationPhase.Prepared,
@@ -431,7 +442,7 @@ internal static class CatalogLifecycleManager
             throw new InstallerException("Catalog selection and rollback require a revision of the instance's installed catalog lineage.");
     }
 
-    private static async Task VerifyAsync(
+    private static async Task<VerifiedInstallation> VerifyAsync(
         InstanceManifest manifest,
         InstallationResult result,
         CatalogInstallationIdentity catalog,
@@ -444,17 +455,13 @@ internal static class CatalogLifecycleManager
     {
         var owner = ownerClientFactory?.Invoke(result.Url) ?? new OwnerBootstrapClient(result.Url);
         await owner.WaitForHealthAsync(ProductionCatalog.Get(catalog.CatalogId), cancellationToken).ConfigureAwait(false);
-        await owner.VerifyInstallationAsync(
+        var verified = await owner.VerifyInstallationAsync(
             token,
-            new InstallationVerificationExpectation(
-                manifest.ApplicationIdentity.ToString("D"), manifest.OwnerEmail, result.OwnerBootstrapState,
-                manifest.ConfigurationSha256, manifest.RigProfileSha256, manifest.ScheduleSha256,
-                manifest.DeploymentLocationId, manifest.DeploymentLocationVersion, manifest.DeploymentLocationSha256,
-                manifest.ReplayProfile,
-                catalog,
-                AllowCompletedPasswordReplacement: true, DeepSkyCatalog: manifest.DeepSkyCatalog), cancellationToken).ConfigureAwait(false);
+            CameraAgentLifecycleManager.CurrentInstallationExpectation(manifest, result) with { Catalog = catalog },
+            cancellationToken).ConfigureAwait(false);
         await docker.VerifyContainerAsync(compose, paths, manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken, manifest.DeepSkyCatalog?.InstallRoot)
             .ConfigureAwait(false);
+        return verified;
     }
 
     private static async Task<LifecycleResult> GarbageCollectAsync(

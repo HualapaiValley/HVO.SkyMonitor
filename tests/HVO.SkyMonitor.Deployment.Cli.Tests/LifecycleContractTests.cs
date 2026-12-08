@@ -1185,7 +1185,7 @@ public sealed partial class LifecycleContractTests
         var candidateImageId = $"sha256:{new string('8', 64)}";
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             candidateReference, candidateImageId, fixture.Uid, fixture.Gid);
-        var lifecycle = new FakeLifecycleClient { RejectNextResume = true, DrainedReplayPending = 4, DrainedReplayLeased = 1 };
+        var lifecycle = new FakeLifecycleClient { RejectNextResume = true, DrainedReplayPending = 4, DrainedReplayLeased = 1 }.WithRunningCapture();
         var request = fixture.Request(LifecycleOperationKind.Upgrade) with
         {
             ImageReference = candidateReference,
@@ -1227,7 +1227,7 @@ public sealed partial class LifecycleContractTests
             InstanceLifecycleCondition.Installed,
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner);
         using var release = CandidateRelease(fixture, out var candidateImageId);
-        var lifecycle = new FakeLifecycleClient { RejectNextResume = true };
+        var lifecycle = new FakeLifecycleClient { RejectNextResume = true }.WithRunningCapture();
         var request = fixture.Request(LifecycleOperationKind.Upgrade) with
         {
             Release = release.Folder,
@@ -2846,6 +2846,12 @@ public sealed partial class LifecycleContractTests
         public LifecycleContinuity RecoveryContinuity { get; set; } =
             new("Paused", 2, 1812, 0, 0, 0, 0, 0, 0, ReplayCatalogIndependent: true);
 
+        public FakeLifecycleClient WithRunningCapture()
+        {
+            RecoveryContinuity = RecoveryContinuity with { CaptureState = "Running" };
+            return this;
+        }
+
         public Task<LifecycleContinuity> ReadContinuityAsync(string verificationToken, CancellationToken cancellationToken)
         {
             Assert.AreEqual("lifecycle-token", verificationToken);
@@ -2882,7 +2888,7 @@ public sealed partial class LifecycleContractTests
         public Task<LifecycleContinuity> PauseAndDrainAsync(
             Guid operationId,
             string verificationToken,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, long? expectedVersion = null)
         {
             Assert.AreEqual("lifecycle-token", verificationToken);
             PauseCount++;
@@ -2951,14 +2957,14 @@ public sealed partial class LifecycleContractTests
             => Task.FromResult("owner-password-change-required");
         public Task<string> ReadInstallationStateAsync(string verificationToken, CancellationToken cancellationToken)
             => Task.FromResult(CurrentOwnerBootstrapState);
-        public Task<string> ReadInstallationStateAsync(
+        public Task<VerifiedInstallation> ReadInstallationStateAsync(
             string verificationToken, InstallationVerificationExpectation expectation, CancellationToken cancellationToken)
         {
             // Model the current instance separately from queued candidate/restart verification outcomes.
             Assert.AreEqual(expectedAgentId.ToString("D"), expectation.AgentId);
-            return Task.FromResult(CurrentOwnerBootstrapState);
+            return Task.FromResult(new VerifiedInstallation(CurrentOwnerBootstrapState, expectation.DeploymentLocationVersion, expectation.DeploymentLocationSha256));
         }
-        public Task<string> VerifyInstallationAsync(
+        public Task<VerifiedInstallation> VerifyInstallationAsync(
             string verificationToken,
             InstallationVerificationExpectation expectation,
             CancellationToken cancellationToken)
@@ -2983,7 +2989,7 @@ public sealed partial class LifecycleContractTests
             {
                 throw new InstallerException("simulated owner bootstrap state mismatch");
             }
-            return Task.FromResult(currentState);
+            return Task.FromResult(new VerifiedInstallation(currentState, expectation.DeploymentLocationVersion, expectation.DeploymentLocationSha256));
         }
     }
 }

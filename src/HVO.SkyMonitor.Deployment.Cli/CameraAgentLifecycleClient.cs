@@ -8,7 +8,7 @@ namespace HVO.SkyMonitor.Deployment;
 
 internal interface ICameraAgentLifecycleClient
 {
-    Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken);
+    Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken, long? expectedVersion = null);
     Task<LifecycleContinuity> ConfirmDrainedAsync(string verificationToken, CancellationToken cancellationToken);
     Task ResumeAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken);
     Task<LifecycleContinuity> ReadContinuityAsync(string verificationToken, CancellationToken cancellationToken);
@@ -61,13 +61,14 @@ internal sealed class CameraAgentLifecycleClient(
     public async Task<LifecycleContinuity> PauseAndDrainAsync(
         Guid operationId,
         string verificationToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long? expectedVersion = null)
     {
         using var client = CreateClient(verificationToken);
         // The CameraAgent holds a pause until in-flight captures drain, so the
         // command and the boundary poll share one drain budget.
         var deadline = DateTimeOffset.UtcNow + _budgets.DrainDeadline;
-        await PostCommandAsync(client, "pause", operationId, deadline, cancellationToken).ConfigureAwait(false);
+        await PostCommandAsync(client, "pause", operationId, deadline, cancellationToken, expectedVersion: expectedVersion).ConfigureAwait(false);
         // An acknowledged pause is itself evidence that the CameraAgent drained,
         // so the confirming poll keeps at least one read budget even when the
         // command consumed the shared drain budget.

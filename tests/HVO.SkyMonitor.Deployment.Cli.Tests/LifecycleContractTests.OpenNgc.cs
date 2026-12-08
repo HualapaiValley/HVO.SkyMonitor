@@ -156,7 +156,7 @@ public sealed partial class LifecycleContractTests
         using var fixture = await DeepSkyFixtureAsync();
         var original = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, CancellationToken.None);
         var candidate = DeepSkyIdentity(fixture);
-        var lifecycle = new FakeLifecycleClient();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture();
         var owner = new FakeOwnerClient(fixture.ApplicationIdentity);
         var selected = await DeepSkyTransitionAsync(fixture, candidate, lifecycle, owner);
         Assert.AreEqual(candidate, selected.DeepSkyCatalog);
@@ -187,7 +187,7 @@ public sealed partial class LifecycleContractTests
         using var fixture = await DeepSkyFixtureAsync();
         var manifestBefore = await File.ReadAllTextAsync(fixture.Paths.ManifestPath);
         var composeBefore = await File.ReadAllTextAsync(Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml"));
-        var lifecycle = new FakeLifecycleClient { DrainedProcessingPending = pending ? 1 : 0 };
+        var lifecycle = new FakeLifecycleClient { DrainedProcessingPending = pending ? 1 : 0 }.WithRunningCapture();
         var owner = new FakeOwnerClient(fixture.ApplicationIdentity) { RejectNextVerification = !pending };
         await Assert.ThrowsExactlyAsync<InstallerException>(() => DeepSkyTransitionAsync(fixture, DeepSkyIdentity(fixture), lifecycle, owner));
         Assert.AreEqual(manifestBefore, await File.ReadAllTextAsync(fixture.Paths.ManifestPath));
@@ -205,7 +205,7 @@ public sealed partial class LifecycleContractTests
     {
         using var fixture = await DeepSkyFixtureAsync();
         var candidate = DeepSkyIdentity(fixture);
-        var lifecycle = new FakeLifecycleClient { RejectNextResume = true };
+        var lifecycle = new FakeLifecycleClient { RejectNextResume = true }.WithRunningCapture();
         var owner = new FakeOwnerClient(fixture.ApplicationIdentity);
         await Assert.ThrowsExactlyAsync<InstallerException>(() => DeepSkyTransitionAsync(fixture, candidate, lifecycle, owner));
         var before = fixture.Runner.ComposeUpCount;

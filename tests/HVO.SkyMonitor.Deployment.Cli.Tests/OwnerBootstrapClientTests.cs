@@ -209,7 +209,7 @@ public sealed partial class OwnerBootstrapClientTests
         using var handler = new ScriptedHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         { Content = new StringContent(body.ToJsonString()) }));
         var client = new OwnerBootstrapClient(BaseAddress, handler);
-        Assert.AreEqual("owner-ready", await client.VerifyInstallationAsync(Token, Expectation with { DeepSkyCatalog = selected }, CancellationToken.None));
+        Assert.AreEqual("owner-ready", (await client.VerifyInstallationAsync(Token, Expectation with { DeepSkyCatalog = selected }, CancellationToken.None)).OwnerBootstrapState);
         await Assert.ThrowsExactlyAsync<InstallerException>(() => client.VerifyInstallationAsync(Token,
             Expectation with { DeepSkyCatalog = selected with { DatabaseSha256 = new string('f', 64) } }, CancellationToken.None));
         await Assert.ThrowsExactlyAsync<InstallerException>(() => client.VerifyInstallationAsync(Token, Expectation, CancellationToken.None));
@@ -224,11 +224,64 @@ public sealed partial class OwnerBootstrapClientTests
         }));
         var client = new OwnerBootstrapClient(BaseAddress, handler);
 
-        Assert.AreEqual("owner-ready", await client.VerifyInstallationAsync(Token, Expectation, CancellationToken.None));
+        Assert.AreEqual("owner-ready", (await client.VerifyInstallationAsync(Token, Expectation, CancellationToken.None)).OwnerBootstrapState);
         var exception = await Assert.ThrowsExactlyAsync<InstallerException>(() => client.VerifyInstallationAsync(
             Token, Expectation with { AgentId = "different-agent" }, CancellationToken.None));
 
         Assert.AreEqual("CameraAgent reported installation identities that differ from the installer manifest.", exception.Message);
+    }
+
+    [TestMethod]
+    [DataRow("test-location", 2, 'e', true, true)]
+    [DataRow("test-location", 2, 'e', false, false)]
+    [DataRow("another-location", 2, 'e', true, false)]
+    [DataRow("test-location", 0, 'd', true, false)]
+    [DataRow("test-location", 1, 'e', true, false)]
+    [DataRow("test-location", 2, 'z', true, false)]
+    [DataRow("test-location", 1, 'd', true, true)]
+    public async Task VerifyInstallation_RequiresMonotonicVerifiedLocation(
+        string locationId, int version, char hashDigit, bool allowNewer, bool accepted)
+    {
+        var hash = new string(hashDigit, 64);
+        var body = System.Text.Json.Nodes.JsonNode.Parse(ValidBody())!.AsObject();
+        body["deploymentLocationId"] = locationId;
+        body["deploymentLocationVersion"] = version;
+        body["deploymentLocationSha256"] = hash;
+        using var handler = new ScriptedHandler((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StringContent(body.ToJsonString()) }));
+        var client = new OwnerBootstrapClient(BaseAddress, handler);
+        var expectation = Expectation with { AllowNewerDeploymentLocation = allowNewer };
+
+        if (accepted)
+        {
+            var verification = await client.VerifyInstallationAsync(Token, expectation, CancellationToken.None);
+            Assert.AreEqual(new VerifiedInstallation("owner-ready", version, hash), verification);
+        }
+        else
+        {
+            await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+                client.VerifyInstallationAsync(Token, expectation, CancellationToken.None));
+        }
+    }
+
+    [TestMethod]
+    public async Task VerifyInstallation_RejectsUnverifiableProtectedLocationHistory()
+    {
+        using var handler = new ScriptedHandler((_, _, _) => Task.FromResult(UnverifiableHistory()));
+        var client = new OwnerBootstrapClient(BaseAddress, handler);
+
+        var error = await Assert.ThrowsExactlyAsync<HttpRequestException>(() =>
+            client.VerifyInstallationAsync(Token, Expectation with { AllowNewerDeploymentLocation = true }, CancellationToken.None));
+
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, error.StatusCode);
+        Assert.AreEqual(1, handler.RequestCount);
+
+        static HttpResponseMessage UnverifiableHistory()
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent(ValidBody()) };
+            response.Headers.Add(OwnerBootstrapClient.VerificationStateHeader, "recovery-required");
+            return response;
+        }
     }
 
     [TestMethod]
@@ -343,10 +396,10 @@ public sealed partial class OwnerBootstrapClientTests
         return ((IPEndPoint)socket.LocalEndPoint!).Port;
     }
 
-    private static Task<string> ReadAsync(OwnerBootstrapClient client, bool verify, CancellationToken cancellationToken)
+    private static async Task<string> ReadAsync(OwnerBootstrapClient client, bool verify, CancellationToken cancellationToken)
         => verify
-            ? client.VerifyInstallationAsync(Token, Expectation, cancellationToken)
-            : client.ReadInstallationStateAsync(Token, cancellationToken);
+            ? (await client.VerifyInstallationAsync(Token, Expectation, cancellationToken)).OwnerBootstrapState
+            : await client.ReadInstallationStateAsync(Token, cancellationToken);
 
     private static async Task WaitForCancellationAsync(CancellationToken cancellationToken)
     {

@@ -13,6 +13,9 @@ public sealed partial class LifecycleContractTests
     [DataRow(LifecycleOperationKind.Upgrade, "timeout")]
     [DataRow(LifecycleOperationKind.Upgrade, "cancel")]
     [DataRow(LifecycleOperationKind.Upgrade, "failure")]
+    [DataRow(LifecycleOperationKind.Upgrade, "location-id")]
+    [DataRow(LifecycleOperationKind.Upgrade, "location-version")]
+    [DataRow(LifecycleOperationKind.Upgrade, "location-hash")]
     [DataRow(LifecycleOperationKind.Upgrade, "plan")]
     [DataRow(LifecycleOperationKind.Backup, "mismatch")]
     [DataRow(LifecycleOperationKind.Backup, "timeout")]
@@ -47,20 +50,20 @@ public sealed partial class LifecycleContractTests
             if (fault is "timeout" or "cancel") await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             if (fault == "failure") return new HttpResponseMessage(HttpStatusCode.InternalServerError)
             { Content = new StringContent("verification-token") };
-            Assert.AreEqual("mismatch", fault, "A plan must never request protected installation state.");
+            Assert.AreNotEqual("plan", fault, "A plan must never request protected installation state.");
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new
                 {
-                    agentId = "changed-current-agent",
+                    agentId = fault == "mismatch" ? "changed-current-agent" : manifest!.ApplicationIdentity.ToString("D"),
                     ownerEmail = manifest!.OwnerEmail,
                     ownerBootstrapState = "owner-password-change-required",
                     configurationSha256 = manifest.ConfigurationSha256,
                     rigProfileSha256 = manifest.RigProfileSha256,
                     scheduleSha256 = manifest.ScheduleSha256,
-                    deploymentLocationId = manifest.DeploymentLocationId,
-                    deploymentLocationVersion = manifest.DeploymentLocationVersion,
-                    deploymentLocationSha256 = manifest.DeploymentLocationSha256,
+                    deploymentLocationId = fault == "location-id" ? "different-location" : manifest.DeploymentLocationId,
+                    deploymentLocationVersion = fault == "location-version" ? manifest.DeploymentLocationVersion - 1 : manifest.DeploymentLocationVersion,
+                    deploymentLocationSha256 = fault == "location-hash" ? new string('f', 64) : manifest.DeploymentLocationSha256,
                     rawIngressRoot = "/app/data/raw",
                     replayProfile = manifest.ReplayProfile.ToString(),
                     catalogId = manifest.Catalog.CatalogId,

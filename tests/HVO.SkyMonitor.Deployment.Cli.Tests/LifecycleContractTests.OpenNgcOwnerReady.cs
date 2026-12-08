@@ -26,7 +26,7 @@ public sealed partial class LifecycleContractTests
         Assert.AreEqual(1, lifecycle.Inner.PauseCount);
         Assert.AreEqual(1, lifecycle.Inner.ResumeCount);
         Assert.IsFalse(lifecycle.CapturePaused);
-        Assert.AreEqual(2, endpoint.VerificationRequests);
+        Assert.AreEqual(3, endpoint.VerificationRequests);
         await AssertOwnerReadyOperationCompletedAsync(fixture, selected.OperationId!.Value);
     }
 
@@ -57,7 +57,7 @@ public sealed partial class LifecycleContractTests
         Assert.AreEqual(2, lifecycle.Inner.PauseCount);
         Assert.AreEqual(2, lifecycle.Inner.ResumeCount);
         Assert.IsFalse(lifecycle.CapturePaused);
-        Assert.AreEqual(5, endpoint.VerificationRequests);
+        Assert.AreEqual(7, endpoint.VerificationRequests);
         await AssertOwnerReadyOperationCompletedAsync(fixture, operation.OperationId);
     }
 
@@ -135,9 +135,10 @@ public sealed partial class LifecycleContractTests
         public FakeLifecycleClient Inner { get; } = new();
         public bool CapturePaused { get; private set; }
 
-        public async Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken)
+        public async Task<LifecycleContinuity> PauseAndDrainAsync(
+            Guid operationId, string verificationToken, CancellationToken cancellationToken, long? expectedVersion = null)
         {
-            var drained = await Inner.PauseAndDrainAsync(operationId, verificationToken, cancellationToken);
+            var drained = await Inner.PauseAndDrainAsync(operationId, verificationToken, cancellationToken, expectedVersion);
             CapturePaused = true;
             return drained;
         }
@@ -150,8 +151,9 @@ public sealed partial class LifecycleContractTests
 
         public Task<LifecycleContinuity> ConfirmDrainedAsync(string verificationToken, CancellationToken cancellationToken)
             => Inner.ConfirmDrainedAsync(verificationToken, cancellationToken);
-        public Task<LifecycleContinuity> ReadContinuityAsync(string verificationToken, CancellationToken cancellationToken)
-            => Inner.ReadContinuityAsync(verificationToken, cancellationToken);
+        public async Task<LifecycleContinuity> ReadContinuityAsync(string verificationToken, CancellationToken cancellationToken)
+            => (await Inner.ReadContinuityAsync(verificationToken, cancellationToken)) with
+            { CaptureState = CapturePaused ? "Paused" : "Running" };
         public Task<LifecycleResumeReceipt> ResumeRecoveryAsync(Guid operationId, Guid commandId, long expectedVersion,
             string verificationToken, CancellationToken cancellationToken)
             => Inner.ResumeRecoveryAsync(operationId, commandId, expectedVersion, verificationToken, cancellationToken);
@@ -162,6 +164,8 @@ public sealed partial class LifecycleContractTests
         private static readonly JsonSerializerOptions VerificationJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
         public int FailVerificationRequests { get; set; }
         public string? CorruptNextField { get; set; }
+        public long? LocationVersion { get; init; }
+        public string? LocationSha256 { get; init; }
         public int VerificationRequests { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -184,7 +188,7 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual("/api/internal/owner-bootstrap/installation-verification", request.RequestUri.AbsolutePath);
             Assert.AreEqual("verification-token", request.Headers.GetValues("X-HVO-Installation-Token").Single());
             VerificationRequests++;
-            if (FailVerificationRequests > 0)
+            if (VerificationRequests > 1 && FailVerificationRequests > 0)
             {
                 FailVerificationRequests--;
                 return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
@@ -202,8 +206,8 @@ public sealed partial class LifecycleContractTests
                 manifest.RigProfileSha256,
                 manifest.ScheduleSha256,
                 manifest.DeploymentLocationId,
-                manifest.DeploymentLocationVersion,
-                manifest.DeploymentLocationSha256,
+                deploymentLocationVersion = LocationVersion ?? manifest.DeploymentLocationVersion,
+                deploymentLocationSha256 = LocationSha256 ?? manifest.DeploymentLocationSha256,
                 rawIngressRoot = "/app/data/raw",
                 replayProfile = manifest.ReplayProfile.ToString(),
                 manifest.Catalog.CatalogId,
@@ -222,7 +226,7 @@ public sealed partial class LifecycleContractTests
                     deepSky.DatabaseSha256
                 }
             }, VerificationJsonOptions)!.AsObject();
-            if (CorruptNextField is { } field)
+            if (VerificationRequests > 1 && CorruptNextField is { } field)
             {
                 CorruptNextField = null;
                 if (field == "deepSkyCatalog") body[field]!["databaseSha256"] = new string('f', 64);

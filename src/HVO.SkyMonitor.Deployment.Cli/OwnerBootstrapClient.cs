@@ -21,10 +21,10 @@ internal interface IOwnerBootstrapClient
     Task<string> ReadStateAsync(string ownerEmail, string password, CancellationToken cancellationToken);
     Task<string> ReadInstallationStateAsync(string verificationToken, CancellationToken cancellationToken);
     // Pre-mutation callers must compare the current running installation, not only read its owner state.
-    Task<string> ReadInstallationStateAsync(
+    Task<VerifiedInstallation> ReadInstallationStateAsync(
         string verificationToken, InstallationVerificationExpectation expectation, CancellationToken cancellationToken)
         => VerifyInstallationAsync(verificationToken, expectation, cancellationToken);
-    Task<string> VerifyInstallationAsync(
+    Task<VerifiedInstallation> VerifyInstallationAsync(
         string verificationToken,
         InstallationVerificationExpectation expectation,
         CancellationToken cancellationToken);
@@ -43,7 +43,18 @@ internal sealed record InstallationVerificationExpectation(
     HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile ReplayProfile,
     HVO.SkyMonitor.Deployment.Contracts.CatalogInstallationIdentity Catalog,
     bool AllowCompletedPasswordReplacement = false,
-    CatalogInstallationIdentity? DeepSkyCatalog = null);
+    CatalogInstallationIdentity? DeepSkyCatalog = null,
+    bool AllowNewerDeploymentLocation = false);
+
+internal sealed record VerifiedInstallation(string OwnerBootstrapState, long DeploymentLocationVersion, string DeploymentLocationSha256)
+{
+    public InstanceManifest ApplyLocationTo(InstanceManifest manifest)
+        => DeploymentLocationVersion <= manifest.DeploymentLocationVersion ? manifest : manifest with
+        {
+            DeploymentLocationVersion = DeploymentLocationVersion,
+            DeploymentLocationSha256 = DeploymentLocationSha256
+        };
+}
 
 internal sealed class OwnerBootstrapClient(
     Uri baseAddress,
@@ -169,7 +180,7 @@ internal sealed class OwnerBootstrapClient(
             ?? throw new InstallerException("Owner bootstrap status omitted its state.");
     }
 
-    public async Task<string> VerifyInstallationAsync(
+    public async Task<VerifiedInstallation> VerifyInstallationAsync(
         string verificationToken,
         InstallationVerificationExpectation expectation,
         CancellationToken cancellationToken)
@@ -177,6 +188,17 @@ internal sealed class OwnerBootstrapClient(
         using var json = await ReadInstallationVerificationAsync(verificationToken, cancellationToken).ConfigureAwait(false);
         var value = json.RootElement;
         var ownerBootstrapState = value.GetProperty("ownerBootstrapState").GetString();
+        // This token-protected endpoint in beta.1 loads the installation snapshot with strict retained
+        // validation. Its location identity comes from the verified protected history on the instance.
+        var locationSha256 = value.TryGetProperty("deploymentLocationSha256", out var locationHash) &&
+                             locationHash.ValueKind == JsonValueKind.String ? locationHash.GetString() : null;
+        var locationMatches = value.TryGetProperty("deploymentLocationVersion", out var locationVersion) &&
+                              locationVersion.ValueKind == JsonValueKind.Number &&
+                              locationVersion.TryGetInt64(out var version) &&
+                              locationSha256 is { Length: 64 } && locationSha256.All(Uri.IsHexDigit) &&
+                              (version == expectation.DeploymentLocationVersion
+                                  ? locationSha256.Equals(expectation.DeploymentLocationSha256, StringComparison.OrdinalIgnoreCase)
+                                  : expectation.AllowNewerDeploymentLocation && version > expectation.DeploymentLocationVersion);
         var replayProfileMatches = value.TryGetProperty("replayProfile", out var replayProfile)
             ? replayProfile.GetString() == expectation.ReplayProfile.ToString()
             : expectation.ReplayProfile == HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.InProcess;
@@ -190,11 +212,10 @@ internal sealed class OwnerBootstrapClient(
                       Lower(value, "rigProfileSha256") == expectation.RigProfileSha256 &&
                       Lower(value, "scheduleSha256") == expectation.ScheduleSha256 &&
                       value.GetProperty("deploymentLocationId").GetString() == expectation.DeploymentLocationId &&
-                       value.GetProperty("deploymentLocationVersion").GetInt64() == expectation.DeploymentLocationVersion &&
-                       Lower(value, "deploymentLocationSha256") == expectation.DeploymentLocationSha256 &&
-                       value.GetProperty("rawIngressRoot").GetString() == "/app/data/raw" &&
-                       replayProfileMatches &&
-                       value.GetProperty("catalogId").GetString() == expectation.Catalog.CatalogId &&
+                      locationMatches &&
+                      value.GetProperty("rawIngressRoot").GetString() == "/app/data/raw" &&
+                      replayProfileMatches &&
+                      value.GetProperty("catalogId").GetString() == expectation.Catalog.CatalogId &&
                       value.GetProperty("packageVersion").GetString() == expectation.Catalog.PackageVersion &&
                       value.GetProperty("schemaVersion").GetString() == expectation.Catalog.SchemaVersion &&
                       value.GetProperty("preprocessingVersion").GetString() == expectation.Catalog.PreprocessingVersion &&
@@ -213,7 +234,7 @@ internal sealed class OwnerBootstrapClient(
         {
             throw new InstallerException("CameraAgent reported installation identities that differ from the installer manifest.");
         }
-        return ownerBootstrapState!;
+        return new VerifiedInstallation(ownerBootstrapState!, locationVersion.GetInt64(), Convert.ToHexStringLower(Convert.FromHexString(locationSha256!)));
     }
 
     public async Task<string> ReadInstallationStateAsync(
