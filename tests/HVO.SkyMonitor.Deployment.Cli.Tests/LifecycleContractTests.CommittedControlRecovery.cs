@@ -25,7 +25,7 @@ public sealed partial class LifecycleContractTests
         var ordinary = new FakeLifecycleClient();
         if (kind == LifecycleOperationKind.Rollback)
         {
-            ordinary.WithRunningCapture().RejectNextResume = true;
+            ordinary.WithRunningCapture(fixture.Paths).RejectNextResume = true;
             await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentLifecycleManager.ExecuteAsync(
                 fixture.Request(LifecycleOperationKind.Upgrade) with
                 { ImageReference = candidate, NoDownload = true }, fixture.Runner,

@@ -33,7 +33,7 @@ public sealed partial class LifecycleContractTests
     {
         using var fixture = await BackupFixtureAsync();
         var bulk = SeedBulk(fixture.Paths, filesPerTree: 3);
-        var lifecycle = new FakeLifecycleClient().WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
         using var error = new StringWriter();
 
         var result = await BackupAsync(fixture, lifecycle, error: error);

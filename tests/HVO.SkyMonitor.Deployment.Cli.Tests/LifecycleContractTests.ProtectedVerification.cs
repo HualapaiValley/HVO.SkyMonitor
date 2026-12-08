@@ -40,7 +40,7 @@ public sealed partial class LifecycleContractTests
         };
         var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, CancellationToken.None);
         var request = (kind == LifecycleOperationKind.Upgrade ? upgrade : fixture.Request(kind)) with { DryRun = fault == "plan" };
-        var lifecycle = new FakeLifecycleClient().WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
         var stopBefore = fixture.Runner.ComposeStopCount;
         var upBefore = fixture.Runner.ComposeUpCount;
         var restartBefore = fixture.Runner.ComposeRestartCount;

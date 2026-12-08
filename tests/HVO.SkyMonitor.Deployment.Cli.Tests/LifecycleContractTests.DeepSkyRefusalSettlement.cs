@@ -38,7 +38,7 @@ public sealed partial class LifecycleContractTests
     public async Task DeepSkySelectionFailedAfterMutationKeepsItsRestoredFailure()
     {
         using var fixture = await DeepSkyFixtureAsync();
-        var lifecycle = new FakeLifecycleClient { DrainedProcessingPending = 3 }.WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient { DrainedProcessingPending = 3 }.WithRunningCapture(fixture.Paths);
 
         await Assert.ThrowsExactlyAsync<InstallerException>(() => DeepSkySettlingTransitionAsync(
             fixture, DeepSkyIdentity(fixture), lifecycle, new FakeOwnerClient(fixture.ApplicationIdentity)));

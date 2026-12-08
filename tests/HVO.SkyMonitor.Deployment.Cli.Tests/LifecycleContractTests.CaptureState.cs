@@ -15,7 +15,7 @@ public sealed partial class LifecycleContractTests
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
         var lifecycle = new FakeLifecycleClient();
-        if (running) lifecycle.WithRunningCapture();
+        if (running) lifecycle.WithRunningCapture(fixture.Paths);
         var owner = new FakeOwnerClient(fixture.ApplicationIdentity);
 
         Assert.IsNotNull((await RunAsync(fixture.Request(LifecycleOperationKind.Backup))).Backup);

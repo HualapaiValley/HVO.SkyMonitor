@@ -21,7 +21,7 @@ public sealed partial class LifecycleContractTests
     {
         using var fixture = await LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Installed);
         ConfigureNotesCandidate(fixture);
-        var lifecycle = new FakeLifecycleClient().WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
         using var output = new ObservingWriter<MutationState>(() => Mutations(fixture, lifecycle));
         using var error = new ObservingWriter<MutationState>(() => Mutations(fixture, lifecycle));
 
@@ -202,7 +202,7 @@ public sealed partial class LifecycleContractTests
         using var fixture = await LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Installed);
         ConfigureNotesCandidate(fixture);
         fixture.Runner.RejectNextStop = true;
-        var lifecycle = new FakeLifecycleClient().WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
         using var output = new ObservingWriter<MutationState>(() => Mutations(fixture, lifecycle));
         using var error = new ObservingWriter<MutationState>(() => Mutations(fixture, lifecycle));
 

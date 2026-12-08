@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.Deployment;
@@ -13,6 +14,44 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task NonSiloAcceptedPauseWithDrainTimeout(bool stableOwner)
+    {
+        using var fixture = await BaselineUpgradeFixtureAsync();
+        Assert.IsNull(fixture.Manifest.Silo);
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
+        using var endpoint = new DrainTimeoutEndpoint(fixture, stableOwner);
+        var lifecycle = new CameraAgentLifecycleClient(new Uri("http://lifecycle.invalid"), endpoint,
+            new LifecycleBudgets(TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(10)));
+
+        var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() => RunCaptureRecoveryAsync(fixture, UpgradeRequest(fixture), lifecycle));
+
+        StringAssert.Contains(failure.Message, "retained journal and diagnostics", StringComparison.Ordinal);
+        StringAssert.Contains(failure.InnerException!.Message, "did not reach a durable drained boundary", StringComparison.Ordinal);
+        StringAssert.Contains(failure.InnerException.Message, "leased raw/lane/processing 1/0/0", StringComparison.Ordinal);
+        Assert.AreEqual(fixture.Manifest.Image.ImageId, fixture.Runner.ActiveImageId);
+        var failed = await CameraAgentLifecycleManager.ReadOperationAsync(fixture.Paths.LifecycleStatePath, CancellationToken.None);
+        Assert.AreEqual(InstallationStatus.Failed, failed!.Status);
+        Assert.IsTrue(failed.CaptureWasRunning is true);
+        Assert.IsFalse(failed.MutationStarted);
+        Assert.AreEqual(failed.OperationId, endpoint.LastResumeOwner);
+        Assert.AreEqual(1, endpoint.ResumeAttempts);
+        Assert.AreEqual("Running", (await lifecycle.ReadContinuityAsync("lifecycle-token", CancellationToken.None)).CaptureState);
+
+        var retry = await RunCaptureRecoveryAsync(fixture, UpgradeRequest(fixture), lifecycle);
+
+        Assert.AreEqual("completed", retry.Outcome);
+        Assert.AreEqual(CandidateImageId, retry.Image!.ImageId);
+        Assert.AreEqual(retry.OperationId, endpoint.LastResumeOwner);
+        Assert.AreEqual(2, endpoint.PauseAttempts);
+        Assert.AreEqual(2, endpoint.ResumeAttempts);
+        Assert.AreEqual("Running", (await lifecycle.ReadContinuityAsync("lifecycle-token", CancellationToken.None)).CaptureState);
+        Assert.AreEqual(1L, Scalar(RawIngressPath(fixture.Paths), "SELECT COUNT(*) FROM capture_control_state WHERE state = 'running';"));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task UpgradeDoesNotResumeAnOperatorPauseThatWonTheDrainRace(bool silo)
     {
         using var fixture = silo
@@ -20,11 +59,11 @@ public sealed partial class LifecycleContractTests
             : await BaselineUpgradeFixtureAsync();
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
-        if (silo) BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
         var lifecycle = new PauseOwnershipClient { Running = true };
         lifecycle.OnPause = () =>
         {
-            if (silo) SeedSiloPause(fixture, "operator-pause", "operator", 42);
+            RecordChangedPause(fixture.Paths, "operator-pause", "operator", 42);
             lifecycle.Running = false;
         };
 
@@ -171,6 +210,61 @@ public sealed partial class LifecycleContractTests
         LifecycleFixture fixture, LifecycleRequest request, ICameraAgentLifecycleClient lifecycle, IProcessRunner? runner = null)
         => CameraAgentLifecycleManager.ExecuteAsync(request, runner ?? fixture.Runner, _ => lifecycle,
             _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid, CancellationToken.None, error: TextWriter.Null);
+
+    private sealed class DrainTimeoutEndpoint(LifecycleFixture fixture, bool stableOwner) : HttpMessageHandler
+    {
+        private bool _running = true;
+        private long _version;
+        public int PauseAttempts { get; private set; }
+        public int ResumeAttempts { get; private set; }
+        public Guid? LastResumeOwner { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            switch (request.RequestUri!.AbsolutePath)
+            {
+                case "/api/internal/deployment/lifecycle/state":
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = JsonContent.Create(new
+                        {
+                            captureControl = new { value = new { state = _running ? "Running" : "Paused", version = _version } },
+                            rawIngress = new { value = new { pendingCount = 0, leasedCount = !_running && PauseAttempts == 1 ? 1 : 0 } },
+                            captureLanes = new { value = new { pendingCount = 0, leasedCount = 0 } },
+                            captureProcessing = new { value = new { pendingCount = 0, leasedCount = 0 } },
+                            captureSequence = 100
+                        })
+                    };
+                case "/api/internal/deployment/lifecycle/pause":
+                    using (var payload = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(cancellationToken)))
+                    {
+                        var command = payload.RootElement.GetProperty("operationId").GetGuid();
+                        var owner = payload.RootElement.GetProperty("ownerOperationId").GetGuid();
+                        var reason = payload.RootElement.GetProperty("reason").GetString();
+                        Assert.AreEqual(_version, payload.RootElement.GetProperty("expectedVersion").GetInt64());
+                        Assert.AreEqual($"transactional lifecycle operation {owner:D} pause", reason);
+                        _version += 2;
+                        RecordChangedPause(fixture.Paths, $"lifecycle:{command:D}:pause",
+                            $"installer-lifecycle:{(stableOwner ? owner : command):D}", _version, reason,
+                            expectedVersion: _version - 2);
+                        PauseAttempts++;
+                        _running = false;
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                case "/api/internal/deployment/lifecycle/resume":
+                    using (var payload = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(cancellationToken)))
+                        LastResumeOwner = payload.RootElement.GetProperty("ownerOperationId").GetGuid();
+                    ResumeAttempts++;
+                    _running = true;
+                    ExecuteSql(RawIngressPath(fixture.Paths), FormattableString.Invariant($"""
+                        UPDATE capture_control_state SET state = 'running', version = {++_version} WHERE state_key = 1;
+                        """));
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                default:
+                    throw new AssertFailedException($"Unexpected lifecycle route {request.RequestUri.AbsolutePath}.");
+            }
+        }
+    }
 
     private sealed class PauseOwnershipClient : ICameraAgentLifecycleClient
     {

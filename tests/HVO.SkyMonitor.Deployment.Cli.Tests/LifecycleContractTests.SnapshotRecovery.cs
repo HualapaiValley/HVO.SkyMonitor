@@ -337,7 +337,9 @@ public sealed partial class LifecycleContractTests
 
         public Task<LifecycleContinuity> PauseAndDrainAsync(Guid operationId, string verificationToken, CancellationToken cancellationToken, long? expectedVersion = null)
         {
-            Move("paused");
+            var current = ReadBoundary();
+            if (current.CaptureState == "Paused") return Task.FromResult(current);
+            RecordChangedPause(paths, $"lifecycle:{Guid.NewGuid():D}:pause", $"installer-lifecycle:{operationId:D}", current.CaptureVersion + 1);
             return Task.FromResult(ReadBoundary());
         }
 

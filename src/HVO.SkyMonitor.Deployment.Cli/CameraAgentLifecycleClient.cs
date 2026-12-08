@@ -149,7 +149,7 @@ internal sealed class CameraAgentLifecycleClient(
             // The stable pause owner (#1966): a first-boot-profile CameraAgent lets a resume lift only the pause its own
             // operation placed. Other CameraAgents ignore it and keep the command identity as the owner.
             ["ownerOperationId"] = operationId,
-            ["reason"] = $"transactional lifecycle operation {operationId:D} {action}"
+            ["reason"] = CommandReason(operationId, action)
         };
         if (expectedVersion is not null) payload["expectedVersion"] = expectedVersion.Value;
         var route = new Uri($"/api/internal/deployment/lifecycle/{action}", UriKind.Relative);
@@ -214,6 +214,9 @@ internal sealed class CameraAgentLifecycleClient(
             throw new InstallerException("CameraAgent returned an invalid recovery command receipt.");
         }
     }
+
+    internal static string CommandReason(Guid operationId, string action)
+        => $"transactional lifecycle operation {operationId:D} {action}";
 
     private TimeSpan RetryDelay(HttpResponseMessage response, DateTimeOffset deadline)
     {

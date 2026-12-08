@@ -1066,7 +1066,7 @@ public sealed partial class LifecycleContractTests
             _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid, CancellationToken.None);
         Assert.AreEqual(selected.PackageVersion, selectedResult.Catalog!.PackageVersion);
 
-        var pendingRollback = new FakeLifecycleClient { DrainedProcessingPending = 1 };
+        var pendingRollback = new FakeLifecycleClient { DrainedProcessingPending = 1 }.WithRunningCapture(fixture.Paths);
         var rollbackRefusal = await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentLifecycleManager.ExecuteAsync(
             fixture.Request(LifecycleOperationKind.CatalogRollback), fixture.Runner,
             _ => pendingRollback, _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid,
@@ -1185,7 +1185,7 @@ public sealed partial class LifecycleContractTests
         var candidateImageId = $"sha256:{new string('8', 64)}";
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             candidateReference, candidateImageId, fixture.Uid, fixture.Gid);
-        var lifecycle = new FakeLifecycleClient { RejectNextResume = true, DrainedReplayPending = 4, DrainedReplayLeased = 1 }.WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient { RejectNextResume = true, DrainedReplayPending = 4, DrainedReplayLeased = 1 }.WithRunningCapture(fixture.Paths);
         var request = fixture.Request(LifecycleOperationKind.Upgrade) with
         {
             ImageReference = candidateReference,
@@ -1227,7 +1227,7 @@ public sealed partial class LifecycleContractTests
             InstanceLifecycleCondition.Installed,
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner);
         using var release = CandidateRelease(fixture, out var candidateImageId);
-        var lifecycle = new FakeLifecycleClient { RejectNextResume = true }.WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient { RejectNextResume = true }.WithRunningCapture(fixture.Paths);
         var request = fixture.Request(LifecycleOperationKind.Upgrade) with
         {
             Release = release.Folder,
@@ -2833,6 +2833,7 @@ public sealed partial class LifecycleContractTests
 
     private sealed class FakeLifecycleClient : ICameraAgentLifecycleClient
     {
+        private InstallationPaths? _capturePaths;
         public bool RejectNextResume { get; set; }
         public bool LoseNextAppliedResumeAcknowledgement { get; set; }
         public long ConfirmedCaptureVersion { get; set; } = 42;
@@ -2852,8 +2853,9 @@ public sealed partial class LifecycleContractTests
         public LifecycleContinuity RecoveryContinuity { get; set; } =
             new("Paused", 2, 1812, 0, 0, 0, 0, 0, 0, ReplayCatalogIndependent: true);
 
-        public FakeLifecycleClient WithRunningCapture()
+        public FakeLifecycleClient WithRunningCapture(InstallationPaths paths)
         {
+            _capturePaths = paths;
             RecoveryContinuity = RecoveryContinuity with { CaptureState = "Running" };
             return this;
         }
@@ -2898,15 +2900,24 @@ public sealed partial class LifecycleContractTests
         {
             Assert.AreEqual("lifecycle-token", verificationToken);
             PauseCount++;
-            return Task.FromResult(new LifecycleContinuity("Paused", 42, 100, 0, 0, 0, 0, DrainedProcessingPending, 0,
-                ReplayPending: DrainedReplayPending, ReplayLeased: DrainedReplayLeased));
+            var paused = new LifecycleContinuity("Paused", 42, 100, 0, 0, 0, 0, DrainedProcessingPending, 0,
+                ReplayPending: DrainedReplayPending, ReplayLeased: DrainedReplayLeased);
+            if (_capturePaths is { } paths && RecoveryContinuity.CaptureState == "Running")
+            {
+                if (!File.Exists(RawIngressPath(paths))) BaselineStateFixture.CreateRawIngress(RawIngressPath(paths));
+                paused = paused with { CaptureVersion = Math.Max(42, RecoveryContinuity.CaptureVersion + 2) };
+                RecordChangedPause(paths, $"lifecycle:{Guid.NewGuid():D}:pause", $"installer-lifecycle:{operationId:D}", paused.CaptureVersion);
+                RecoveryContinuity = RecoveryContinuity with { CaptureState = "Paused", CaptureVersion = paused.CaptureVersion };
+            }
+            return Task.FromResult(paused);
         }
 
         public Task<LifecycleContinuity> ConfirmDrainedAsync(string verificationToken, CancellationToken cancellationToken)
         {
             Assert.AreEqual("lifecycle-token", verificationToken);
             ConfirmCount++;
-            return Task.FromResult(new LifecycleContinuity("Paused", ConfirmedCaptureVersion, 100, 0, 0, 0, 0, 0, 0,
+            return Task.FromResult(new LifecycleContinuity("Paused", _capturePaths is null ? ConfirmedCaptureVersion : RecoveryContinuity.CaptureVersion,
+                100, 0, 0, 0, 0, 0, 0,
                 ReplayPending: DrainedReplayPending, ReplayLeased: DrainedReplayLeased));
         }
 
@@ -2918,7 +2929,7 @@ public sealed partial class LifecycleContractTests
             if (LoseNextAppliedResumeAcknowledgement)
             {
                 LoseNextAppliedResumeAcknowledgement = false;
-                RecoveryContinuity = RecoveryContinuity with { CaptureState = "Running", CaptureVersion = RecoveryContinuity.CaptureVersion + 1 };
+                MoveCaptureToRunning();
                 throw new HttpRequestException("simulated lost acknowledgement after resume applied");
             }
             if (RejectNextResume)
@@ -2926,7 +2937,19 @@ public sealed partial class LifecycleContractTests
                 RejectNextResume = false;
                 throw new HttpRequestException("simulated lost resume acknowledgement");
             }
+            if (_capturePaths is not null) MoveCaptureToRunning();
             return Task.CompletedTask;
+        }
+
+        private void MoveCaptureToRunning()
+        {
+            RecoveryContinuity = RecoveryContinuity with { CaptureState = "Running", CaptureVersion = RecoveryContinuity.CaptureVersion + 1 };
+            if (_capturePaths is { } paths)
+            {
+                ExecuteSql(RawIngressPath(paths), FormattableString.Invariant($"""
+                    UPDATE capture_control_state SET state = 'running', version = {RecoveryContinuity.CaptureVersion} WHERE state_key = 1;
+                    """));
+            }
         }
     }
 

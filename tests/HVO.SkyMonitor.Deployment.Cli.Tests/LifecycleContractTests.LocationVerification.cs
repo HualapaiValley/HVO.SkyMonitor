@@ -92,7 +92,7 @@ public sealed partial class LifecycleContractTests
 
         using var endpoint = LocationEndpoint(fixture, scenario);
         var owner = new OwnerBootstrapClient(new Uri("http://verification.invalid"), endpoint);
-        var lifecycle = new FakeLifecycleClient().WithRunningCapture();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
 
         await AssertLocationTransitionAsync(fixture, scenario, endpoint, async () =>
         {
@@ -122,7 +122,7 @@ public sealed partial class LifecycleContractTests
         var candidate = deepSky ? DeepSkyIdentity(fixture) : fixture.Manifest.Catalog with { PackageVersion = "hyg-v4.4-p4-s3-r2" };
         using var endpoint = LocationEndpoint(fixture, scenario, deepSky ? null : candidate);
         var owner = new OwnerBootstrapClient(new Uri("http://verification.invalid"), endpoint);
-        var lifecycle = new OwnerReadyCaptureClient();
+        var lifecycle = new OwnerReadyCaptureClient(fixture.Paths);
 
         await AssertLocationTransitionAsync(fixture, scenario, endpoint, async () =>
         {

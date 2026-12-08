@@ -18,7 +18,7 @@ public sealed partial class LifecycleContractTests
         using var fixture = await PrepareOwnerReadyFixtureAsync(action);
         using var endpoint = new OwnerReadyInstallationEndpoint(fixture);
         var owner = new OwnerBootstrapClient(new Uri("http://verification.invalid"), endpoint);
-        var lifecycle = new OwnerReadyCaptureClient();
+        var lifecycle = new OwnerReadyCaptureClient(fixture.Paths);
         var selected = await OwnerReadyTransitionAsync(fixture, action, lifecycle, owner);
 
         Assert.AreEqual(action == "select" ? DeepSkyIdentity(fixture) : null, selected.DeepSkyCatalog);
@@ -40,7 +40,7 @@ public sealed partial class LifecycleContractTests
         using var fixture = await PrepareOwnerReadyFixtureAsync(action);
         using var endpoint = new OwnerReadyInstallationEndpoint(fixture) { FailVerificationRequests = 2 };
         var owner = new OwnerBootstrapClient(new Uri("http://verification.invalid"), endpoint);
-        var lifecycle = new OwnerReadyCaptureClient();
+        var lifecycle = new OwnerReadyCaptureClient(fixture.Paths);
         var interrupted = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
             OwnerReadyTransitionAsync(fixture, action, lifecycle, owner));
         StringAssert.Contains(interrupted.Message, "recovery is incomplete", StringComparison.Ordinal);
@@ -72,7 +72,7 @@ public sealed partial class LifecycleContractTests
         using var fixture = await PrepareOwnerReadyFixtureAsync("select");
         using var endpoint = new OwnerReadyInstallationEndpoint(fixture) { CorruptNextField = field };
         var owner = new OwnerBootstrapClient(new Uri("http://verification.invalid"), endpoint);
-        var lifecycle = new OwnerReadyCaptureClient();
+        var lifecycle = new OwnerReadyCaptureClient(fixture.Paths);
         var error = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
             OwnerReadyTransitionAsync(fixture, "select", lifecycle, owner));
         StringAssert.Contains(error.Message, "original selections were restored", StringComparison.Ordinal);
@@ -130,9 +130,9 @@ public sealed partial class LifecycleContractTests
         Assert.AreEqual(LifecycleOperationPhase.Completed, operation.Phase);
     }
 
-    private sealed class OwnerReadyCaptureClient : ICameraAgentLifecycleClient
+    private sealed class OwnerReadyCaptureClient(InstallationPaths paths) : ICameraAgentLifecycleClient
     {
-        public FakeLifecycleClient Inner { get; } = new();
+        public FakeLifecycleClient Inner { get; } = new FakeLifecycleClient().WithRunningCapture(paths);
         public bool CapturePaused { get; private set; }
 
         public async Task<LifecycleContinuity> PauseAndDrainAsync(

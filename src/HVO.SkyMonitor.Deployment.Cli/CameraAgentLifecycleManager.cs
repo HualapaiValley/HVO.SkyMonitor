@@ -959,7 +959,7 @@ internal sealed partial class CameraAgentLifecycleManager
                             operation with { ExpectedOwnerBootstrapState = expectedOwnerState },
                             settlement.Token).ConfigureAwait(false);
                     }
-                    await RestoreCaptureAsync(lifecycle, paths, manifest, operation with { Phase = failedPhase }, lifecycleControlToken, settlement.Token)
+                    await RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleControlToken, settlement.Token)
                         .ConfigureAwait(false);
                     operation = operation with { Phase = LifecycleOperationPhase.Prepared, MutationStarted = false };
                 }
@@ -1224,7 +1224,7 @@ internal sealed partial class CameraAgentLifecycleManager
         // A Silo reinstall can finish an uninstall's pause only while the preceding
         // uninstall or this reinstall still owns the latest changed command.
         var resumeOwner = manifest.Silo is null ? null :
-            await ReadSiloPauseOwnerAsync(paths, postMutation.CaptureVersion, operation.OperationId,
+            await ReadPauseOwnerAsync(paths, postMutation.CaptureVersion, operation.OperationId,
                 manifest.LastLifecycleOperationId, cancellationToken).ConfigureAwait(false);
         operation = await RecordAsync(paths, operation with
         {
@@ -1281,26 +1281,31 @@ internal sealed partial class CameraAgentLifecycleManager
         ICameraAgentLifecycleClient lifecycle, InstallationPaths paths, InstanceManifest manifest,
         LifecycleOperationState operation, string token, CancellationToken cancellationToken)
     {
-        if (operation.CaptureWasRunning is false || manifest.Silo is not null)
+        var state = await ReadInitializedSiloCaptureAsync(lifecycle, token, LifecycleBudgets.Default, cancellationToken)
+            .ConfigureAwait(false);
+        if (CaptureWasRunning(state))
+            return;
+        if (operation.CaptureWasRunning is false)
         {
-            var state = await ReadInitializedSiloCaptureAsync(lifecycle, token, LifecycleBudgets.Default, cancellationToken)
-                .ConfigureAwait(false);
-            if (CaptureWasRunning(state))
-                return;
-            state = await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
-            // Reading Running before the drain does not establish ownership of a later pause.
-            // Older journals may also lack that original state entirely.
-            if (operation.CaptureWasRunning is false ||
-                await ReadSiloPauseOwnerAsync(paths, state.CaptureVersion, operation.OperationId, null, cancellationToken)
-                    .ConfigureAwait(false) != operation.OperationId)
-                return;
-        }
-        else if (operation.Phase is LifecycleOperationPhase.Planned or LifecycleOperationPhase.Prepared or LifecycleOperationPhase.CandidateValidated)
-        {
-            // The pre-drain record only proves that the command was about to be sent.
+            await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
             return;
         }
-        await lifecycle.ResumeAsync(operation.OperationId, token, cancellationToken).ConfigureAwait(false);
+
+        var pausePending = state.CaptureState == "PauseRequested";
+        if (pausePending)
+            state = await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
+
+        // The journal can prove a completed pause even when leases prevented the drain from being confirmed.
+        // Once ownership is known, resuming capture does not require those leases to clear.
+        if (await ReadPauseOwnerAsync(paths, state.CaptureVersion, operation.OperationId, null, cancellationToken,
+                allowCommandOwner: manifest.Silo is null).ConfigureAwait(false) == operation.OperationId)
+        {
+            await lifecycle.ResumeAsync(operation.OperationId, token, cancellationToken).ConfigureAwait(false);
+        }
+        else if (!pausePending)
+        {
+            await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     internal static async Task<LifecycleContinuity> ReadInitializedSiloCaptureAsync(
@@ -1341,19 +1346,22 @@ internal sealed partial class CameraAgentLifecycleManager
             var state = await lifecycle.ReadContinuityAsync(token, cancellationToken).ConfigureAwait(false);
             if (state.CaptureState == "Paused" &&
                 state.CaptureVersion == operation.PostMutationContinuity?.CaptureVersion &&
-                await ReadSiloPauseOwnerAsync(paths, state.CaptureVersion, owner, null, cancellationToken)
+                await ReadPauseOwnerAsync(paths, state.CaptureVersion, owner, null, cancellationToken)
                     .ConfigureAwait(false) == owner)
                 await lifecycle.ResumeAsync(owner, token, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private static async Task<Guid?> ReadSiloPauseOwnerAsync(
-        InstallationPaths paths, long version, Guid operationId, Guid? uninstallId, CancellationToken cancellationToken)
+    private static async Task<Guid?> ReadPauseOwnerAsync(
+        InstallationPaths paths, long version, Guid operationId, Guid? uninstallId, CancellationToken cancellationToken,
+        bool allowCommandOwner = false)
     {
-        using var database = OpenSiloStateDatabase(paths.StateRoot, "raw/journal/raw-ingress.db");
+        var path = CameraAgentStateLayout.RawIngressDatabasePath(paths.StateRoot);
+        if (!File.Exists(path)) return null;
+        using var database = OpenStateDatabase(path);
         using var command = database.CreateCommand();
         command.CommandText = """
-            SELECT c.actor
+            SELECT c.actor, c.idempotency_key, COALESCE(c.reason, '')
             FROM capture_control_state s
             JOIN capture_control_commands c ON c.rowid = (SELECT MAX(rowid) FROM capture_control_commands)
             WHERE s.state_key = 1 AND s.state = 'paused' AND s.version = $version
@@ -1361,10 +1369,20 @@ internal sealed partial class CameraAgentLifecycleManager
               AND c.status = 'completed' AND c.changed = 1 AND c.result_version = s.version;
             """;
         command.Parameters.AddWithValue("$version", version);
-        var actor = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
-        if (actor == $"installer-lifecycle:{operationId:D}")
+        using var row = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        const string actorPrefix = "installer-lifecycle:";
+        var actor = row.GetString(0);
+        if (actor == $"{actorPrefix}{operationId:D}")
             return operationId;
-        return uninstallId is { } previous && actor == $"installer-lifecycle:{previous:D}" ? previous : null;
+        // Without the first-boot profile, CameraAgent uses the request's command ID for the actor.
+        // Match both the lifecycle command key and the reason that binds that command to this operation.
+        if (allowCommandOwner && actor.StartsWith(actorPrefix, StringComparison.Ordinal) &&
+            Guid.TryParseExact(actor.AsSpan(actorPrefix.Length), "D", out var commandId) &&
+            row.GetString(1) == $"lifecycle:{commandId:D}:pause" &&
+            row.GetString(2) == CameraAgentLifecycleClient.CommandReason(operationId, "pause"))
+            return operationId;
+        return uninstallId is { } previous && actor == $"{actorPrefix}{previous:D}" ? previous : null;
     }
 
     private static async Task<LifecycleResult> PurgeAsync(
