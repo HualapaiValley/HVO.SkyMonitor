@@ -19,7 +19,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 public sealed class OperatorSettingsApiKeyTests
 {
     private const string SettingsPath = "/api/v1/operations/settings";
-    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather"];
+    private static readonly string[] GroupOrder = ["site", "location", "sceneContent", "skyMap", "camera", "virtualSky", "schedule", "currentSky", "orbitalElements", "satellitePlanning", "timeDataRefresh", "spaceWeather", "timeLapses", "nightlyProducts", "transientDetection"];
 
     [TestMethod]
     [DoNotParallelize]
@@ -59,6 +59,22 @@ public sealed class OperatorSettingsApiKeyTests
                 var skyMap = groups.Single(group => group.GetProperty("group").GetString() == "skyMap");
                 Assert.IsFalse(skyMap.GetProperty("canWrite").GetBoolean());
             }
+
+            // The literal Scene Content preview and the parameterized Automation preview accept different bodies.
+            using var scenePreview = await reader.PostAsJsonAsync(new Uri($"{SettingsPath}/sceneContent/preview", UriKind.Relative),
+                new Dictionary<string, string> { ["sceneContent.depthPreset"] = "Deep" }).ConfigureAwait(false);
+            var scenePreviewJson = await scenePreview.Content.ReadAsStringAsync().ConfigureAwait(false);
+            Assert.AreEqual(HttpStatusCode.OK, scenePreview.StatusCode, scenePreviewJson);
+            using var sceneDocument = JsonDocument.Parse(scenePreviewJson);
+            Assert.AreEqual("Deep", sceneDocument.RootElement.GetProperty("depthPreset").GetString());
+
+            using var automationPreview = await reader.PostAsJsonAsync(new Uri($"{SettingsPath}/transientDetection/preview", UriKind.Relative),
+                new { expectedVersion = "unavailable", values = new Dictionary<string, string> { ["transientDetection.mode"] = "Edge" } })
+                .ConfigureAwait(false);
+            var automationPreviewJson = await automationPreview.Content.ReadAsStringAsync().ConfigureAwait(false);
+            Assert.AreEqual(HttpStatusCode.OK, automationPreview.StatusCode, automationPreviewJson);
+            using var automationDocument = JsonDocument.Parse(automationPreviewJson);
+            Assert.AreEqual("transientDetection", automationDocument.RootElement.GetProperty("group").GetProperty("group").GetString());
 
             var change = new { expectedVersion = "unavailable", values = new Dictionary<string, int> { ["skyMap.maximumObjects"] = 400 } };
             using var readChange = await reader.PutAsJsonAsync(new Uri($"{SettingsPath}/skyMap", UriKind.Relative), change)

@@ -4240,7 +4240,7 @@ public sealed partial class TransientWorkerRuntimeTests
         }
     }
 
-    private static async Task StageVirtualFramesAsync(
+    internal static async Task StageVirtualFramesAsync(
         ServiceProvider provider,
         CameraModuleConfig cameraConfiguration,
         DateTimeOffset epoch,
@@ -4547,7 +4547,7 @@ public sealed partial class TransientWorkerRuntimeTests
         Assert.IsFalse(await reader.ReadAsync().ConfigureAwait(false));
     }
 
-    private static CameraModuleConfig CreateConfiguration(
+    internal static CameraModuleConfig CreateConfiguration(
         VirtualTransientScenarioDefinition? scenario = null,
         VirtualCloudScenarioDefinition? cloudScenario = null,
         int width = 64,
@@ -4593,7 +4593,7 @@ public sealed partial class TransientWorkerRuntimeTests
             AgentId: "transient-runtime-agent");
     }
 
-    private static VirtualTransientScenarioDefinition CreateOneFrameScenario(
+    internal static VirtualTransientScenarioDefinition CreateOneFrameScenario(
         DateTimeOffset epoch,
         double offsetSeconds = 20) => new()
         {
@@ -4689,7 +4689,7 @@ public sealed partial class TransientWorkerRuntimeTests
         ]
     };
 
-    private static ServiceProvider CreateProvider(
+    internal static ServiceProvider CreateProvider(
         string root,
         int? maximumAdjacentStartIntervalSeconds = null,
         ITransientRuntimeFaultInjector? faultInjector = null,

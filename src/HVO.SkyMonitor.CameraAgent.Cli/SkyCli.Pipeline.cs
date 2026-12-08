@@ -239,7 +239,7 @@ internal static partial class SkyCli
                 if (path == "-" && context.Host.IsInteractive)
                     throw new SkyCliUsageException("Redirect a graph JSON document to standard input to use '-'.");
 
-                var text = await ReadPipelineTextAsync(context.Host, path, token).ConfigureAwait(false);
+                var text = await ReadBoundedJsonTextAsync(context.Host, path, token).ConfigureAwait(false);
                 using var document = JsonDocument.Parse(text);
                 var root = document.RootElement;
                 if (root.ValueKind == JsonValueKind.Object)
@@ -270,7 +270,7 @@ internal static partial class SkyCli
             throw new SkyCliUsageException("The graph document must contain a pipeline object with a steps array.");
         }
 
-        private static async Task<string> ReadPipelineTextAsync(SkyCliHost host, string path, CancellationToken token)
+        private static async Task<string> ReadBoundedJsonTextAsync(SkyCliHost host, string path, CancellationToken token)
         {
             if (path == "-")
             {
@@ -287,7 +287,7 @@ internal static partial class SkyCli
                 var length = await input.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, token)
                     .ConfigureAwait(false);
                 if (length > MaximumPipelineDocumentBytes)
-                    throw new SkyCliUsageException("The graph JSON document is larger than 1 MiB.");
+                    throw new SkyCliUsageException("The JSON document is larger than 1 MiB.");
 
                 using var reader = new StreamReader(new MemoryStream(buffer, 0, length, writable: false));
                 return await reader.ReadToEndAsync(token).ConfigureAwait(false);

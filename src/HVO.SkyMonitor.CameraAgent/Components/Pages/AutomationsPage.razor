@@ -34,6 +34,8 @@
 
 <div class="ops-note-banner" role="status"><span class="status-icon success" aria-hidden="true"></span><span><strong>Capture Schedule remains separate.</strong> Capture Schedule admits exposures; Automations consume durable data or perform explicitly supported maintenance after defined boundaries. <a class="automation-link" href="/operations/schedule">Open Capture Schedule</a></span></div>
 
+<AutomationProductSettings RefreshVersion="_presetRefreshVersion" />
+
 @if (_loading && _automation is null)
 {
     <div class="ops-note-banner" role="status"><span class="status-icon running" aria-hidden="true"></span><span>Loading local automations.</span></div>
@@ -368,7 +370,11 @@ else
                                 <span>@Split(item.TaskKind.ToString()) / revision @definition.Version</span>
                                 <div class="automation-card-actions">
                                     <button type="button" id="@EditTriggerId(definition)" class="button secondary small" aria-label="@($"Edit {item.DefinitionId}")" disabled="@(_busy || _loading)" @onclick="() => BeginEdit(definition)">Edit</button>
-                                    <button type="button" id="@ToggleTriggerId(definition)" class="button secondary small" aria-label="@($"{(item.Enabled ? "Disable" : "Enable")} {item.DefinitionId}")" disabled="@(_busy || _loading || unavailable)" title="@unavailableReason" @onclick="() => BeginToggle(definition)">@(item.Enabled ? "Disable" : "Enable")</button>
+                                    @if (RebindChoice(definition) is not null)
+                                    {
+                                        <button type="button" class="button secondary small" disabled="@(_busy || _loading)" @onclick="() => BeginRebind(definition)">Rebind preset</button>
+                                    }
+                                    <button type="button" id="@ToggleTriggerId(definition)" class="button secondary small" aria-label="@($"{(item.Enabled ? "Disable" : "Enable")} {item.DefinitionId}")" disabled="@(_busy || _loading || (unavailable && !(item.Enabled && HasPinnedProductPreset(item))))" title="@unavailableReason" @onclick="() => BeginToggle(definition)">@(item.Enabled ? "Disable" : "Enable")</button>
                                     <button type="button" id="@RemoveTriggerId(definition)" class="button secondary small" aria-label="@($"Remove {item.DefinitionId}")" disabled="@(_busy || _loading)" @onclick="() => BeginRemove(definition)">Remove</button>
                                 </div>
                             </footer>
@@ -601,6 +607,13 @@ else
                         <div><dt>Name</dt><dd>@_nameInput.Trim()</dd></div>
                         <div><dt>Task</dt><dd>@Split(_taskKindInput.ToString())</dd></div>
                         <div><dt>Target</dt><dd>@(ProducerPreset(_targetInput)?.Name ?? _targetInput.Trim())</dd></div>
+                        @if (ProducerPreset(_targetInput) is { } reviewedPreset)
+                        {
+                            @foreach (var parameter in reviewedPreset.Parameters)
+                            {
+                                <div class="full preset-provenance"><dt>@parameter.Name</dt><dd>@parameter.Value</dd></div>
+                            }
+                        }
                         <div><dt>Trigger</dt><dd>@(int.TryParse(_intervalInput, System.Globalization.NumberStyles.Integer, Invariant, out var interval) ? DescribeTrigger(_triggerKindInput, interval) : _intervalInput)</dd></div>
                         <div><dt>State</dt><dd>@(_enabledInput ? "Enabled" : "Disabled")</dd></div>
                         @if (WindowTask && _sourceWindowInput is { } policy)

@@ -24,6 +24,7 @@ internal sealed class CameraAgentSettingSources
     public CameraAgentSettingSources(IConfiguration configuration, Func<IConfigurationProvider, bool> isSettingsFile)
     {
         ArgumentNullException.ThrowIfNull(configuration);
+        Configuration = configuration;
         _configuration = configuration as IConfigurationRoot;
         _isSettingsFile = isSettingsFile ?? throw new ArgumentNullException(nameof(isSettingsFile));
     }
@@ -48,6 +49,8 @@ internal sealed class CameraAgentSettingSources
 
         return new(CameraAgentSettingSource.Default, false);
     }
+
+    internal IConfiguration Configuration { get; }
 
     internal bool Boolean(string key) => bool.TryParse(_configuration?[key], out var value) && value;
 

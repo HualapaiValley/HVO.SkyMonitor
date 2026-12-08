@@ -221,7 +221,11 @@ internal static class SkyUiSettingChange
 
             // Sent even when it is the value read: the value may have changed since, so whether this changes anything is
             // CameraAgent's to say, against the version read (Unchanged, or a conflict), never this prompt's.
-            Send(ui, field, group, value, reason.Length == 0 ? null : reason);
+            var recordedReason = reason.Length == 0 ? null : reason;
+            if (SkySettingsContract.IsAutomationGroup(group.Group))
+                ReviewAutomationChange(ui, field, group, value, recordedReason);
+            else
+                Send(ui, field, group, value, recordedReason);
             return null;
         })
         {
@@ -314,6 +318,46 @@ internal static class SkyUiSettingChange
         { ValueKind: JsonValueKind.Number or JsonValueKind.Array } value => value.GetRawText(),
         _ => string.Empty
     };
+
+    private static void ReviewAutomationChange(
+        SkyTerminalUi ui, SkySettingField field, SkySettingsGroupState group, JsonElement value, string? reason)
+    {
+        if (ui.Client is not { } client)
+            return;
+
+        var request = new SkySettingsUpdateRequest(group.Version,
+            new Dictionary<string, JsonElement>(StringComparer.Ordinal) { [field.Key] = value }, reason);
+        ui.Run(token => SkyCli.ReadAutomationSettingsPreviewAsync(client, group.Group, request, token), (preview, error) =>
+        {
+            if (error is not null || preview is null)
+            {
+                ui.Say(HvoNotice.Warning, error?.Message ?? "The preset preview could not be read.");
+                return;
+            }
+
+            var lines = new List<HvoLine>
+            {
+                new($"{field.Setting.Title} → {SkySettingText.Describe(value)}"),
+                new("Applies at the next CameraAgent start.", HvoTone.Info)
+            };
+            if (preview.StillSource is { ValueKind: JsonValueKind.Object } source)
+            {
+                lines.Add(new($"Graph revision {source.GetProperty("graphRevisionId").GetString()}", HvoTone.Muted));
+                lines.Add(new($"Source recipe SHA-256 {source.GetProperty("recipeIdentitySha256").GetString()}", HvoTone.Muted));
+            }
+            if (preview.AffectedDefinitions.Count > 0)
+            {
+                lines.Add(new("Rebind these definitions after restart:", HvoTone.Warning));
+                lines.AddRange(preview.AffectedDefinitions.Select(static item => new HvoLine($"{item.Name} ({item.DefinitionId}) · {item.Product}")));
+                lines.Add(new("Frozen video jobs and retained occurrences keep their recorded provenance.", HvoTone.Muted));
+            }
+            ui.OpenChangePrompt(new SkyUiPromptSpec("Preset impact", lines, "Save for restart", _ =>
+            {
+                Send(ui, field, group, value, reason);
+                return null;
+            }), () => CanChange(ui, field.Key));
+        });
+    }
 
     private static void Send(SkyTerminalUi ui, SkySettingField field, SkySettingsGroupState group, JsonElement value, string? reason)
     {

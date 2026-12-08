@@ -393,6 +393,8 @@ public sealed partial class LifecycleContractTests
         CollectionAssert.Contains(lines, "      io.hvo.skymonitor.network: silo");
         StringAssert.Contains(rendered.EnvironmentText, $"HVO_SILO_DATA_ROOT={SiloRuntimeProfile.DataRoot(fixture.Paths)}\n", StringComparison.Ordinal);
         Assert.AreEqual(firstBoot.ToString("D"), rendered.Settings["CameraAgent__FirstBootPause__Id"]);
+        Assert.IsFalse(rendered.Settings.ContainsKey("CameraAgent__TransientDetection__Mode"),
+            "Installed CameraAgents let the operator settings file select the meteor mode.");
         Assert.IsFalse(rendered.Settings.ContainsKey(SiloRuntimeProfile.WriterSecretKeySetting), "The writer secret is written only after bootstrap.");
 
         var filesystem = ComposeDeployment.Render(request with { StorageLayout = CameraAgentStorageLayout.Filesystem }, fixture.Paths,

@@ -1,5 +1,7 @@
 using System.Globalization;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
@@ -68,6 +70,7 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
     private string? _calendarMessage;
     private string? _error;
     private bool _loading = true;
+    private int _presetRefreshVersion;
     private AutomationView _view;
     private string? _appliedView;
     private string? _appliedDefinition;
@@ -309,6 +312,7 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
 
     private async Task LoadAsync()
     {
+        _presetRefreshVersion++;
         _loading = true;
         try
         {
@@ -746,6 +750,25 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
         _focusTargetId = SaveTriggerId;
     }
 
+    private static bool HasPinnedProductPreset(LocalAutomationDefinition definition) => definition.TaskKind switch
+    {
+        LocalAutomationTaskKind.TimeLapseGeneration => TimeLapseOptions.IsPresetTarget(definition.TaskTarget),
+        LocalAutomationTaskKind.StillImageGeneration => NightlyProductPreset.TryParseTarget(definition.TaskTarget, out _),
+        _ => false
+    };
+
+    private LocalAutomationProducerPreset? RebindChoice(LocalAutomationDefinitionState definition)
+        => CameraAgentAutomationProducts.RebindChoice(definition.Definition, Descriptor(definition.Definition.TaskKind));
+
+    private void BeginRebind(LocalAutomationDefinitionState definition)
+    {
+        if (_busy || RebindChoice(definition) is not { } choice)
+            return;
+        BeginEdit(definition);
+        _targetInput = choice.Target;
+        SetCommandMessage("Review the new preset and source window before recording the rebind.", error: false);
+    }
+
     private void BeginToggle(LocalAutomationDefinitionState definition)
         => BeginRowCommand(PendingCommandKind.Toggle, definition, ToggleTriggerId(definition));
 
@@ -1171,7 +1194,9 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
         return rejection switch
         {
             { ReasonCode: LocalAutomationContract.UnregisteredTargetReasonCode, FieldPath: "definition.taskTarget" } =>
-                "The recorded target is no longer registered. Edit this automation to choose a current target.",
+                HasPinnedProductPreset(state.Definition)
+                    ? "The recorded producer preset is unavailable. Rebind after the replacement preset takes effect."
+                    : "The recorded target is no longer registered. Edit this automation to choose a current target.",
             { ReasonCode: LocalAutomationContract.UnregisteredCombinationReasonCode, FieldPath: "definition.triggerKind" } =>
                 "The recorded trigger is not supported by this task. Edit this automation to choose a supported trigger.",
             _ => CameraAgentAutomationUiService.DescribeRejection(rejection)

@@ -409,7 +409,9 @@ public class Program
         builder.Services.AddScoped<CircuitConnectionState>();
         builder.Services.AddScoped<CircuitHandler>(services => services.GetRequiredService<CircuitConnectionState>());
         builder.Services.AddScoped<ICameraAgentEnvironmentalUiService, CameraAgentEnvironmentalUiService>();
-        builder.Services.AddScoped<ICameraAgentAutomationUiService, CameraAgentAutomationUiService>();
+        builder.Services.AddScoped<CameraAgentAutomationUiService>();
+        builder.Services.AddScoped<ICameraAgentAutomationUiService>(static provider => provider.GetRequiredService<CameraAgentAutomationUiService>());
+        builder.Services.AddScoped<CameraAgentAutomationProducts>();
         builder.Services.AddScoped<ICameraAgentTransientUiService, CameraAgentTransientUiService>();
         builder.Services.AddScoped<ICameraAgentArchiveCardUiService, CameraAgentArchiveCardUiService>();
         builder.Services.AddScoped<ICameraAgentEventEvidenceUiService, CameraAgentEventEvidenceUiService>();

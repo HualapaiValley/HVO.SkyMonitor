@@ -1,0 +1,385 @@
+using System.Text.Json;
+using System.Security.Claims;
+using Bunit;
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
+using HVO.SkyMonitor.Common.Security;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.DependencyInjection;
+using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Settings;
+using HVO.SkyMonitor.Processing;
+using Microsoft.Extensions.Configuration;
+using Moq;
+
+namespace HVO.SkyMonitor.CameraAgent.Tests.Settings;
+
+[TestClass]
+[TestCategory("Unit")]
+[TestProperty("Area", "Hosting")]
+public sealed class AutomationProductSettingsTests
+{
+    private const string Video = CameraAgentSettingsCatalogue.TimeLapsesGroup;
+    private const string Stills = CameraAgentSettingsCatalogue.NightlyProductsGroup;
+    private const string Meteor = CameraAgentSettingsCatalogue.TransientDetectionGroup;
+    private const string Node = "NightlyPreview";
+    private const string Variant = "nightly-preview";
+    private const string Source = CameraAgentSettingsCatalogue.StillSourceKey;
+    private static readonly string[] StillProducts = ["Keogram", "Star trail", "Daily Summary"];
+    private static readonly CancellationToken Token = CancellationToken.None;
+
+    [TestMethod]
+    [DataRow(FrameArtifactRole.Calibrated)]
+    [DataRow(FrameArtifactRole.Combined)]
+    public async Task NightlyProductSourceCatalogueRequiresAnEnabledUpstreamProducer(FrameArtifactRole upstreamRole)
+    {
+        var graph = new ActiveGraph { UpstreamRole = upstreamRole };
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var catalogue = graph.Catalogue!;
+        Assert.IsEmpty((await catalogue.ReadAsync(Token).ConfigureAwait(false)).Sources);
+
+        graph.UpstreamEnabled = true;
+        var source = Assert.ContainsSingle((await catalogue.ReadAsync(Token).ConfigureAwait(false)).Sources);
+        Assert.AreEqual(Node, source.NodeId);
+    }
+
+    [TestMethod]
+    public async Task CameraAgentSettingsServiceRefusesAWriteWhenTheCommandLineOverridesTheGeneratedRigPin()
+    {
+        const string rigPin = "CameraAgent:TimeLapses:RigProfileSha256";
+        const string enable = "timeLapses.enabled";
+        var overrideSha = new string('A', 64);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(
+            configureOverrides: configuration => configuration.AddCommandLine([$"--{rigPin}={overrideSha}"])).ConfigureAwait(false);
+        var current = await host.GroupAsync(Video).ConfigureAwait(false);
+        Assert.IsTrue(current.Settings.Single(setting => setting.Key == enable).CanWrite);
+        var request = new CameraAgentSettingsUpdateRequest(current.Version,
+            new Dictionary<string, JsonElement> { [enable] = JsonSerializer.SerializeToElement("true") });
+
+        var preview = await host.Service.PreviewAutomationSettingsAsync(Video, request, Token).ConfigureAwait(false);
+        var result = await host.Service.WriteAsync(Video, request, "owner", null, Token).ConfigureAwait(false);
+
+        Assert.IsNotNull(preview);
+        Assert.IsNotNull(preview.Problem);
+        Assert.Contains($"{rigPin} is read-only. The command line", preview.Problem, StringComparison.Ordinal);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.ReadOnly, result.Outcome);
+        Assert.AreEqual(preview.Problem, result.Message);
+        Assert.AreEqual(overrideSha, host.Configuration[rigPin]);
+        Assert.IsEmpty(host.ReadSettingsFile());
+    }
+
+    [TestMethod]
+    public async Task FreshVideoAndStillSettingsStageValidatedPinsWithoutChangingEffectivePresets()
+    {
+        var graph = new ActiveGraph();
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var video = await host.GroupAsync(Video).ConfigureAwait(false);
+        var videoSaved = await host.WriteAsync(Video, video.Version,
+            new Dictionary<string, object?> { ["timeLapses.enabled"] = "true" }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, videoSaved.Outcome, videoSaved.Message);
+        Assert.AreEqual("false", videoSaved.Group!.Settings[0].Value!.Value.GetString());
+        Assert.AreEqual("true", videoSaved.Group.Settings[0].PendingValue!.Value.GetString());
+        Assert.HasCount(64, host.Configuration["CameraAgent:TimeLapses:RigProfileSha256"]!);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Conflict,
+            (await host.WriteAsync(Video, video.Version, new Dictionary<string, object?> { ["timeLapses.maximumDimension"] = 640 })
+                .ConfigureAwait(false)).Outcome);
+
+        var stills = await host.GroupAsync(Stills).ConfigureAwait(false);
+        var invalid = await host.WriteAsync(Stills, stills.Version,
+            new Dictionary<string, object?> { ["nightlyProducts.enabled"] = "true" }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Invalid, invalid.Outcome);
+        var missing = await host.WriteAsync(Stills, stills.Version,
+            new Dictionary<string, object?> { [Source] = "missing", ["nightlyProducts.enabled"] = "true" }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Invalid, missing.Outcome);
+
+        var saved = await host.WriteAsync(Stills, stills.Version,
+            new Dictionary<string, object?> { [Source] = Node, ["nightlyProducts.enabled"] = "true" }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, saved.Outcome, saved.Message);
+        var configured = host.Configuration.GetSection(CameraAgentSettingsCatalogue.NightlySection).Get<NightlyProductOptions>()!;
+        var choice = (await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false)).Sources.Single();
+        Assert.AreEqual(choice.RecipeIdentitySha256, configured.SourceRecipeIdentitySha256);
+        Assert.AreEqual(choice.RigProfileSha256, configured.RigProfileSha256);
+        Assert.AreEqual(Variant, configured.SourceOutputVariant);
+        Assert.AreEqual("graph-1", configured.SourceGraphRevisionId);
+        Assert.AreEqual(Node, saved.Group!.Settings.Single(field => field.Key == Source).PendingValue!.Value.GetString());
+    }
+
+    [TestMethod]
+    public async Task ChangedGraphWithSameNodeIdConflictsAndRequiresAnExplicitSourcePinReview()
+    {
+        var graph = new ActiveGraph();
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var original = await host.GroupAsync(Stills).ConfigureAwait(false);
+        var bind = new Dictionary<string, object?> { [Source] = Node, ["nightlyProducts.enabled"] = "true" };
+        var saved = await host.WriteAsync(Stills, original.Version, bind).ConfigureAwait(false);
+        var originalPin = host.Configuration["CameraAgent:NightlyProducts:SourceRecipeIdentitySha256"];
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, saved.Outcome, saved.Message);
+
+        graph.RevisionId = "graph-2";
+        graph.Gamma = 1.5;
+        var conflicted = await host.WriteAsync(Stills, saved.Group!.Version, bind).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Conflict, conflicted.Outcome);
+        var current = await host.GroupAsync(Stills).ConfigureAwait(false);
+        var implicitBinding = await host.WriteAsync(Stills, current.Version,
+            new Dictionary<string, object?> { ["nightlyProducts.renditionJpegQuality"] = 80 }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Invalid, implicitBinding.Outcome);
+        Assert.AreEqual(originalPin, host.Configuration["CameraAgent:NightlyProducts:SourceRecipeIdentitySha256"]);
+        var explicitBinding = await host.WriteAsync(Stills, current.Version, bind).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, explicitBinding.Outcome, explicitBinding.Message);
+        Assert.AreNotEqual(originalPin, host.Configuration["CameraAgent:NightlyProducts:SourceRecipeIdentitySha256"]);
+    }
+
+    [TestMethod]
+    public async Task SharedStillPreviewNamesKeogramStarTrailAndDailySummaryAndUsageUsesOnlyActiveSources()
+    {
+        var graph = new ActiveGraph();
+        using var baseline = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var sources = await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false);
+        var source = sources.Sources.Single();
+        var stills = new NightlyProductOptions
+        {
+            Enabled = true,
+            SourceNodeId = Node,
+            SourceRecipeIdentitySha256 = source.RecipeIdentitySha256,
+            SourceGraphRevisionId = source.GraphRevisionId,
+            SourceOutputVariant = Variant,
+            RigProfileSha256 = source.RigProfileSha256
+        };
+        var video = new TimeLapseOptions { Enabled = true, RigProfileSha256 = source.RigProfileSha256 };
+        var state = LocalAutomationOperatorState.Empty with
+        {
+            Definitions =
+            [
+                Definition("hourly", LocalAutomationTaskKind.TimeLapseGeneration, video.Target),
+                Definition("keogram", LocalAutomationTaskKind.StillImageGeneration, NightlyProductPreset.Target(NightlyProductKind.Keogram, stills)),
+                Definition("trail", LocalAutomationTaskKind.StillImageGeneration, NightlyProductPreset.Target(NightlyProductKind.StarTrail, stills)),
+                Definition("summary", LocalAutomationTaskKind.StillImageGeneration, NightlyProductPreset.Target(NightlyProductKind.DailySummary, stills))
+            ]
+        };
+        var store = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        store.Setup(value => value.GetStateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(state);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create, runningStills: stills,
+            automations: store.Object).ConfigureAwait(false);
+        var current = await host.GroupAsync(Stills).ConfigureAwait(false);
+        var request = new CameraAgentSettingsUpdateRequest(current.Version,
+            new Dictionary<string, JsonElement>
+            {
+                [Source] = JsonSerializer.SerializeToElement(Node),
+                ["nightlyProducts.enabled"] = JsonSerializer.SerializeToElement("true"),
+                ["nightlyProducts.renditionJpegQuality"] = JsonSerializer.SerializeToElement(80)
+            });
+        var preview = await host.Service.PreviewAutomationSettingsAsync(Stills, request, Token).ConfigureAwait(false);
+        Assert.IsNotNull(preview);
+        Assert.IsNull(preview.Problem);
+        CollectionAssert.AreEquivalent(StillProducts,
+            preview.AffectedDefinitions.Select(item => item.Product).ToArray());
+        Assert.AreEqual(string.Empty, host.ReadSettingsFile());
+
+        var options = new CameraAgentHostOptions { NightlyProducts = stills, TimeLapses = video };
+        var usage = CameraAgentAutomationProducts.ProjectUsage(sources, state, options);
+        Assert.HasCount(3, usage.Usages);
+        Assert.AreEqual("$raw", usage.Usages.Single(item => item.DefinitionId == "hourly").NodeId);
+        Assert.AreEqual("/operations/automations?definition=trail", usage.Usages.Single(item => item.DefinitionId == "trail").Href);
+        Assert.IsTrue(usage.Usages.Where(item => item.DefinitionId != "hourly").All(item => item.NodeId == Node));
+        graph.RevisionId = "graph-2";
+        graph.Gamma = 1.8;
+        var changed = CameraAgentAutomationProducts.ProjectUsage(await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false), state, options);
+        Assert.AreEqual("$raw", changed.Usages.Single().NodeId);
+    }
+
+    [TestMethod]
+    public async Task ProductEditorShowsPublishedSourceProvenanceAndStagesOnlyAfterReview()
+    {
+        var graph = new ActiveGraph();
+        var store = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        store.Setup(value => value.GetStateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(LocalAutomationOperatorState.Empty);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create, automations: store.Object)
+            .ConfigureAwait(false);
+        using var context = CreateEditorContext(host);
+        var cut = context.Render<AutomationProductSettings>();
+        cut.WaitForElement("#nightlyProducts");
+        var source = cut.Find("#automation-preset-nightlyProducts\\.sourceNodeId");
+        await source.ChangeAsync(new ChangeEventArgs { Value = Node }).ConfigureAwait(false);
+        await cut.Find("#automation-preset-nightlyProducts\\.enabled").ChangeAsync(new ChangeEventArgs { Value = "true" }).ConfigureAwait(false);
+        var review = cut.FindAll("#nightlyProducts button").Single(button => button.TextContent == "Review preset change");
+        await review.ClickAsync(new()).ConfigureAwait(false);
+        cut.WaitForElement(".preset-review");
+        Assert.Contains("graph-1", cut.Find(".preset-review").TextContent, StringComparison.Ordinal);
+        Assert.Contains("Source recipe SHA-256", cut.Find(".preset-review").TextContent, StringComparison.Ordinal);
+        Assert.AreEqual(string.Empty, host.ReadSettingsFile());
+        var save = cut.Find(".preset-review button.primary");
+        await save.ClickAsync(new()).ConfigureAwait(false);
+        cut.WaitForAssertion(() => Assert.Contains("Pending restart", cut.Find("#nightlyProducts summary").TextContent, StringComparison.Ordinal));
+        Assert.IsTrue(host.Configuration.GetValue<bool>("CameraAgent:NightlyProducts:Enabled"));
+    }
+
+    [TestMethod]
+    [DataRow("load", "The active product source or meteor drain status could not be read.")]
+    [DataRow("review", "The preset change could not be reviewed.")]
+    [DataRow("save", "The preset change could not be saved.")]
+    public async Task ProductEditorSurfacesSanitizedFailuresAndRemainsUsable(string operation, string message)
+    {
+        const string privatePath = "/secret/automation/state.db";
+        var fail = operation == "load";
+        var graph = new ActiveGraph();
+        if (fail)
+            graph.ReadFailure = new IOException(privatePath);
+        var store = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        store.Setup(value => value.GetStateAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => fail && operation == "review"
+                ? throw new Microsoft.Data.Sqlite.SqliteException(privatePath, 10) : LocalAutomationOperatorState.Empty);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create, automations: store.Object)
+            .ConfigureAwait(false);
+        using var context = CreateEditorContext(host, () => fail && operation == "save"
+            ? throw new IOException(privatePath) : AuthorizationResult.Success());
+        var cut = context.Render<AutomationProductSettings>();
+        if (operation != "load")
+        {
+            cut.WaitForElement("#timeLapses");
+            await cut.Find("#automation-preset-timeLapses\\.enabled")
+                .ChangeAsync(new ChangeEventArgs { Value = "true" }).ConfigureAwait(false);
+            fail = operation == "review";
+            await cut.Find("#timeLapses button").ClickAsync(new()).ConfigureAwait(false);
+            if (operation == "save")
+            {
+                fail = true;
+                await cut.Find(".preset-review button.primary").ClickAsync(new()).ConfigureAwait(false);
+            }
+        }
+        Assert.AreEqual(message, cut.WaitForElement("[role=alert]").TextContent);
+        Assert.DoesNotContain(privatePath, cut.Markup, StringComparison.Ordinal);
+        Assert.IsEmpty(cut.FindAll(".preset-review"));
+        Assert.AreEqual(string.Empty, host.ReadSettingsFile());
+
+        fail = false;
+        graph.ReadFailure = null;
+        cut.Render(parameters => parameters.Add(editor => editor.RefreshVersion, 1));
+        await cut.Find("#automation-preset-timeLapses\\.enabled")
+            .ChangeAsync(new ChangeEventArgs { Value = "true" }).ConfigureAwait(false);
+        await cut.Find("#timeLapses button").ClickAsync(new()).ConfigureAwait(false);
+        cut.WaitForElement(".preset-review");
+    }
+
+    [TestMethod]
+    public async Task DisposingProductEditorCancelsInFlightReview()
+    {
+        var store = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.Setup(value => value.GetStateAsync(It.IsAny<CancellationToken>()))
+            .Returns(async (CancellationToken cancellationToken) =>
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+                return LocalAutomationOperatorState.Empty;
+            });
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: new ActiveGraph().Create,
+            automations: store.Object).ConfigureAwait(false);
+        using var context = CreateEditorContext(host);
+        var cut = context.Render<AutomationProductSettings>();
+        cut.WaitForElement("#timeLapses");
+        await cut.Find("#automation-preset-timeLapses\\.enabled")
+            .ChangeAsync(new ChangeEventArgs { Value = "true" }).ConfigureAwait(false);
+        var review = cut.Find("#timeLapses button").ClickAsync(new());
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        await review.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        Assert.AreEqual(string.Empty, host.ReadSettingsFile());
+    }
+
+    private static BunitContext CreateEditorContext(CameraAgentSettingsHarness host, Func<AuthorizationResult>? authorize = null)
+    {
+        var context = new BunitContext();
+        var principal = new ClaimsPrincipal(new ClaimsIdentity(
+            [new(ClaimTypes.NameIdentifier, "owner"), new(CanonicalCredentialClaims.AccountTypeClaim, CanonicalCredentialClaims.UserAccountType)],
+            IdentityConstants.ApplicationScheme));
+        var authorization = new Mock<IAuthorizationService>();
+        authorization.Setup(service => service.AuthorizeAsync(principal, null, It.IsAny<string>()))
+            .ReturnsAsync(() => authorize?.Invoke() ?? AuthorizationResult.Success());
+        context.Services.AddSingleton<AuthenticationStateProvider>(new OwnerAuthentication(principal));
+        context.Services.AddSingleton(authorization.Object);
+        context.Services.AddSingleton(host.Service);
+        context.Services.AddSingleton(host.Products!);
+        return context;
+    }
+
+    private sealed class OwnerAuthentication(ClaimsPrincipal principal) : AuthenticationStateProvider
+    {
+        public override Task<AuthenticationState> GetAuthenticationStateAsync() => Task.FromResult(new AuthenticationState(principal));
+    }
+
+    [TestMethod]
+    public async Task MeteorEnableUpdatesOnlyThePendingModeAndRequiredPolicyRefusesOff()
+    {
+        using var fresh = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        var state = await fresh.GroupAsync(Meteor).ConfigureAwait(false);
+        var mode = CameraAgentSettingsCatalogue.MeteorModeKey;
+        var saved = await fresh.WriteAsync(Meteor, state.Version, new Dictionary<string, object?> { [mode] = "Edge" }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, saved.Outcome, saved.Message);
+        Assert.AreEqual("Off", saved.Group!.Settings.Single().Value!.Value.GetString());
+        Assert.AreEqual("Edge", saved.Group.Settings.Single().PendingValue!.Value.GetString());
+
+        using var required = await CameraAgentSettingsHarness.CreateAsync(
+            runningMeteor: new TransientDetectionOptions { Mode = TransientOperatingMode.Edge, Required = true },
+            configureOverrides: configuration => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?> { ["CameraAgent:TransientDetection:Required"] = "true" })).ConfigureAwait(false);
+        var requiredState = await required.GroupAsync(Meteor).ConfigureAwait(false);
+        var blocked = await required.WriteAsync(Meteor, requiredState.Version,
+            new Dictionary<string, object?> { [mode] = "Off" }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.Invalid, blocked.Outcome);
+        StringAssert.Contains(blocked.Message, "required only in Edge mode", StringComparison.Ordinal);
+        Assert.AreEqual(string.Empty, required.ReadSettingsFile());
+    }
+
+    private static LocalAutomationDefinitionState Definition(string id, LocalAutomationTaskKind kind, string target) =>
+        new(new(id, id, true, kind, target, LocalAutomationTriggerKind.SourceWindowClosed, 1, DateTimeOffset.UnixEpoch),
+            1, new string('A', 64), DateTimeOffset.UnixEpoch, "owner", null, null, null, null, []);
+
+    private sealed class ActiveGraph
+    {
+        public string RevisionId { get; set; } = "graph-1";
+        public double Gamma { get; set; } = 2.2;
+        public FrameArtifactRole? UpstreamRole { get; init; }
+        public bool UpstreamEnabled { get; set; }
+        public Exception? ReadFailure { get; set; }
+        public NightlyProductSourceCatalogue? Catalogue { get; private set; }
+
+        public NightlyProductSourceCatalogue Create(ICameraAgentConfigurationAccessor configurationAccessor)
+        {
+            var graphs = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
+            graphs.Setup(value => value.GetRegistryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+                ReadFailure is { } failure ? throw failure
+                    : new ProcessingGraphRegistryState(ProcessingGraphRegistryMode.Named, RevisionId, "basic", 1, []));
+            graphs.Setup(value => value.ReadRevisionDefinitionAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => new ProcessingGraphRevisionDefinition(
+                    new(RevisionId, "Test", "1", ProcessingGraphRevisionLifecycle.Active, "", "", "",
+                        DateTimeOffset.UnixEpoch, null, null, null), CapturePipelineConfig.Empty, default));
+            var factory = new Mock<ICaptureProcessingPipelineFactory>(MockBehavior.Strict);
+            factory.Setup(value => value.PreviewRetainedPlan(It.IsAny<CameraModuleConfig>())).Returns(() =>
+            {
+                var options = JsonSerializer.SerializeToElement(new { fixedTransfer = new { blackLevel = 64, whiteLevel = 4095, gamma = Gamma } });
+                var node = new CaptureProcessingPlanNode(Node, "Preview", true, true, 1,
+                    options, ["$raw"], BuiltInProcessingRecipes.FixedPreview, FrameArtifactRole.Preview, Variant,
+                    new(CaptureProcessingPersistenceMode.DurableLocal));
+                if (UpstreamRole is { } role)
+                {
+                    var producer = new CaptureProcessingPlanNode("upstream", "Upstream", UpstreamEnabled, false, 0,
+                        null, ["$raw"], null, role, "linear");
+                    return new CaptureProcessingPlanPreview("v2", CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
+                        "", "", [], [producer, node with { Dependencies = [producer.Id] }]);
+                }
+                return new CaptureProcessingPlanPreview("v2", CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
+                    "", "", [], [node, node with { Id = "memory-only", Publication = null },
+                        node with { Id = "stretched", RecipeName = BuiltInProcessingRecipes.EncodedPreview }]);
+            });
+            return Catalogue = new(graphs.Object, configurationAccessor, factory.Object);
+        }
+    }
+}

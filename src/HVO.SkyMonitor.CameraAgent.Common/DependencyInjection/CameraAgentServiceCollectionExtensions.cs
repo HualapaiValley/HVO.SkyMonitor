@@ -381,6 +381,7 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<CameraAgentArtifactService>().BeginRetainedHistoryRead));
         services.AddSingleton<CaptureProcessingPersistence>();
         services.AddExposureMeasurement();
+        services.AddSingleton<NightlyProductSourceCatalogue>();
         services.AddSingleton<SqliteNightlyProductStore>();
         services.AddSingleton<INightlyProductCatalog>(static provider =>
             provider.GetRequiredService<SqliteNightlyProductStore>());

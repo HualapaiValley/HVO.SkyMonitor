@@ -251,7 +251,10 @@ internal static partial class CameraAgentSettingsCatalogue
         new(TimeDataRefreshGroup, "Time-data refresh", TimeDataRefreshEnabled.Description,
             SettingsFileStore, [TimeDataRefreshEnabled]),
         new(SpaceWeatherGroup, "Space weather", SpaceWeatherEnabled.Description,
-            SettingsFileStore, [SpaceWeatherEnabled])
+            SettingsFileStore, [SpaceWeatherEnabled]),
+        CreateTimeLapseGroup(),
+        CreateNightlyProductsGroup(),
+        CreateTransientDetectionGroup()
     ];
 
     public static IReadOnlyList<CameraAgentSettingDefinition> All { get; } = [.. Groups.SelectMany(group => group.Settings)];

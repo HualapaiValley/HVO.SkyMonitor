@@ -1394,7 +1394,7 @@ LIMIT 1;
         return reason;
     }
 
-    private const string ValidTransientAbandonmentsCteSql = """
+    internal const string ValidTransientAbandonmentsCteSql = """
         WITH valid_abandonments(raw_capture_row_id, lane_work_id, completed_unix_ms) AS (
             SELECT operation.raw_capture_row_id, operation.lane_work_id, operation.completed_unix_ms
             FROM transient_runtime_operations operation

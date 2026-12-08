@@ -8,13 +8,15 @@ using HVO.SkyMonitor.Processing;
 namespace HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 
 /// <summary>Registered preset identities and the immutable occurrence bound into every recipe output.</summary>
-internal static class NightlyProductPreset
+public static class NightlyProductPreset
 {
     internal const string OccurrenceInputName = "still-product-occurrence";
     internal const string OccurrenceInputVersion = "hvo-still-product-occurrence-input-v1";
 
-    internal static string Target(NightlyProductKind kind, NightlyProductOptions options) =>
-        string.Concat(NightlyProductContract.TargetFor(kind), ":", CaptureContractJson.ComputeCanonicalJsonSha256(new
+    public static string Target(NightlyProductKind kind, NightlyProductOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var identity = new
         {
             version = "hvo-still-product-preset-v1",
             kind,
@@ -28,15 +30,21 @@ internal static class NightlyProductPreset
             options.MaximumSegmentSources,
             options.MaximumSegmentsPerRun,
             options.RenditionJpegQuality
-        }));
+        };
+        var checksum = options.SourceOutputVariant is null
+            ? CaptureContractJson.ComputeCanonicalJsonSha256(identity)
+            : CaptureContractJson.ComputeCanonicalJsonSha256(new { preset = identity, options.SourceOutputVariant });
+        return string.Concat(NightlyProductContract.TargetFor(kind), ":", checksum);
+    }
 
-    internal static bool Matches(string target, NightlyProductKind kind, NightlyProductOptions options) =>
+    public static bool Matches(string target, NightlyProductKind kind, NightlyProductOptions options) =>
         string.Equals(target, Target(kind, options), StringComparison.Ordinal);
 
-    internal static bool TryParseTarget(string target, out NightlyProductKind kind)
+    public static bool TryParseTarget(string? target, out NightlyProductKind kind)
     {
-        var separator = target.IndexOf(':', StringComparison.Ordinal);
         kind = default;
+        if (target is null) return false;
+        var separator = target.IndexOf(':', StringComparison.Ordinal);
         return separator > 0 && target.Length == separator + 65 &&
             target.AsSpan(separator + 1).ToString().All(Uri.IsHexDigit) &&
             NightlyProductContract.TryParseTarget(target[..separator], out kind);

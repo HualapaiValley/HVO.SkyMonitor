@@ -35,7 +35,11 @@ public sealed class TimeLapseOptions : IValidatableObject
             yield return new("Time-lapse executable paths must be absolute host settings.", [nameof(Encoder)]);
     }
 
-    internal string Target => "time-lapse:" + Identity(RigProfileSha256, MaximumDimension, Timing, Frames);
+    public static bool IsPresetTarget(string? target) => target is { Length: 75 } &&
+        target.StartsWith("time-lapse:", StringComparison.Ordinal) && target[11..].All(char.IsAsciiHexDigit);
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Target => "time-lapse:" + Identity(RigProfileSha256, MaximumDimension, Timing, Frames);
 
     private static string Identity(string? rig, int dimension, TimeLapseTimingOptions timing, TimeLapseFrameOptions frames, string rendererVersion = TimeLapseFrameRenderer.Version)
         => CaptureContractJson.ComputeCanonicalJsonSha256(new

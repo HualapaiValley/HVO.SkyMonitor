@@ -578,10 +578,34 @@ internal static partial class SkyCli
                     $"{readOnly.Key} cannot be changed here: {readOnly.Field.ReadOnlyReason} Nothing was sent.", SkyExitCode.Refused, "Refused");
             }
 
+            var automationPreviews = new Dictionary<string, SkyAutomationSettingsPreview>(StringComparer.Ordinal);
+            foreach (var group in changes.GroupBy(static change => change.Group).Where(group => SkySettingsContract.IsAutomationGroup(group.Key)))
+            {
+                var state = form.FindGroup(group.Key)?.State
+                    ?? throw new SkyProtocolException($"CameraAgent did not return the {group.Key} group's state.");
+                var request = new SkySettingsUpdateRequest(state.Version,
+                    group.ToDictionary(static change => change.Key, static change => change.Value, StringComparer.Ordinal), reason);
+                var preview = await ReadAutomationSettingsPreviewAsync(client, group.Key, request, cancellationToken).ConfigureAwait(false);
+                automationPreviews.Add(group.Key, preview);
+                if (!context.Json)
+                    await WritePresetImpactAsync(context.Out, preview).ConfigureAwait(false);
+            }
+
             if (dryRun)
             {
-                return Report(context, new { sent = false, dryRun = true, changes = changes.Select(static change => change.ToJson()) },
-                    "Not sent (--dry-run).");
+                return Report(context, new
+                {
+                    sent = false,
+                    dryRun = true,
+                    changes = changes.Select(static change => change.ToJson()),
+                    automationImpact = automationPreviews.Values.SelectMany(static preview => preview.AffectedDefinitions)
+                }, "Not sent (--dry-run).");
+            }
+
+            if (!force && automationPreviews.Values.Any(static preview => preview.AffectedDefinitions.Count > 0) &&
+                !context.Confirm("Save the shared preset changes for the next CameraAgent start?", "--force"))
+            {
+                return (int)SkyExitCode.Refused;
             }
 
             if (!force && changes.Any(static change => change.Field.Setting.Safety == SkySettingsContract.CaptureGeometrySafety)
@@ -591,12 +615,18 @@ internal static partial class SkyCli
             }
 
             var saved = new List<object>();
+            var acceptedFileVersions = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var group in changes.GroupBy(static change => change.Group))
             {
                 var state = form.FindGroup(group.Key)?.State
                     ?? throw new SkyProtocolException($"CameraAgent did not return the {group.Key} group's state.");
+                var fileStore = form.FindGroup(group.Key)?.Descriptor.Store == "settingsFile";
+                var separator = state.Version.IndexOf('/', StringComparison.Ordinal);
+                var originalFileVersion = separator < 0 ? state.Version : state.Version[..separator];
+                var writeVersion = fileStore && acceptedFileVersions.TryGetValue(originalFileVersion, out var fileVersion)
+                    ? fileVersion + (separator < 0 ? string.Empty : state.Version[separator..]) : state.Version;
                 var request = new SkySettingsUpdateRequest(
-                    state.Version,
+                    writeVersion,
                     group.ToDictionary(static change => change.Key, static change => change.Value, StringComparer.Ordinal),
                     reason);
                 SkySettingsWriteResponse response;
@@ -631,6 +661,9 @@ internal static partial class SkyCli
                     { SaysWhatWasAccepted = true, Cause = kind };
                 }
 
+                if (fileStore)
+                    acceptedFileVersions[originalFileVersion] = response.Group.Version.Split('/')[0];
+
                 saved.Add(new
                 {
                     group = group.Key,
@@ -658,7 +691,7 @@ internal static partial class SkyCli
 
             if (context.Json)
             {
-                context.WriteJson(new { sent = true, groups = saved });
+                context.WriteJson(new { sent = true, groups = saved, automationImpact = automationPreviews.Values.SelectMany(static preview => preview.AffectedDefinitions) });
             }
 
             return (int)SkyExitCode.Success;
