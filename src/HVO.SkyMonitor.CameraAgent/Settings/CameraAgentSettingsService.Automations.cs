@@ -8,6 +8,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Services;
 
 namespace HVO.SkyMonitor.CameraAgent.Settings;
 
@@ -140,13 +141,28 @@ internal sealed partial class CameraAgentSettingsService
             var after = await ReadGroupAsync(group, token).ConfigureAwait(false);
             return result.Status switch
             {
-                OperatorSettingsWriteStatus.Applied => new(after.Settings.Any(static field => field.PendingValue is not null)
+                OperatorSettingsWriteStatus.Applied => new(after.Settings.Any(static field => field.PendingValue is not null) ||
+                    HasPendingAutomationPins(group.Name)
                     ? CameraAgentSettingsWriteOutcome.PendingRestart : CameraAgentSettingsWriteOutcome.Applied, after, plan.Message),
                 OperatorSettingsWriteStatus.Unchanged => new(CameraAgentSettingsWriteOutcome.Unchanged, after),
                 OperatorSettingsWriteStatus.Conflict => Conflict(after),
                 _ => new(CameraAgentSettingsWriteOutcome.ReadOnly, after, after.ReadOnlyReason ?? result.Snapshot.Problem)
             };
         }
+    }
+
+    private bool HasPendingAutomationPins(string group)
+    {
+        var running = hostOptions?.Value ?? new();
+        return group switch
+        {
+            CameraAgentSettingsCatalogue.NightlyProductsGroup => CameraAgentAutomationProducts.StillSourcePinsChanged(
+                running.NightlyProducts, sources.Configuration.GetSection(CameraAgentSettingsCatalogue.NightlySection)
+                    .Get<NightlyProductOptions>() ?? new()),
+            CameraAgentSettingsCatalogue.TimeLapsesGroup => !string.Equals(running.TimeLapses.RigProfileSha256,
+                sources.Configuration[VideoRigPin], StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
     }
 
     private string? FindShadowedAutomationWrite(IEnumerable<string> keys)

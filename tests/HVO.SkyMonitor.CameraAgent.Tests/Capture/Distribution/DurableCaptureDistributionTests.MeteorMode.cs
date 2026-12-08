@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
@@ -210,5 +211,35 @@ public sealed partial class DurableCaptureDistributionTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [TestMethod]
+    [DataRow(true, 10, DisplayName = "Required changes")]
+    [DataRow(false, 20, DisplayName = "Candidate timeout changes")]
+    public async Task ChangingEdgeMeteorPolicyRefusesRestartWithPendingTransientWork(bool required, int candidateTimeoutMinutes)
+    {
+        using var fixture = CreateFixture(new(), transient: new TransientDetectionOptions
+        {
+            Mode = TransientOperatingMode.Edge, Required = false, CandidateTimeoutMinutes = 10
+        });
+        await fixture.AcceptAsync(0).ConfigureAwait(false);
+        using var connection = await OpenAsync(fixture.Root).ConfigureAwait(false);
+        Assert.AreEqual(1L, await ScalarLongAsync(connection,
+            "SELECT COUNT(*) FROM capture_lane_work WHERE lane_name = 'transient' AND state = 'pending';").ConfigureAwait(false));
+
+        var changed = Options.Create(new CameraAgentHostOptions
+        {
+            TransientDetection = new()
+            {
+                Mode = TransientOperatingMode.Edge, Required = required, CandidateTimeoutMinutes = candidateTimeoutMinutes
+            }
+        });
+        var journal = new SqliteRawCaptureJournal(Path.Combine(fixture.Root, "journal", "raw-ingress.db"), 5,
+            transientOptions: changed.Value.TransientDetection);
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            journal.InitializeAsync(new CaptureLanePolicy(changed).Definitions, CancellationToken.None)).ConfigureAwait(false);
+
+        Assert.AreEqual("Transient operating mode, required policy, or candidate timeout cannot change while durable transient state is active.",
+            error.Message);
     }
 }

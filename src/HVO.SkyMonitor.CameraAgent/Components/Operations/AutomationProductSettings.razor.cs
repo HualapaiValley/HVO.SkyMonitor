@@ -183,9 +183,14 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
 
             var outcome = await settings.WriteAsync(review.Editor.Definition.Name, review.Request,
                 CameraAgentCredentialAccess.GetOwnerId(principal)!, null, token);
-            _error = outcome.Outcome is not (CameraAgentSettingsWriteOutcome.PendingRestart or CameraAgentSettingsWriteOutcome.Unchanged);
-            _message = outcome.Message ?? (outcome.Outcome == CameraAgentSettingsWriteOutcome.Unchanged
-                ? "The preset already has these values." : "Preset saved for the next CameraAgent start.");
+            _error = outcome.Outcome is not (CameraAgentSettingsWriteOutcome.PendingRestart or
+                CameraAgentSettingsWriteOutcome.Applied or CameraAgentSettingsWriteOutcome.Unchanged);
+            _message = outcome.Message ?? (outcome.Outcome switch
+            {
+                CameraAgentSettingsWriteOutcome.Applied => "Preset matches the running settings. No restart is required.",
+                CameraAgentSettingsWriteOutcome.Unchanged => "The preset already has these values.",
+                _ => "Preset saved for the next CameraAgent start."
+            });
             _review = null;
             await LoadAsync();
         }
