@@ -101,6 +101,35 @@ public sealed class CameraAgentSkyMapProjectionTests
     }
 
     [TestMethod]
+    public async Task ProjectAsync_UsesTheLatestSavedSceneContentLimitWithoutRestartAsync()
+    {
+        var profile = new SceneContentProfile(SceneContentSettings.DepthPresets["Fast"], [], null);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [SceneContentSettings.ConfigurationKey] = SceneContentSettings.Serialize(profile)
+        }).Build();
+        var sceneContent = new SceneContentSettings(configuration);
+        var accessor = new CameraAgentConfigurationAccessor();
+        accessor.SetConfiguration(CreateConfig());
+        var projection = new CameraAgentSkyMapProjection(accessor, CreateCatalog(ZenithField(600)), TimeProvider.System,
+            maximumObjects: () => 1, sceneContent: sceneContent);
+
+        var first = await projection.ProjectAsync(Instant, CancellationToken.None).ConfigureAwait(false);
+        configuration[SceneContentSettings.ConfigurationKey] = SceneContentSettings.Serialize(
+            profile with { Depth = profile.Depth with { SkyMapMaximumObjects = 130 } });
+        var updated = await projection.ProjectAsync(Instant, CancellationToken.None).ConfigureAwait(false);
+
+        Assert.AreEqual(80, sceneContent.Running!.Depth.SkyMapMaximumObjects);
+        Assert.AreEqual(130, sceneContent.Configured!.Depth.SkyMapMaximumObjects);
+        Assert.AreEqual(80, first.MaximumObjects);
+        Assert.HasCount(80, first.Objects);
+        Assert.AreEqual(130, updated.MaximumObjects);
+        Assert.HasCount(130, updated.Objects);
+        CollectionAssert.AreEqual(first.Objects.Select(static item => item.Id).ToArray(),
+            updated.Objects.Take(80).Select(static item => item.Id).ToArray());
+    }
+
+    [TestMethod]
     public async Task ProjectAsync_WithAConfiguredBound_ReturnsThatManyAndReportsItAsync()
     {
         var catalog = CreateCatalog(ZenithField(600));

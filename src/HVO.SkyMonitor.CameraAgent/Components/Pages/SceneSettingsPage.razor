@@ -82,7 +82,7 @@
                     <div><dt>Relative processing cost</dt><dd>@(_preview?.RelativeCost ?? "—")</dd></div>
                 </dl>
                 <details open="@_advancedOpen">
-                    <summary>Advanced depth settings</summary>
+                    <summary @onclick="ToggleAdvanced" @onclick:preventDefault>Advanced depth settings</summary>
                     <div class="scene-readout">
                         @foreach (var field in DepthFields)
                         {

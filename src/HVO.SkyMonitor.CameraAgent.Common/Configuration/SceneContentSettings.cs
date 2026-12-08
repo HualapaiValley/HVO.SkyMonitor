@@ -70,7 +70,11 @@ public sealed class SceneContentSettings(IConfiguration configuration)
         => DepthPresets.FirstOrDefault(pair => pair.Value == depth).Key ?? "Custom";
 
     public static string IdentifyConstellations(IReadOnlyList<string> ids)
-        => ConstellationPresets.FirstOrDefault(pair => pair.Value.SequenceEqual(ids, StringComparer.OrdinalIgnoreCase)).Key ?? "Custom";
+    {
+        if (!ValidIds(ids)) return "Custom";
+        var normalized = NormalizeIds(ids);
+        return ConstellationPresets.FirstOrDefault(pair => pair.Value.SequenceEqual(normalized, StringComparer.Ordinal)).Key ?? "Custom";
+    }
 
     public static IReadOnlyList<string> NormalizeIds(IEnumerable<string> ids)
         => Array.AsReadOnly(ids.Select(static id => id.ToUpperInvariant()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray());

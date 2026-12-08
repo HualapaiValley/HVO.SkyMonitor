@@ -16,6 +16,17 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Settings;
 public sealed class SceneContentSettingsTests
 {
     private static readonly string[] DuplicateIds = ["ori", "ORI"];
+
+    [TestMethod]
+    public void ConstellationPresetIdentificationIgnoresOrderAndCase()
+    {
+        Assert.AreEqual("Installer", SceneContentSettings.IdentifyConstellations(["umi", "ori", "Cyg", "cas", "UMa", "lyr"]));
+        Assert.AreEqual("All", SceneContentSettings.IdentifyConstellations(
+            SceneContentSettings.ConstellationPresets["All"].Reverse().ToArray()));
+        Assert.AreEqual("Custom", SceneContentSettings.IdentifyConstellations(["UMI", "ORI", "CYG", "CAS", "UMA", "LYR", "cyg"]));
+        Assert.AreEqual("Custom", SceneContentSettings.IdentifyConstellations(["BAD"]));
+    }
+
     [TestMethod]
     [DataRow("Fast", 80, "Ranked", 5.5, 80, 5.5, 150, 2.0)]
     [DataRow("Standard", 200, "Ranked", 6.5, 2_000, 6.5, 300, 2.5)]

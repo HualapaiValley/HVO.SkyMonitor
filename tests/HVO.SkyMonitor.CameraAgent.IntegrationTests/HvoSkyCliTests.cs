@@ -107,11 +107,28 @@ public sealed class HvoSkyCliTests
 
             var show = await RunAsync("config", "show", "--json").ConfigureAwait(false);
             Assert.AreEqual(0, show.Code, show.Error);
+            var sceneFile = Path.Combine(home, "scene-settings.json");
             using (var json = JsonDocument.Parse(show.Out))
             {
+                var groups = json.RootElement.GetProperty("groups").EnumerateArray().ToArray();
                 CollectionAssert.AreEqual(
-                    GroupOrder,
-                    json.RootElement.GetProperty("groups").EnumerateArray().Select(static group => group.GetProperty("name").GetString()).ToArray());
+                    GroupOrder, groups.Select(static group => group.GetProperty("name").GetString()).ToArray());
+                var scene = groups.Single(static group => group.GetProperty("name").GetString() == "sceneContent");
+                var values = scene.GetProperty("settings").EnumerateArray()
+                    .ToDictionary(static item => item.GetProperty("key").GetString()!, static item => item.GetProperty("value"), StringComparer.Ordinal);
+                await File.WriteAllTextAsync(sceneFile, JsonSerializer.Serialize(new { schemaVersion = 1, settings = values })).ConfigureAwait(false);
+            }
+
+            var diff = await RunAsync("config", "diff", sceneFile, "--json").ConfigureAwait(false);
+            var dryRun = await RunAsync("config", "apply", sceneFile, "--dry-run", "--json").ConfigureAwait(false);
+            Assert.AreEqual(0, diff.Code, diff.Out + diff.Error);
+            Assert.AreEqual(0, dryRun.Code, dryRun.Out + dryRun.Error);
+            using (var expected = JsonDocument.Parse(diff.Out))
+            using (var applied = JsonDocument.Parse(dryRun.Out))
+            {
+                Assert.AreEqual(0, expected.RootElement.GetProperty("changes").GetArrayLength());
+                Assert.AreEqual(0, applied.RootElement.GetProperty("changes").GetArrayLength());
+                Assert.IsFalse(applied.RootElement.GetProperty("sent").GetBoolean());
             }
 
             var get = await RunAsync("config", "get", "maximumObjects").ConfigureAwait(false);

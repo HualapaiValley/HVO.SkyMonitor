@@ -14,12 +14,14 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
     private static readonly CameraAgentSettingDefinition[] DepthFields = Group.Settings.Skip(1).Take(7).ToArray();
     private static readonly IReadOnlyList<CameraAgentSettingChoice> ConstellationChoices = Find(ConstellationPresetKey)!.AllowedValues!;
     private readonly Dictionary<string, string> _depth = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _lifetime = new();
     private IJSObjectReference? _module;
     private CameraAgentSettingsGroupState? _group;
     private SceneContentPreview? _preview;
     private string? _error;
     private string? _notice;
     private bool _saving;
+    private bool _disposed;
     private bool _advancedOpen;
     private bool _customDepth;
     private bool _customConstellations;
@@ -30,7 +32,16 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     [Inject] private IJSRuntime JavaScript { get; set; } = default!;
 
-    private string DepthPreset => !_customDepth && _preview is { } preview ? preview.DepthPreset : "Custom";
+    private string DepthPreset => !_customDepth && TryDepthValues(out var values)
+        ? SceneContentSettings.IdentifyDepth(new SceneDepth(
+            values[SkyMapLimitKey].GetInt32(),
+            Enum.Parse<SceneStellarSelection>(values[VirtualSelectionKey].GetString()!),
+            values[VirtualMagnitudeKey].GetDouble(),
+            values[VirtualCandidatesKey].GetInt32(),
+            values[ProjectedMagnitudeKey].GetDouble(),
+            values[ProjectedResultsKey].GetInt32(),
+            values[LabelMagnitudeKey].GetDouble()))
+        : "Custom";
     private string ConstellationPreset => _customConstellations
         ? "Custom" : SceneContentSettings.IdentifyConstellations(ActiveIds);
     private string[] ActiveIds => ParseIds(_constellations);
@@ -41,23 +52,37 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (!firstRender) return;
+        if (!firstRender || _disposed) return;
         try
         {
-            _module = await JavaScript.InvokeAsync<IJSObjectReference>("import", "./Components/Pages/SceneSettingsPage.razor.js");
-            var state = await _module.InvokeAsync<CameraAgentSettingsGroupState>("load");
+            var module = await JavaScript.InvokeAsync<IJSObjectReference>("import", _lifetime.Token, "./Components/Pages/SceneSettingsPage.razor.js");
+            if (_disposed)
+            {
+                await DisposeModuleAsync(module);
+                return;
+            }
+            _module = module;
+            var state = await module.InvokeAsync<CameraAgentSettingsGroupState>("load", _lifetime.Token);
+            if (_disposed) return;
             if (state.SceneContent is null)
                 _error = state.ReadOnlyReason ?? "Scene settings are unavailable.";
             else
             {
                 Seed(state);
+                StateHasChanged();
                 await PreviewAsync();
             }
         }
+        catch (Exception exception) when (IsInteropTermination(exception))
+        {
+            return;
+        }
         catch (JSException)
         {
+            if (_disposed) return;
             _error = "Scene settings could not be loaded. Reload this page to try again.";
         }
+        if (_disposed) return;
         StateHasChanged();
     }
 
@@ -76,8 +101,7 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
         _restrictPresentation = subset is not null;
         _presentationIds = string.Join(", ", subset ?? []);
         _customDepth = false;
-        _customConstellations = false;
-        _advancedOpen = false;
+        _customConstellations = SceneContentSettings.IdentifyConstellations(ActiveIds) == "Custom";
         _preview = null;
     }
 
@@ -108,6 +132,8 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
         return PreviewAsync();
     }
 
+    private void ToggleAdvanced() => _advancedOpen = !_advancedOpen;
+
     private Task SelectConstellationsAsync(ChangeEventArgs eventArgs)
     {
         _customConstellations = !SceneContentSettings.ConstellationPresets.TryGetValue(eventArgs.Value?.ToString() ?? "", out var ids);
@@ -117,6 +143,7 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     private Task EditConstellationsAsync(ChangeEventArgs eventArgs)
     {
+        _customConstellations = true;
         _constellations = eventArgs.Value?.ToString() ?? string.Empty;
         return PreviewAsync();
     }
@@ -133,7 +160,7 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
         return PreviewAsync();
     }
 
-    private bool TryDraft(out Dictionary<string, JsonElement> values)
+    private bool TryDepthValues(out Dictionary<string, JsonElement> values)
     {
         values = new(StringComparer.Ordinal);
         foreach (var field in DepthFields)
@@ -146,9 +173,15 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
                 element = JsonSerializer.SerializeToElement(number);
             else
                 return false;
-            if (!field.TryParse(element, null, out _, out _)) return false;
-            values[field.Key] = element;
+            if (!field.TryParse(element, null, out var parsed, out _)) return false;
+            values[field.Key] = JsonSerializer.SerializeToElement(parsed);
         }
+        return true;
+    }
+
+    private bool TryDraft(out Dictionary<string, JsonElement> values)
+    {
+        if (!TryDepthValues(out values)) return false;
         var active = ActiveIds;
         var subset = ParseIds(_presentationIds);
         if (!SceneContentSettings.ValidIds(active) || _restrictPresentation && !SceneContentSettings.ValidIds(subset)) return false;
@@ -159,13 +192,18 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     private async Task PreviewAsync()
     {
+        if (_disposed) return;
         var version = ++_previewVersion;
         _preview = null;
         if (_module is null || !TryDraft(out var values)) return;
         try
         {
-            var preview = await _module.InvokeAsync<SceneContentPreview>("preview", values);
+            var preview = await _module.InvokeAsync<SceneContentPreview>("preview", _lifetime.Token, values);
+            if (_disposed) return;
             if (version == _previewVersion) _preview = preview;
+        }
+        catch (Exception exception) when (IsInteropTermination(exception))
+        {
         }
         catch (JSException)
         {
@@ -175,13 +213,14 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     private async Task SaveAsync()
     {
-        if (_module is null || _group is not { CanWrite: true } || _saving || !TryDraft(out var values)) return;
+        if (_disposed || _module is null || _group is not { CanWrite: true } || _saving || !TryDraft(out var values)) return;
         _saving = true;
         _error = null;
         _notice = null;
         try
         {
-            var result = await _module.InvokeAsync<SaveResult>("save", new CameraAgentSettingsUpdateRequest(_group.Version, values));
+            var result = await _module.InvokeAsync<SaveResult>("save", _lifetime.Token, new CameraAgentSettingsUpdateRequest(_group.Version, values));
+            if (_disposed) return;
             if (result.Receipt is { } receipt)
             {
                 Seed(receipt.Group);
@@ -195,13 +234,17 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
                     _error += " Reload this page before saving again.";
             }
         }
+        catch (Exception exception) when (IsInteropTermination(exception))
+        {
+        }
         catch (JSException)
         {
+            if (_disposed) return;
             _error = "The save could not be confirmed. Reload this page to check the saved values.";
         }
         finally
         {
-            _saving = false;
+            if (!_disposed) _saving = false;
         }
     }
 
@@ -214,14 +257,26 @@ public sealed partial class SceneSettingsPage : ComponentBase, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (_disposed) return;
+        _disposed = true;
+        using var lifetime = _lifetime;
+        await lifetime.CancelAsync();
+        if (_module is not null) await DisposeModuleAsync(_module);
+    }
+
+    private static async ValueTask DisposeModuleAsync(IJSObjectReference module)
+    {
         try
         {
-            if (_module is not null) await _module.DisposeAsync();
+            await module.DisposeAsync();
         }
-        catch (JSDisconnectedException)
+        catch (Exception exception) when (IsInteropTermination(exception))
         {
         }
     }
+
+    private static bool IsInteropTermination(Exception exception)
+        => exception is JSDisconnectedException or OperationCanceledException or ObjectDisposedException;
 
     private sealed record SaveResult(CameraAgentSettingsWriteResponse? Receipt, string? Message, bool Reload);
 }

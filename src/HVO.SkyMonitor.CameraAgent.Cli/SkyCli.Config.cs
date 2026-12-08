@@ -111,9 +111,9 @@ internal static partial class SkyCli
                     {
                         if (scene.Legacy)
                         {
-                            await context.Out.WriteLineAsync("Running pipeline constellations: " + string.Join(", ", scene.PipelineConstellationIds));
+                            await context.Out.WriteLineAsync("Running pipeline constellations: " + FormatConstellationIds(scene.PipelineConstellationIds));
                             if (scene.VirtualSkyConstellationIds is { } ids)
-                                await context.Out.WriteLineAsync("Running VirtualSky constellations: " + string.Join(", ", ids));
+                                await context.Out.WriteLineAsync("Running VirtualSky constellations: " + FormatConstellationIds(ids));
                         }
                         if (scene.RestartRequired)
                             await context.Out.WriteLineAsync("Restart CameraAgent to apply the saved capture settings.");
@@ -129,6 +129,9 @@ internal static partial class SkyCli
             });
             return command;
         }
+
+        private static string FormatConstellationIds(IReadOnlyList<string> ids)
+            => ids.Count == 0 ? "None" : string.Join(", ", ids);
 
         private static object DescribeFieldJson(SkySettingField field) => new
         {
@@ -469,6 +472,7 @@ internal static partial class SkyCli
         {
             var changes = new List<SkySettingChange>();
             var unchanged = new List<string>();
+            var explicitSceneValues = new List<SkySettingChange>();
             foreach (var (key, value) in settings)
             {
                 var field = FindField(form, key, exactOnly: true);
@@ -483,17 +487,25 @@ internal static partial class SkyCli
                 }
 
                 var checkedValue = SkySettingsForm.Check(field, value);
-                // An explicit advanced value in the same apply can override a preset, even if it equals the old value.
-                var keepExplicit = includeExplicitSceneValues && field.Setting.Group == SkySettingsContract.SceneContentGroup;
-                if (!keepExplicit && SkySettingsForm.SameValue(field.ValueToEdit, checkedValue))
-                {
-                    unchanged.Add(field.Key);
-                }
-                else
+                if (!SkySettingsForm.SameValue(field.ValueToEdit, checkedValue))
                 {
                     changes.Add(new SkySettingChange(field, checkedValue));
                 }
+                else if (includeExplicitSceneValues && field.Setting.Group == SkySettingsContract.SceneContentGroup)
+                {
+                    explicitSceneValues.Add(new SkySettingChange(field, checkedValue));
+                }
+                else
+                {
+                    unchanged.Add(field.Key);
+                }
             }
+
+            // Equal scene fields can override a changed preset in the same write.
+            if (changes.Any(static change => change.Group == SkySettingsContract.SceneContentGroup))
+                changes.AddRange(explicitSceneValues);
+            else
+                unchanged.AddRange(explicitSceneValues.Select(static change => change.Key));
 
             // In catalogue order, so a change shows and is sent group by group as CameraAgent lists them.
             var order = form.Fields.Select(static (field, index) => (field.Key, index)).ToDictionary(static pair => pair.Key, static pair => pair.index, StringComparer.Ordinal);

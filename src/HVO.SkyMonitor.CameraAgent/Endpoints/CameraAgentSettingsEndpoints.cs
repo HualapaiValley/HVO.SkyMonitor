@@ -44,7 +44,11 @@ internal static class CameraAgentSettingsEndpoints
         settings.MapPost("/sceneContent/preview", PreviewSceneContentAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithMetadata(new RequestSizeLimitAttribute(16 * 1024))
-            .Produces<SceneContentPreview>();
+            .WithName("PreviewCameraAgentSceneContent")
+            .Produces<SceneContentPreview>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .Produces(StatusCodes.Status401Unauthorized)
+            .Produces(StatusCodes.Status403Forbidden);
 
         settings.MapPut("/{group}", PutAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)

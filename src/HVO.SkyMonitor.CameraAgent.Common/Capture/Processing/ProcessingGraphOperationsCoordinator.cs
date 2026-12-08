@@ -190,18 +190,19 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         if (!retainedCapture && revisionId is null)
         {
             // New exposures can use the current projection of the graph. Recovery keeps the plan bound at admission.
+            var compilation = CaptureProcessingGraphCompilation.ActiveProfile;
             var ordinaryCapture = configuration.CenteredExposure is null;
             var legacyScene = ordinaryCapture ? LegacyVirtualSkySceneGraph.FindLegacyScene(configuration, revision.Pipeline) : null;
             if (CaptureProcessingPipelineFactory.HasRetiredPresentationKinds(revision.Pipeline) ||
                 legacyScene is not null || ordinaryCapture && revision.HasHistoricalAstrometryConsumerEdge())
             {
-                revision = await ResolveLiveCompatibilityRevisionAsync(configuration, revision, legacyScene, cancellationToken)
+                (revision, compilation) = await ResolveLiveCompatibilityRevisionAsync(configuration, revision, legacyScene, cancellationToken)
                     .ConfigureAwait(false);
             }
+            if (_sceneContent?.Running is { } content)
+                revision = await ResolveSceneContentRevisionAsync(configuration, revision, content, compilation, cancellationToken)
+                    .ConfigureAwait(false);
         }
-        if (!retainedCapture && revisionId is null && _sceneContent?.Running is { } content)
-            revision = await ResolveSceneContentRevisionAsync(configuration, revision, content, cancellationToken)
-                .ConfigureAwait(false);
 
         // Binding runs before raw publication and during recovery. Preserve raw evidence and its immutable graph;
         // the standard lane checks current Storage policy before executing any nodes instead of refusing capture.
@@ -212,19 +213,21 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         CameraModuleConfig configuration,
         ProcessingGraphRevisionSnapshot source,
         SceneContentProfile profile,
+        CaptureProcessingGraphCompilation compilation,
         CancellationToken cancellationToken)
     {
         var sourceId = source.State.RevisionId;
         var cached = Volatile.Read(ref _sceneContentCandidate);
-        if (cached is null || cached.Search.SourceId != sourceId || !ReferenceEquals(cached.Configuration, configuration))
+        if (cached is null || cached.Search.SourceId != sourceId || cached.Compilation != compilation ||
+            !ReferenceEquals(cached.Configuration, configuration))
         {
             var pipeline = SceneContentPipeline.Apply(source.Pipeline, profile);
             if (ReferenceEquals(pipeline, source.Pipeline)) return source;
             var effective = configuration with { Pipeline = pipeline };
             var expectations = new ConcurrentDictionary<string, ProcessingGraphRevisionSnapshot>(StringComparer.Ordinal);
-            cached = new(configuration, new SceneCompatibilityRevisionSearch(SceneContentGraphName, sourceId, name =>
+            cached = new(configuration, compilation, new SceneCompatibilityRevisionSearch(SceneContentGraphName, sourceId, name =>
                 expectations.GetOrAdd(name, revision => CreateSceneCompatibilitySnapshot(effective, SceneContentGraphName,
-                    revision, CaptureProcessingGraphCompilation.RetainedCapture))));
+                    revision, compilation))));
             Volatile.Write(ref _sceneContentCandidate, cached);
         }
         var revision = await _store.EnsureSceneCompatibilityRevisionAsync(cached.Search, cancellationToken).ConfigureAwait(false);
@@ -234,7 +237,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         };
     }
 
-    private ValueTask<ProcessingGraphRevisionSnapshot> ResolveLiveCompatibilityRevisionAsync(
+    private async ValueTask<(ProcessingGraphRevisionSnapshot Revision, CaptureProcessingGraphCompilation Compilation)> ResolveLiveCompatibilityRevisionAsync(
         CameraModuleConfig configuration,
         ProcessingGraphRevisionSnapshot source,
         CaptureProcessingStepConfig? legacyScene,
@@ -254,16 +257,17 @@ internal sealed class ProcessingGraphOperationsCoordinator :
                 ? CaptureProcessingGraphCompilation.RetainedCapture
                 : CaptureProcessingGraphCompilation.ActiveProfile;
             if (legacyScene is null && !retiredPresentation && !CanUpgradeAstrometryConsumerPlan(migrated, source))
-                return ValueTask.FromResult(source);
+                return (source, CaptureProcessingGraphCompilation.ActiveProfile);
 
             var expectations = new ConcurrentDictionary<string, ProcessingGraphRevisionSnapshot>(StringComparer.Ordinal);
-            cached = new(configuration, new SceneCompatibilityRevisionSearch(graphName, sourceId, name =>
+            cached = new(configuration, compilation, new SceneCompatibilityRevisionSearch(graphName, sourceId, name =>
                 expectations.GetOrAdd(name, revision => CreateSceneCompatibilitySnapshot(migrated, graphName, revision, compilation))));
             Volatile.Write(ref _sceneCompatibilityCandidate, cached);
         }
 
         // Cache the compilation only. A previously skipped draft can be validated while the host is running.
-        return _store.EnsureSceneCompatibilityRevisionAsync(cached.Search, cancellationToken);
+        var revision = await _store.EnsureSceneCompatibilityRevisionAsync(cached.Search, cancellationToken).ConfigureAwait(false);
+        return (revision, cached.Compilation);
     }
 
     private ProcessingGraphRevisionSnapshot CreateSceneCompatibilitySnapshot(
@@ -1096,6 +1100,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
 
     private sealed record SceneCompatibilityCandidate(
         CameraModuleConfig Configuration,
+        CaptureProcessingGraphCompilation Compilation,
         SceneCompatibilityRevisionSearch Search);
 
     private sealed class DisposableProcessingGraph(CaptureProcessingGraph value) : IDisposable
