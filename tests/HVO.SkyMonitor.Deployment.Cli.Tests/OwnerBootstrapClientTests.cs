@@ -233,6 +233,7 @@ public sealed partial class OwnerBootstrapClientTests
 
     [TestMethod]
     [DataRow("test-location", 2, 'e', true, true)]
+    [DataRow("test-location", 2, 'E', true, true)]
     [DataRow("test-location", 2, 'e', false, false)]
     [DataRow("another-location", 2, 'e', true, false)]
     [DataRow("test-location", 0, 'd', true, false)]
@@ -255,7 +256,8 @@ public sealed partial class OwnerBootstrapClientTests
         if (accepted)
         {
             var verification = await client.VerifyInstallationAsync(Token, expectation, CancellationToken.None);
-            Assert.AreEqual(new VerifiedInstallation("owner-ready", version, hash), verification);
+            var expectedHash = hashDigit == 'E' ? new string('e', 64) : hash;
+            Assert.AreEqual(new VerifiedInstallation("owner-ready", version, expectedHash), verification);
         }
         else
         {

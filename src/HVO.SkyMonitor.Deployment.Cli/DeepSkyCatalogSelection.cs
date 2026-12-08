@@ -137,10 +137,10 @@ internal static class DeepSkyCatalogSelection
         {
             var drained = await CameraAgentLifecycleManager.DrainForLifecycleAsync(
                 lifecycle, operation.OperationId, lifecycleToken, before, cancellationToken).ConfigureAwait(false);
-            if (drained.ProcessingPending > 0)
-                throw new InstallerException("Deep-sky selection refused while capture processing is pending; retry after processing drains.");
             operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
             { Phase = LifecycleOperationPhase.Drained, PreMutationContinuity = CameraAgentLifecycleManager.ToBoundary(drained) }, cancellationToken).ConfigureAwait(false);
+            if (drained.ProcessingPending > 0)
+                throw new InstallerException("Deep-sky selection refused while capture processing is pending; retry after processing drains.");
             WriteSelection(paths, compose, candidate);
             var rendered = await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["config"], cancellationToken)
                 .ConfigureAwait(false);

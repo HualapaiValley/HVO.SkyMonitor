@@ -255,8 +255,17 @@ public sealed partial class LifecycleContractTests
     private static async Task<BackupRecord> SealSiloFixtureAsync(
         LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token, bool rotated = false)
     {
-        var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        var operation = Guid.NewGuid();
+        var record = await WriteSiloFixturePartialAsync(fixture, vault, admittedSequence, token, rotated);
+        await vault.CommitAsync(record, token);
+        return record;
+    }
+
+    private static async Task<BackupRecord> WriteSiloFixturePartialAsync(
+        LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token,
+        bool rotated = false, LifecycleOperationState? pending = null, long highestCaptureSequence = 50)
+    {
+        var now = pending?.StartedUtc ?? DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var operation = pending?.OperationId ?? Guid.NewGuid();
         var name = BackupVaultFiles.NameFor(fixture.InstanceId, now, operation);
         var silo = fixture.Manifest.Silo!;
         var headHash = new string('a', 64);
@@ -268,7 +277,7 @@ public sealed partial class LifecycleContractTests
         ];
         if (rotated)
             versions = [versions[0], new(CameraAgentSiloBinding.FenceKey, "aaa-old-fence", 150, false, new string('d', 64)), .. versions.Skip(1)];
-        var point = new SiloBackupPoint(silo.StorageBindingId, false, now, now.AddSeconds(-1), 50, 1, 4, headHash, "head",
+        var point = new SiloBackupPoint(silo.StorageBindingId, false, now, now.AddSeconds(-1), highestCaptureSequence, 1, 4, headHash, "head",
             versions.Length, SiloBackupInventory.HashVersions(versions))
         {
             FenceVersionId = rotated ? "fence" : null,
@@ -295,8 +304,9 @@ public sealed partial class LifecycleContractTests
         }
         var raw = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot);
         Directory.CreateDirectory(Path.GetDirectoryName(raw)!);
-        using (var sqlite = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = raw, Pooling = false }.ToString()))
+        if (!File.Exists(raw))
         {
+            using var sqlite = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = raw, Pooling = false }.ToString());
             await sqlite.OpenAsync(token);
             using var command = sqlite.CreateCommand();
             command.CommandText = """
@@ -330,10 +340,8 @@ public sealed partial class LifecycleContractTests
             sha256 = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token));
             length = stream.Length;
         }
-        var record = new BackupRecord(BackupRecord.CurrentSchemaVersion, name, fixture.InstanceId, operation, now,
+        return new BackupRecord(BackupRecord.CurrentSchemaVersion, name, fixture.InstanceId, operation, now,
             length, sha256, archive.TotalBytes, archive.Entries.Count, fixture.Uid, fixture.Gid)
         { Silo = point };
-        await vault.CommitAsync(record, token);
-        return record;
     }
 }

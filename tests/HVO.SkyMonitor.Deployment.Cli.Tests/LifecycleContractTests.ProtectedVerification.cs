@@ -21,6 +21,10 @@ public sealed partial class LifecycleContractTests
     [DataRow(LifecycleOperationKind.Backup, "timeout")]
     [DataRow(LifecycleOperationKind.Backup, "cancel")]
     [DataRow(LifecycleOperationKind.Backup, "failure")]
+    [DataRow(LifecycleOperationKind.Backup, "location-id")]
+    [DataRow(LifecycleOperationKind.Backup, "location-version")]
+    [DataRow(LifecycleOperationKind.Backup, "location-hash")]
+    [DataRow(LifecycleOperationKind.Backup, "recovery-required")]
     [DataRow(LifecycleOperationKind.Backup, "plan")]
     public async Task ProtectedVerificationRefusesBeforeLifecycleMutation(LifecycleOperationKind kind, string fault)
     {
@@ -36,9 +40,11 @@ public sealed partial class LifecycleContractTests
         };
         var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, CancellationToken.None);
         var request = (kind == LifecycleOperationKind.Upgrade ? upgrade : fixture.Request(kind)) with { DryRun = fault == "plan" };
-        var lifecycle = new FakeLifecycleClient();
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture();
         var stopBefore = fixture.Runner.ComposeStopCount;
         var upBefore = fixture.Runner.ComposeUpCount;
+        var restartBefore = fixture.Runner.ComposeRestartCount;
+        var downBefore = fixture.Runner.ComposeDownCount;
         var manifestBefore = await File.ReadAllBytesAsync(fixture.Paths.ManifestPath);
         var resultBefore = await File.ReadAllBytesAsync(fixture.Paths.ResultPath);
         var composePath = Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml");
@@ -50,6 +56,7 @@ public sealed partial class LifecycleContractTests
             if (fault is "timeout" or "cancel") await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             if (fault == "failure") return new HttpResponseMessage(HttpStatusCode.InternalServerError)
             { Content = new StringContent("verification-token") };
+            if (fault == "recovery-required") return LocationRecoveryRequired();
             Assert.AreNotEqual("plan", fault, "A plan must never request protected installation state.");
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
@@ -81,9 +88,10 @@ public sealed partial class LifecycleContractTests
             _ => lifecycle, _ => owner, fixture.Uid, fixture.Gid, caller.Token, error: TextWriter.Null);
         if (fault == "plan") Assert.AreEqual("planned", (await RunAsync()).Outcome);
         else if (fault == "cancel") await Assert.ThrowsAsync<OperationCanceledException>(RunAsync);
-        else if (fault == "failure")
+        else if (fault is "failure" or "recovery-required")
         {
             var exception = await Assert.ThrowsExactlyAsync<HttpRequestException>(RunAsync);
+            Assert.AreEqual(fault == "failure" ? HttpStatusCode.InternalServerError : HttpStatusCode.ServiceUnavailable, exception.StatusCode);
             Assert.IsFalse(exception.ToString().Contains("verification-token", StringComparison.Ordinal));
         }
         else
@@ -91,12 +99,16 @@ public sealed partial class LifecycleContractTests
             var exception = await Assert.ThrowsExactlyAsync<InstallerException>(RunAsync);
             Assert.IsFalse(exception.ToString().Contains("verification-token", StringComparison.Ordinal));
             if (fault == "timeout") Assert.AreEqual("CameraAgent installation verification request timed out.", exception.Message);
-            if (fault == "mismatch") StringAssert.Contains(exception.Message, "identities that differ", StringComparison.Ordinal);
+            else StringAssert.Contains(exception.Message, "identities that differ", StringComparison.Ordinal);
         }
         Assert.AreEqual(fault == "plan" ? 0 : 1, handler.RequestCount);
         Assert.AreEqual(0, lifecycle.PauseCount);
+        Assert.AreEqual(0, lifecycle.ConfirmCount);
+        Assert.AreEqual(0, lifecycle.ResumeCount);
         Assert.AreEqual(stopBefore, fixture.Runner.ComposeStopCount);
         Assert.AreEqual(upBefore, fixture.Runner.ComposeUpCount);
+        Assert.AreEqual(restartBefore, fixture.Runner.ComposeRestartCount);
+        Assert.AreEqual(downBefore, fixture.Runner.ComposeDownCount);
         CollectionAssert.AreEqual(manifestBefore, await File.ReadAllBytesAsync(fixture.Paths.ManifestPath));
         CollectionAssert.AreEqual(resultBefore, await File.ReadAllBytesAsync(fixture.Paths.ResultPath));
         CollectionAssert.AreEqual(composeBefore, await File.ReadAllBytesAsync(composePath));

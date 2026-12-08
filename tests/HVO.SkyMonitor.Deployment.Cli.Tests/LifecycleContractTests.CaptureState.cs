@@ -60,9 +60,10 @@ public sealed partial class LifecycleContractTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task LegacyBackupRecoveryResumesOnlyItsOwnChangedPause(bool owned)
+    [DataRow(false, null)]
+    [DataRow(true, null)]
+    [DataRow(true, true)]
+    public async Task BackupRecoveryResumesOnlyItsOwnChangedPause(bool owned, bool? captureWasRunning)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
         var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, CancellationToken.None, allowSiloLayout: true);
@@ -73,6 +74,7 @@ public sealed partial class LifecycleContractTests
         {
             Phase = LifecycleOperationPhase.BackupRecorded,
             MutationStarted = true,
+            CaptureWasRunning = captureWasRunning,
             PreMutationContinuity = CameraAgentLifecycleManager.ToBoundary(lifecycle.RecoveryContinuity),
             BackupManifestSha256 = new string('a', 64)
         }, CancellationToken.None);
@@ -89,7 +91,7 @@ public sealed partial class LifecycleContractTests
                 """);
         }
         var retained = await CameraAgentLifecycleManager.ReadOperationAsync(fixture.Paths.LifecycleStatePath, CancellationToken.None);
-        Assert.IsNull(retained!.CaptureWasRunning);
+        Assert.AreEqual(captureWasRunning, retained!.CaptureWasRunning);
 
         await CameraAgentLifecycleManager.RestoreCaptureAsync(lifecycle, fixture.Paths, manifest, retained, "lifecycle-token", CancellationToken.None);
 

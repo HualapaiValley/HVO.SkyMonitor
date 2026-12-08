@@ -906,7 +906,8 @@ internal sealed partial class CameraAgentLifecycleManager
                         SafeFileSystem.FlushDirectoryChain(Path.GetDirectoryName(compose.ComposeFile)!, paths.ProductRoot);
                         var snapshot = await ReadRecoverySnapshotAsync(
                             paths, operation, previousManifestPath, previousResultPath, recovery.Token).ConfigureAwait(false);
-                        await WriteRecoverySnapshotAsync(paths, snapshot.Manifest, snapshot.Result, recovery.Token).ConfigureAwait(false);
+                        (manifest, installationResult) = snapshot;
+                        await WriteRecoverySnapshotAsync(paths, manifest, installationResult, recovery.Token).ConfigureAwait(false);
                         if (hadRollbackCompose)
                             SafeFileSystem.WriteTextAtomic(retainedRollbackCompose, await File.ReadAllTextAsync(priorRollbackCompose, recovery.Token).ConfigureAwait(false));
                         else if (File.Exists(retainedRollbackCompose))
@@ -958,7 +959,8 @@ internal sealed partial class CameraAgentLifecycleManager
                             operation with { ExpectedOwnerBootstrapState = expectedOwnerState },
                             settlement.Token).ConfigureAwait(false);
                     }
-                    await RestoreCaptureAsync(lifecycle, paths, manifest, operation, lifecycleControlToken, settlement.Token).ConfigureAwait(false);
+                    await RestoreCaptureAsync(lifecycle, paths, manifest, operation with { Phase = failedPhase }, lifecycleControlToken, settlement.Token)
+                        .ConfigureAwait(false);
                     operation = operation with { Phase = LifecycleOperationPhase.Prepared, MutationStarted = false };
                 }
                 catch (Exception recoveryException)
@@ -1279,23 +1281,24 @@ internal sealed partial class CameraAgentLifecycleManager
         ICameraAgentLifecycleClient lifecycle, InstallationPaths paths, InstanceManifest manifest,
         LifecycleOperationState operation, string token, CancellationToken cancellationToken)
     {
-        if (operation.CaptureWasRunning is false)
+        if (operation.CaptureWasRunning is false || manifest.Silo is not null)
         {
-            await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-        if (operation.CaptureWasRunning is null && manifest.Silo is not null)
-        {
-            // Older journals replaced the original capture state with the drained boundary.
-            // A changed pause owned by this operation is the durable evidence that capture was running.
             var state = await ReadInitializedSiloCaptureAsync(lifecycle, token, LifecycleBudgets.Default, cancellationToken)
                 .ConfigureAwait(false);
             if (CaptureWasRunning(state))
                 return;
             state = await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
-            if (await ReadSiloPauseOwnerAsync(paths, state.CaptureVersion, operation.OperationId, null, cancellationToken)
-                    .ConfigureAwait(false) is null)
+            // Reading Running before the drain does not establish ownership of a later pause.
+            // Older journals may also lack that original state entirely.
+            if (operation.CaptureWasRunning is false ||
+                await ReadSiloPauseOwnerAsync(paths, state.CaptureVersion, operation.OperationId, null, cancellationToken)
+                    .ConfigureAwait(false) != operation.OperationId)
                 return;
+        }
+        else if (operation.Phase is LifecycleOperationPhase.Planned or LifecycleOperationPhase.Prepared or LifecycleOperationPhase.CandidateValidated)
+        {
+            // The pre-drain record only proves that the command was about to be sent.
+            return;
         }
         await lifecycle.ResumeAsync(operation.OperationId, token, cancellationToken).ConfigureAwait(false);
     }

@@ -213,7 +213,7 @@ internal static class CatalogLifecycleManager
             throw new InstallerException("The retained catalog operation has a different candidate identity.");
         var originalCatalog = operation.OriginalCatalog ?? manifest.Catalog;
         EnsureSameLineage(originalCatalog, candidate.CatalogId);
-        if (operation.Phase != LifecycleOperationPhase.Committed)
+        if (!operation.MutationStarted)
         {
             operation = operation with
             {
@@ -224,7 +224,7 @@ internal static class CatalogLifecycleManager
         if (request.DryRun)
             return Result(request.Operation, "planned", operation.OperationId,
                 paths, candidate, manifest);
-        if (operation.Phase != LifecycleOperationPhase.Committed)
+        if (!operation.MutationStarted)
             operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         var lifecycle = CameraAgentLifecycleManager.CreateLifecycleClient(
             installationResult.Url, lifecycleClientFactory);
@@ -307,6 +307,11 @@ internal static class CatalogLifecycleManager
         {
             var continuity = await CameraAgentLifecycleManager.DrainForLifecycleAsync(
                 lifecycle, operation.OperationId, lifecycleControlToken, before, cancellationToken).ConfigureAwait(false);
+            operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
+            {
+                Phase = LifecycleOperationPhase.Drained,
+                PreMutationContinuity = CameraAgentLifecycleManager.ToBoundary(continuity)
+            }, cancellationToken).ConfigureAwait(false);
             // A capture-processing node that has not committed regenerates its annotated derivative from whichever
             // catalog is mounted when it retries. A different catalog would change the retained scene identity.
             // Refuse the switch until processing drains, including work awaiting retry.
@@ -319,11 +324,6 @@ internal static class CatalogLifecycleManager
                     "catalog package. Retry after capture processing drains; no capture was discarded.";
                 throw new InstallerException(processingRefusal);
             }
-            operation = await CameraAgentLifecycleManager.RecordAsync(paths, operation with
-            {
-                Phase = LifecycleOperationPhase.Drained,
-                PreMutationContinuity = CameraAgentLifecycleManager.ToBoundary(continuity)
-            }, cancellationToken).ConfigureAwait(false);
             SafeFileSystem.WriteTextAtomic(settingPath, candidate.PackageVersion);
             operation = await CameraAgentLifecycleManager.RecordAsync(
                 paths, operation with { Phase = LifecycleOperationPhase.Mutating }, cancellationToken).ConfigureAwait(false);

@@ -43,10 +43,12 @@ internal sealed partial class CameraAgentInstaller
         CancellationToken cancellationToken,
         Action<string, int>? portAvailabilityProbe = null,
         IHostEnvironment? hostEnvironment = null,
-        Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>>? stageSiloImage = null)
+        Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>>? stageSiloImage = null,
+        Func<string, string, CatalogInstallationIdentity>? validateInstalledCatalog = null)
     {
         var result = await InstallCoreAsync(request, processRunner, ownerClientFactory, uid, gid,
-            portAvailabilityProbe, hostEnvironment, stageSiloImage ?? SiloImageSnapshot.CreateAsync, cancellationToken).ConfigureAwait(false);
+            portAvailabilityProbe, hostEnvironment, stageSiloImage ?? SiloImageSnapshot.CreateAsync,
+            validateInstalledCatalog ?? CatalogInstaller.ValidateExisting, cancellationToken).ConfigureAwait(false);
         var paths = InstallationPaths.Create(request.ProductRoot, result.InstanceId, ProductionCatalog.DefaultCatalogId);
         var programs = await PathPrograms.PlanAsync(paths, request.ProductionProductRoot, request.Release, result.Image.ImageId,
             operation: null, cancellationToken).ConfigureAwait(false);
@@ -59,6 +61,7 @@ internal sealed partial class CameraAgentInstaller
         uint uid, uint gid, Action<string, int>? portAvailabilityProbe,
         IHostEnvironment? hostEnvironment,
         Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>> stageSiloImage,
+        Func<string, string, CatalogInstallationIdentity> validateInstalledCatalog,
         CancellationToken cancellationToken)
     {
         request.Validate();
@@ -226,10 +229,11 @@ internal sealed partial class CameraAgentInstaller
         if (retained is { Completed: true })
         {
             return request.DryRun
-                ? await PlanReRunAsync(request, retained, paths, instanceId, docker, acquiredImage, uid, gid, warnings, cancellationToken)
+                ? await PlanReRunAsync(request, retained, paths, instanceId, docker, acquiredImage, uid, gid, warnings,
+                    validateInstalledCatalog, cancellationToken)
                     .ConfigureAwait(false)
                 : await ReRunAsync(
-                        request, paths, instanceId, docker, acquiredImage, preflightDaemon, warnings, uid, gid, ownerClientFactory,
+                        request, paths, instanceId, docker, acquiredImage, preflightDaemon, warnings, uid, gid, ownerClientFactory, validateInstalledCatalog,
                         cancellationToken)
                     .ConfigureAwait(false);
         }
@@ -1008,7 +1012,7 @@ internal sealed partial class CameraAgentInstaller
             silo);
     }
 
-    private static InstallationResult CreateInstalledResult(
+    internal static InstallationResult CreateInstalledResult(
         InstallRequest request,
         InstallationPaths paths,
         Guid instanceId,

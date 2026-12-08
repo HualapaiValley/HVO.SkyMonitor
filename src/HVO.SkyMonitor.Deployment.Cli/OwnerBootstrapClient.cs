@@ -192,9 +192,10 @@ internal sealed class OwnerBootstrapClient(
         // validation. Its location identity comes from the verified protected history on the instance.
         var locationSha256 = value.TryGetProperty("deploymentLocationSha256", out var locationHash) &&
                              locationHash.ValueKind == JsonValueKind.String ? locationHash.GetString() : null;
+        long version = 0;
         var locationMatches = value.TryGetProperty("deploymentLocationVersion", out var locationVersion) &&
                               locationVersion.ValueKind == JsonValueKind.Number &&
-                              locationVersion.TryGetInt64(out var version) &&
+                              locationVersion.TryGetInt64(out version) &&
                               locationSha256 is { Length: 64 } && locationSha256.All(Uri.IsHexDigit) &&
                               (version == expectation.DeploymentLocationVersion
                                   ? locationSha256.Equals(expectation.DeploymentLocationSha256, StringComparison.OrdinalIgnoreCase)
@@ -234,7 +235,7 @@ internal sealed class OwnerBootstrapClient(
         {
             throw new InstallerException("CameraAgent reported installation identities that differ from the installer manifest.");
         }
-        return new VerifiedInstallation(ownerBootstrapState!, locationVersion.GetInt64(), Convert.ToHexStringLower(Convert.FromHexString(locationSha256!)));
+        return new VerifiedInstallation(ownerBootstrapState!, version, Convert.ToHexStringLower(Convert.FromHexString(locationSha256!)));
     }
 
     public async Task<string> ReadInstallationStateAsync(

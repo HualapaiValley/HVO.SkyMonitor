@@ -2346,6 +2346,8 @@ public sealed partial class LifecycleContractTests
         public bool Unhealthy { get; set; }
         public bool WrongPort { get; set; }
         public bool RetainCapabilities { get; set; }
+        public string? DockerRootDirectory { get; set; }
+        public ContainerResourceLimits? RuntimeLimits { get; set; }
         public void UseCandidateRuntime() => activeImageId = candidateImageId;
         public void RemoveRuntime() => activeImageId = null;
         public int? DaemonDriftAtInfoCall { get; set; }
@@ -2546,6 +2548,7 @@ public sealed partial class LifecycleContractTests
                     OSType = "linux",
                     ID = currentDaemon.Id,
                     Name = currentDaemon.Name,
+                    DockerRootDir = DockerRootDirectory,
                     Architecture = currentDaemon.Architecture,
                     ServerVersion = currentDaemon.ServerVersion,
                     MemoryLimit,
@@ -2798,7 +2801,10 @@ public sealed partial class LifecycleContractTests
                         HostConfig = new
                         {
                             ReadonlyRootfs = true, Privileged = false,
-                            Memory = 8L * 1024 * 1024 * 1024, MemorySwap = 9L * 1024 * 1024 * 1024,
+                            NanoCpus = (long)((RuntimeLimits?.Cpus ?? 0) * 1_000_000_000m),
+                            Memory = RuntimeLimits?.MemoryBytes ?? 8L * 1024 * 1024 * 1024,
+                            PidsLimit = RuntimeLimits?.PidsLimit ?? 0,
+                            MemorySwap = 9L * 1024 * 1024 * 1024,
                             CapDrop = RetainCapabilities ? Array.Empty<string>() : DroppedCapabilities,
                             SecurityOpt = ReplayRunnerSecurityOptions,
                             PortBindings = new Dictionary<string, object>

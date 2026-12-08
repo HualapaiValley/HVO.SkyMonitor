@@ -410,9 +410,9 @@ internal static class SiloInstallation
     }
 
     /// <summary>
-    /// A completed Silo-layout instance's install re-run (#1966): with the inputs it was installed with, it verifies the
-    /// runtime read-only and changes nothing; with any other input it refuses, because a Silo instance is never changed or
-    /// upgraded in place, and names <c>silo-verify</c> as the way to check it.
+    /// A completed Silo-layout instance's install re-run (#1966) verifies the runtime read-only for matching install
+    /// inputs. The installer then verifies the protected owner endpoint and commits any newer verified location to the
+    /// manifest. A re-run with different inputs is refused and names <c>silo-verify</c> as the way to check the runtime.
     /// </summary>
     public static async Task<InstallationResult> ReRunAsync(
         DockerClient docker,
