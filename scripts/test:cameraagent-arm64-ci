@@ -720,7 +720,7 @@ finish_phase
 
 git -C "$REPO_ROOT" rev-parse HEAD > "$RESULTS/source-revision.txt"
 start_phase image-build
-# The pinned base images are the dotnet-sdk and dotnet-aspnet alias stages, kept on FROM lines for Dependabot (#1321).
+# The dotnet-sdk and dotnet-aspnet alias stages carry the pinned base images on their FROM lines.
 mapfile -t base_images < <(awk '$1 == "FROM" && $3 == "AS" && ($4 == "dotnet-sdk" || $4 == "dotnet-aspnet") { print $2 }' "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/Dockerfile" | sort -u)
 printf '[]\n' > "$RESULTS/base-images.json"
 SDK_IMAGE_DIGEST=""
