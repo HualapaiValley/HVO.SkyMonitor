@@ -1,18 +1,27 @@
-const route = "/api/v1/operations/settings/sceneContent";
+const route = "/api/v1/operations/settings";
+const scene = "sceneContent";
+
+function groupRoute(group) {
+    return route + "/" + encodeURIComponent(group);
+}
 
 async function json(response) {
     if (!response.ok) {
-        throw new Error(`Scene settings request failed (${response.status}).`);
+        throw new Error(`Settings request failed (${response.status}).`);
     }
     return response.json();
 }
 
 export async function load() {
-    return json(await fetch(route, { cache: "no-store" }));
+    return loadGroup(scene);
+}
+
+export async function loadGroup(group) {
+    return json(await fetch(groupRoute(group), { cache: "no-store" }));
 }
 
 export async function preview(values) {
-    return json(await fetch(`${route}/preview`, {
+    return json(await fetch(`${groupRoute(scene)}/preview`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(values)
@@ -20,8 +29,12 @@ export async function preview(values) {
 }
 
 export async function save(request) {
+    return saveGroup(scene, request);
+}
+
+export async function saveGroup(group, request) {
     const token = await json(await fetch("/api/internal/deployment/antiforgery", { cache: "no-store" }));
-    const response = await fetch(route, {
+    const response = await fetch(groupRoute(group), {
         method: "PUT",
         headers: { "Content-Type": "application/json", [token.headerName]: token.requestToken },
         body: JSON.stringify(request)

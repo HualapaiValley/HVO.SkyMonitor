@@ -75,7 +75,8 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
         _groups = groups;
     }
 
-    private bool HasPending(PresetEditor editor) => editor.State.Settings.Any(static field => field.PendingValue is not null) ||
+    private bool HasPending(PresetEditor editor) => editor.State.Settings.Any(field => field.PendingValue is not null &&
+        (editor.Definition.Name != CameraAgentSettingsCatalogue.TransientDetectionGroup || field.Key == CameraAgentSettingsCatalogue.MeteorModeKey)) ||
         (editor.Definition.Name == CameraAgentSettingsCatalogue.NightlyProductsGroup && _products?.StillSourcePendingRestart == true);
 
     private string EditorStatus(PresetEditor editor) => HasPending(editor) ? "Pending restart"
@@ -111,7 +112,7 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
             return;
 
         var values = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var field in editor.Definition.Settings.Where(field => editor.Changed.Contains(field.Key)))
+        foreach (var field in editor.Fields.Where(field => editor.Changed.Contains(field.Key)))
         {
             var text = editor.Values.GetValueOrDefault(field.Key);
             if (field.Type == CameraAgentSettingType.Integer)
@@ -219,6 +220,10 @@ public sealed partial class AutomationProductSettings : ComponentBase, IDisposab
     private sealed class PresetEditor(CameraAgentSettingsGroup definition, CameraAgentSettingsGroupState state)
     {
         public CameraAgentSettingsGroup Definition { get; } = definition;
+        public IReadOnlyList<CameraAgentSettingDefinition> Fields { get; } =
+            definition.Name == CameraAgentSettingsCatalogue.TransientDetectionGroup
+                ? [definition.Settings.Single(static setting => setting.Key == CameraAgentSettingsCatalogue.MeteorModeKey)]
+                : definition.Settings;
         public CameraAgentSettingsGroupState State { get; } = state;
         public HashSet<string> Changed { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string?> Values { get; } = state.Settings.ToDictionary(static field => field.Key,

@@ -35,7 +35,9 @@ internal sealed partial class CameraAgentSettingsService
             return null;
 
         // Let the caller report store failures as unavailable instead of interpreting the fallback version as a conflict.
-        var current = await ReadAutomationSettingsAsync(group, cancellationToken).ConfigureAwait(false);
+        var current = group.Name == CameraAgentSettingsCatalogue.TransientDetectionGroup
+            ? await ReadHostSettingsAsync(group, cancellationToken).ConfigureAwait(false)
+            : await ReadAutomationSettingsAsync(group, cancellationToken).ConfigureAwait(false);
         if (!string.Equals(request.ExpectedVersion, current.Version, StringComparison.Ordinal))
             return new(current, [], "Settings or the active source changed. Reload and review the change.");
         if (request.Values is not { Count: > 0 })
@@ -72,12 +74,9 @@ internal sealed partial class CameraAgentSettingsService
             version = SourceVersion(version, catalogue);
             choices = catalogue.Sources.Select(static source => new CameraAgentSettingChoice(source.NodeId, source.NodeId, source.OutputVariant)).ToArray();
         }
-        var active = group.Name switch
-        {
-            CameraAgentSettingsCatalogue.TimeLapsesGroup => JsonSerializer.SerializeToNode(state.TimeLapses),
-            CameraAgentSettingsCatalogue.NightlyProductsGroup => JsonSerializer.SerializeToNode(state.NightlyProducts),
-            _ => JsonSerializer.SerializeToNode(new { Mode = state.TransientDetection.Mode.ToString() })
-        };
+        var active = group.Name == CameraAgentSettingsCatalogue.TimeLapsesGroup
+            ? JsonSerializer.SerializeToNode(state.TimeLapses)
+            : JsonSerializer.SerializeToNode(state.NightlyProducts);
         var reason = snapshot is null ? NoSettingsFileReason : snapshot.Problem;
         return new(group.Name, version, reason is null, reason, group.Settings.Select(setting =>
         {
@@ -162,24 +161,24 @@ internal sealed partial class CameraAgentSettingsService
         Dictionary<string, object?> values, string version, CancellationToken cancellationToken)
     {
         var writes = group.Settings.Where(setting => values.ContainsKey(setting.Key)).ToDictionary(
-            setting => setting.ConfigurationKey!, setting => ToNode(values[setting.Key]), StringComparer.OrdinalIgnoreCase);
+            setting => setting.ConfigurationKey!, setting => SettingsFileValue(values[setting.Key]), StringComparer.OrdinalIgnoreCase);
         var running = hostOptions?.Value ?? new();
         switch (group.Name)
         {
             case CameraAgentSettingsCatalogue.TransientDetectionGroup:
-                var detector = Bind<TransientDetectionOptions>(TransientSection);
+                var detector = BindSettingsSection<TransientDetectionOptions>(TransientSection, writes);
                 var requiresDrain = running.TransientDetection.Mode == TransientOperatingMode.Edge &&
                     detector.Mode == TransientOperatingMode.Off;
                 return new(writes, [], ValidationProblem(detector), RequiresMeteorDrain: requiresDrain);
 
             case CameraAgentSettingsCatalogue.TimeLapsesGroup:
                 const string videoSection = CameraAgentSettingsCatalogue.VideoSection;
-                if (Bind<TimeLapseOptions>(videoSection).Enabled && configurationAccessor.IsConfigured)
+                if (BindSettingsSection<TimeLapseOptions>(videoSection, writes).Enabled && configurationAccessor.IsConfigured)
                 {
                     var profile = await configurationAccessor.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
                     writes[VideoRigPin] = JsonValue.Create(RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig));
                 }
-                var video = Bind<TimeLapseOptions>(videoSection);
+                var video = BindSettingsSection<TimeLapseOptions>(videoSection, writes);
                 var videoProblem = video.Enabled && !configurationAccessor.IsConfigured
                     ? "A configured rig is required to enable time-lapse generation." : ValidationProblem(video);
                 return new(writes, videoProblem is null ? await ReadImpactAsync(video, null, cancellationToken).ConfigureAwait(false) : [], videoProblem);
@@ -189,7 +188,7 @@ internal sealed partial class CameraAgentSettingsService
                 var catalogue = await ReadStillSourcesAsync(cancellationToken).ConfigureAwait(false);
                 if (!string.Equals(version, SourceVersion(version.Split('/')[0], catalogue), StringComparison.Ordinal))
                     return new(writes, [], "The active graph or rig changed. Select the source again.", Conflict: true);
-                var still = Bind<NightlyProductOptions>(stillSection);
+                var still = BindSettingsSection<NightlyProductOptions>(stillSection, writes);
                 var source = catalogue.Sources.SingleOrDefault(item => item.NodeId == still.SourceNodeId);
                 var selected = values.ContainsKey(CameraAgentSettingsCatalogue.StillSourceKey);
                 if (source is null && (still.Enabled || (selected && still.SourceNodeId is not null)))
@@ -200,13 +199,13 @@ internal sealed partial class CameraAgentSettingsService
                     writes[StillRigPin] = JsonValue.Create(source.RigProfileSha256);
                     writes[StillVariantPin] = JsonValue.Create(source.OutputVariant);
                     writes[StillRevisionPin] = JsonValue.Create(source.GraphRevisionId);
-                    still = Bind<NightlyProductOptions>(stillSection);
+                    still = BindSettingsSection<NightlyProductOptions>(stillSection, writes);
                 }
                 if (selected && still.SourceNodeId is null)
                 {
                     foreach (var key in StillProvenanceKeys)
                         writes[key] = null;
-                    still = Bind<NightlyProductOptions>(stillSection);
+                    still = BindSettingsSection<NightlyProductOptions>(stillSection, writes);
                 }
                 if (still.Enabled && source is not null &&
                     (!string.Equals(still.SourceRecipeIdentitySha256, source.RecipeIdentitySha256, StringComparison.OrdinalIgnoreCase) ||
@@ -217,24 +216,6 @@ internal sealed partial class CameraAgentSettingsService
                 return new(writes, stillProblem is null ? await ReadImpactAsync(null, still, cancellationToken).ConfigureAwait(false) : [],
                     stillProblem, StillSource: source);
         }
-
-        T Bind<T>(string section) where T : new()
-        {
-            using var overlay = new ConfigurationManager();
-            var baseline = sources.Configuration.GetSection(section).AsEnumerable(makePathsRelative: true);
-            overlay.AddInMemoryCollection(baseline);
-            var prefix = section + ":";
-            foreach (var (key, value) in writes)
-                overlay[key[prefix.Length..]] = value?.ToString();
-            return overlay.Get<T>() ?? new();
-        }
-
-        static JsonNode? ToNode(object? value) => value switch
-        {
-            "true" => JsonValue.Create(true),
-            "false" => JsonValue.Create(false),
-            _ => JsonSerializer.SerializeToNode(value)
-        };
     }
 
     private async Task<IReadOnlyList<AutomationPresetImpact>> ReadImpactAsync(

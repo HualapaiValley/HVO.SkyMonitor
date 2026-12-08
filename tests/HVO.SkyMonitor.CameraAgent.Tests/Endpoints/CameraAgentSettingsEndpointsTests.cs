@@ -271,6 +271,30 @@ public sealed class CameraAgentSettingsEndpointsTests
         Assert.AreEqual(string.Empty, harness.ReadSettingsFile());
     }
 
+    [TestMethod]
+    public async Task HostModulePutReturnsEffectiveAndPendingValuesAndRefusesStaleWrites()
+    {
+        using var harness = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        using var app = CreateApp(harness);
+        const string group = "processingGraphs";
+        var state = await harness.GroupAsync(group).ConfigureAwait(false);
+        var body = JsonSerializer.Serialize(new
+        {
+            expectedVersion = state.Version,
+            values = new Dictionary<string, int> { ["processingGraphs.replayMaximumConcurrency"] = 2 }
+        });
+        var saved = await InvokeAsync(app, Put, Credential.Session, group, body, antiforgeryValid: true).ConfigureAwait(false);
+        Assert.AreEqual(StatusCodes.Status200OK, saved.Status, saved.Body);
+        using var result = JsonDocument.Parse(saved.Body);
+        Assert.AreEqual("PendingRestart", result.RootElement.GetProperty("status").GetString());
+        var field = result.RootElement.GetProperty("group").GetProperty("settings").EnumerateArray()
+            .Single(item => item.GetProperty("key").GetString() == "processingGraphs.replayMaximumConcurrency");
+        Assert.AreEqual(1, field.GetProperty("value").GetInt32());
+        Assert.AreEqual(2, field.GetProperty("pendingValue").GetInt32());
+        var stale = await InvokeAsync(app, Put, Credential.ReadWriteKey, group, body).ConfigureAwait(false);
+        Assert.AreEqual(StatusCodes.Status409Conflict, stale.Status);
+    }
+
     private static WebApplication CreateApp(CameraAgentSettingsHarness harness, ILocalAutomationStore? automation = null)
     {
         var builder = WebApplication.CreateBuilder();

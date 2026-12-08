@@ -74,7 +74,8 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
         TransientDetectionOptions? runningMeteor = null,
         Func<ICameraAgentConfigurationAccessor, NightlyProductSourceCatalogue>? sourceCatalogue = null,
         ILocalAutomationStore? automations = null,
-        bool withSceneContent = false)
+        bool withSceneContent = false,
+        Action<ConfigurationManager>? beforeSettingsFile = null)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var root = Path.Combine(Path.GetTempPath(), "hvo-settings-harness", Guid.NewGuid().ToString("N"));
@@ -88,6 +89,7 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
                 [DeploymentLocalSettings.PathVariable] = Path.Combine(root, DeploymentLocalSettings.FileName),
                 ["CameraAgent:DisplayName"] = InstalledName
             });
+            beforeSettingsFile?.Invoke(configuration);
             var local = DeploymentLocalSettings.AddConfiguredFile(configuration, root)!;
             if (overrides is not null)
             {

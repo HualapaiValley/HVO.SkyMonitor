@@ -14,7 +14,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 [TestProperty("Area", "Ui")]
 public sealed class SceneSettingsPageTests
 {
-    private const string ModulePath = "./Components/Pages/SceneSettingsPage.razor.js";
+    private const string ModulePath = "./Components/Operations/SceneSettingsEditor.razor.js";
     private const string ConstellationInput = "#scene-constellation-ids";
     private static readonly string[] CustomConstellationIds = ["ORI"];
 

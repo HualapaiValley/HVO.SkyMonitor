@@ -4,6 +4,8 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using HVO.SkyMonitor.CameraAgent.Cli.Client;
 using HVO.SkyMonitor.CameraAgent.Cli.Ui;
+using HVO.SkyMonitor.CameraAgent.Settings;
+using HVO.SkyMonitor.CameraAgent.Tests.Settings;
 using HVO.SkyMonitor.TerminalUi;
 using Terminal.Gui.App;
 using Terminal.Gui.Input;
@@ -467,6 +469,39 @@ public sealed class HvoSkyUiTests
         Assert.AreEqual(450, body.GetProperty("values").GetProperty("skyMap.maximumObjects").GetInt32());
         Assert.AreEqual("fewer labels", body.GetProperty("reason").GetString());
         StringAssert.Contains(driver.Ui.Notice.Message, "skyMap.maximumObjects saved", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task SettingsF2ShowsAndStagesAHostModuleScalar()
+    {
+        const string group = "processingGraphs";
+        const string key = "processingGraphs.replayMaximumConcurrency";
+        using var settings = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        var values = await settings.Service.GetAsync(CancellationToken.None).ConfigureAwait(false);
+        var before = values.Groups.Single(state => state.Group == group);
+        var saved = await settings.WriteAsync(group, before.Version, new Dictionary<string, object?> { [key] = 2 }).ConfigureAwait(false);
+        using var harness = new CliHarness();
+        harness.Api.Json("GET", Fake.SettingsRoute + "/catalogue", CameraAgentSettingsCatalogue.ToResponse());
+        harness.Api.Json("GET", Fake.SettingsRoute, values);
+        harness.Api.Json("PUT", Fake.SettingsRoute + "/" + group,
+            new CameraAgentSettingsWriteResponse(CameraAgentSettingsWriteStatus.PendingRestart, saved.Group!, []));
+        using var driver = SkyUiDriver.Start(harness, pollInterval: Quick);
+        driver.ShowPage(1);
+        var field = driver.Ui.Data.Settings.Value!.FindField(key, exactOnly: true)!;
+        Assert.IsTrue(field.CanWrite);
+        var prompt = SkyUiSettingChange.Open(driver.Ui, field);
+        prompt.Fields[0].Text = "5";
+        prompt.Choose();
+        Assert.IsNotEmpty(prompt.Error);
+        Assert.IsEmpty(harness.Api.RequestsTo("PUT", Fake.SettingsRoute + "/" + group));
+
+        prompt.Fields[0].Text = "2";
+        prompt.Choose();
+        driver.WaitIdle("the change");
+        var body = harness.Api.RequestsTo("PUT", Fake.SettingsRoute + "/" + group).Single().BodyJson();
+        Assert.AreEqual(before.Version, body.GetProperty("expectedVersion").GetString());
+        Assert.AreEqual(2, body.GetProperty("values").GetProperty(key).GetInt32());
+        StringAssert.Contains(driver.Ui.Notice.Message, "restart", StringComparison.OrdinalIgnoreCase);
     }
 
     [TestMethod]

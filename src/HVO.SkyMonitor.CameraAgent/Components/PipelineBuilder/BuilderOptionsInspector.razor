@@ -12,10 +12,6 @@
     else
     {
         <p class="node-options-help">@Form.Descriptor.Help</p>
-        @if (ExcludedKeys.Count > 1)
-        {
-            <p><a href="/operations/pipeline/scene-settings">Scene settings</a> controls depth and constellation selection.</p>
-        }
         <div class="options-actions">
             <button type="button" @onclick="() => Expand(true)">Expand</button>
             <button type="button" @onclick="() => Expand(false)">Collapse</button>

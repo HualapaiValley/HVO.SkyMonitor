@@ -35,7 +35,7 @@
                     <p>@readOnly</p>
                 }
                 <div class="preset-fields">
-                    @foreach (var field in editor.Definition.Settings)
+                    @foreach (var field in editor.Fields)
                     {
                         var state = editor.State.Settings.Single(setting => setting.Key == field.Key);
                         var options = state.AllowedValues ?? field.AllowedValues;

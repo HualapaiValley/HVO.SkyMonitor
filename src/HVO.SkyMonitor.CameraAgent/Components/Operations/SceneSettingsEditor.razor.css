@@ -1,0 +1,32 @@
+.scene-settings-form {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+}
+
+.scene-settings-panel {
+    margin-block-end: 1rem;
+    padding: 1rem;
+}
+
+.scene-settings-panel .ops-field {
+    max-width: 36rem;
+    margin-block: .5rem;
+}
+
+.scene-readout {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+    gap: .75rem 1.5rem;
+    margin-block: 1rem;
+}
+
+.scene-readout dt {
+    font-weight: 600;
+}
+
+.scene-readout dd {
+    margin: .2rem 0 0;
+    overflow-wrap: anywhere;
+}

@@ -187,8 +187,9 @@ internal sealed partial class CameraAgentSettingsService(
                 CameraAgentSettingsCatalogue.TimeLapsesGroup or CameraAgentSettingsCatalogue.NightlyProductsGroup
                     or CameraAgentSettingsCatalogue.TransientDetectionGroup
                     => await WriteAutomationSettingsAsync(found, values, current, actor, cancellationToken).ConfigureAwait(false),
-                CameraAgentSettingsCatalogue.OrbitalElementsGroup or CameraAgentSettingsCatalogue.SatellitePlanningGroup
-                    or CameraAgentSettingsCatalogue.SpaceWeatherGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
+                _ when CameraAgentSettingsCatalogue.IsHostModuleGroup(found.Name)
+                    => await WriteHostSettingsAsync(found, values, current, actor, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SatellitePlanningGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
                     => await WriteFeatureAsync(found, values, current.Version, actor, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SceneContentGroup => await WriteSceneContentAsync(found, current, values, actor,
                     cancellationToken).ConfigureAwait(false),
@@ -278,10 +279,10 @@ internal sealed partial class CameraAgentSettingsService(
             return group.Name switch
             {
                 CameraAgentSettingsCatalogue.TimeLapsesGroup or CameraAgentSettingsCatalogue.NightlyProductsGroup
-                    or CameraAgentSettingsCatalogue.TransientDetectionGroup
                     => await ReadAutomationSettingsAsync(group, cancellationToken).ConfigureAwait(false),
-                CameraAgentSettingsCatalogue.OrbitalElementsGroup or CameraAgentSettingsCatalogue.SatellitePlanningGroup
-                    or CameraAgentSettingsCatalogue.SpaceWeatherGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
+                _ when CameraAgentSettingsCatalogue.IsHostModuleGroup(group.Name)
+                    => await ReadHostSettingsAsync(group, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SatellitePlanningGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
                     => await ReadFeatureAsync(group, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SceneContentGroup => await ReadSceneContentAsync(group, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SkyMapGroup or CameraAgentSettingsCatalogue.VirtualSkyGroup when sceneContent is not null

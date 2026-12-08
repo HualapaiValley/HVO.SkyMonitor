@@ -323,8 +323,10 @@ public sealed class AutomationProductSettingsTests
         var mode = CameraAgentSettingsCatalogue.MeteorModeKey;
         var saved = await fresh.WriteAsync(Meteor, state.Version, new Dictionary<string, object?> { [mode] = "Edge" }).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, saved.Outcome, saved.Message);
-        Assert.AreEqual("Off", saved.Group!.Settings.Single().Value!.Value.GetString());
-        Assert.AreEqual("Edge", saved.Group.Settings.Single().PendingValue!.Value.GetString());
+        var field = saved.Group!.Settings.Single(setting => setting.Key == mode);
+        Assert.AreEqual("Off", field.Value!.Value.GetString());
+        Assert.AreEqual("Edge", field.PendingValue!.Value.GetString());
+        Assert.IsTrue(saved.Group.Settings.Where(setting => setting.Key != mode).All(setting => setting.PendingValue is null));
 
         using var required = await CameraAgentSettingsHarness.CreateAsync(
             runningMeteor: new TransientDetectionOptions { Mode = TransientOperatingMode.Edge, Required = true },
