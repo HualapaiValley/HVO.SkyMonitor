@@ -4593,7 +4593,7 @@ public sealed partial class TransientWorkerRuntimeTests
             AgentId: "transient-runtime-agent");
     }
 
-    private static VirtualTransientScenarioDefinition CreateOneFrameScenario(
+    internal static VirtualTransientScenarioDefinition CreateOneFrameScenario(
         DateTimeOffset epoch,
         double offsetSeconds = 20) => new()
         {

@@ -37,6 +37,46 @@ public sealed class AutomationProductSettingsTests
     private static readonly CancellationToken Token = CancellationToken.None;
 
     [TestMethod]
+    [DataRow(FrameArtifactRole.Calibrated)]
+    [DataRow(FrameArtifactRole.Combined)]
+    public async Task NightlyProductSourceCatalogueRequiresAnEnabledUpstreamProducer(FrameArtifactRole upstreamRole)
+    {
+        var graph = new ActiveGraph { UpstreamRole = upstreamRole };
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var catalogue = graph.Catalogue!;
+        Assert.IsEmpty((await catalogue.ReadAsync(Token).ConfigureAwait(false)).Sources);
+
+        graph.UpstreamEnabled = true;
+        var source = Assert.ContainsSingle((await catalogue.ReadAsync(Token).ConfigureAwait(false)).Sources);
+        Assert.AreEqual(Node, source.NodeId);
+    }
+
+    [TestMethod]
+    public async Task CameraAgentSettingsServiceRefusesAWriteWhenTheCommandLineOverridesTheGeneratedRigPin()
+    {
+        const string rigPin = "CameraAgent:TimeLapses:RigProfileSha256";
+        const string enable = "timeLapses.enabled";
+        var overrideSha = new string('A', 64);
+        using var host = await CameraAgentSettingsHarness.CreateAsync(
+            configureOverrides: configuration => configuration.AddCommandLine([$"--{rigPin}={overrideSha}"])).ConfigureAwait(false);
+        var current = await host.GroupAsync(Video).ConfigureAwait(false);
+        Assert.IsTrue(current.Settings.Single(setting => setting.Key == enable).CanWrite);
+        var request = new CameraAgentSettingsUpdateRequest(current.Version,
+            new Dictionary<string, JsonElement> { [enable] = JsonSerializer.SerializeToElement("true") });
+
+        var preview = await host.Service.PreviewAutomationSettingsAsync(Video, request, Token).ConfigureAwait(false);
+        var result = await host.Service.WriteAsync(Video, request, "owner", null, Token).ConfigureAwait(false);
+
+        Assert.IsNotNull(preview);
+        Assert.IsNotNull(preview.Problem);
+        Assert.Contains($"{rigPin} is read-only. The command line", preview.Problem, StringComparison.Ordinal);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.ReadOnly, result.Outcome);
+        Assert.AreEqual(preview.Problem, result.Message);
+        Assert.AreEqual(overrideSha, host.Configuration[rigPin]);
+        Assert.IsEmpty(host.ReadSettingsFile());
+    }
+
+    [TestMethod]
     public async Task FreshVideoAndStillSettingsStageValidatedPinsWithoutChangingEffectivePresets()
     {
         var graph = new ActiveGraph();
@@ -306,6 +346,8 @@ public sealed class AutomationProductSettingsTests
     {
         public string RevisionId { get; set; } = "graph-1";
         public double Gamma { get; set; } = 2.2;
+        public FrameArtifactRole? UpstreamRole { get; init; }
+        public bool UpstreamEnabled { get; set; }
         public Exception? ReadFailure { get; set; }
         public NightlyProductSourceCatalogue? Catalogue { get; private set; }
 
@@ -326,6 +368,13 @@ public sealed class AutomationProductSettingsTests
                 var node = new CaptureProcessingPlanNode(Node, "Preview", true, true, 1,
                     options, ["$raw"], BuiltInProcessingRecipes.FixedPreview, FrameArtifactRole.Preview, Variant,
                     new(CaptureProcessingPersistenceMode.DurableLocal));
+                if (UpstreamRole is { } role)
+                {
+                    var producer = new CaptureProcessingPlanNode("upstream", "Upstream", UpstreamEnabled, false, 0,
+                        null, ["$raw"], null, role, "linear");
+                    return new CaptureProcessingPlanPreview("v2", CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
+                        "", "", [], [producer, node with { Dependencies = [producer.Id] }]);
+                }
                 return new CaptureProcessingPlanPreview("v2", CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
                     "", "", [], [node, node with { Id = "memory-only", Publication = null },
                         node with { Id = "stretched", RecipeName = BuiltInProcessingRecipes.EncodedPreview }]);

@@ -9,6 +9,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Distribution;
 
@@ -53,29 +54,51 @@ public sealed partial class DurableCaptureDistributionTests
     }
 
     [TestMethod]
-    public async Task TurningOffMeteorModeRetiresIdleCausalHistoryOnRestart()
+    [DataRow(false, DisplayName = "Pending causal history")]
+    [DataRow(true, DisplayName = "Finalized candidate in causal history")]
+    public async Task TurningOffMeteorModeRetiresIdleCausalHistoryOnRestart(bool hasCandidate)
     {
         var root = Directory.CreateTempSubdirectory("hvo-meteor-mode-").FullName;
         var settingsPath = Path.Combine(root, "operator-settings.json");
         var token = CancellationToken.None;
-        var camera = TransientWorkerRuntimeTests.CreateConfiguration();
+        var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+        var clock = new MutableTimeProvider(epoch.AddHours(1));
+        var camera = TransientWorkerRuntimeTests.CreateConfiguration(
+            hasCandidate ? TransientWorkerRuntimeTests.CreateOneFrameScenario(epoch) : null);
+        var frameCount = hasCandidate ? 5 : 1;
+        var finalPhase = hasCandidate ? "finalized" : null;
+        bool? released = hasCandidate ? true : null;
         try
         {
-            using (var edge = TransientWorkerRuntimeTests.CreateProvider(root, required: false))
+            using (var edge = TransientWorkerRuntimeTests.CreateProvider(root, timeProvider: clock, required: false))
             {
                 edge.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(camera);
                 var admission = edge.GetRequiredService<CaptureAdmissionCoordinator>();
                 await admission.InitializeAsync(token).ConfigureAwait(false);
-                await TransientWorkerRuntimeTests.StageVirtualFramesAsync(edge, camera,
-                    new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero), frameCount: 1).ConfigureAwait(false);
-                Assert.IsTrue(await edge.GetRequiredService<TransientWorkerService>().ProcessFrameAsync(token).ConfigureAwait(false));
-                var retained = await ReadStateAsync().ConfigureAwait(false);
-                Assert.AreEqual("history", retained.Frame);
-                Assert.AreEqual("pending", retained.Work);
-                Assert.AreEqual("edge", retained.Mode);
+                await TransientWorkerRuntimeTests.StageVirtualFramesAsync(edge, camera, epoch, frameCount).ConfigureAwait(false);
+                var worker = edge.GetRequiredService<TransientWorkerService>();
+                for (var index = 0; index < frameCount; index++)
+                    Assert.IsTrue(await worker.ProcessFrameAsync(token).ConfigureAwait(false));
 
                 var paused = await admission.PauseAsync("pause-for-off", admission.Snapshot.Version, "owner", null, token).ConfigureAwait(false);
                 Assert.AreEqual(CaptureAdmissionState.Paused, paused.State);
+                if (hasCandidate)
+                {
+                    Assert.AreEqual(("history", "candidate_persisted", true, "edge", "candidate_persisted", (bool?)false),
+                        await ReadStateAsync().ConfigureAwait(false));
+                    var blocked = await admission.DuringMeteorDrainAsync((reason, _) => Task.FromResult(reason), token).ConfigureAwait(false);
+                    Assert.Contains("pending or unresolved durable work", blocked ?? string.Empty, StringComparison.Ordinal);
+                    Assert.IsFalse(await worker.ProcessCandidateAsync(token).ConfigureAwait(false));
+                    // With capture paused there are no centered frames. Let the worker finalize at the deadline.
+                    var timeout = edge.GetRequiredService<IOptions<CameraAgentHostOptions>>()
+                        .Value.TransientDetection.CandidateTimeoutMinutes;
+                    clock.Advance(TimeSpan.FromMinutes(timeout + 1));
+                    Assert.IsTrue(await worker.ProcessCandidateAsync(token).ConfigureAwait(false));
+                }
+
+                var retained = await ReadStateAsync().ConfigureAwait(false);
+                Assert.AreEqual(("history", hasCandidate ? "candidate_persisted" : "pending", !hasCandidate, "edge", finalPhase, released),
+                    retained);
                 Assert.IsNull(await admission.ReadMeteorDrainBlockAsync(token).ConfigureAwait(false));
                 using var settings = new OperatorSettingsFile(settingsPath, static () => { }, static _ => [],
                     NullLogger<OperatorSettingsFile>.Instance);
@@ -98,14 +121,14 @@ public sealed partial class DurableCaptureDistributionTests
             Assert.AreEqual("Off", configuration[CaptureAdmissionCoordinator.MeteorModeConfigurationKey]);
             using var restarted = TransientWorkerRuntimeTests.CreateProvider(root, mode: mode, required: false);
             await restarted.GetRequiredService<IRawCaptureIngress>().InitializeAsync(token).ConfigureAwait(false);
-            Assert.AreEqual(("completed", "completed", false, "off"), await ReadStateAsync().ConfigureAwait(false));
+            Assert.AreEqual(("completed", "completed", false, "off", finalPhase, released), await ReadStateAsync().ConfigureAwait(false));
         }
         finally
         {
             Directory.Delete(root, recursive: true);
         }
 
-        async Task<(string Frame, string Work, bool Retained, string Mode)> ReadStateAsync()
+        async Task<(string Frame, string Work, bool Retained, string Mode, string? CandidatePhase, bool? SourceHoldReleased)> ReadStateAsync()
         {
             using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
             {
@@ -116,16 +139,21 @@ public sealed partial class DurableCaptureDistributionTests
             await connection.OpenAsync(token).ConfigureAwait(false);
             using var command = connection.CreateCommand();
             command.CommandText = """
-                SELECT f.state, w.state, r.retention_hold, p.mode
+                SELECT f.state, w.state, r.retention_hold, p.mode, c.phase, c.source_hold_released
                 FROM transient_worker_frames f
                 JOIN transient_capture_work w USING (raw_capture_row_id)
                 JOIN raw_captures r USING (raw_capture_row_id)
+                LEFT JOIN transient_candidate_sources s USING (raw_capture_row_id)
+                LEFT JOIN transient_candidates c ON c.candidate_id = s.candidate_id
                 CROSS JOIN transient_runtime_policy p
-                WHERE p.policy_key = 1;
+                WHERE p.policy_key = 1 AND r.capture_sequence = $sequence;
                 """;
+            command.Parameters.AddWithValue("$sequence", frameCount);
             using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
             Assert.IsTrue(await reader.ReadAsync(token).ConfigureAwait(false));
-            var state = (reader.GetString(0), reader.GetString(1), reader.GetBoolean(2), reader.GetString(3));
+            var phase = await reader.IsDBNullAsync(4, token).ConfigureAwait(false) ? null : reader.GetString(4);
+            var holdReleased = await reader.IsDBNullAsync(5, token).ConfigureAwait(false) ? (bool?)null : reader.GetBoolean(5);
+            var state = (reader.GetString(0), reader.GetString(1), reader.GetBoolean(2), reader.GetString(3), phase, holdReleased);
             Assert.IsFalse(await reader.ReadAsync(token).ConfigureAwait(false));
             return state;
         }

@@ -974,7 +974,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             .ConfigureAwait(false);
     }
 
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The schema probe selects between two fixed pending-work predicates.")]
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The schema probe selects between two fixed transient-work predicates.")]
     private static async Task<bool> HasActiveTransientWorkAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
@@ -992,8 +992,8 @@ internal sealed partial class SqliteRawCaptureJournal(
             SELECT EXISTS (SELECT 1 FROM capture_lane_work
                            WHERE lane_name = 'transient' AND state NOT IN ('completed', 'abandoned'))
                 OR EXISTS (SELECT 1 FROM transient_capture_work work
-                           WHERE state IN ('candidate_persisted', 'quarantined')
-                              OR (state = 'pending' {historyExclusion})
+                           WHERE state = 'quarantined'
+                              OR (state IN ('pending', 'candidate_persisted') {historyExclusion})
                               OR (state = 'abandoned' AND NOT EXISTS (SELECT 1 FROM valid_abandonments operation
                                   WHERE operation.raw_capture_row_id = work.raw_capture_row_id
                                     AND operation.lane_work_id = work.lane_work_id
