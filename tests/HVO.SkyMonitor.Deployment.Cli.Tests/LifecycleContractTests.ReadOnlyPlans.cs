@@ -60,11 +60,16 @@ public sealed partial class LifecycleContractTests
         using var fixture = await LifecycleFixture.CreateAsync(
             InstanceLifecycleCondition.Installed,
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner);
-        using var release = CandidateRelease(fixture, out var candidateImageId);
+        using var release = CandidateRelease(fixture, out var candidateImageId,
+            labels: labels => labels[CameraConfigurationDefaults.ImageLabel] = CameraConfigurationDefaultsVersion.LatestId);
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             release.DigestReference, candidateImageId, fixture.Uid, fixture.Gid);
         fixture.Runner.Registry = new FakeRegistry(release.RegistryContent);
         fixture.Runner.CandidateHeld = [];
+        var configuration = CameraConfiguration.Generate(new InstallRequest { FriendlyName = fixture.Manifest.FriendlyName },
+            fixture.ApplicationIdentity, 2);
+        var configurationPath = Path.Combine(fixture.Paths.ConfigRoot, "camera-module.json");
+        SafeFileSystem.WriteTextAtomic(configurationPath, configuration.Json);
         var before = FileSystemActivity.Snapshot(fixture.Root);
 
         var planned = await CameraAgentLifecycleManager.ExecuteAsync(
@@ -79,6 +84,7 @@ public sealed partial class LifecycleContractTests
 
         Assert.AreEqual("planned", planned.Outcome);
         StringAssert.Contains(planned.Plan!.Items.Single(static item => item.Kind == "container").Detail!, candidateImageId, StringComparison.Ordinal);
+        Assert.AreEqual(DeploymentPlanAction.Change, planned.Plan.Items.Single(item => item.Target == configurationPath).Action);
         Assert.IsGreaterThan(0, fixture.Runner.Registry.Reads);
         Assert.AreEqual(0, fixture.Runner.PullCount);
         Assert.IsEmpty(fixture.Runner.CandidateHeld!);
@@ -134,6 +140,7 @@ public sealed partial class LifecycleContractTests
         using var uninstalled = await LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Uninstalled);
         installed.Runner.ConfigureRuntime(installed.Paths, installed.Manifest.Image.ImmutableReference, installed.Manifest.Image.ImageId,
             installed.Manifest.Image.ImmutableReference, installed.Manifest.Image.ImageId, installed.Uid, installed.Gid);
+        WriteModernPresentationConfiguration(installed);
         var refusals = new (string Name, LifecycleFixture Fixture, LifecycleRequest Request, string Message)[]
         {
             ("already-active", installed,

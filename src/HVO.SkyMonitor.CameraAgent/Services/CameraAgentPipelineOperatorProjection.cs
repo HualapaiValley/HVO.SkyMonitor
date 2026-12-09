@@ -141,7 +141,7 @@ internal static class CameraAgentPipelineOperatorProjection
             revision.RevisionNumber,
             revision.ProfileSha256,
             LocalCaptureProfileContract.Validate(revision.Profile).IsValid,
-            pipelineFactory.PreviewRetainedPlan(graphs.ExpandConfiguredProfile(revision.Profile.ApplyTo(currentConfiguration))))
+            pipelineFactory.PreviewActiveProfilePlan(graphs.ExpandConfiguredProfile(revision.Profile.ApplyTo(currentConfiguration))))
         {
             CenteredExecutionVersion = revision.Profile.CenteredExposure?.ExecutionVersion
         };

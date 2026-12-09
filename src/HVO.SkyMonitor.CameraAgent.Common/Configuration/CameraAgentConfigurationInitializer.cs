@@ -47,6 +47,7 @@ public sealed partial class CameraAgentConfigurationInitializer(
         // instead of leaving capture unpublished until the daily timer fires.
         if (deploymentLocationStore?.RequiresDeploymentLocationReconciliation == true)
             config = await _loader.LoadForRetainedIntegrityScrubAsync(cancellationToken).ConfigureAwait(false);
+        _pipelineFactory.SetFilePipeline(config.Pipeline);
         if (_scheduleStore is not null)
         {
             var schedule = await _scheduleStore.InitializeAsync(config,
@@ -77,6 +78,7 @@ public sealed partial class CameraAgentConfigurationInitializer(
             await _calibrationLibrary.InitializeAsync(cancellationToken).ConfigureAwait(false);
         }
         var graph = _scheduleStore is null ? _pipelineFactory.CreateBootstrapGraph(config) : _pipelineFactory.CreateActiveProfileGraph(config);
+        _pipelineFactory.RecordStartupPresentationOmissions(graph);
         graph.DisposeSteps();
         try
         {

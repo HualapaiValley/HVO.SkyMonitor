@@ -52,6 +52,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     private CameraModuleConfig? _baseConfiguration;
     private string? _configuredPipelineIdentity;
     private bool _configuredPipelineRetained;
+    private string[]? _configuredPresentationOmissions;
     private SupersessionCheck? _supersessionCheck;
     private SceneCompatibilityCandidate? _sceneCompatibilityCandidate;
     private SceneCompatibilityCandidate? _sceneContentCandidate;
@@ -143,6 +144,8 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             }
             EnsureLiveEligible(revision);
             var state = await _store.UpsertConfiguredBasicRevisionAsync(revision, cancellationToken).ConfigureAwait(false);
+            if (!retainedCapture)
+                Volatile.Write(ref _configuredPresentationOmissions, revision.PresentationOmissions.ToArray());
             _configuredPipelineIdentity = pipelineIdentity;
             _configuredPipelineRetained = retainedCapture;
             _configuredModuleType = configuration.ModuleType;
@@ -354,7 +357,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     public async ValueTask<CaptureProcessingPlanPreview?> ReadConfiguredPlanAsync(CancellationToken cancellationToken)
     {
         var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false);
-        return profile is null ? null : _pipelineFactory.PreviewRetainedPlan(ExpandConfiguredProfile(profile));
+        return profile is null ? null : _pipelineFactory.PreviewActiveProfilePlan(ExpandConfiguredProfile(profile));
     }
 
     public async ValueTask<CaptureProcessingPlanPreview> PreviewRevisionAsync(
@@ -398,37 +401,43 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     /// standard lane applies to each execution, and its result is cached per revision and base configuration.
     /// </summary>
     internal async ValueTask<ProcessingActiveRevisionSupersession?> FindSupersededActiveRevisionAsync(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, CaptureProcessingState? processingState = null)
     {
-        var baseConfiguration = Volatile.Read(ref _baseConfiguration);
+        var baseConfiguration = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false);
         if (baseConfiguration is null) return null;
-        var registry = await _store.ReadRegistryAsync(cancellationToken).ConfigureAwait(false);
-        if (registry.Mode != ProcessingGraphRegistryMode.Named) return null;
+        var registry = await EnsureConfiguredBasicAsync(baseConfiguration, cancellationToken).ConfigureAwait(false);
+        if (registry.Mode != ProcessingGraphRegistryMode.Named)
+        {
+            if (Volatile.Read(ref _configuredPresentationOmissions) is { } configured)
+                processingState?.SetPresentationOmissions([.. configured]);
+            return null;
+        }
         var cached = Volatile.Read(ref _supersessionCheck);
         if (cached is not null &&
             string.Equals(cached.RevisionId, registry.ActiveRevisionId, StringComparison.Ordinal) &&
             ReferenceEquals(cached.BaseConfiguration, baseConfiguration))
         {
+            processingState?.SetPresentationOmissions(cached.PresentationOmissions);
             return cached.Result;
         }
         var revision = await _store.ReadRevisionAsync(registry.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
         var stored = revision.Nodes.ToDictionary(static node => node.NodeId, StringComparer.Ordinal);
         ProcessingActiveRevisionSupersession? result = null;
-        using (var graph = new DisposableProcessingGraph(
-            _pipelineFactory.CreateRetainedGraph(baseConfiguration with { Pipeline = revision.Pipeline })))
+        using var graph = new DisposableProcessingGraph(
+            _pipelineFactory.CreateRetainedGraph(baseConfiguration with { Pipeline = revision.Pipeline }));
+        foreach (var node in graph.Value.LoadedPipeline is null ? graph.Value.Nodes : [])
         {
-            foreach (var node in graph.Value.LoadedPipeline is null ? graph.Value.Nodes : [])
+            if (stored.TryGetValue(node.Id, out var storedNode) &&
+                !string.Equals(storedNode.PlanSha256, node.PlanSha256, StringComparison.Ordinal))
             {
-                if (stored.TryGetValue(node.Id, out var storedNode) &&
-                    !string.Equals(storedNode.PlanSha256, node.PlanSha256, StringComparison.Ordinal))
-                {
-                    result = new ProcessingActiveRevisionSupersession(
-                        revision.State.RevisionId, node.Id, storedNode.PlanSha256, node.PlanSha256);
-                    break;
-                }
+                result = new ProcessingActiveRevisionSupersession(
+                    revision.State.RevisionId, node.Id, storedNode.PlanSha256, node.PlanSha256);
+                break;
             }
         }
-        Volatile.Write(ref _supersessionCheck, new SupersessionCheck(registry.ActiveRevisionId, baseConfiguration, result));
+        var omissions = graph.Value.PresentationOmissions;
+        processingState?.SetPresentationOmissions(omissions);
+        Volatile.Write(ref _supersessionCheck, new SupersessionCheck(registry.ActiveRevisionId, baseConfiguration, result, omissions));
         return result;
     }
 
@@ -985,7 +994,10 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             CanonicalBytes(pipeline),
             Encoding.UTF8.GetBytes(sharedPlan.CanonicalDefinition.GetRawText()),
             frozenPlan,
-            nodes);
+            nodes)
+        {
+            PresentationOmissions = graph.Value.PresentationOmissions
+        };
     }
 
     private static CapturePipelineConfig CreatePipeline(
@@ -1132,7 +1144,8 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     private sealed record SupersessionCheck(
         string RevisionId,
         CameraModuleConfig BaseConfiguration,
-        ProcessingActiveRevisionSupersession? Result);
+        ProcessingActiveRevisionSupersession? Result,
+        ImmutableArray<string> PresentationOmissions);
 
     private sealed record SceneCompatibilityCandidate(
         CameraModuleConfig Configuration,

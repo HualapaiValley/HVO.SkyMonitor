@@ -195,18 +195,19 @@ public sealed class SqliteCaptureScheduleStore(
                 var namedRigPending = await ScalarLongAsync(connection, transaction,
                     "SELECT COUNT(*) FROM named_rig_selection WHERE pending_revision_id IS NOT NULL;",
                     cancellationToken).ConfigureAwait(false) != 0;
-                string? lastFileSha256;
+                CaptureScheduleRevisionSnapshot? lastFile;
                 using (var command = connection.CreateCommand())
                 {
                     command.Transaction = transaction;
                     command.CommandText = "SELECT revision_id FROM capture_schedule_revisions WHERE source IN ('file-bootstrap', 'legacy-bootstrap', 'file-draft') ORDER BY revision_number DESC LIMIT 1;";
                     var lastFileId = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
-                    lastFileSha256 = lastFileId is null ? null :
-                        (await ReadRevisionAsync(connection, transaction, lastFileId, cancellationToken).ConfigureAwait(false))?.ProfileSha256;
+                    lastFile = lastFileId is null ? null :
+                        await ReadRevisionAsync(connection, transaction, lastFileId, cancellationToken).ConfigureAwait(false);
                 }
-                if (!namedRigPending && !string.Equals(fileSha256, lastFileSha256, StringComparison.OrdinalIgnoreCase) &&
+                if (!namedRigPending && !string.Equals(fileSha256, lastFile?.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(fileSha256, snapshot.ActiveRevision.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(fileSha256, snapshot.PendingRevision?.ProfileSha256, StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(fileSha256, snapshot.PendingRevision?.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
+                    !IsInstallerPresentationUpdate(lastFile?.Profile, configuration, fileSha256))
                 {
                     var pending = await InsertRevisionAsync(
                             connection, transaction, fileProfile, "file-draft", "system",
@@ -1696,6 +1697,19 @@ public sealed class SqliteCaptureScheduleStore(
         var schedule = fileConfiguration.Schedule ?? throw new InvalidOperationException(
             "CameraAgent file configuration requires an explicit capture schedule.");
         return LocalCaptureProfileDefinition.CreateForConfiguration(fileConfiguration, schedule);
+    }
+
+    private static bool IsInstallerPresentationUpdate(
+        LocalCaptureProfileDefinition? lastFile, CameraModuleConfig fileConfiguration, string fileSha256)
+    {
+        if (lastFile is null) return false;
+        var saved = lastFile.ApplyTo(fileConfiguration).Pipeline;
+        var projected = InstallerPresentationGraph.ProjectSavedPipeline(saved, fileConfiguration.Pipeline);
+        // This installer-only edit is applied when the active profile is compiled. Creating a
+        // file draft for it would replace any pending operator edit with an equivalent pipeline.
+        return projected is not null && string.Equals(fileSha256,
+            LocalCaptureProfileContract.ComputeSha256(lastFile with { ProcessingSteps = projected.Steps }),
+            StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool ValidOverride(

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment;
@@ -23,20 +24,11 @@ internal static class CameraConfiguration
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     private static readonly JsonSerializerOptions StepOptionsJson = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private static readonly Lazy<string> HistoricalDependencyPolicy = new(ReadHistoricalDependencyPolicy);
-    private static readonly string[] ConstellationIds = ["ORI", "UMA", "UMI", "CAS", "CYG", "LYR"];
-    private static readonly string[] FrameFactsEnvironmentalKinds = ["AirTemperature", "RelativeHumidity", "AtmosphericPressure", "WindSpeed", "RainState", "CloudCover"];
     private static readonly string[] SolarSystemBodies = ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn"];
     private static readonly string[] RawDependency = ["$raw"];
-    private static readonly string[] ProjectedSceneDependency = ["ProjectedScene"];
     private static readonly string[] RollingDependency = ["RollingCombination"];
-    private static readonly string[] CombinedPreviewDependencies = ["ProjectedScene", "CombinedPreview"];
     private static readonly string[] CloudDependency = ["CloudAssessment"];
     private static readonly string[] CloudAndPreviewDependencies = ["CloudAssessment", "CombinedPreview"];
-    private static readonly string[] ManifestDependencies = ["CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "CloudPresentation"];
-    private static readonly string[] MaterializerDependencies = ["CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "CloudPresentation", "OverlayManifest"];
-    // Generation 1 (installer-defaults-1), before the cloud layer: what every release up to v0.9.1-dev.11 installed.
-    private static readonly string[] ManifestDependenciesWithoutCloud = ["CombinedPreview", "ScenePresentation", "EnvironmentPresentation"];
-    private static readonly string[] MaterializerDependenciesWithoutCloud = ["CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest"];
     private static readonly string[] PresentationDependencies = ["$raw", "ProjectedScene", "Calibration", "RollingCombination", "CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"];
     private static readonly string[] TelemetryDependencies =
         ["ProjectedScene", "Calibration", "RollingCombination", "CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer", "LocalStorage", "ArchiveStorage"];
@@ -75,7 +67,7 @@ internal static class CameraConfiguration
             magnitudeZeroElectronsPerSecond = 300.0,
             bortleClass = 3,
             asi174Sensor = new { enabled = true, blackLevelAdu = 64.0 },
-            constellationIds = ConstellationIds,
+            constellationIds = InstallerPresentationGraph.ConstellationIds,
             includeConstellationEndpointStars = true,
             solarSystemBodies = SolarSystemBodies
         })!.AsObject();
@@ -203,8 +195,7 @@ internal static class CameraConfiguration
     private static List<CaptureProcessingStepConfig> CreateProcessingSteps(int generation, CameraAgentStorageLayout storageLayout)
     {
         var cloud = generation >= 2;
-        var modernPresentation = generation >= 3;
-        var usePreviewGeometry = generation >= 6;
+        var usePreviewGeometry = generation >= InstallerPresentationGraph.PreviewGeometryGeneration;
         int? overlayWidth = usePreviewGeometry ? null : 1936;
         int? overlayHeight = usePreviewGeometry ? null : 1216;
         var steps = new List<CaptureProcessingStepConfig>
@@ -214,7 +205,7 @@ internal static class CameraConfiguration
                 outputVariant = "projected-scene-v1",
                 maximumMagnitude = 6.5,
                 maximumResults = 300,
-                constellationIds = ConstellationIds,
+                constellationIds = InstallerPresentationGraph.ConstellationIds,
                 includeConstellationEndpointStars = true,
                 solarSystemBodies = SolarSystemBodies
             }, RawDependency, durable: true),
@@ -250,14 +241,8 @@ internal static class CameraConfiguration
                 clearReferenceManifestPath = "references/cloud/clear-reference.manifest.json"
             }, RawDependency, durable: true, required: false));
         }
-        steps.Add(Step("ScenePresentation", modernPresentation ? "SceneStylePresentationLayerV1" : "ScenePresentationLayer", 70, new
-        {
-            annotationOutputVariant = "scene-annotation-layer-v1",
-            cardinalOutputVariant = "scene-cardinal-layer-v1",
-            imageCircleOutputVariant = "scene-image-circle-layer-v1",
-            constellationOutputVariant = "scene-constellation-layer-v1",
-            constellationIds = ConstellationIds
-        }, ProjectedSceneDependency, durable: true));
+        var presentation = InstallerPresentationGraph.CreateSteps(generation, cloud);
+        steps.Add(presentation[0]);
         if (cloud)
         {
             steps.Add(Step("CloudPresentation", "CloudPresentationLayer", 71, new
@@ -268,39 +253,7 @@ internal static class CameraConfiguration
                 requireQuantifiedAssessment = true
             }, usePreviewGeometry ? CloudAndPreviewDependencies : CloudDependency, durable: true, required: false));
         }
-        steps.Add(Step("EnvironmentPresentation", modernPresentation ? "FrameFactsPresentationLayerV1" : "EnvironmentPresentationLayer", 72, modernPresentation ? new
-        {
-            widthPixels = overlayWidth,
-            heightPixels = overlayHeight,
-            stackPreviewVariant = "combined-preview",
-            environmentalKinds = FrameFactsEnvironmentalKinds,
-            topLeftTemplate = "CAPTURE {{capture.sequence}}\n{{capture.width}} × {{capture.height}} PIXELS\nUTC {{time.captureLegacyUtc}}",
-            topRightTemplate = "ACQUISITION\nSCHEDULE {{acquisition.scheduleProfile}}\nEXPOSURE {{acquisition.exposureSeconds|fixed3}} S\nGAIN {{acquisition.gain|fixed3}}\nOFFSET {{acquisition.offset|fixed1}}\nSETPOINT {{acquisition.sensorSetpointC|fixed1}} C",
-            bottomLeftTemplate = "ENVIRONMENT\nAirTemperature {{environment.airTemperature}} C\nRelativeHumidity {{environment.relativeHumidity}} %\nAtmosphericPressure {{environment.atmosphericPressure}} Pa\nWindSpeed {{environment.windSpeed}} m/s\nRainState {{environment.rainState}} TRUE/FALSE\nCloudCover {{environment.cloudCover}} fraction [0,1]",
-            bottomRightTemplate = "LINEAGE\nCATALOG {{lineage.catalog.name}} {{lineage.catalog.version}}\nCALIBRATION {{lineage.calibration.version}} / {{lineage.calibration.shortHash}}\nSTACK {{stack.count}} {{stack.integrationSeconds|fixed3}} S\nPROFILE {{lineage.processing.version}} / {{lineage.processing.shortHash}}"
-        } : new
-        {
-            widthPixels = 1936,
-            heightPixels = 1216,
-            stackPreviewVariant = "combined-preview"
-        }, CombinedPreviewDependencies, durable: true));
-        steps.Add(Step("OverlayManifest", "OverlayManifest", 80, modernPresentation ? new
-        {
-            useSceneStyle = true,
-            useRichFrameFacts = true,
-            environmentFactsVariant = "presentation-metadata-facts-v3",
-            environmentVariant = "environment-layer-v2"
-        } : new { },
-            cloud ? ManifestDependencies : ManifestDependenciesWithoutCloud, durable: true));
-        steps.Add(Step("PresentationMaterializer", "PresentationMaterializer", 81, modernPresentation ? new
-        {
-            outputVariant = "installer-annotated-preview",
-            useSceneStyle = true,
-            useRichFrameFacts = true,
-            environmentFactsVariant = "presentation-metadata-facts-v3",
-            environmentVariant = "environment-layer-v2"
-        } : new { outputVariant = "installer-annotated-preview" },
-            cloud ? MaterializerDependencies : MaterializerDependenciesWithoutCloud, durable: true));
+        steps.AddRange(presentation.Skip(1));
         // Older filesystem configurations are still fingerprinted by the configuration-default tests.
         var silo = storageLayout == CameraAgentStorageLayout.Silo;
         steps.Add(Step(

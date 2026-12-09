@@ -382,6 +382,8 @@ internal sealed record ProcessingGraphRevisionSnapshot(
     // Transferred into a new centered run snapshot; revision source and replay product identities are unchanged.
     internal ProjectedSceneCaptureProcessingStepOptions? CenteredPredictionOptions { get; init; }
 
+    internal ImmutableArray<string> PresentationOmissions { get; init; } = [];
+
     internal ProcessingGraphNodeVersions ReadNodeVersions()
     {
         using var definition = JsonDocument.Parse(DefinitionJson);

@@ -20,7 +20,7 @@ public sealed class ReleaseRegistryImageTests
         using var release = ReleaseFixture.Create();
         var registry = new FakeRegistry(release.RegistryContent);
 
-        var (image, selection) = await ReleaseRegistryImage.ReadAsync(Selection(release), Docker(registry), CancellationToken.None);
+        var (image, selection, _) = await ReleaseRegistryImage.ReadAsync(Selection(release), Docker(registry), CancellationToken.None);
 
         Assert.AreEqual("CameraAgent", image.Component);
         Assert.AreEqual(release.ConfigDigest(Platform), image.ImageId);
@@ -38,7 +38,7 @@ public sealed class ReleaseRegistryImageTests
         var manifest = (string)JsonNode.Parse(release.RegistryContent[release.Digest])!["manifests"]!.AsArray()
             .Single(entry => (string)entry!["platform"]!["architecture"]! == "amd64")!["digest"]!;
 
-        var (_, selection) = await ReleaseRegistryImage.ReadAsync(Selection(release, archived: false), Docker(registry), CancellationToken.None);
+        var (_, selection, _) = await ReleaseRegistryImage.ReadAsync(Selection(release, archived: false), Docker(registry), CancellationToken.None);
 
         Assert.AreEqual(3, selection.ImageIds!.Count);
         Assert.AreEqual(release.Digest, selection.ImageIds[0]);
@@ -51,7 +51,7 @@ public sealed class ReleaseRegistryImageTests
         using var release = ReleaseFixture.Create();
         var registry = new FakeRegistry(release.RegistryContent);
 
-        var (image, _) = await ReleaseRegistryImage.ReadAsync(
+        var (image, _, _) = await ReleaseRegistryImage.ReadAsync(
             Selection(release),
             async (arguments, cancellationToken) =>
             {
@@ -69,7 +69,7 @@ public sealed class ReleaseRegistryImageTests
         using var release = ReleaseFixture.Create(platforms: [Platform], singleManifest: true);
         var registry = new FakeRegistry(release.RegistryContent);
 
-        var (image, selection) = await ReleaseRegistryImage.ReadAsync(Selection(release), Docker(registry), CancellationToken.None);
+        var (image, selection, _) = await ReleaseRegistryImage.ReadAsync(Selection(release), Docker(registry), CancellationToken.None);
 
         Assert.AreEqual(release.ConfigDigest(Platform), image.ImageId);
         CollectionAssert.AreEqual(new[] { release.Digest, release.ConfigDigest(Platform) }, selection.ImageIds!.ToArray());
