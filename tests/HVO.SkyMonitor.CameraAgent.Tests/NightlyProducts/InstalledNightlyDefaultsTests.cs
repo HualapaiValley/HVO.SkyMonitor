@@ -17,9 +17,12 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.SkyMap;
 using HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Settings;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
+using HVO.SkyMonitor.Common.Configuration;
 using HVO.SkyMonitor.Common.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Components.Authorization;
@@ -36,7 +39,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.NightlyProducts;
 [TestClass]
 [TestProperty("Area", "NightlyProducts")]
 [SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "Focused MSTest methods.")]
-public sealed class InstalledNightlyDefaultsTests
+public sealed partial class InstalledNightlyDefaultsTests
 {
     private const string FreshSetting = "CameraAgent:InstallerNightlyDefaults";
     private const string LegacySetting = "CameraAgent:DeploymentLocation:Source";
@@ -172,7 +175,11 @@ public sealed class InstalledNightlyDefaultsTests
                 new(LocalAutomationSourceWindowPolicy.CurrentVersion, LocalAutomationSourceWindowKind.SunriseDay,
                     LocalAutomationSourceSelection.AllActualSources, TimeSpan.Zero));
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => store.SeedNightlyDefaultsAsync(
-                [request, request with { DefinitionId = "invalid-seed", TaskTarget = "invalid", IdempotencyKey = "invalid-seed-command" }], Token));
+                [request, request with
+                {
+                    DefinitionId = "invalid-seed", TaskKind = LocalAutomationTaskKind.TimeLapseGeneration,
+                    TaskTarget = "invalid", IdempotencyKey = "invalid-seed-command"
+                }], Token));
             using var cancelled = new CancellationTokenSource();
             await cancelled.CancelAsync();
             await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => store.SeedNightlyDefaultsAsync([request], cancelled.Token));
@@ -190,7 +197,7 @@ public sealed class InstalledNightlyDefaultsTests
     [TestCategory("Unit")]
     [DataRow(true)]
     [DataRow(false)]
-    public async Task UpgradeKeepsExistingOperatorDefinitionAndDoesNotFillOtherSlots(bool enabled)
+    public async Task UpgradeKeepsExistingOperatorVideoAndSeedsStillsIndependently(bool enabled)
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("nightly-upgrade");
         try
@@ -224,7 +231,9 @@ public sealed class InstalledNightlyDefaultsTests
             {
                 await StartAsync(upgraded, profile);
                 var state = await upgraded.GetRequiredService<ILocalAutomationStore>().GetStateAsync(Token);
-                Assert.AreEqual(JsonSerializer.Serialize(original), JsonSerializer.Serialize(Assert.ContainsSingle(state.Definitions)));
+                Assert.HasCount(4, state.Definitions);
+                Assert.AreEqual(JsonSerializer.Serialize(original),
+                    JsonSerializer.Serialize(state.Definitions.Single(row => row.Definition.TaskKind == LocalAutomationTaskKind.TimeLapseGeneration)));
                 var hostOptions = upgraded.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value;
                 Assert.IsTrue(hostOptions.NightlyProducts.Enabled);
                 Assert.AreEqual(120, hostOptions.NightlyProducts.KeogramColumnSeconds);
@@ -234,7 +243,9 @@ public sealed class InstalledNightlyDefaultsTests
             using var restarted = CreateProvider(root, upgradedSettings);
             await StartAsync(restarted, profile);
             var read = await restarted.GetRequiredService<ILocalAutomationStore>().GetStateAsync(Token);
-            Assert.AreEqual(JsonSerializer.Serialize(original), JsonSerializer.Serialize(Assert.ContainsSingle(read.Definitions)));
+            Assert.HasCount(4, read.Definitions);
+            Assert.AreEqual(JsonSerializer.Serialize(original),
+                JsonSerializer.Serialize(read.Definitions.Single(row => row.Definition.TaskKind == LocalAutomationTaskKind.TimeLapseGeneration)));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -258,16 +269,7 @@ public sealed class InstalledNightlyDefaultsTests
         try
         {
             var installed = await ReadInstallerProfileAsync(root);
-            // Keep the installer's exact fixed-preview step and use a tiny retained rig to bound encoding cost.
-            var profile = NightlyProductFixture.Configuration() with
-            {
-                Module = new CameraModuleDescriptor("ZwoAsi"),
-                Pipeline = installed.Pipeline with
-                {
-                    Steps = [installed.Pipeline.Steps.Single(step => step.Id == "NightlyPreview"),
-                        installed.Pipeline.Steps.Single(step => step.Id == "LocalStorage") with { DependsOn = ["NightlyPreview"] }]
-                }
-            };
+            var profile = SmallCaptureProfile(installed);
             var period = NightlyProductFixture.Calendar.Resolve(NightlyProductFixture.ObservingDate).SunrisePeriod!;
             var clock = new NightlyClock(period.StartUtc);
             using var provider = CreateProvider(root, new Dictionary<string, string?> { [FreshSetting] = "true" }, clock);
@@ -354,7 +356,19 @@ public sealed class InstalledNightlyDefaultsTests
         await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, Token);
     }
 
-    private static async Task<CameraModuleConfig> ReadInstallerProfileAsync(string root)
+    // Keep the installer's exact fixed-preview step and use a tiny retained rig to bound processing cost.
+    private static CameraModuleConfig SmallCaptureProfile(CameraModuleConfig installed) =>
+        NightlyProductFixture.Configuration() with
+        {
+            Module = new CameraModuleDescriptor("ZwoAsi"),
+            Pipeline = installed.Pipeline with
+            {
+                Steps = [installed.Pipeline.Steps.Single(step => step.Id == "NightlyPreview"),
+                    installed.Pipeline.Steps.Single(step => step.Id == "LocalStorage") with { DependsOn = ["NightlyPreview"] }]
+            }
+        };
+
+    private static async Task<CameraModuleConfig> ReadInstallerProfileAsync(string root, int generation = 6, Guid? identity = null)
     {
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Installer fixtures require Linux.");
@@ -364,7 +378,7 @@ public sealed class InstalledNightlyDefaultsTests
         {
             FriendlyName = "Test camera",
             StorageLayout = Installer.CameraAgentStorageLayout.Silo
-        }, Guid.NewGuid());
+        }, identity ?? Guid.NewGuid(), generation);
         await File.WriteAllTextAsync(path, generated.Json, Token);
         var loader = new FileCameraAgentConfigurationLoader(Options.Create(new CameraAgentHostOptions
         {
@@ -374,7 +388,8 @@ public sealed class InstalledNightlyDefaultsTests
         return await loader.LoadAsync(Token);
     }
 
-    private static ServiceProvider CreateProvider(string root, Dictionary<string, string?> settings, TimeProvider? clock = null)
+    private static ServiceProvider CreateProvider(string root, Dictionary<string, string?> settings, TimeProvider? clock = null,
+        bool withSettingsFile = false)
     {
         var configuration = new ConfigurationManager();
         configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -386,6 +401,22 @@ public sealed class InstalledNightlyDefaultsTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(clock ?? new NightlyClock(NightlyProductFixture.DayStartUtc));
+        if (withSettingsFile)
+        {
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [DeploymentLocalSettings.PathVariable] = Path.Combine(root, DeploymentLocalSettings.FileName)
+            });
+            var local = DeploymentLocalSettings.AddConfiguredFile(configuration, root)!;
+            services.AddSingleton<IConfiguration>(_ => configuration);
+            services.AddSingleton(provider => new OperatorSettingsFile(local.FilePath, local.Reload, local.FindOverriddenKeys,
+                provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<OperatorSettingsFile>>()));
+            services.AddSingleton(new CameraAgentSettingSources(configuration, local.IsSettingsFileProvider));
+            services.AddSingleton<CurrentSkyRefreshSetting>();
+            services.AddSingleton(new Mock<ISceneObjectBound>().Object);
+            services.AddSingleton<CameraAgentOperatorTelemetry>();
+            services.AddSingleton<CameraAgentSettingsService>();
+        }
         services.AddSiloTestInfrastructure(configuration);
         services.AddSingleton<IDeploymentLocationProtector, DataProtectionDeploymentLocationProtector>();
         services.AddSingleton<IObservingDayCalendarProvider>(new FixedObservingDayCalendarProvider(NightlyProductFixture.Calendar));
@@ -394,10 +425,13 @@ public sealed class InstalledNightlyDefaultsTests
 
     private static Task StartAsync(ServiceProvider provider, CameraModuleConfig profile)
     {
+        provider.GetRequiredService<IStartupValidator>().Validate();
+        var nightly = provider.GetService<InstalledNightlyDefaults>();
         var initializer = new CameraAgentConfigurationInitializer(new StaticConfigurationLoader(profile),
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>(), provider.GetRequiredService<ICaptureProcessingPipelineFactory>(),
             NullLogger<CameraAgentConfigurationInitializer>.Instance,
-            applyProductDefaults: provider.GetRequiredService<InstalledNightlyDefaults>().ApplyAsync);
+            applyProductDefaults: nightly is null ? null : nightly.ApplyInstalledProductPresetsAsync,
+            seedNightlyDefaults: nightly is null ? null : nightly.SeedAsync);
         return initializer.StartAsync(Token);
     }
 

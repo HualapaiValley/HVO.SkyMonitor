@@ -75,7 +75,16 @@ public static class CameraAgentServiceCollectionExtensions
         }
         services.AddOptions<CameraAgentHostOptions>()
             .Bind(configuration.GetSection("CameraAgent"))
-            .Configure(options => options.SpaceWeather.BindProducts(configuration, isOperatorSettings))
+            .Configure(options =>
+            {
+                options.SpaceWeather.BindProducts(configuration, isOperatorSettings);
+                if (useInstallerNightlyDefaults)
+                {
+                    // Incomplete installer presets can only be enabled once the active graph and rig supply their pins.
+                    options.NightlyProducts.DeferIfUnpinned();
+                    options.TimeLapses.DeferIfUnpinned();
+                }
+            })
             .ValidateDataAnnotations()
             .Validate(options => options.ProcessingGraphs.ReplayProfile != ReplayExecutionProfile.LocalRunner,
                 "The Silo storage layout requires in-process replay.")
@@ -436,7 +445,8 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<SqliteCaptureScheduleStore>(), provider.GetRequiredService<SqliteCalibrationLibraryStore>(),
             provider.GetRequiredService<SqliteNamedRigProfileStore>(), provider.GetService<IDeploymentLocationStore>(),
             provider.GetService<IHostApplicationLifetime>(),
-            useInstallerNightlyDefaults ? provider.GetRequiredService<InstalledNightlyDefaults>().ApplyAsync : null));
+            useInstallerNightlyDefaults ? provider.GetRequiredService<InstalledNightlyDefaults>().ApplyInstalledProductPresetsAsync : null,
+            useInstallerNightlyDefaults ? provider.GetRequiredService<InstalledNightlyDefaults>().SeedAsync : null));
         services.AddHostedService(provider => provider.GetRequiredService<CameraAgentConfigurationInitializer>());
         services.AddHostedService(provider => new RetainedIntegrityScrubService(
             provider.GetRequiredService<ICameraAgentConfigurationLoader>(), provider.GetRequiredService<ILogger<RetainedIntegrityScrubService>>(),

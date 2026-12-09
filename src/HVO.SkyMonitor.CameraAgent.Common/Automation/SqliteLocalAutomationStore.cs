@@ -217,6 +217,7 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly LocalAutomationExecutionAuthority _authority;
     private readonly LocalAutomationWindowPlanner? _windowPlanner;
+    private readonly Configuration.ICameraAgentConfigurationAccessor? _captureConfiguration;
     private readonly string _claimant = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
     private string? _connectionString;
     private string? _databasePath;
@@ -231,7 +232,8 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         ILogger<SqliteLocalAutomationStore> logger,
         LocalAutomationTelemetry? telemetry = null,
         LocalAutomationWindowPlanner? windowPlanner = null,
-        CameraAgentControlStore? lifecycleControls = null)
+        CameraAgentControlStore? lifecycleControls = null,
+        Configuration.ICameraAgentConfigurationAccessor? captureConfiguration = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         _registry = registry;
@@ -243,6 +245,7 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         _authority = new LocalAutomationExecutionAuthority(_gate.Dispose);
         _windowPlanner = windowPlanner;
         _lifecycleControls = lifecycleControls;
+        _captureConfiguration = captureConfiguration;
     }
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
@@ -1101,11 +1104,12 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         await ExecuteAsync(
             connection,
             transaction,
-            """
+            $"""
             DELETE FROM automation_definition_revisions
             WHERE definition_id = $id AND sequence NOT IN (
                 SELECT sequence FROM automation_definition_revisions
-                WHERE definition_id = $id ORDER BY sequence DESC LIMIT $keep);
+                WHERE definition_id = $id
+                ORDER BY sequence IN ({NightlyKindHistoryWitnesses}) DESC, sequence DESC LIMIT $keep);
             """,
             cancellationToken,
             ("$id", definition.DefinitionId),
@@ -1125,13 +1129,13 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         await ExecuteAsync(
             connection,
             transaction,
-            """
+            $"""
             DELETE FROM automation_definition_revisions
             WHERE definition_id NOT IN (SELECT definition_id FROM automation_definitions)
               AND sequence NOT IN (
                 SELECT sequence FROM automation_definition_revisions
                 WHERE definition_id NOT IN (SELECT definition_id FROM automation_definitions)
-                ORDER BY sequence DESC LIMIT $keep);
+                ORDER BY sequence IN ({NightlyKindHistoryWitnesses}) DESC, sequence DESC LIMIT $keep);
             """,
             cancellationToken,
             ("$keep", (long)LocalAutomationContract.MaximumRetainedOrphanRevisions)).ConfigureAwait(false);

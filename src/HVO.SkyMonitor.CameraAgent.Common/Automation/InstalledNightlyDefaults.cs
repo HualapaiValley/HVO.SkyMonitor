@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
@@ -23,29 +24,14 @@ internal sealed class InstalledNightlyDefaults(
     private const string VideoSection = "CameraAgent:TimeLapses";
     private static readonly TimeSpan SettleAllowance = TimeSpan.FromMinutes(15);
 
-    internal async Task ApplyAsync(CameraModuleConfig profile, CancellationToken cancellationToken)
+    internal async Task ApplyInstalledProductPresetsAsync(CameraModuleConfig profile, CancellationToken cancellationToken)
     {
-        // The active graph registry shares the raw-ingress journal. Join its existing initialization
-        // before resolving the graph, even if this startup reaches capture configuration first.
-        _ = await ingress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
-        var registry = await graphs.EnsureConfiguredBasicAsync(profile, cancellationToken).ConfigureAwait(false);
-        var active = await sources.ReadActiveSourcesAsync(profile, registry.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
         var stillSection = configuration.GetSection(StillsSection);
         var videoSection = configuration.GetSection(VideoSection);
         var fallback = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
-        var hasRequestedNode = defaults.TryReadExplicitValue(stillSection, nameof(NightlyProductOptions.SourceNodeId), out var requestedNode);
-        var source = active.Sources.SingleOrDefault(choice => choice.NodeId == (hasRequestedNode ? requestedNode : "NightlyPreview"));
-        if (source is null && !hasRequestedNode && active.Sources is [var soleSource])
-            source = soleSource;
-
-        // A fully pinned operator preset keeps its identity. An unpinned source can use the active
-        // fixed transfer, including when the operator chose a different eligible node by name.
-        if (source is not null &&
-            (!defaults.TryReadExplicitValue(stillSection, nameof(NightlyProductOptions.SourceOutputVariant), out var variant) ||
-                variant == source.OutputVariant) &&
-            !defaults.TryReadExplicitValue(stillSection, nameof(NightlyProductOptions.SourceRecipeIdentitySha256), out _) &&
-            !defaults.TryReadExplicitValue(stillSection, nameof(NightlyProductOptions.RigProfileSha256), out _))
+        var source = await ResolveStillSourceAsync(profile, stillSection, cancellationToken).ConfigureAwait(false);
+        if (source is not null)
         {
             fallback[$"{StillsSection}:Enabled"] = "true";
             fallback[$"{StillsSection}:SourceNodeId"] = source.NodeId;
@@ -54,22 +40,62 @@ internal sealed class InstalledNightlyDefaults(
             fallback[$"{StillsSection}:SourceGraphRevisionId"] = source.GraphRevisionId;
             fallback[$"{StillsSection}:RigProfileSha256"] = source.RigProfileSha256;
         }
-        if (!defaults.TryReadExplicitValue(videoSection, nameof(TimeLapseOptions.RigProfileSha256), out _))
+        if (videoSection.GetValue<bool?>(nameof(TimeLapseOptions.Enabled)) != false &&
+            !defaults.TryReadExplicitValue(videoSection, nameof(TimeLapseOptions.RigProfileSha256), out _))
         {
             fallback[$"{VideoSection}:Enabled"] = "true";
-            fallback[$"{VideoSection}:RigProfileSha256"] = active.RigProfileSha256;
+            fallback[$"{VideoSection}:RigProfileSha256"] = RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig);
         }
 
-        defaults.Publish(fallback);
-        var stills = stillSection.Get<NightlyProductOptions>() ?? new();
-        var video = videoSection.Get<TimeLapseOptions>() ?? new();
+        using var resolved = new ConfigurationManager();
+        resolved.AddInMemoryCollection(fallback).AddInMemoryCollection(stillSection.AsEnumerable().Concat(videoSection.AsEnumerable()));
+        // Output lookup uses the exact published node ID, even when the operator chose it with different casing.
+        if (source is not null)
+            resolved[$"{StillsSection}:SourceNodeId"] = source.NodeId;
+        var stills = resolved.GetSection(StillsSection).Get<NightlyProductOptions>() ?? new();
+        var video = resolved.GetSection(VideoSection).Get<TimeLapseOptions>() ?? new();
+        stills.DeferIfUnpinned();
+        video.DeferIfUnpinned();
         Validator.ValidateObject(stills, new(stills), validateAllProperties: true);
         Validator.ValidateObject(video, new(video), validateAllProperties: true);
+        defaults.Publish(fallback);
         options.Value.ApplyInstalledProductPresets(stills, video);
-
-        if (options.Value.Automation.Enabled)
-            await store.SeedNightlyDefaultsAsync(CreateDefinitions(stills, video), cancellationToken).ConfigureAwait(false);
     }
+
+    private async Task<NightlyProductSourceChoice?> ResolveStillSourceAsync(
+        CameraModuleConfig profile, IConfigurationSection section, CancellationToken cancellationToken)
+    {
+        var enabled = section.GetValue<bool?>(nameof(NightlyProductOptions.Enabled));
+        if (enabled == false)
+            return null;
+        var hasNode = defaults.TryReadExplicitValue(section, nameof(NightlyProductOptions.SourceNodeId), out var requestedNode);
+        var hasRecipe = defaults.TryReadExplicitValue(section, nameof(NightlyProductOptions.SourceRecipeIdentitySha256), out var recipe);
+        var hasRig = defaults.TryReadExplicitValue(section, nameof(NightlyProductOptions.RigProfileSha256), out var rig);
+        if ((hasNode && hasRecipe && hasRig) || (enabled is null && (hasRecipe || hasRig)))
+            return null;
+
+        // The graph registry shares the raw-ingress journal and uses the exact active revision.
+        _ = await ingress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
+        var registry = await graphs.EnsureConfiguredBasicAsync(profile, cancellationToken).ConfigureAwait(false);
+        var active = await sources.ReadActiveSourcesAsync(profile, registry.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+        var source = hasNode
+            ? active.Sources.SingleOrDefault(choice => string.Equals(choice.NodeId, requestedNode, StringComparison.OrdinalIgnoreCase))
+            : NightlyProductSourceCatalogue.SelectInstallerSource(active.Sources);
+
+        return source is not null &&
+            (!hasRecipe || string.Equals(recipe, source.RecipeIdentitySha256, StringComparison.OrdinalIgnoreCase)) &&
+            (!hasRig || string.Equals(rig, source.RigProfileSha256, StringComparison.OrdinalIgnoreCase)) &&
+            MatchesOptionalPin(nameof(NightlyProductOptions.SourceOutputVariant), source.OutputVariant) &&
+            MatchesOptionalPin(nameof(NightlyProductOptions.SourceGraphRevisionId), source.GraphRevisionId)
+            ? source : null;
+
+        bool MatchesOptionalPin(string name, string expected) =>
+            !defaults.TryReadExplicitValue(section, name, out var pin) || string.Equals(pin, expected, StringComparison.Ordinal);
+    }
+
+    internal Task SeedAsync(CancellationToken cancellationToken) => options.Value.Automation.Enabled
+        ? store.SeedNightlyDefaultsAsync(CreateDefinitions(options.Value.NightlyProducts, options.Value.TimeLapses), cancellationToken)
+        : Task.CompletedTask;
 
     private static List<LocalAutomationSaveRequest> CreateDefinitions(NightlyProductOptions stills, TimeLapseOptions video)
     {
@@ -98,8 +124,12 @@ internal sealed class InstalledNightlyDefaults(
 }
 
 /// <summary>Supplies runtime-derived fallback values below appsettings and all operator providers.</summary>
-internal sealed class InstalledNightlyDefaultsSource(IConfigurationRoot configuration) : ConfigurationProvider, IConfigurationSource
+public sealed class InstalledNightlyDefaultsSource : ConfigurationProvider, IConfigurationSource
 {
+    private readonly IConfigurationRoot _configuration;
+
+    internal InstalledNightlyDefaultsSource(IConfigurationRoot configuration) => _configuration = configuration;
+
     internal static bool Requested(IConfiguration configuration) =>
         configuration.GetValue<bool?>("CameraAgent:InstallerNightlyDefaults") ??
         // Existing installer deployments already carry this generated location source.
@@ -110,7 +140,7 @@ internal sealed class InstalledNightlyDefaultsSource(IConfigurationRoot configur
     internal bool TryReadExplicitValue(IConfigurationSection section, string name, out string? value)
     {
         var key = ConfigurationPath.Combine(section.Path, name);
-        foreach (var provider in configuration.Providers.Reverse())
+        foreach (var provider in _configuration.Providers.Reverse())
             if (!ReferenceEquals(provider, this) && provider.TryGet(key, out value))
                 return true;
         value = null;

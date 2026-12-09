@@ -24,6 +24,7 @@ internal sealed partial class CameraAgentSettingsService
     internal const string MeteorRequiredGuidance =
         "Disable Require meteor detection in Pipeline Builder’s Meteor detection lane inspector before selecting Off.";
     private const string VideoRigPin = CameraAgentSettingsCatalogue.VideoSection + ":RigProfileSha256";
+    private const string StillNodePin = CameraAgentSettingsCatalogue.NightlySection + ":SourceNodeId";
     private const string StillRecipePin = CameraAgentSettingsCatalogue.NightlySection + ":SourceRecipeIdentitySha256";
     private const string StillRigPin = CameraAgentSettingsCatalogue.NightlySection + ":RigProfileSha256";
     private const string StillVariantPin = CameraAgentSettingsCatalogue.NightlySection + ":SourceOutputVariant";
@@ -107,7 +108,10 @@ internal sealed partial class CameraAgentSettingsService
                 string.Equals(choice.Value, desired as string, StringComparison.OrdinalIgnoreCase));
             if (accepted is not null)
                 desired = accepted.Value;
-            JsonElement? pending = Equals(effective, desired) ? null
+            var matches = Equals(effective, desired) ||
+                (setting.Key == CameraAgentSettingsCatalogue.StillSourceKey &&
+                 string.Equals(effective as string, desired as string, StringComparison.OrdinalIgnoreCase));
+            JsonElement? pending = matches ? null
                 : CameraAgentSettingDefinition.ToJson(desired) ?? JsonSerializer.SerializeToElement<object?>(null);
             return new CameraAgentSettingState(setting.Key, CameraAgentSettingDefinition.ToJson(effective),
                 source.Source != CameraAgentSettingSource.Default, source.Source, null, fieldReason is null, fieldReason,
@@ -201,12 +205,17 @@ internal sealed partial class CameraAgentSettingsService
 
             case CameraAgentSettingsCatalogue.TimeLapsesGroup:
                 const string videoSection = CameraAgentSettingsCatalogue.VideoSection;
-                if (BindSettingsSection<TimeLapseOptions>(videoSection, writes).Enabled && configurationAccessor.IsConfigured)
+                var video = BindSettingsSection<TimeLapseOptions>(videoSection, writes);
+                if (video.Enabled && configurationAccessor.IsConfigured)
                 {
                     var profile = await configurationAccessor.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
-                    writes[VideoRigPin] = JsonValue.Create(RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig));
+                    var rigPin = RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig);
+                    if (!sources.HasExplicitValue(VideoRigPin) ||
+                        !string.Equals(video.RigProfileSha256, rigPin, StringComparison.OrdinalIgnoreCase))
+                        writes[VideoRigPin] = JsonValue.Create(rigPin);
+                    PreserveEnabled(videoSection, writes);
+                    video = BindSettingsSection<TimeLapseOptions>(videoSection, writes);
                 }
-                var video = BindSettingsSection<TimeLapseOptions>(videoSection, writes);
                 var videoProblem = video.Enabled && !configurationAccessor.IsConfigured
                     ? "A configured rig is required to enable time-lapse generation." : ValidationProblem(video);
                 return new(writes, videoProblem is null ? await ReadImpactAsync(video, null, cancellationToken).ConfigureAwait(false) : [], videoProblem);
@@ -217,16 +226,33 @@ internal sealed partial class CameraAgentSettingsService
                 if (!string.Equals(version, SourceVersion(version.Split('/')[0], catalogue), StringComparison.Ordinal))
                     return new(writes, [], "The active graph or rig changed. Select the source again.", Conflict: true);
                 var still = BindSettingsSection<NightlyProductOptions>(stillSection, writes);
-                var source = catalogue.Sources.SingleOrDefault(item => item.NodeId == still.SourceNodeId);
                 var selected = values.ContainsKey(CameraAgentSettingsCatalogue.StillSourceKey);
+                var source = catalogue.Sources.SingleOrDefault(item =>
+                    string.Equals(item.NodeId, still.SourceNodeId, StringComparison.OrdinalIgnoreCase));
+                if (source is null && still.Enabled && !selected && still.SourceNodeId is null &&
+                    !sources.HasExplicitValue(StillNodePin) && sources.HasInstallerNightlyDefaults)
+                    source = NightlyProductSourceCatalogue.SelectInstallerSource(catalogue.Sources);
                 if (source is null && (still.Enabled || (selected && still.SourceNodeId is not null)))
                     return new(writes, [], "Select a published fixed-transfer preview from the active graph.");
-                if (source is not null && (selected || (still.Enabled && still.SourceRecipeIdentitySha256 is null)))
+                if (!selected && still.Enabled && source is not null &&
+                    ((still.SourceRecipeIdentitySha256 is not null &&
+                      !string.Equals(still.SourceRecipeIdentitySha256, source.RecipeIdentitySha256, StringComparison.OrdinalIgnoreCase)) ||
+                     (still.RigProfileSha256 is not null &&
+                      !string.Equals(still.RigProfileSha256, source.RigProfileSha256, StringComparison.OrdinalIgnoreCase)) ||
+                     (still.SourceOutputVariant is not null && still.SourceOutputVariant != source.OutputVariant)))
+                    return new(writes, [], "The saved source pin differs from the active graph or rig. Select the source again to bind the new provenance.");
+                if (source is not null && (selected || (still.Enabled &&
+                    (still.SourceRecipeIdentitySha256 is null || still.RigProfileSha256 is null ||
+                     !sources.HasExplicitValue(StillNodePin) || StillProvenanceKeys.Any(key => !sources.HasExplicitValue(key))))))
                 {
+                    if (still.Enabled)
+                        writes[StillNodePin] = JsonValue.Create(source.NodeId);
                     writes[StillRecipePin] = JsonValue.Create(source.RecipeIdentitySha256);
                     writes[StillRigPin] = JsonValue.Create(source.RigProfileSha256);
                     writes[StillVariantPin] = JsonValue.Create(source.OutputVariant);
                     writes[StillRevisionPin] = JsonValue.Create(source.GraphRevisionId);
+                    if (still.Enabled)
+                        PreserveEnabled(stillSection, writes);
                     still = BindSettingsSection<NightlyProductOptions>(stillSection, writes);
                 }
                 if (selected && still.SourceNodeId is null)
@@ -235,15 +261,17 @@ internal sealed partial class CameraAgentSettingsService
                         writes[key] = null;
                     still = BindSettingsSection<NightlyProductOptions>(stillSection, writes);
                 }
-                if (still.Enabled && source is not null &&
-                    (!string.Equals(still.SourceRecipeIdentitySha256, source.RecipeIdentitySha256, StringComparison.OrdinalIgnoreCase) ||
-                     !string.Equals(still.RigProfileSha256, source.RigProfileSha256, StringComparison.OrdinalIgnoreCase) ||
-                     (still.SourceOutputVariant is not null && still.SourceOutputVariant != source.OutputVariant)))
-                    return new(writes, [], "The saved source pin differs from the active graph or rig. Select the source again to bind the new provenance.");
                 var stillProblem = ValidationProblem(still);
                 return new(writes, stillProblem is null ? await ReadImpactAsync(null, still, cancellationToken).ConfigureAwait(false) : [],
                     stillProblem, StillSource: source);
         }
+    }
+
+    private void PreserveEnabled(string section, Dictionary<string, JsonNode?> writes)
+    {
+        var key = section + ":Enabled";
+        if (!sources.HasExplicitValue(key))
+            writes.TryAdd(key, JsonValue.Create(true));
     }
 
     private async Task<IReadOnlyList<AutomationPresetImpact>> ReadImpactAsync(

@@ -18,6 +18,11 @@ public sealed record NightlyProductSourceCatalogueState(
 public sealed class NightlyProductSourceCatalogue(
     IProcessingGraphOperations graphs, ICameraAgentConfigurationAccessor configuration, ICaptureProcessingPipelineFactory factory)
 {
+    /// <summary>Selects the standard installer preview, or the sole eligible preview in a custom graph.</summary>
+    public static NightlyProductSourceChoice? SelectInstallerSource(IReadOnlyList<NightlyProductSourceChoice> sources) =>
+        sources.SingleOrDefault(static source => string.Equals(source.NodeId, "NightlyPreview", StringComparison.OrdinalIgnoreCase))
+        ?? (sources is [var soleSource] ? soleSource : null);
+
     public async ValueTask<NightlyProductSourceCatalogueState> ReadAsync(CancellationToken cancellationToken)
     {
         if (!configuration.IsConfigured)

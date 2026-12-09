@@ -1,7 +1,9 @@
+using System.Collections.Frozen;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Deployment;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
@@ -18,7 +20,8 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, RawCaptureIngress raw,
     IOptions<CameraAgentHostOptions> options, CaptureMaintenanceGate maintenance, IServiceProvider services,
-    SiloArchiveWorker archive, CaptureSatelliteWorkStore satelliteWork, TimeProvider clock, ILogger<SiloRetentionWorker> logger)
+    SiloArchiveWorker archive, CaptureSatelliteWorkStore satelliteWork, TimeProvider clock, ILogger<SiloRetentionWorker> logger,
+    ICameraAgentConfigurationAccessor? installedConfiguration = null)
     : BackgroundService, ICameraAgentSiloRetention
 {
     private const int MaximumSweepsPerTick = 8;
@@ -270,6 +273,10 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
     private async ValueTask<SiloDetectionExpiryEvidence> ReadDetectionExpiryEvidenceAsync(IReadOnlyCollection<string> captureIds,
         IReadOnlyDictionary<string, DateTimeOffset> rawCaptureTimes, DateTimeOffset now, CancellationToken cancellationToken)
     {
+        // Automatic time-lapse protection depends on the presets published with capture configuration.
+        if (installedConfiguration is { IsConfigured: false })
+            return new(FrozenSet<string>.Empty, FrozenSet<string>.Empty);
+
         var negatives = await services.GetRequiredService<SqliteTransientRuntimeStore>()
             .ReadCompletedNoDetectionAsync(captureIds, cancellationToken).ConfigureAwait(false);
         var unfrozenSources = new HashSet<string>(StringComparer.Ordinal);

@@ -109,10 +109,10 @@ The defaults use `SourceWindowClosed` with a `SunriseDay` policy and a 15-minute
 processing allowance. Star trails select `DarkNightActualSources`. The other
 defaults select `AllActualSources`. On upgrade, explicit producer settings take
 precedence, and a compatible fixed-transfer preview must be present in the
-active graph for automatic still-product binding. CameraAgent seeds available
-defaults together only if there are no nightly-product or time-lapse
-definitions, including disabled ones, and no retained revision history for
-those task kinds. See [installer nightly defaults](deployment-installer.md#nightly-products-and-time-lapses).
+active graph for automatic still-product binding. CameraAgent checks each task
+kind separately and seeds its complete set only if the kind has no definitions
+or retained revision history. Disabled definitions also reserve their kind.
+See [installer nightly defaults](deployment-installer.md#nightly-products-and-time-lapses).
 
 ## Storage
 
@@ -185,11 +185,12 @@ Tables:
 
 ## Restart Recovery
 
-`InitializeAsync` runs from the runner's `StartAsync`, so a store that fails any of
-those checks fails host startup rather than letting the host serve traffic and stop
-later. Before opening SQLite it acquires an exclusive lifetime file handle at
-`.automation/local-automations.lock`. A competing process fails startup without
-settling or changing the owner's rows. Execution retains that authority through actual
+`InitializeAsync` runs from the runner's `StartAsync`. On deployments using
+installer nightly defaults, a verification failure is logged and the runner
+retries on its poll while capture starts. Other hosts require verification
+to succeed before startup. Before opening SQLite the runner acquires an
+exclusive lifetime file handle at `.automation/local-automations.lock`. A competing
+process cannot settle or change the owner's rows. Execution retains that authority through actual
 drain, including tasks that ignore cancellation. Every admitted journal operation also
 retains the handle through its transaction and projection. Disposal rejects new admissions
 and waits for admitted commands and tasks to drain; a running task may finish its own
@@ -269,11 +270,9 @@ remains separately held; older automation schemas fail closed and are never upgr
 the runner leaves definitions and history readable and mutable; it only stops
 occurrences from firing.
 
-`Enabled` is **not** an escape hatch past store verification. The store is initialized
-and verified from the runner's `StartAsync` before the flag is read, so a drifted or
-corrupt store fails host startup whether or not the runner is enabled. That is
-deliberate: the store is durable operator state, and a CameraAgent that cannot read it
-must say so rather than start and silently present nothing.
+The runner verifies the store at startup even when `Enabled` is false.
+Installer nightly defaults require a verified store before writing schedules.
+A seeding failure is logged and seeding retries at the next restart.
 
 ## Endpoints
 
