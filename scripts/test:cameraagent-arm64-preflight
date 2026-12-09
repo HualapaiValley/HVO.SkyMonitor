@@ -30,11 +30,12 @@ print("ARM64 python3 preflight: 2 cases passed.")
 # Exercise the actual hosted dispatch guard: a branch that moved since review must
 # fail before the dependent self-hosted job starts, including shell-shaped input.
 workflow = (pathlib.Path(sys.argv[1]).parent / ".github/workflows/cameraagent-arm64.yml").read_text()
-hosted = workflow.split("  catalog-contracts:\n", 1)[1].split("  cameraagent-arm64:\n", 1)[0]
+hosted = workflow.split("  catalog-contracts:\n", 1)[1].split("  build-arm64:\n", 1)[0]
 guard = hosted.split("      - name: Verify manually dispatched reviewed head\n", 1)[1].split("      - name: Checkout\n", 1)[0]
 assert "if: github.event_name == 'workflow_dispatch'" in guard
 assert "REVIEWED_HEAD: ${{ inputs.reviewed_head }}" in guard
-assert "    needs: catalog-contracts\n" in workflow.split("  cameraagent-arm64:\n", 1)[1]
+assert "    needs: catalog-contracts\n" in workflow.split("  build-arm64:\n", 1)[1].split("  cameraagent-arm64:\n", 1)[0]
+assert "    needs: build-arm64\n" in workflow.split("  cameraagent-arm64:\n", 1)[1]
 assert "${{" not in guard.split("        run: |\n", 1)[1], "dispatch input must pass through env, not shell source"
 command = textwrap.dedent(guard.split("        run: |\n", 1)[1])
 sha = "1234567890abcdef" * 2 + "12345678"
@@ -85,7 +86,7 @@ expect fail "$work/home" "$work/missing"
 expect fail "$work/home" "$work/link"
 expect fail "$work/home" "$work/readonly"
 # A write failure despite -w must fail closed, and the aligned case must work again.
-# shellcheck disable=SC2317 # Invoked by the sourced runtime directory check.
+# shellcheck disable=SC2317,SC2329 # Invoked by the sourced runtime directory check.
 mktemp() { return 1; }
 expect fail "$work/home" ''
 unset -f mktemp

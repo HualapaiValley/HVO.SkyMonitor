@@ -2604,9 +2604,9 @@ each check that `--version` prints exactly `<version>+<commit>`. On ARM64 they c
 string.
 
 Run the x64 output with `--capabilities`; require protocol version `1` and
-completed runtime/native-library warmup. On an ARM64 builder, the existing
-`scripts/test:cameraagent-arm64-ci` gate performs the equivalent native publish,
-capability, image, and constrained-container checks.
+completed runtime/native-library warmup. The ARM64 advisory publishes the ARM64
+artifacts on a hosted VM, then `scripts/test:cameraagent-arm64-ci` verifies the
+equivalent capabilities and constrained-container behavior on native hardware.
 
 The campaign additionally proves the state preflight, the operator-confirmed CameraAgent-only reset, and the
 reset-then-reinstall convergence against a real image and a real product root.

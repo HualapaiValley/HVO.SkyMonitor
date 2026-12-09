@@ -49,11 +49,16 @@ elif args[0] == 'load':
     state.write_text(json.dumps({'id': image_id, 'tags': image['RepoTags'], 'config': config_id}))
     print('Loaded image: ' + image['RepoTags'][0] if image['RepoTags'] else 'Loaded image ID: ' + image_id)
 elif args[:2] == ['image', 'inspect'] or args[0] in ('run', 'history'):
+    if not state.exists():
+        sys.exit('No such image')
     image = json.loads(state.read_text())
     if not any(reference in args for reference in [image['id'], *image['tags']]):
         sys.exit('Error response from daemon: No such image: ' + args[-1])
     if args[:2] == ['image', 'inspect']:
-        print(image['id'] if '--format' in args else json.dumps([{'Id': image['id']}]))
+        if '--format' not in args:
+            print(json.dumps([{'Id': image['id']}]))
+        else:
+            print(os.environ['FAKE_ADVISORY_OWNER'] if '.Config.Labels' in args[3] else image['id'])
     elif args[0] == 'run':
         print('{"protocolVersion":1,"status":"Completed"}')
 else:
@@ -123,8 +128,10 @@ class ImageReproducibility(unittest.TestCase):
 
     def test_arm64_advisory_uses_loaded_image_id_for_inspect_smoke_and_history(self):
         script = (ROOT / 'scripts/test:cameraagent-arm64-ci').read_text()
-        workload = script[script.index('start_background() {'):script.index('publish_trx() {')]
-        build = script[script.index('run_workload docker build --pull --platform linux/arm64'):script.index('readonly IMAGE_ID')]
+        producer = (ROOT / 'scripts/build:cameraagent-arm64-advisory').read_text()
+        build = producer[producer.index('docker buildx build --pull --platform linux/arm64'):
+                         producer.index('finish_phase', producer.index('docker buildx build --pull --platform linux/arm64'))]
+        load = script[script.index('start_phase image-load'):script.index('readonly IMAGE_ID')]
         self.assertRegex(build, r'--output [^\n]*type=docker,dest=')
         self.assertIn('rewrite-timestamp=true', build)
         self.assertNotIn('--iidfile', build)
@@ -138,8 +145,11 @@ class ImageReproducibility(unittest.TestCase):
                 (directory / 'source-revision.txt').write_text(revision)
                 env = dict(fake_image_store(directory), FAKE_STORE=store, RESULTS=temporary, TEMP_ROOT=temporary,
                            REPO_ROOT=str(ROOT), SDK_IMAGE_DIGEST='sdk@sha256:fake', ASPNET_IMAGE_DIGEST='aspnet@sha256:fake',
-                           OWNERSHIP_LABEL='hvo1299r2-fake=true', IMAGE_TAG='hvo1299r2-fake:advisory')
-                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', workload + build + inspect + '\n' + smoke],
+                           OWNERSHIP_LABEL='hvo1299r2-fake=true', IMAGE_TAG='hvo1299r2-fake:advisory',
+                           PAYLOAD=temporary, RUN_ID='42', PRODUCER_ATTEMPT='1', FAKE_ADVISORY_OWNER='42-1',
+                           OWNERSHIP_LABEL_KEY='io.hvo.skymonitor.arm64-ci-run')
+                helpers = 'start_phase() { :; }; fail() { echo "$*" >&2; exit 1; }; run_workload() { "$@"; };\n'
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', helpers + build + load + inspect + '\n' + smoke],
                                         env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 image = json.loads((directory / 'calls.store').read_text())
@@ -241,7 +251,7 @@ class ImageReproducibility(unittest.TestCase):
 
     def test_every_release_export_rewrites_layer_timestamps(self):
         for name in ('scripts/release:assets', '.github/workflows/release-image.yml',
-                     'scripts/test:cameraagent-arm64-ci'):
+                     'scripts/build:cameraagent-arm64-advisory'):
             with self.subTest(path=name):
                 content = (ROOT / name).read_text()
                 self.assertIn('--format=%ct', content)

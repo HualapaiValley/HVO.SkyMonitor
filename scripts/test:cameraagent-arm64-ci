@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# Produce bounded native Linux ARM64 CameraAgent CI evidence.
+# Run prebuilt CameraAgent artifacts for bounded native Linux ARM64 evidence.
 
 set -euo pipefail
 readonly SCRIPT_PID=$$ INITIAL_PPID=$PPID
 export LC_ALL=C
-export MSBUILDDISABLENODEREUSE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly REPO_ROOT
-# shellcheck source=lib/trx-evidence.sh
-source "$SCRIPT_DIR/lib/trx-evidence.sh"
 # shellcheck source=lib/dotnet-runtime-home.sh
 source "$SCRIPT_DIR/lib/dotnet-runtime-home.sh"
-readonly BUNDLE="${1:-}"
-readonly RUN_ID="${GITHUB_RUN_ID:-local}"
-readonly RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-$(date -u '+%Y%m%d%H%M%S')-$$}"
+readonly ARTIFACT="${1:-}"
+readonly ARTIFACT_SHA256="${2:-}"
+readonly PRODUCER_ATTEMPT="${3:-}"
+readonly RUN_ID="${GITHUB_RUN_ID:?workflow run ID required}"
+readonly RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:?workflow run attempt required}"
 readonly RUN_KEY="${RUN_ID}-${RUN_ATTEMPT}"
 readonly TEMP_BASE="${RUNNER_TEMP:-/tmp}"
 readonly TEMP_ROOT="$TEMP_BASE/hvo-arm64-$RUN_KEY"
@@ -40,7 +39,7 @@ readonly SILO_NETWORK="hvo-arm64-silo-$RUN_KEY"
 readonly PUBLISH_SILO_SETTINGS="$TEMP_ROOT/publish-silo-settings"
 readonly CONTAINER_SILO_SETTINGS="$TEMP_ROOT/container-silo-settings"
 readonly SILO_SMOKE="$SCRIPT_DIR/lib/cameraagent_arm64_smoke.py"
-readonly IMAGE_TAG="hvo-cameraagent-arm64-ci:$RUN_KEY"
+readonly IMAGE_TAG="hvo-cameraagent-arm64-ci:$RUN_ID-$PRODUCER_ATTEMPT"
 readonly CONTAINER="hvo-arm64-$RUN_KEY"
 readonly OWNERSHIP_LABEL_KEY="io.hvo.skymonitor.arm64-ci-run"
 readonly OWNERSHIP_LABEL="$OWNERSHIP_LABEL_KEY=$RUN_KEY"
@@ -154,45 +153,6 @@ run_workload() {
     return "$status"
 }
 
-publish_trx() {
-    local source="$1" destination="$2" temporary
-    temporary="$(mktemp -- "${destination%/*}/.${destination##*/}.XXXXXX")" || return 1
-    if ! cp -- "$source" "$temporary" || ! mv -T -- "$temporary" "$destination"; then
-        rm -f -- "$temporary"
-        return 1
-    fi
-}
-
-run_unit_project() {
-    local project="$1" name="$2" test_status=0 trx
-    local private_tests="$TEMP_ROOT/unit-$name" uploaded_tests="$UPLOAD_RESULTS/unit-$name" traces="$TEMP_ROOT/vstest-$name"
-    start_phase "unit-$name"
-    mkdir -p -- "$private_tests" "$uploaded_tests" "$traces"
-    printf 'Running %s Unit tests. Live progress: %s\n' "$name" "$uploaded_tests/progress.log"
-    # These run before the smoke credentials exist. Keep the console logger's
-    # completed case names and durations even if VSTest never writes a TRX.
-    HVO_PRODUCTION_CATALOG_BUNDLE="$BUNDLE" \
-    DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
-        run_workload python3 -B "$SCRIPT_DIR/lib/cameraagent_arm64_test_activity.py" "$traces" "$uploaded_tests/case-activity.log" \
-        dotnet test "$project" --no-build --configuration Release --runtime linux-arm64 --filter "$UNIT_FILTER" \
-        --results-directory "$private_tests" --logger "trx;LogFileName=unit-$name-arm64.trx" \
-        --logger 'console;verbosity=normal' --diag "$traces/vstest.log" > "$uploaded_tests/progress.log" 2>&1 || test_status=$?
-    trx="$private_tests/unit-$name-arm64.trx"
-    if [[ -f "$trx" ]]; then
-        publish_trx "$trx" "$uploaded_tests/${trx##*/}" || fail "could not publish $name Unit TRX"
-    fi
-    finish_phase
-    # Keep any attachments from the exited test run in the scanned evidence.
-    mv -T -- "$private_tests" "$RESULTS/unit-$name"
-    if (( test_status != 0 )); then
-        printf '%s Unit test process exited %s. See %s\n' "$name" "$test_status" "$uploaded_tests/progress.log" >&2
-        return "$test_status"
-    fi
-    # Shared with scripts/test:cameraagent-ui; anchored to the result element rather than to the
-    # line, because a collapsed TRX defeats a line-oriented check in both directions (#769).
-    trx_assert_executed_and_passed "$RESULTS/unit-$name/${trx##*/}" "$name Unit" || fail "$name Unit evidence did not record an executed, passing run"
-}
-
 wait_for_process_group() {
     local pid="$1" polls="$2" attempt
     for ((attempt = 0; attempt < polls; attempt++)); do
@@ -282,10 +242,12 @@ capture_docker_logs() {
 }
 
 remove_owned_docker_resources() {
-    local kind inventory identity label label_map failed=0
+    local kind inventory identity label label_map owner failed=0
     local -a flags
     for kind in container image network; do
-        inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL")" || {
+        owner="$RUN_KEY"
+        [[ "$kind" != image ]] || owner="$RUN_ID-$PRODUCER_ATTEMPT"
+        inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL_KEY=$owner")" || {
             printf '%s-inventory-failed\n' "$kind" >> "$CLEANUP_ERRORS"
             failed=1
             continue
@@ -299,7 +261,7 @@ remove_owned_docker_resources() {
         while IFS= read -r identity; do
             [[ -n "$identity" ]] || continue
             if ! label="$(timeout 30 docker "$kind" inspect --format "{{index $label_map \"$OWNERSHIP_LABEL_KEY\"}}" "$identity")" ||
-                [[ "$label" != "$RUN_KEY" ]]; then
+                [[ "$label" != "$owner" ]]; then
                 printf '%s-ownership-mismatch\n' "$kind" >> "$CLEANUP_ERRORS"
                 failed=1
             elif ! timeout 30 docker "$kind" rm "${flags[@]}" "$identity" >/dev/null 2>&1; then
@@ -475,15 +437,12 @@ cleanup() {
     exit "$status"
 }
 
-if [[ $# -ne 1 || ! -d "$BUNDLE" || -L "$BUNDLE" ]]; then
-    printf 'Usage: %s PRODUCTION_CATALOG_BUNDLE\n' "${0##*/}" >&2
+if [[ $# -ne 3 || ! -f "$ARTIFACT" || -L "$ARTIFACT" ]]; then
+    printf 'Usage: %s PAYLOAD_TAR SHA256 PRODUCER_ATTEMPT\n' "${0##*/}" >&2
     exit 2
 fi
-if [[ ! -d "${HVO_OPENNGC_CATALOG_BUNDLE:-}" || -L "${HVO_OPENNGC_CATALOG_BUNDLE:-}" ]]; then
-    fail "HVO_OPENNGC_CATALOG_BUNDLE must name the verified standalone OpenNGC bundle directory"
-fi
 
-for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk mktemp nproc ps python3 readelf readlink setsid sha256sum sqlite3 stat tar tee timeout wc; do
+for command in curl date df docker dotnet du find findmnt git grep id ip jq lsblk mktemp nproc ps python3 readelf readlink setsid sha256sum sqlite3 tar tee timeout wc; do
     require_command "$command"
 done
 
@@ -498,7 +457,7 @@ private_path="$(readlink -m -- "$TEMP_ROOT")"
 mkdir -m 700 "$TEMP_ROOT"
 trap cleanup EXIT
 mkdir -p "$UPLOAD_RESULTS" "$RESULTS" "$AGENT_ROOT/home" "$AGENT_ROOT/identity" "$AGENT_ROOT/provisioning" \
-    "$DATA_PROTECTION_ROOT" "$TEMP_ROOT/publish" "$PUBLISH_SMOKE_ROOT/home" \
+    "$DATA_PROTECTION_ROOT" "$PUBLISH_SMOKE_ROOT/home" \
     "$PUBLISH_SMOKE_ROOT/identity" "$PUBLISH_SMOKE_ROOT/provisioning" "$PUBLISH_SMOKE_ROOT/data-protection"
 trap 'interrupt INT 130' INT
 trap 'interrupt TERM 143' TERM
@@ -617,149 +576,54 @@ jq -n \
     --arg initialThrottle "$INITIAL_THROTTLE" \
     --argjson processorCount "$(nproc)" \
     --argjson memoryBytes "$MEMORY_BYTES" \
-    '{schemaVersion:"hvo-arm64-runner-preflight-v1",architecture:$architecture,docker:{os:$os,architecture:$dockerArchitecture,version:$dockerVersion,storageSource:$dockerStorageSource},kernel:$kernel,dotnetSdk:$sdk,sqliteVersion:$sqliteVersion,processorCount:$processorCount,memoryBytes:$memoryBytes,runnerStorageSource:$runnerStorageSource,workspaceStorageSource:$workspaceStorageSource,networkInterface:$networkInterface,networkTransport:$networkTransport,wiredCarrierAvailable:$wiredCarrierAvailable,piModel:$piModel,initialThrottle:$initialThrottle}' \
+    '{schemaVersion:"hvo-arm64-runner-preflight-v1",execution:"native-arm64-hardware",architecture:$architecture,docker:{os:$os,architecture:$dockerArchitecture,version:$dockerVersion,storageSource:$dockerStorageSource},kernel:$kernel,dotnetSdk:$sdk,sqliteVersion:$sqliteVersion,processorCount:$processorCount,memoryBytes:$memoryBytes,runnerStorageSource:$runnerStorageSource,workspaceStorageSource:$workspaceStorageSource,networkInterface:$networkInterface,networkTransport:$networkTransport,wiredCarrierAvailable:$wiredCarrierAvailable,piModel:$piModel,initialThrottle:$initialThrottle}' \
     > "$RESULTS/preflight.json"
 
-readonly CAMERA_PROJECT="$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj"
-readonly REPLAY_RUNNER_PROJECT="$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj"
-readonly CAMERA_TESTS="$REPO_ROOT/tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj"
-readonly ACCEPTANCE_TESTS="$REPO_ROOT/tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj"
-readonly CATALOG_TESTS="$REPO_ROOT/tests/HVO.SkyMonitor.Catalog.Sqlite.Tests/HVO.SkyMonitor.Catalog.Sqlite.Tests.csproj"
-readonly CLI_TESTS="$REPO_ROOT/tests/HVO.SkyMonitor.Deployment.Cli.Tests/HVO.SkyMonitor.Deployment.Cli.Tests.csproj"
-# This is a Linux lane, and the evidence gate below refuses any result that is not Passed.
-# The one [OSCondition(OperatingSystems.OSX)] Unit test in the tree records NotExecuted on
-# Linux, which is correct for the test and fatal for the gate; it has failed every run of
-# this workflow since it was marked in 852e0770. It is excluded here by name so the gate
-# stays strict for every test that should run on ARM64 Linux. The category audit owns the
-# Unit count and still sees it; the obsolete macOS advisory job is retired. If a second OS-conditioned
-# test appears, add it here with its commit, not a broader pattern.
-readonly UNIT_FILTER='TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance&FullyQualifiedName!=HVO.SkyMonitor.CameraAgent.Tests.ZwoAsiCameraModuleTests.InitializeOnMacOsRejectsBeforeRuntimeAccess'
-DOCKER_SERVER_ID="$(docker info --format '{{.ID}}')"
-readonly DOCKER_SERVER_ID
-
 [[ -z "$(git -C "$REPO_ROOT" status --porcelain=v1)" ]] || fail "source tree is dirty"
-
-finish_phase
-start_phase build
-
-run_workload dotnet tool restore
-"$SCRIPT_DIR/test:linux-build-rids" --output "$RESULTS/build-rid-contract.json"
-for project in "$CAMERA_PROJECT" "$REPLAY_RUNNER_PROJECT" "$CAMERA_TESTS" "$ACCEPTANCE_TESTS" "$CATALOG_TESTS" "$CLI_TESTS"; do
-    run_workload dotnet restore "$project" --runtime linux-arm64
-    run_workload dotnet build "$project" --no-restore --configuration Release --runtime linux-arm64 -warnaserror
-done
 finish_phase
 
-unit_tests_started=$SECONDS
-# Record the exact selection so the evidence shows any by-name exclusion that applied to this run.
-printf '%s\n' "$UNIT_FILTER" > "$UPLOAD_RESULTS/unit-filter.txt"
-[[ ! -e /tmp/hvo-no-docker.sock && ! -L /tmp/hvo-no-docker.sock ]] || fail "the disabled Unit Docker endpoint exists"
-for entry in \
-    "$CAMERA_TESTS:cameraagent" \
-    "$ACCEPTANCE_TESTS:cameraagent-acceptance" \
-    "$CATALOG_TESTS:catalog-sqlite" \
-    "$CLI_TESTS:deployment-cli"; do
-    # The deployment CLI's installer-flow cases are Inconclusive without the production catalog bundle, and this
-    # lane refuses any result that is not Passed, so the bundle the script was given is passed through.
-    run_unit_project "${entry%%:*}" "${entry##*:}"
-done
-printf 'unit-tests,%s\n' "$((SECONDS - unit_tests_started))" >> "$PHASE_DURATIONS"
-[[ "$(docker info --format '{{.ID}}')" == "$DOCKER_SERVER_ID" ]] || fail "Docker daemon changed after Unit tests"
+start_phase artifact-restore
+revision="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+[[ "$revision" == "${GITHUB_SHA:-}" ]] || fail "checkout does not match the workflow commit"
+run_workload "$SCRIPT_DIR/lib/cameraagent-arm64-artifact.sh" "$ARTIFACT" "$ARTIFACT_SHA256" "$PRODUCER_ATTEMPT" \
+    "$revision" "$RUN_ID" "$RUN_ATTEMPT" "$TEMP_ROOT/payload"
+readonly PAYLOAD="$TEMP_ROOT/payload"
+cp -a -- "$PAYLOAD/evidence/." "$RESULTS/"
+cp -- "$PAYLOAD/producer.json" "$RESULTS/"
+[[ "$(<"$RESULTS/source-revision.txt")" == "$revision" ]] || fail "producer source revision does not match the checkout"
+printf '%s  payload.tar\n' "$ARTIFACT_SHA256" > "$RESULTS/payload.sha256"
+finish_phase
 
-start_phase publish
-run_workload dotnet restore "$CAMERA_PROJECT" --runtime linux-arm64
-run_workload dotnet publish "$CAMERA_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
-    --self-contained false -p:UseAppHost=true --output "$TEMP_ROOT/publish"
-run_workload dotnet restore "$REPLAY_RUNNER_PROJECT" --runtime linux-arm64
-run_workload dotnet publish "$REPLAY_RUNNER_PROJECT" --no-restore --configuration Release --runtime linux-arm64 \
-    --output "$TEMP_ROOT/replay-runner-publish"
-file "$TEMP_ROOT/publish/HVO.SkyMonitor.CameraAgent" | tee "$RESULTS/publish-elf.txt"
-readelf -h "$TEMP_ROOT/publish/HVO.SkyMonitor.CameraAgent" >> "$RESULTS/publish-elf.txt"
-grep -q 'AArch64' "$RESULTS/publish-elf.txt" || fail "published apphost is not AArch64"
-file "$TEMP_ROOT/replay-runner-publish/HVO.SkyMonitor.CameraAgent.ReplayRunner" \
-    | tee "$RESULTS/replay-runner-publish-elf.txt"
-readelf -h "$TEMP_ROOT/replay-runner-publish/HVO.SkyMonitor.CameraAgent.ReplayRunner" \
-    >> "$RESULTS/replay-runner-publish-elf.txt"
-grep -q 'AArch64' "$RESULTS/replay-runner-publish-elf.txt" || fail "published replay runner is not AArch64"
-"$TEMP_ROOT/replay-runner-publish/HVO.SkyMonitor.CameraAgent.ReplayRunner" --capabilities \
+start_phase publish-validation
+readelf -h "$PAYLOAD/publish/HVO.SkyMonitor.CameraAgent" | grep -q 'AArch64' || fail "published apphost is not AArch64"
+readelf -h "$PAYLOAD/replay-runner-publish/HVO.SkyMonitor.CameraAgent.ReplayRunner" | grep -q 'AArch64' ||
+    fail "published replay runner is not AArch64"
+run_workload timeout 60 "$PAYLOAD/replay-runner-publish/HVO.SkyMonitor.CameraAgent.ReplayRunner" --capabilities \
     > "$RESULTS/replay-runner-capabilities.json"
 grep -q '"protocolVersion":1' "$RESULTS/replay-runner-capabilities.json" \
     || fail "replay runner capability self-test did not report protocol v1"
 grep -q '"status":"Completed"' "$RESULTS/replay-runner-capabilities.json" \
     || fail "replay runner capability self-test did not complete warmup"
-for library in libSkiaSharp.so libe_sqlite3.so; do
-    path="$(find "$TEMP_ROOT/publish" -name "$library" -print -quit)"
-    [[ -n "$path" ]] || fail "published native library is missing: $library"
-    library_evidence="$RESULTS/${library}.elf.txt"
-    file "$path" | tee "$library_evidence" | tee -a "$RESULTS/publish-elf.txt"
-    readelf -h "$path" | tee -a "$library_evidence" >> "$RESULTS/publish-elf.txt"
-    grep -q 'AArch64' "$library_evidence" || fail "$library is not AArch64"
-done
-if find "$TEMP_ROOT/publish" -name '*Tests.dll' -print -quit | grep -q .; then
-    fail "publish output contains test assemblies"
-fi
-(
-    cd "$TEMP_ROOT/publish"
-    find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RESULTS/cameraagent-linux-arm64.sha256"
-)
-(
-    cd "$TEMP_ROOT/replay-runner-publish"
-    find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RESULTS/replay-runner-linux-arm64.sha256"
-)
 finish_phase
 
 start_phase catalog-install
-HVO_INSTALLER_ALLOW_TEST_ROOT=1 run_workload dotnet run --project "$REPO_ROOT/src/HVO.SkyMonitor.Deployment.Cli" \
-    --no-build --configuration Release --runtime linux-arm64 -- \
-    catalog install --catalog-bundle "$BUNDLE" --product-root "$STATE_ROOT" \
+HVO_INSTALLER_ALLOW_TEST_ROOT=1 DOTNET_BUNDLE_EXTRACT_BASE_DIR="$TEMP_ROOT/dotnet-bundle" \
+    run_workload timeout 60 "$PAYLOAD/installer/HVO.SkyMonitor.Deployment.Cli" \
+    catalog install --catalog-bundle "$PAYLOAD/catalog" --product-root "$STATE_ROOT" \
     > "$RESULTS/catalog-install.log"
 readonly CATALOG_DATABASE="$CATALOG_ROOT/current/hyg_v44.sqlite"
 [[ "$(sqlite3 "$CATALOG_DATABASE" 'PRAGMA quick_check;')" == ok ]] || fail "installed catalog quick_check failed"
 sha256sum "$CATALOG_DATABASE" > "$RESULTS/catalog-database.sha256"
 finish_phase
 
-git -C "$REPO_ROOT" rev-parse HEAD > "$RESULTS/source-revision.txt"
-start_phase image-build
-# The dotnet-sdk and dotnet-aspnet alias stages carry the pinned base images on their FROM lines.
-mapfile -t base_images < <(awk '$1 == "FROM" && $3 == "AS" && ($4 == "dotnet-sdk" || $4 == "dotnet-aspnet") { print $2 }' "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/Dockerfile" | sort -u)
-printf '[]\n' > "$RESULTS/base-images.json"
-SDK_IMAGE_DIGEST=""
-ASPNET_IMAGE_DIGEST=""
-for base_image in "${base_images[@]}"; do
-    run_workload docker pull --platform linux/arm64 "$base_image" >/dev/null
-    docker image inspect "$base_image" > "$TEMP_ROOT/base-image.json"
-    jq -e '.[0].Architecture == "arm64" and .[0].Os == "linux" and (.[0].RepoDigests | length > 0)' \
-        "$TEMP_ROOT/base-image.json" >/dev/null || fail "base image is not immutable native Linux ARM64: $base_image"
-    repository="${base_image%%@*}"
-    repository="${repository%:*}@"
-    base_digest="$(jq -er --arg repository "$repository" '[.[0].RepoDigests[] | select(startswith($repository))][0]' "$TEMP_ROOT/base-image.json")"
-    if [[ "$base_image" == */sdk:* ]]; then
-        SDK_IMAGE_DIGEST="$base_digest"
-    elif [[ "$base_image" == */aspnet:* ]]; then
-        ASPNET_IMAGE_DIGEST="$base_digest"
-    fi
-    jq --arg image "$base_image" --slurpfile inspect "$TEMP_ROOT/base-image.json" \
-        '. + [{image:$image,id:$inspect[0][0].Id,repoDigests:$inspect[0][0].RepoDigests,architecture:$inspect[0][0].Architecture,os:$inspect[0][0].Os}]' \
-        "$RESULTS/base-images.json" > "$RESULTS/base-images.next.json"
-    mv "$RESULTS/base-images.next.json" "$RESULTS/base-images.json"
-done
-readonly SDK_IMAGE_DIGEST ASPNET_IMAGE_DIGEST
-[[ -n "$SDK_IMAGE_DIGEST" && -n "$ASPNET_IMAGE_DIGEST" ]] || fail "resolved base-image digests are incomplete"
-run_workload docker build --pull --platform linux/arm64 --build-arg "HVO_SOURCE_REVISION=$(<"$RESULTS/source-revision.txt")" \
-    --build-arg "SOURCE_DATE_EPOCH=$(git -C "$REPO_ROOT" show -s --format=%ct "$(<"$RESULTS/source-revision.txt")")" \
-    --build-arg "DOTNET_SDK_IMAGE=$SDK_IMAGE_DIGEST" \
-    --build-arg "DOTNET_ASPNET_IMAGE=$ASPNET_IMAGE_DIGEST" \
-    --provenance=false --sbom=false --output "type=docker,dest=$TEMP_ROOT/image.tar,rewrite-timestamp=true" \
-    --label "$OWNERSHIP_LABEL" --tag "$IMAGE_TAG" \
-    --file "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/Dockerfile" "$REPO_ROOT" \
-    > "$RESULTS/docker-build.log"
-image_config="$(tar -xOf "$TEMP_ROOT/image.tar" manifest.json | jq -er 'if length == 1 then .[0].Config else empty end')"
-image_config_digest="$(tar -xOf "$TEMP_ROOT/image.tar" "$image_config" | sha256sum)"
-image_config_digest="sha256:${image_config_digest%% *}"
-printf '%s\n' "$image_config_digest" > "$RESULTS/image-config-digest.txt"
-run_workload docker load --input "$TEMP_ROOT/image.tar" > "$RESULTS/docker-load.log"
+start_phase image-load
+if docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+    fail "prebuilt image tag is already present"
+fi
+run_workload timeout 180 docker load --input "$PAYLOAD/image.tar" > "$RESULTS/docker-load.log"
 IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
-rm -f -- "$TEMP_ROOT/image.tar"
+[[ "$(docker image inspect --format "{{index .Config.Labels \"$OWNERSHIP_LABEL_KEY\"}}" "$IMAGE_ID")" == "$RUN_ID-$PRODUCER_ATTEMPT" ]] ||
+    fail "loaded image ownership does not match the verified producer attempt"
 printf '%s\n' "$IMAGE_ID" | tee "$RESULTS/image-id.txt"
 readonly IMAGE_ID
 [[ "$IMAGE_ID" == sha256:* ]] || fail "Docker did not produce a content-addressed image ID"
@@ -801,7 +665,35 @@ readonly INSTALL_TOKEN
 (
     umask 077
     printf '%s' "$OWNER_PASSWORD" > "$PASSWORD_PATH"
-    jq --arg agentId "cameraagent-arm64-$RUN_KEY" '.agentId = $agentId' \
+    # Materialization requires stack lineage. Keep the small ROI and cadence
+    # while using a 16-bit readout and a single-frame stack in the smoke graph.
+    jq -e --arg agentId "cameraagent-arm64-$RUN_KEY" '
+        .rig.readout as $readout |
+        (.pipeline.steps[] | select(.id == "preview").options.outputVariant) as $preview |
+        {useSceneStyle:true, useRichFrameFacts:true, basePreviewVariant:$preview,
+         environmentFactsVariant:"presentation-metadata-facts-v3", environmentVariant:"environment-layer-v2"} as $presentation |
+        "virtual-asi174mm-mono16-roi-bin4-arm64-smoke-v1" as $rigVersion |
+        .agentId = $agentId |
+        .rig.profileVersion = $rigVersion |
+        .module.options.rigProfileVersion = $rigVersion |
+        .rig.readout += {pixelFormat:"Mono16", sampleDepthBits:12, containerDepthBits:16,
+                         storedCodeTransform:"RightAlignedV1", blackLevel:64, whiteLevel:4095,
+                         strideBytes:($readout.strideBytes * 2)} |
+        (.pipeline.steps[] | select(.id == "preview")) |=
+            (.dependsOn = ["smoke-stack"] | .options.recipeVersion = "mono16-asinh-v2") |
+        .pipeline.steps += [
+            {id:"smoke-linear", type:"Calibration", order:5, dependsOn:["$raw"], options:{strategy:"None"}},
+            {id:"smoke-stack", type:"RollingCombination", order:6, dependsOn:["smoke-linear"], options:{windowSize:1}},
+            {id:"frame-facts", type:"FrameFactsPresentationLayerV1", order:72, dependsOn:["ProjectedScene","preview"],
+             options:{widthPixels:($readout.roi.width / $readout.binX),
+                      heightPixels:($readout.roi.height / $readout.binY), stackPreviewVariant:$preview}},
+            {id:"overlay-manifest", type:"OverlayManifest", order:80, dependsOn:["preview","scene-presentation","frame-facts"],
+             options:$presentation},
+            {id:"presentation-materializer", type:"PresentationMaterializer", order:81,
+             dependsOn:["preview","scene-presentation","frame-facts","overlay-manifest"], options:$presentation}
+        ] |
+        (.pipeline.steps[] | select(.id == "storage").dependsOn) += ["presentation-materializer"]
+    ' \
         "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/cameraagent.standalone-w6-mono8.json" > "$CONFIG_PATH"
     jq --arg agentId "cameraagent-arm64-publish-$RUN_KEY" '.agentId = $agentId' \
         "$CONFIG_PATH" > "$PUBLISH_SMOKE_CONFIG"
@@ -809,7 +701,7 @@ readonly INSTALL_TOKEN
 
 start_phase publish-smoke
 run_published_apphost() {
-    cd "$TEMP_ROOT/publish"
+    cd "$PAYLOAD/publish"
     exec setsid -- env \
         ASPNETCORE_ENVIRONMENT=Production \
         ASPNETCORE_URLS=http://127.0.0.1:0 \

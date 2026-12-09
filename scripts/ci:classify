@@ -87,7 +87,7 @@ is_release_scripts_path() {
   # The main-push CI lookup contract also checks the full CI graph against the required job inventory.
   case "$1" in
     scripts/build:cameraagent-image | scripts/test:cameraagent-image-reproducibility | scripts/release:check-cameraagent-image | \
-      scripts/test:cameraagent-arm64-ci | src/HVO.SkyMonitor.CameraAgent/Dockerfile | \
+      scripts/test:cameraagent-arm64-ci | scripts/build:cameraagent-arm64-advisory | src/HVO.SkyMonitor.CameraAgent/Dockerfile | \
     scripts/release:cameraagent-publish | scripts/release:check-cameraagent-publish | scripts/cameraagent-release.targets | scripts/test:cameraagent-r2r | \
     scripts/time-data:update | scripts/release:assets | scripts/release:combine-images | scripts/release:check-image-labels | scripts/release:push-image | \
       scripts/release:prerelease-gate | scripts/release:prerelease-check | scripts/release:publish-prerelease | \

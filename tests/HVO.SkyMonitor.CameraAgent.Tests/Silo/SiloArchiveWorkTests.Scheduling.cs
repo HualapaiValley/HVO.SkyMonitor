@@ -47,10 +47,10 @@ public sealed partial class SiloArchiveWorkTests
 
         using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
         using var worker = new SiloArchiveWorker(fixture.Configuration, services, clock, NullLogger<SiloArchiveWorker>.Instance);
-        var result = new TaskCompletionSource<(TimeSpan Elapsed, CameraAgentSiloArchiveStatus Status, int Published)>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
         var nextCapture = interval;
-        fixture.BeforeProfileCheckAsync = async requestToken =>
+        // Schedule live publications between archive batches. Doing durable writes in the fake
+        // HTTP handler counts their wall-clock duration against the archive's 10-second deadline.
+        await worker.RunLoopAsync(token, async batchToken =>
         {
             // Each verification batch consumes half a simulated second. The real hosted loop
             // additionally pays for any idle/fault waits it chooses on the same clock.
@@ -61,34 +61,25 @@ public sealed partial class SiloArchiveWorkTests
             {
                 TestContext.WriteLine($"At {elapsed.TotalSeconds:F1}s, {worker.Status.State}/{worker.Status.Reason}, " +
                     $"{worker.Status.BacklogCount} outstanding, {clock.TimersCreated} waits, {published} published.");
-                await PublishAsync(publicationsPerInterval, requestToken).ConfigureAwait(false);
+                await PublishAsync(publicationsPerInterval, batchToken).ConfigureAwait(false);
                 nextCapture += interval;
             }
             var observed = worker.Status;
-            if (elapsed >= gate || (elapsed >= interval * 2 && observed is { State: "reachable", BacklogCount: 0 } &&
-                observed.VerifiedCutoff?.GroupId == SiloDrafts.CaptureGroup(published)))
+            if (elapsed < gate && (elapsed < interval * 2 || observed is not { State: "reachable", BacklogCount: 0 } ||
+                observed.VerifiedCutoff?.GroupId != SiloDrafts.CaptureGroup(published)))
             {
-                result.TrySetResult((elapsed, observed, published));
-                await Task.Delay(Timeout.InfiniteTimeSpan, requestToken).ConfigureAwait(false);
+                return true;
             }
-        };
-
-        await worker.StartAsync(token).ConfigureAwait(false);
-        try
-        {
-            var (elapsed, observed, count) = await result.Task.WaitAsync(token).ConfigureAwait(false);
             TestContext.WriteLine($"Archive status {observed.State}, {observed.BacklogCount} outstanding after {elapsed.TotalSeconds:F1}s, " +
-                $"{count - initialBacklog} live publications.");
-            Assert.IsGreaterThanOrEqualTo(initialBacklog + 2 * publicationsPerInterval, count);
+                $"{published - initialBacklog} live publications.");
+            Assert.IsGreaterThanOrEqualTo(initialBacklog + 2 * publicationsPerInterval, published);
             Assert.IsLessThan(TimeSpan.FromSeconds(240), elapsed);
             Assert.AreEqual("reachable", observed.State);
             Assert.AreEqual(0L, observed.BacklogCount);
-            Assert.AreEqual(SiloDrafts.CaptureGroup(count), observed.VerifiedCutoff?.GroupId);
-        }
-        finally
-        {
-            await worker.StopAsync(CancellationToken.None).ConfigureAwait(false);
-        }
+            Assert.AreEqual(SiloDrafts.CaptureGroup(published), observed.VerifiedCutoff?.GroupId);
+            return false;
+        }).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
 
         async Task PublishAsync(int count, CancellationToken cancellationToken)
         {
