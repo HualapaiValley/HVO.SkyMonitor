@@ -54,7 +54,7 @@ public sealed partial class LocalAutomationRunnerService(
             configuration is not null && InstalledNightlyDefaultsSource.Requested(configuration))
         {
             _storeInitializationPending = true;
-            InstalledStoreUnavailable(logger);
+            InstalledStoreUnavailable(logger, exception);
         }
         await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -449,7 +449,7 @@ public sealed partial class LocalAutomationRunnerService(
     private static partial void SweepFailed(ILogger logger, Exception exception);
 
     [LoggerMessage(11306, LogLevel.Warning, "The installer automation store could not be verified. Capture can start while automation retries.")]
-    private static partial void InstalledStoreUnavailable(ILogger logger);
+    private static partial void InstalledStoreUnavailable(ILogger logger, Exception exception);
 
     [LoggerMessage(7405, LogLevel.Warning,
         "The durable capture sequence is unavailable; capture-relative automations stay pending.")]

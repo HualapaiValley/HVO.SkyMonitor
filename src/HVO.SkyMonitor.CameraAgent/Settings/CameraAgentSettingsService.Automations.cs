@@ -246,11 +246,11 @@ internal sealed partial class CameraAgentSettingsService
                      !sources.HasExplicitValue(StillNodePin) || StillProvenanceKeys.Any(key => !sources.HasExplicitValue(key))))))
                 {
                     if (still.Enabled)
-                        writes[StillNodePin] = JsonValue.Create(source.NodeId);
-                    writes[StillRecipePin] = JsonValue.Create(source.RecipeIdentitySha256);
-                    writes[StillRigPin] = JsonValue.Create(source.RigProfileSha256);
-                    writes[StillVariantPin] = JsonValue.Create(source.OutputVariant);
-                    writes[StillRevisionPin] = JsonValue.Create(source.GraphRevisionId);
+                        WriteStillPin(StillNodePin, source.NodeId);
+                    WriteStillPin(StillRecipePin, source.RecipeIdentitySha256, StringComparison.OrdinalIgnoreCase);
+                    WriteStillPin(StillRigPin, source.RigProfileSha256, StringComparison.OrdinalIgnoreCase);
+                    WriteStillPin(StillVariantPin, source.OutputVariant);
+                    WriteStillPin(StillRevisionPin, source.GraphRevisionId);
                     if (still.Enabled)
                         PreserveEnabled(stillSection, writes);
                     still = BindSettingsSection<NightlyProductOptions>(stillSection, writes);
@@ -264,6 +264,14 @@ internal sealed partial class CameraAgentSettingsService
                 var stillProblem = ValidationProblem(still);
                 return new(writes, stillProblem is null ? await ReadImpactAsync(null, still, cancellationToken).ConfigureAwait(false) : [],
                     stillProblem, StillSource: source);
+        }
+
+        void WriteStillPin(string key, string value, StringComparison comparison = StringComparison.Ordinal)
+        {
+            if (!sources.HasExplicitValue(key) || !string.Equals(sources.Configuration[key], value, comparison))
+                writes[key] = JsonValue.Create(value);
+            else
+                writes.Remove(key);
         }
     }
 

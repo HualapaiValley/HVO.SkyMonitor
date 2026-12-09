@@ -85,7 +85,7 @@ public sealed partial class CameraAgentConfigurationInitializer(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            NightlyPresetsUnavailable(_logger);
+            NightlyPresetsUnavailable(_logger, exception);
         }
         cancellationToken.ThrowIfCancellationRequested();
         _accessor.SetConfiguration(config);
@@ -98,15 +98,15 @@ public sealed partial class CameraAgentConfigurationInitializer(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            NightlySeedUnavailable(_logger);
+            NightlySeedUnavailable(_logger, exception);
         }
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     [LoggerMessage(11304, LogLevel.Warning, "Installer nightly product presets could not be resolved. Capture configuration can still be used.")]
-    private static partial void NightlyPresetsUnavailable(ILogger logger);
+    private static partial void NightlyPresetsUnavailable(ILogger logger, Exception exception);
 
     [LoggerMessage(11305, LogLevel.Warning, "Installer nightly automation defaults could not be saved. Seeding will retry on the next start.")]
-    private static partial void NightlySeedUnavailable(ILogger logger);
+    private static partial void NightlySeedUnavailable(ILogger logger, Exception exception);
 }
