@@ -220,7 +220,9 @@ public sealed partial class DurableCaptureDistributionTests
     {
         using var fixture = CreateFixture(new(), transient: new TransientDetectionOptions
         {
-            Mode = TransientOperatingMode.Edge, Required = false, CandidateTimeoutMinutes = 10
+            Mode = TransientOperatingMode.Edge,
+            Required = false,
+            CandidateTimeoutMinutes = 10
         });
         await fixture.AcceptAsync(0).ConfigureAwait(false);
         using var connection = await OpenAsync(fixture.Root).ConfigureAwait(false);
@@ -231,7 +233,9 @@ public sealed partial class DurableCaptureDistributionTests
         {
             TransientDetection = new()
             {
-                Mode = TransientOperatingMode.Edge, Required = required, CandidateTimeoutMinutes = candidateTimeoutMinutes
+                Mode = TransientOperatingMode.Edge,
+                Required = required,
+                CandidateTimeoutMinutes = candidateTimeoutMinutes
             }
         });
         var journal = new SqliteRawCaptureJournal(Path.Combine(fixture.Root, "journal", "raw-ingress.db"), 5,
