@@ -1554,6 +1554,13 @@ connectivity in the disposable archive environment, then create the owner-only
 `disconnected` and `reconnected` files. The qualifier checks live archive state,
 local admissions and exact restore. The optional TCP measurement uses
 `iperf3` in reverse mode against the archive's host during capture.
+The qualifier retains periodic status and journal positions, state or error
+transitions, and the final observation in `events.jsonl`, including on a
+300-second catch-up timeout. Local hour, day, and week restore records count
+all verified objects and distinguish bytes fetched from Silo from bytes
+reverified in the restore cache. The transfer rate uses only newly fetched
+bytes. The archive windows read and hash exact versions directly for each
+window.
 
 Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
 have initial installer headroom and room for the test allocations. Supply the
@@ -1561,6 +1568,13 @@ maximum permitted filler allocation in MiB. For archive-enabled trials supply
 a fresh archive profile each time. On the qualifier's request file, apply the
 archive-only disconnect or cap, then write the corresponding owner-only
 `disconnect-archive-observed` or `fill-archive-observed` control file.
+Keep that fault active through reclamation and expiry verification. At the
+20-second cadence, allow about 34 minutes for a post-fault raw to acquire
+100 newer committed raws. The expiry preview must then identify an eligible
+unpinned exact last copy from after the fault. The archive-disabled trial also
+waits for an eligible last copy to age out of processing protection. The
+600-second reclamation measurement begins after the dedicated extent is
+allocated and synced.
 
 ```bash
 ./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
