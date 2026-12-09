@@ -128,20 +128,19 @@ internal sealed class OwnerBootstrapClient(
                     if (alive.IsSuccessStatusCode && health.IsSuccessStatusCode)
                     {
                         using var document = JsonDocument.Parse(body);
-                        unhealthyChecks = [];
                         if (document.RootElement.GetProperty("status").GetString() is "Healthy" or "Degraded" &&
                             QuarantinedReadiness.CatalogMatches(document.RootElement, expectedCatalog))
                         {
                             probeToken.ThrowIfCancellationRequested();
                             return;
                         }
+                        unhealthyChecks = [];
                         latest = "CameraAgent readiness report or catalog identity does not match the instance.";
                     }
                     else if (health.StatusCode == HttpStatusCode.ServiceUnavailable)
                     {
                         using var document = JsonDocument.Parse(body);
-                        var checks = CameraAgentHealthReport.UnhealthyChecks(document.RootElement);
-                        if (checks.Length > 0) unhealthyChecks = checks;
+                        unhealthyChecks = CameraAgentHealthReport.UnhealthyChecks(document.RootElement);
                         latest = "CameraAgent /health returned HTTP 503.";
                         if (allowQuarantinedReadiness && alive.IsSuccessStatusCode)
                         {
@@ -155,15 +154,18 @@ internal sealed class OwnerBootstrapClient(
                     }
                     else
                     {
+                        unhealthyChecks = [];
                         latest = $"CameraAgent /alive returned HTTP {(int)alive.StatusCode} and /health returned HTTP {(int)health.StatusCode}.";
                     }
                 }
                 catch (OperationCanceledException) when (!probeToken.IsCancellationRequested)
                 {
+                    unhealthyChecks = [];
                     latest = "A CameraAgent health probe timed out.";
                 }
                 catch (Exception exception) when (exception is HttpRequestException or JsonException or InvalidOperationException or KeyNotFoundException)
                 {
+                    unhealthyChecks = [];
                     latest = exception.Message;
                 }
                 await Task.Delay(TimeSpan.FromSeconds(2), timeProvider, probeToken).ConfigureAwait(false);
