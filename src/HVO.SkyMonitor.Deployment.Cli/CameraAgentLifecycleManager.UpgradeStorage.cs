@@ -48,8 +48,11 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             if (volume.AvailableBytes >= required) return;
             var release = releaseBytes is { } bytes ? FormattableString.Invariant($", including the {bytes} byte disk-pressure release threshold") : "";
+            var allowance = required > (releaseBytes ?? 0)
+                ? " with the upgrade's database snapshot and recovery allowance"
+                : "";
             findings.Add(FormattableString.Invariant(
-                $"The {name} filesystem at '{CameraAgentStateDiagnostics.Identity(volume.MeasuredPath)}' is short by {required - volume.AvailableBytes} bytes ({volume.AvailableBytes} available, {required} required{release} with the upgrade's database snapshot and recovery allowance)."));
+                $"The {name} filesystem at '{CameraAgentStateDiagnostics.Identity(volume.MeasuredPath)}' is short by {required - volume.AvailableBytes} bytes ({volume.AvailableBytes} available, {required} required{release}{allowance})."));
         }
     }
 }

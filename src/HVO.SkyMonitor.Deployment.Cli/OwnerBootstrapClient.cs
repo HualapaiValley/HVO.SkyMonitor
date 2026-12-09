@@ -119,6 +119,11 @@ internal sealed class OwnerBootstrapClient(
             while (true)
             {
                 probeToken.ThrowIfCancellationRequested();
+                if (unhealthyChecks.Length > 0)
+                {
+                    unhealthyChecks = [];
+                    latest = null;
+                }
                 try
                 {
                     using var alive = await client.GetAsync(new Uri("/alive", UriKind.Relative), probeToken).ConfigureAwait(false);
@@ -128,7 +133,6 @@ internal sealed class OwnerBootstrapClient(
                     if (alive.IsSuccessStatusCode && health.IsSuccessStatusCode)
                     {
                         using var document = JsonDocument.Parse(body);
-                        unhealthyChecks = [];
                         if (document.RootElement.GetProperty("status").GetString() is "Healthy" or "Degraded" &&
                             QuarantinedReadiness.CatalogMatches(document.RootElement, expectedCatalog))
                         {
@@ -140,8 +144,7 @@ internal sealed class OwnerBootstrapClient(
                     else if (health.StatusCode == HttpStatusCode.ServiceUnavailable)
                     {
                         using var document = JsonDocument.Parse(body);
-                        var checks = CameraAgentHealthReport.UnhealthyChecks(document.RootElement);
-                        if (checks.Length > 0) unhealthyChecks = checks;
+                        unhealthyChecks = CameraAgentHealthReport.UnhealthyChecks(document.RootElement);
                         latest = "CameraAgent /health returned HTTP 503.";
                         if (allowQuarantinedReadiness && alive.IsSuccessStatusCode)
                         {

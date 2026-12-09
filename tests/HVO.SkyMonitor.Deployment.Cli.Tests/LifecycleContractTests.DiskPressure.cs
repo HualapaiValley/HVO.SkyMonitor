@@ -52,7 +52,37 @@ public sealed partial class LifecycleContractTests
             fixture.Manifest.Silo!.DataRoot, requiredWithSnapshot - shortfall, splitData);
         try
         {
-            await AssertDiskPressureRefusalAsync(fixture, plan, "short by 123 bytes");
+            var message = await AssertDiskPressureRefusalAsync(fixture, plan, "short by 123 bytes");
+            StringAssert.Contains(message, "with the upgrade's database snapshot and recovery allowance", StringComparison.Ordinal);
+        }
+        finally
+        {
+            CameraAgentLifecycleManager.UpgradeStorageHostOverride.Value = previous;
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task UpgradeDiskPressure_StandaloneSiloVolumeShortfall_ReportsOnlyReleaseThreshold(bool plan)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
+        fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
+            CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
+
+        const long releaseBytes = 11 * DiskPressureTestGiB + DiskPressureTestGiB / 2;
+        const long available = releaseBytes - 123;
+        var previous = CameraAgentLifecycleManager.UpgradeStorageHostOverride.Value;
+        CameraAgentLifecycleManager.UpgradeStorageHostOverride.Value = new UpgradePressureHost(
+            fixture.Manifest.Silo!.DataRoot, 30 * DiskPressureTestGiB, splitData: true, dataAvailable: available);
+        try
+        {
+            var expected = FormattableString.Invariant(
+                $"short by 123 bytes ({available} available, {releaseBytes} required, including the {releaseBytes} byte disk-pressure release threshold).");
+            var message = await AssertDiskPressureRefusalAsync(fixture, plan, "The Silo data filesystem");
+            StringAssert.Contains(message, expected, StringComparison.Ordinal);
         }
         finally
         {
@@ -156,7 +186,7 @@ public sealed partial class LifecycleContractTests
         await wait.WaitAsync(watchdog, cancellationToken);
     }
 
-    private static async Task AssertDiskPressureRefusalAsync(LifecycleFixture fixture, bool plan, string expected)
+    private static async Task<string> AssertDiskPressureRefusalAsync(LifecycleFixture fixture, bool plan, string expected)
     {
         var request = UpgradeRequest(fixture) with { DryRun = plan };
         var operationDirectoryExisted = Directory.Exists(fixture.Paths.OperationsRoot);
@@ -176,13 +206,15 @@ public sealed partial class LifecycleContractTests
         Assert.AreEqual(0, fixture.Runner.LoadCount);
         Assert.AreEqual(0, fixture.Runner.PullCount);
         Assert.AreEqual(fixture.Manifest.Image.ImageId, fixture.Runner.ActiveImageId);
+        return failure.Message;
     }
 
-    private sealed class UpgradePressureHost(string dataRoot, long stateAvailable, bool splitData) : IHostEnvironment
+    private sealed class UpgradePressureHost(
+        string dataRoot, long stateAvailable, bool splitData, long dataAvailable = 30 * DiskPressureTestGiB) : IHostEnvironment
     {
         public HostFileSystemMeasurement MeasureFileSystem(string path)
             => splitData && path == dataRoot
-                ? new(path, "data", 30 * DiskPressureTestGiB, 100 * DiskPressureTestGiB)
+                ? new(path, "data", dataAvailable, 100 * DiskPressureTestGiB)
                 : new(Path.Combine(path, HostileDiagnostic1476Name), "state", stateAvailable, 100 * DiskPressureTestGiB);
 
         public string? ReadCgroupControllers() => null;

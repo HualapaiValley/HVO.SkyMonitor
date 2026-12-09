@@ -2090,14 +2090,22 @@ A snapshot whose manifest cannot be read, or that belongs to another instance, i
 ### Checkpoint and image recovery
 
 For a Silo installation, `upgrade --plan` and upgrade preflight check the running
-CameraAgent for an unhealthy `disk-pressure` check. They also measure the data and
-state filesystems and budget the small database checkpoint and recovery writes
-where they will land. The Silo release threshold includes the installer reserve
+CameraAgent for an unhealthy `disk-pressure` check. If the `/health` probe times
+out, exits with a non-zero status, or returns a report the installer cannot
+parse, preflight proceeds with the filesystem headroom check as its fallback.
+Preflight measures the state, operations and Silo data filesystems and budgets
+the small database checkpoint and recovery writes where they will land.
+The Silo release threshold includes the installer reserve
 (the larger of 10 GiB and 5% free), the catalog and cleanup reserves, and the
 1 GiB recovery margin. When the projected space is below the threshold, the
 refusal gives the shortfall in bytes. Free space or grow the indicated volume,
 wait for any active hold to clear, then rerun the original command if preflight
 refused before starting an operation.
+
+The installer groups paths by filesystem device identity (`st_dev`). Separate
+btrfs subvolumes or ZFS datasets can report distinct device identities while
+drawing space from the same pool. Maintain enough combined headroom in that pool
+for state, operations and Silo data.
 
 Before an upgrade or rollback, the installer pauses and drains capture, records the operation and
 its exact predecessor identities, and stops the writers. It checkpoints the small databases and
@@ -2130,6 +2138,10 @@ To run the retained earlier build of the baseline contract, use
 The previous image and Compose model must still match the retained identities. Rollback keeps
 the live databases, captures and instance settings. It has its own checkpoint for recovery
 if the rollback itself fails.
+
+Manual rollback skips the upgrade disk-pressure preflight so it remains available in an
+emergency. During an active disk-pressure hold, verify there is enough free space for
+the rollback checkpoint and recovery writes before running the command.
 
 ### Upgrade notes and older targets
 

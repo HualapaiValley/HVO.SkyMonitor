@@ -164,6 +164,47 @@ public sealed partial class QuarantinedReadinessTests
     }
 
     [TestMethod]
+    [DataRow("http-error", "CameraAgent /alive returned HTTP 200 and /health returned HTTP 502.")]
+    [DataRow("invalid-json", "invalid start of a value")]
+    [DataRow("no-unhealthy-checks", "CameraAgent /health returned HTTP 503.")]
+    [DataRow("transport-error", "The health connection failed.")]
+    [DataRow("probe-timeout", "A CameraAgent health probe timed out.")]
+    public async Task WaitForHealth_LaterProbeWithoutUnhealthyChecks_ClearsDiskPressureDiagnostic(string finalProbe, string expected)
+    {
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
+        using var handler = new ScriptedHandler((_, count, _) => Task.FromResult(count switch
+        {
+            1 or 3 => new HttpResponseMessage(HttpStatusCode.OK),
+            2 => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent(Health(0, null, "disk-pressure"))
+            },
+            4 => finalProbe switch
+            {
+                "http-error" => new HttpResponseMessage(HttpStatusCode.BadGateway),
+                "invalid-json" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("x") },
+                "no-unhealthy-checks" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent(Health(0, null)) },
+                "transport-error" => throw new HttpRequestException("The health connection failed."),
+                "probe-timeout" => throw new TaskCanceledException(),
+                _ => throw new AssertFailedException("Unexpected final probe.")
+            },
+            _ => throw new AssertFailedException("Unexpected readiness probe.")
+        }));
+        var wait = StartHealthWait(CreateClient(handler, clock), HealthTimeout);
+
+        var deadline = await ExpectTimerAsync(clock, HealthTimeout);
+        var poll = await ExpectPollAsync(clock, handler, requests: 2);
+        clock.Advance(poll, PollInterval);
+        await ExpectPollAsync(clock, handler, requests: 4);
+        clock.Advance(deadline, HealthTimeout - PollInterval);
+
+        var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() => wait.WaitAsync(TestWatchdog));
+        StringAssert.Contains(failure.Message, expected, StringComparison.Ordinal);
+        Assert.DoesNotContain("disk-pressure", failure.Message);
+        Assert.DoesNotContain("free space or grow it", failure.Message);
+    }
+
+    [TestMethod]
     public async Task WaitForHealth_DeploymentLocationDeferredThenReady_RequiresSuccessfulSemanticHealth()
     {
         var clock = new ManualTimerTimeProvider(TestWatchdog);

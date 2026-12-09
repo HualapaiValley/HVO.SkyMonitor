@@ -20,7 +20,7 @@ unchanged. The opt-in requires the existing `HVO_CREATED` release input as a UTC
 `scripts/cameraagent-release.targets` is imported only by that path and only acts on CameraAgent: before the SDK
 generates publish manifests, its `UpdateStaticWebAssetEndpoints` task sets `Last-Modified` from that immutable release
 time. This avoids wall-clock timestamps from compressed/scoped assets; the generated manifest is hashed intact.
-Keep all `[LoggerMessage]` declarations for each type in a single source file across the repository. Split declarations
+Keep all `[LoggerMessage]` declarations for each type in a single source file across `src/`. Split declarations
 can produce a different generated method order between builds. `LoggerMessageSourceDeterminismTests` guards this rule.
 ReplayRunner and the other executables keep their existing publish settings.
 
