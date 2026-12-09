@@ -19,6 +19,7 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<CaptureProcessingPipelineFactory> _logger;
     private readonly CaptureProcessingTelemetry _telemetry;
+    private readonly CaptureProcessingState? _processingState;
     private readonly Dictionary<string, CaptureProcessingStepRegistration> _registrationsByAlias = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CaptureProcessingStepRegistration> _registrationsByCanonicalAlias = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Type, CaptureProcessingStepRegistration> _registrationsByType = new();
@@ -36,11 +37,13 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
         IServiceProvider serviceProvider,
         IEnumerable<CaptureProcessingStepRegistration> registrations,
         ILogger<CaptureProcessingPipelineFactory> logger,
-        CaptureProcessingTelemetry telemetry)
+        CaptureProcessingTelemetry telemetry,
+        CaptureProcessingState? processingState = null)
     {
         _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
+        _processingState = processingState;
 
         ArgumentNullException.ThrowIfNull(registrations);
 
@@ -62,6 +65,9 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
         .ToArray();
 
     public void SetFilePipeline(CapturePipelineConfig pipeline) => Volatile.Write(ref _filePipeline, pipeline);
+
+    void ICaptureProcessingPipelineFactory.RecordStartupPresentationOmissions(CaptureProcessingGraph graph)
+        => _processingState?.SetPresentationOmissions(graph.PresentationOmissions);
 
     public CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config)
         => PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);

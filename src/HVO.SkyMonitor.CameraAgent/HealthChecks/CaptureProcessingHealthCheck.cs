@@ -32,7 +32,8 @@ public sealed class CaptureProcessingHealthCheck(CaptureProcessingState state) :
             ["OldestPendingAgeSeconds"] = snapshot.OldestPendingUtc is null
                 ? 0
                 : Math.Max(0, (DateTimeOffset.UtcNow - snapshot.OldestPendingUtc.Value).TotalSeconds),
-            ["Reason"] = snapshot.Reason
+            ["Reason"] = snapshot.Reason,
+            ["PresentationOmissions"] = snapshot.PresentationOmissions
         };
         if (snapshot.SupersededActiveRevisionId is { } supersededRevision)
         {
@@ -43,7 +44,7 @@ public sealed class CaptureProcessingHealthCheck(CaptureProcessingState state) :
             data["StoragePolicyMismatchActiveRevisionId"] = mismatchedRevision;
         }
         var presentationNotice = snapshot.PresentationOmissions.IsEmpty ? null :
-            $"Capture processing omitted {string.Join(", ", snapshot.PresentationOmissions)} because they use retired presentation steps or lost required inputs. Affected previews or overlays are unavailable. Run cameraagent upgrade to migrate camera-module.json, or migrate the active processing graph if it is customized.";
+            $"Capture processing omitted {string.Join(", ", snapshot.PresentationOmissions)} because they use retired presentation steps or lost required inputs. Affected OverlayManifest and AnnotatedPreview artifacts are unavailable. Run cameraagent upgrade to migrate camera-module.json, or migrate the active processing graph if it is customized.";
         var degradedMessage = snapshot.StoragePolicyMismatchActiveRevisionId is not null
             ? "The active processing graph Storage settings differ from the capture profile; reconcile and activate a matching graph. Raw is retained while other standard processing is skipped; inspect execution reasons for unavailable optional scene evidence."
             : snapshot.SupersededActiveRevisionId is not null

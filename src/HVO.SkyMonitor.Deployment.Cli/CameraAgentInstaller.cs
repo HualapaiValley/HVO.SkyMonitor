@@ -541,7 +541,8 @@ internal sealed partial class CameraAgentInstaller
                 image,
                 uid,
                 gid,
-                cancellationToken, deepSkyCatalog?.InstallRoot).ConfigureAwait(false);
+                deepSkyCatalog?.InstallRoot,
+                cancellationToken).ConfigureAwait(false);
             await ownerClient.VerifyInstallationAsync(
                 verificationToken,
                 new InstallationVerificationExpectation(
@@ -774,10 +775,10 @@ internal sealed partial class CameraAgentInstaller
         }
         else
         {
-            var (registryImage, selection) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
+            var (registryImage, selection, configurationDefaultsLabel) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
                 .ConfigureAwait(false);
             Validate(registryImage);
-            release = release with { Image = selection, RegistryImage = registryImage };
+            release = release with { Image = selection, RegistryImage = registryImage, ConfigurationDefaultsLabel = configurationDefaultsLabel };
         }
         if (!import)
         {

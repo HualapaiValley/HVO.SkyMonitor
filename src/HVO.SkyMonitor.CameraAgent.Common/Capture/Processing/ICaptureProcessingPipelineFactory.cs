@@ -11,6 +11,8 @@ public interface ICaptureProcessingPipelineFactory
 
     void SetFilePipeline(CapturePipelineConfig pipeline) { }
 
+    internal void RecordStartupPresentationOmissions(CaptureProcessingGraph graph) { }
+
     /// <summary>Loads the startup file profile with authored validation and retired-node omission.</summary>
     CaptureProcessingGraph CreateBootstrapGraph(CameraModuleConfig config) => CreateGraph(config);
 

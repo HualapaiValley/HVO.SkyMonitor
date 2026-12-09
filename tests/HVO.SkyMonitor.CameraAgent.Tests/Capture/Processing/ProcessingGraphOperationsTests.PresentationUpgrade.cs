@@ -55,8 +55,12 @@ public sealed partial class ProcessingGraphOperationsTests
                     .CheckHealthAsync(new HealthCheckContext(), token).ConfigureAwait(false);
                 Assert.AreEqual(HealthStatus.Degraded, health.Status);
                 Assert.IsNotNull(health.Description);
-                foreach (var node in new[] { "ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer" })
+                string[] omitted = ["ScenePresentation", "EnvironmentPresentation", "OverlayManifest", "PresentationMaterializer"];
+                foreach (var node in omitted)
                     StringAssert.Contains(health.Description, node, StringComparison.Ordinal);
+                CollectionAssert.AreEquivalent(omitted, ((System.Collections.Immutable.ImmutableArray<string>)health.Data["PresentationOmissions"]).ToArray());
+                Assert.AreEqual("retired-presentation-omissions", health.Data["Reason"]);
+                StringAssert.Contains(health.Description, "AnnotatedPreview", StringComparison.Ordinal);
                 StringAssert.Contains(health.Description, "cameraagent upgrade", StringComparison.Ordinal);
                 StringAssert.Contains(health.Description, "camera-module.json", StringComparison.Ordinal);
                 AssertInstallerGraphNotices(logger);
@@ -123,8 +127,7 @@ public sealed partial class ProcessingGraphOperationsTests
         var initializer = new CameraAgentConfigurationInitializer(loader, accessor,
             provider.GetRequiredService<ICaptureProcessingPipelineFactory>(),
             NullLogger<CameraAgentConfigurationInitializer>.Instance,
-            provider.GetRequiredService<SqliteCaptureScheduleStore>(),
-            processingState: provider.GetRequiredService<CaptureProcessingState>());
+            provider.GetRequiredService<SqliteCaptureScheduleStore>());
         await initializer.StartAsync(token).ConfigureAwait(false);
         var runtime = provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>();
         var active = await accessor.WaitForConfigurationAsync(token).ConfigureAwait(false);

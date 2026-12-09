@@ -26,7 +26,11 @@ internal sealed partial class CameraAgentLifecycleManager
         internal JsonArray? Steps => (Document["pipeline"] as JsonObject)?["steps"] as JsonArray;
     }
 
-    private sealed record ConfigurationTransition(ConfigurationFile Original, ConfigurationFile Candidate);
+    private sealed record ConfigurationTransition(ConfigurationFile Original, ConfigurationFile Candidate)
+    {
+        internal LifecycleConfigurationIdentity OriginalIdentity { get; } = ReadConfigurationIdentity(Original);
+        internal LifecycleConfigurationIdentity CandidateIdentity { get; } = ReadConfigurationIdentity(Candidate);
+    }
 
     private static LifecycleConfigurationIdentity ConfigurationIdentity(InstanceManifest record)
         => new(record.ConfigurationSha256, record.RigProfileSha256, record.ScheduleSha256,
@@ -87,10 +91,6 @@ internal sealed partial class CameraAgentLifecycleManager
         => steps.OfType<JsonObject>().Any(step =>
             InstallerPresentationGraph.IsRetiredLayer(InstallerPresentationGraph.StringValue(step["type"])));
 
-    private static async Task<bool> CanKeepActiveImageAsync(InstallationPaths paths, CancellationToken cancellationToken)
-        => (await ReadConfigurationFileAsync(ConfigurationPath(paths), cancellationToken).ConfigureAwait(false))?.Steps is
-        { Count: > 0 } steps && !HasRetiredPresentation(steps);
-
     private static ConfigurationFile? MigratePresentation(ConfigurationFile file, Guid instanceId)
     {
         if (file.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
@@ -113,18 +113,21 @@ internal sealed partial class CameraAgentLifecycleManager
 
     private static async Task<ConfigurationTransition?> PlanConfigurationTransitionAsync(
         InstallationPaths paths, InstanceManifest manifest, ImageInstallationIdentity candidate, DockerClient docker,
-        bool rollback, CancellationToken cancellationToken)
+        bool rollback, CancellationToken cancellationToken, string? releaseConfigurationDefaults = null)
     {
-        var current = await ReadConfigurationFileAsync(ConfigurationPath(paths), cancellationToken).ConfigureAwait(false);
-        if (current is null) return null;
         if (!rollback)
         {
-            if (current.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
+            var current = await ReadConfigurationFileAsync(ConfigurationPath(paths), cancellationToken).ConfigureAwait(false);
+            if (current?.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
 
             // Earlier releases keep their existing re-run contract. The beta.4 target declares the
             // current presentation generation, including dynamic Frame Facts preview geometry.
-            var (_, label) = await docker.TryReadImageLabelAsync(candidate.ImmutableReference, CameraConfigurationDefaults.ImageLabel,
-                cancellationToken).ConfigureAwait(false);
+            var label = releaseConfigurationDefaults;
+            if (label is null)
+            {
+                (_, label) = await docker.TryReadImageLabelAsync(candidate.ImmutableReference, CameraConfigurationDefaults.ImageLabel,
+                    cancellationToken).ConfigureAwait(false);
+            }
             if (CameraConfigurationDefaults.DeclaredByImage(label) < InstallerPresentationGraph.PreviewGeometryGeneration)
                 return null;
 
@@ -136,7 +139,8 @@ internal sealed partial class CameraAgentLifecycleManager
         var priorCandidate = await ReadConfigurationFileAsync(Path.Combine(previousRoot, CandidateConfigurationFileName),
             cancellationToken, retained: true).ConfigureAwait(false);
         if (priorCandidate is null || priorCandidate.Sha256 != manifest.ConfigurationSha256) return null;
-        if (current.Sha256 != priorCandidate.Sha256)
+        var live = await ReadConfigurationFileAsync(ConfigurationPath(paths), cancellationToken).ConfigureAwait(false);
+        if (live?.Sha256 != priorCandidate.Sha256)
             throw InstallerException.Refused("camera-module.json changed after the image upgrade. Back up the edits and restore the configuration used by the current image before rolling back.");
         var priorOriginal = await ReadConfigurationFileAsync(Path.Combine(previousRoot, PreviousConfigurationFileName),
             cancellationToken, retained: true).ConfigureAwait(false);
@@ -144,7 +148,7 @@ internal sealed partial class CameraAgentLifecycleManager
             MigratePresentation(priorOriginal, manifest.InstanceId)?.Sha256 != priorCandidate.Sha256 &&
             MigratePresentation(priorCandidate, manifest.InstanceId)?.Sha256 != priorOriginal.Sha256)
             throw new InstallerException("The previous image's camera-module.json backup cannot be verified.");
-        return new(current, priorOriginal);
+        return new(live, priorOriginal);
     }
 
     private static async Task<ConfigurationTransition?> ReadConfigurationTransitionAsync(
@@ -155,10 +159,12 @@ internal sealed partial class CameraAgentLifecycleManager
             cancellationToken, retained: true).ConfigureAwait(false);
         var candidate = await ReadConfigurationFileAsync(Path.Combine(operationRoot, CandidateConfigurationFileName),
             cancellationToken, retained: true).ConfigureAwait(false);
-        if (original is null || candidate is null ||
-            original.Sha256 != change.OriginalFileSha256 || ReadConfigurationIdentity(candidate) != change.Candidate)
+        if (original is null || candidate is null || original.Sha256 != change.OriginalFileSha256)
             throw new InstallerException("The camera-module.json recovery files do not match the retained image operation.");
-        return new(original, candidate);
+        var transition = new ConfigurationTransition(original, candidate);
+        if (transition.CandidateIdentity != change.Candidate)
+            throw new InstallerException("The camera-module.json recovery files do not match the retained image operation.");
+        return transition;
     }
 
     private static async Task PublishConfigurationAsync(

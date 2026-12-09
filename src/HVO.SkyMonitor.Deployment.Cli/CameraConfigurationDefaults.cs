@@ -42,7 +42,7 @@ internal static class CameraConfigurationDefaults
     /// The CameraAgent image label that declares the newest configuration-default generation the image runs, such as
     /// <c>installer-defaults-4</c>. An image without it declares none.
     /// </summary>
-    public const string ImageLabel = "io.hvo.skymonitor.configuration-defaults";
+    public const string ImageLabel = CameraAgentImageLabels.ConfigurationDefaultsLabel;
 
     /// <summary>The lighting a request can name, omitted lighting first (<see cref="InstallRequest.IlluminationMode"/>).</summary>
     private static readonly string?[] IlluminationModes = [null, .. InstallRequest.IlluminationModes];

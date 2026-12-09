@@ -101,13 +101,12 @@ internal sealed partial class CameraAgentLifecycleManager
                 await docker.HasApplicationDiskPressureAsync(container, cancellationToken).ConfigureAwait(false);
             EnsureSiloUpgradeStorage(paths, manifest.Silo, request.ImageArchive, diskPressure);
         }
-        var candidateAlreadyActive = false;
+        var candidateAlreadyActive = kind == LifecycleOperationKind.Upgrade && ReleaseTargetsActiveImage(manifest, signedImage);
         if (imageChange && resumed is null)
         {
             candidateAlreadyActive = await AdmitCandidateAsync(request, paths, manifest, docker, signedImage, cancellationToken)
                 .ConfigureAwait(false);
-            if (!candidateAlreadyActive)
-                EnsureUpgradeStorage(paths, request.ImageArchive, snapshotRequired: true);
+            EnsureUpgradeStorage(paths, request.ImageArchive, snapshotRequired: true);
         }
         // Every check that only reads has admitted the rollback, so it goes ahead: the warning comes now, before anything
         // changes, so a plan gives it too.
@@ -247,15 +246,11 @@ internal sealed partial class CameraAgentLifecycleManager
     {
         if (request.Operation == LifecycleOperationKind.Rollback)
         {
-            if (manifest.PreviousImage!.ImageId == manifest.Image.ImageId) throw InstallerException.Refused(AlreadyActive);
+            var previous = manifest.PreviousImage!;
+            var restoration = await PlanConfigurationTransitionAsync(paths, manifest, previous, docker, rollback: true, cancellationToken)
+                .ConfigureAwait(false);
+            if (previous.ImageId == manifest.Image.ImageId && restoration is null) throw InstallerException.Refused(AlreadyActive);
             return false;
-        }
-        // A release names every identity Docker can give its image, so a release whose image is the active one is
-        // known to be active before anything is imported.
-        if (signedImage?.Image.ImageIds is { } releaseIdentities && releaseIdentities.Contains(manifest.Image.ImageId, StringComparer.Ordinal))
-        {
-            if (await CanKeepActiveImageAsync(paths, cancellationToken).ConfigureAwait(false)) return true;
-            throw InstallerException.Refused(AlreadyActive);
         }
         var candidate = await CandidateWithoutImportAsync(request, manifest, docker, signedImage, cancellationToken).ConfigureAwait(false);
         if (candidate is null)
@@ -263,14 +258,11 @@ internal sealed partial class CameraAgentLifecycleManager
             // The candidate is known only once it is imported, after the journal entry; its checks run there.
             return false;
         }
-        if (candidate.ImageId == manifest.Image.ImageId)
-        {
-            if (await CanKeepActiveImageAsync(paths, cancellationToken).ConfigureAwait(false)) return true;
-            throw InstallerException.Refused(AlreadyActive);
-        }
+        var configuration = await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false,
+            cancellationToken, signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false);
+        var candidateAlreadyActive = candidate.ImageId == manifest.Image.ImageId;
+        if (candidateAlreadyActive && configuration is null) throw InstallerException.Refused(AlreadyActive);
         RequireLifecycleImageContract(manifest, candidate);
-        _ = await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false, cancellationToken)
-            .ConfigureAwait(false);
         // The state preflight the upgrade makes before it changes anything, read-only: a bind source the command would
         // create or normalize is evaluated as the command leaves it.
         var preparedSources = new HashSet<string>(
@@ -291,8 +283,12 @@ internal sealed partial class CameraAgentLifecycleManager
                 signedImage?.Release.Tag,
                 preparedSources: preparedSources)
             .ConfigureAwait(false);
-        return false;
+        return candidateAlreadyActive;
     }
+
+    // A release names every identity Docker can give its image, even when it is missing the release's tag or digest reference.
+    private static bool ReleaseTargetsActiveImage(InstanceManifest manifest, AcquiredImage? signedImage)
+        => signedImage?.Image.ImageIds?.Contains(manifest.Image.ImageId, StringComparer.Ordinal) == true;
 
     /// <summary>
     /// The candidate of an upgrade as far as it is known without importing anything: a release's image as read from its
@@ -305,6 +301,10 @@ internal sealed partial class CameraAgentLifecycleManager
         AcquiredImage? signedImage,
         CancellationToken cancellationToken)
     {
+        if (ReleaseTargetsActiveImage(manifest, signedImage))
+        {
+            return manifest.Image;
+        }
         if (signedImage?.CheckedImage is { } checkedImage)
         {
             return checkedImage;

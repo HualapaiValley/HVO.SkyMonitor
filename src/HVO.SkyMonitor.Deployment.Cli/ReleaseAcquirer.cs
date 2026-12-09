@@ -120,6 +120,7 @@ internal static class ReleaseAcquirer
         }
         var path = Path.Combine(folder, archive.Name);
         ImageInstallationIdentity archivedImage;
+        string? configurationDefaultsLabel;
         await using (var stream = OpenReleaseFile(
                          path,
                          $"The offline archive {archive.Name} is not in {folder}. Copy it there from the release, or pass " +
@@ -129,14 +130,15 @@ internal static class ReleaseAcquirer
             // The image it holds is read from the same open file, before Docker is asked to load anything, so an archive
             // that is the release's file but not the release's image is refused while nothing has been claimed.
             stream.Position = 0;
-            archivedImage = await ReleaseImageArchive.ReadAsync(stream, manifest, image, archive, cancellationToken)
+            (archivedImage, configurationDefaultsLabel) = await ReleaseImageArchive.ReadAsync(stream, manifest, image, archive, cancellationToken)
                 .ConfigureAwait(false);
         }
         // The archive is loaded by its classic-store ID, the config digest; Docker's containerd store names the loaded
         // image by its index digest instead, which the selection's other identities cover.
         return new AcquiredImage(release, selection, source, archive.ConfigDigest, path, archive.Sha256)
         {
-            ArchivedImage = archivedImage
+            ArchivedImage = archivedImage,
+            ConfigurationDefaultsLabel = configurationDefaultsLabel
         };
     }
 
@@ -318,6 +320,9 @@ internal sealed record AcquiredImage(
     /// registry has been read (<see cref="DockerClient.ReadRegistryReleaseImageAsync"/>).
     /// </summary>
     public ImageInstallationIdentity? RegistryImage { get; init; }
+
+    /// <summary>The configuration defaults label read from the checked OCI image configuration before import.</summary>
+    public string? ConfigurationDefaultsLabel { get; init; }
 
     /// <summary>
     /// The release's image as it was read and checked before any import, from the archive or the registry. A plan,

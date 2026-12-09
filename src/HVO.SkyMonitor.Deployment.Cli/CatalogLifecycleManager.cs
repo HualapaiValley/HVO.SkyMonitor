@@ -459,7 +459,7 @@ internal static class CatalogLifecycleManager
             token,
             CameraAgentLifecycleManager.CurrentInstallationExpectation(manifest, result) with { Catalog = catalog },
             cancellationToken).ConfigureAwait(false);
-        await docker.VerifyContainerAsync(compose, paths, manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken, manifest.DeepSkyCatalog?.InstallRoot)
+        await docker.VerifyContainerAsync(compose, paths, manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, manifest.DeepSkyCatalog?.InstallRoot, cancellationToken)
             .ConfigureAwait(false);
         return verified;
     }
