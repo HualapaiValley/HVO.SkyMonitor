@@ -1486,6 +1486,33 @@ manifest and role reads, capture-ID restore, Silo process recovery, and stock
 compression. The short smoke fixture preserves the canonical UTC slot and
 scene seed for each generated row. Its observations are for the local build.
 
+### Pinned development commit trials
+
+For #1974 qualification and the disposable #1975 rehearsal, use an approved
+40-character lowercase commit from `development/v1`. On the trusted builder,
+confirm the commit belongs to the fetched branch, check out that exact commit
+with a clean tree, and build the complete installer asset set. Use a
+development build version such as `0.10.0-dev` for the local installer manifest.
+
+```bash
+git merge-base --is-ancestor "$RELEASE_COMMIT" origin/development/v1
+./scripts/release:assets --commit "$RELEASE_COMMIT" --version 0.10.0-dev \
+  --output "$RELEASE_DIR" --image-oci "$IMAGE_OCI"
+./scripts/verify:wave4-release-assets --commit "$RELEASE_COMMIT" --release-dir "$RELEASE_DIR" \
+  --owner-build-ref "$BUILD_APPROVAL_REF" --verification-evidence proof/build.json \
+  --output "$BUILD_RECEIPT"
+```
+
+Retain the receipt and the trusted SHA-256 of `SHA256SUMS` with the asset set.
+Use the installed `--release-dir` path and replace each
+`--release-tag "$RELEASE_TAG"` below with `--commit "$RELEASE_COMMIT"`
+or `--release "$RELEASE_COMMIT"`. Supply the same commit to campaign, arm,
+verify, aggregate and populated export. The qualifier checks the bytes and
+digest inventory, checks the installed images, and revalidates the staged
+assets after boot before restarting a power-loss trial. These runs qualify for
+a pass when all required evidence and technical gates pass. A GitHub release
+tag and GitHub attestations are unnecessary for the pinned build.
+
 ### Exact release trials
 
 Stage the complete asset folder in `RELEASE` and set `RELEASE_TAG` to the
@@ -1619,7 +1646,8 @@ report format for independently measured cases.
 
 To stage Wave 4 Track 1 evidence offline, run
 `./scripts/qualify:cameraagent-silo export-populated --release-tag "$RELEASE_TAG" --output "$BUNDLE" "$AMD64_REPORT" "$ARM64_REPORT"`
-with the native `report.json` files for the same attested release. Supply
+with the native `report.json` files for the same attested release or pinned
+development build. Supply
 absolute paths to owner-only files and a fresh output path under an owner-only
 directory. Include additional native reports as needed. The export writes
 `manifest.json` and copies the reports with SHA-256 hashes. Its verdict is
@@ -1634,8 +1662,9 @@ gives the explicit site go-ahead and operations executes production work.
 
 ### Pre-beta unattested power-loss qualification
 
-**Pre-beta unattested runs MUST NOT count toward #1975 canary sign-off. Re-confirm
-the power-loss results on the attested Wave 4 release approved for qualification.**
+**Pre-beta unattested runs MUST NOT count toward #1975 canary sign-off.**
+Use the approved pinned development commit mode for eligible disposable
+qualification evidence.
 
 For an authorized disposable trial, build the release assets from a clean
 checkout at the approved `development/v1` commit. Set `RELEASE_COMMIT` to the
@@ -1664,5 +1693,4 @@ The run state, witness header and reports record `githubProvenance` as
 `unattested-pre-beta`, `qualificationMode` as `pre-beta-unattested`, and
 `canarySignOffEligible` as `false`. Read the results locally or use
 `aggregate --pre-beta-unattested` with reports from the same pinned build.
-The attested aggregate and Wave 4 populated export refuse these reports.
-Keep pre-beta results outside the exact-release Wave 4 evidence bundle.
+Keep these exploratory reports in the legacy aggregate.

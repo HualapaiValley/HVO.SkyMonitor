@@ -3137,6 +3137,27 @@ class ReleaseTests(unittest.TestCase):
         work.mkdir()
         return verified_release(stage, self.runner, "amd64", work, pre_beta_unattested=pre_beta, release_tag=release_tag)
 
+    def test_pinned_commit_installed_assets_require_the_matching_manifest_and_bytes(self):
+        stage, manifest = self.write_release(self.root / "dev")
+        commit = manifest["commit"]
+        _, verified, catalog, source = self.acquire(stage, release_tag=commit)
+        self.assertEqual((source["sourceCommit"], source["commit"], source["githubProvenance"]),
+                         (commit, commit, "development-commit"))
+        self.assertEqual(source["stockSiloIndexDigest"], PIN)
+        self.assertEqual(source["checksumsSha256"], digest(verified / "SHA256SUMS"))
+        self.assertEqual(source["imageIndexDigest"], manifest["images"]["cameraAgent"]["digest"])
+        self.assertEqual(catalog.parent.name, "catalog")
+        for selector in ("--release", "--commit"):
+            args = arguments(["--root", "run", "--output", "out", "--release-dir", str(stage),
+                              "--camera-config", "fixture", selector, commit])
+            self.assertEqual(args.release_tag, commit)
+        with self.assertRaisesRegex(QualificationError, "selected Wave 4 source commit"):
+            self.acquire(stage, release_tag="b" * 40, name="wrong-commit")
+        (stage / "hvo-sky-install-linux-x64").write_text("changed native installer")
+        with self.assertRaisesRegex(QualificationError, "SHA-256 mismatch"):
+            self.acquire(stage, release_tag=commit, name="wrong-bytes")
+        self.runner.run.assert_not_called()
+
     def test_default_requires_the_exact_prerelease_and_all_asset_and_oci_attestations(self):
         stage, _ = self.write_release(self.root / "dev")
         with self.assertRaisesRegex(QualificationError, "exact v0.10.0-beta.1 prerelease"):

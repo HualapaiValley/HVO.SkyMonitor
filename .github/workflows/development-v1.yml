@@ -123,6 +123,7 @@ jobs:
           WAVE4_PYTHON
           ./scripts/test:wave4-silo-evidence
           ./scripts/test:wave4-release-verifier
+          ./scripts/test:wave4-dev-commit
           ./scripts/test:wave4-evidence-packager
           ./scripts/test:wave4-restore-campaign
           ./scripts/test:wave4-plan-verifier-parity

@@ -6,7 +6,7 @@ import ctypes
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 import errno
-from functools import cache
+from functools import cache, partial
 import hashlib
 import json
 import math
@@ -21,7 +21,10 @@ import sys
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wave4_release import check_release_artifact, check_release_claims, check_release_receipt
+from wave4_release import (
+    add_release_arguments, check_commit_binding, check_release_artifact, check_release_claims, check_release_receipt,
+    check_release_selection, is_commit_release, select_release,
+)
 
 SCHEMA = Path(__file__).resolve().parents[2] / "docs/silo-qualification/wave4-silo-qualification-evidence.schema.json"
 MANIFEST = "manifest.json"
@@ -304,10 +307,11 @@ def verify_power_loss(results, recorded_at, *, plan_numbers):
     require(epoch_ns(recorded_at) >= latest_completion, "recordedAt precedes power-loss recovery completion")
 
 
-def verify_canary(results):
-    refs = {results[key].strip() for key in ("labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef")}
-    require(len(refs) == 3, "canary: lab authorization, site authorization and sign-off must be distinct")
-    for stage in ("rehearsal", "site"):
+def verify_canary(results, *, dev):
+    if not dev:
+        refs = {results[key].strip() for key in ("labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef")}
+        require(len(refs) == 3, "canary: lab authorization, site authorization and sign-off must be distinct")
+    for stage in (("rehearsal",) if dev else ("rehearsal", "site")):
         row = results[stage]
         require(row["interruptionSeconds"] <= row["interruptionLimitSeconds"]
                 and row["minimumFreeBytes"] >= row["freeBytesFloor"]
@@ -357,7 +361,7 @@ def verify_manifest(bundle, schemas, *, plan_numbers=False):
         elif name == "powerLoss":
             verify_power_loss(results, bundle["recordedAt"], plan_numbers=plan_numbers)
         else:
-            verify_canary(results)
+            verify_canary(results, dev=is_commit_release(bundle["release"]))
     for path in references:
         artifact_parts(path)
     inventory = ArtifactPaths()
@@ -534,10 +538,14 @@ def create_file(root_fd, path):
             yield destination
 
 
-def copy_artifact(source_fd, leaf, stage_fd, path):
+def copy_artifact(source_fd, leaf, stage_fd, path, *, release=None, live=True, required=False):
     with open_regular(source_fd, leaf) as (source, _):
         if stage_fd is None:
-            return hashlib.file_digest(source, "sha256").hexdigest()
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if release is not None:
+                check_release_artifact(source, release, path, lambda stream: decode_json(stream.read()),
+                                       decision2=path == release.get("verificationEvidence"), live=live, required=required)
+            return digest
         digest = hashlib.sha256()
         with create_file(stage_fd, path) as destination:
             while chunk := source.read(1024 * 1024):
@@ -546,9 +554,12 @@ def copy_artifact(source_fd, leaf, stage_fd, path):
         return digest.hexdigest()
 
 
-def collect_artifacts(args, output_ancestors, stage_fd):
+def collect_artifacts(args, output_ancestors, stage_fd, *, release=None, required=False):
     inventory = ArtifactPaths()
     entries = []
+    copy = copy_artifact
+    if release is not None:
+        copy = partial(copy_artifact, release=release, live=args.execution_mode == "live", required=required)
     if args.artifacts_dir is not None:
         with open_directory(args.artifacts_dir) as (root_fd, _):
             ensure_disjoint(root_fd, output_ancestors, args.artifacts_dir)
@@ -558,7 +569,7 @@ def collect_artifacts(args, output_ancestors, stage_fd):
                 directory = stat.S_ISDIR(info.st_mode)
                 inventory.add(path, directory=directory)
                 if not directory:
-                    digest = copy_artifact(parent_fd, leaf, stage_fd, path)
+                    digest = copy(parent_fd, leaf, stage_fd, path)
                     entries.append({"path": path, "sha256": digest})
     for specification in args.artifact:
         path, separator, filename = specification.partition("=")
@@ -567,7 +578,7 @@ def collect_artifacts(args, output_ancestors, stage_fd):
         source = Path(filename)
         with open_directory(source.parent) as (parent_fd, _):
             ensure_disjoint(parent_fd, output_ancestors, source.parent)
-            digest = copy_artifact(parent_fd, source.name, stage_fd, path)
+            digest = copy(parent_fd, source.name, stage_fd, path)
         entries.append({"path": path, "sha256": digest})
     return sorted(entries, key=lambda entry: entry["path"])
 
@@ -580,6 +591,9 @@ def verify_bundle_files(root_fd, schema_documents):
         check_darwin_acl(source.fileno(), MANIFEST)
         bundle, references = validate_manifest_json(source.read(), schema_documents)
     release = bundle["release"]
+    live = bundle["executionMode"] == "live"
+    required = check_commit_binding(release, bundle["tracks"])
+    inspect_commit_artifacts = is_commit_release(release) and (live or required)
     expected = {entry["path"]: entry["sha256"] for entry in bundle["artifacts"]}
     seen = {identity(root)}
     inventory = ArtifactPaths()
@@ -603,9 +617,10 @@ def verify_bundle_files(root_fd, schema_documents):
             check_darwin_acl(source.fileno(), path)
             digest = hashlib.file_digest(source, "sha256").hexdigest()
             require(digest == expected.pop(path), f"SHA-256 mismatch: {path!r}")
-            if bundle["executionMode"] == "live" and path in references:
+            if inspect_commit_artifacts or (live and path in references):
                 check_release_artifact(source, release, path, lambda stream: decode_json(stream.read()),
-                                       decision2=path == release.get("verificationEvidence"))
+                                       decision2=path == release.get("verificationEvidence"),
+                                       live=live, required=required)
     require(not expected, f"missing files: {sorted(expected)!r}")
     return bundle
 
@@ -692,10 +707,17 @@ def package(args):
             release = release["release"]
             if isinstance(release, dict):
                 check_release_receipt(receipt, release, "--release")
+        require(isinstance(release, dict), "expected a release object or verification receipt")
+        check_release_selection(release, args.selection)
         tracks = load_tracks(args, output_ancestors)
         staging = nullcontext(None) if args.dry_run else private_stage(parent_fd, output.name)
         with staging as stage_fd:
-            entries = collect_artifacts(args, output_ancestors, stage_fd)
+            required = check_commit_binding(release, tracks) if args.dry_run else False
+            inspect_commit_artifacts = args.dry_run and is_commit_release(release) and (
+                args.execution_mode == "live" or required
+            )
+            entries = collect_artifacts(args, output_ancestors, stage_fd,
+                                        release=release if inspect_commit_artifacts else None, required=required)
             recorded_at = args.recorded_at
             if recorded_at is None:
                 recorded_at = datetime.now(UTC).isoformat().removesuffix("+00:00") + "Z"
@@ -722,8 +744,10 @@ def package(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", required=True, help="release object or verification receipt JSON")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--release", action="append", help="release proof JSON, or a selector with --release-proof")
+    parser.add_argument("--release-proof", help="release object or verification receipt JSON")
+    add_release_arguments(parser, default_help="default: identity in the release proof", release_option="--select-release")
     parser.add_argument("--populated", help="populated track JSON")
     parser.add_argument("--power-loss", help="powerLoss track JSON")
     parser.add_argument("--canary", help="canary track JSON")
@@ -738,6 +762,13 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="validate and print the manifest without writing a bundle")
     args = parser.parse_args(argv)
     try:
+        if args.release_proof is not None:
+            args.release_selection = [*(args.release_selection or ()), *(args.release or ())]
+            args.release = args.release_proof
+        else:
+            require(args.release and len(args.release) == 1, "supply one release proof using --release or --release-proof")
+            args.release = args.release[0]
+        args.selection = select_release(args, default=None)
         content = package(args)
         if content is not None:
             sys.stdout.write(content)
