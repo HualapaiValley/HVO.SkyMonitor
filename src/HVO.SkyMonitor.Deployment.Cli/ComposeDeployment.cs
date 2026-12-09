@@ -322,6 +322,7 @@ services:
         {
             ["CameraAgent__ConfigFilePath"] = "/app/cameraagent.deploy.json",
             ["CameraAgent__RawIngressRoot"] = "/app/data/raw",
+            ["CameraAgent__InstallerNightlyDefaults"] = "true",
             [InstallerMeteorModeSetting] = "Off",
             ["CameraAgent__Observatory__LatitudeDegrees"] = request.LatitudeDegrees.ToString("R", CultureInfo.InvariantCulture),
             ["CameraAgent__Observatory__LongitudeDegrees"] = request.LongitudeDegrees.ToString("R", CultureInfo.InvariantCulture),

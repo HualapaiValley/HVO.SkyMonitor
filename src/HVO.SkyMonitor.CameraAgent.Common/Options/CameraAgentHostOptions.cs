@@ -60,10 +60,29 @@ public sealed class CameraAgentHostOptions : IValidatableObject
     [Required]
     public SpaceWeatherOptions SpaceWeather { get; init; } = new();
 
-    [Required]
-    public NightlyProductOptions NightlyProducts { get; init; } = new();
+    private NightlyProductOptions _nightlyProducts = new();
+    private TimeLapseOptions _timeLapses = new();
+    private InstalledProductPresets? _installedProductPresets;
 
-    public TimeLapseOptions TimeLapses { get; init; } = new();
+    [Required]
+    public NightlyProductOptions NightlyProducts
+    {
+        get => Volatile.Read(ref _installedProductPresets)?.Stills ?? _nightlyProducts;
+        init => _nightlyProducts = value;
+    }
+
+    public TimeLapseOptions TimeLapses
+    {
+        get => Volatile.Read(ref _installedProductPresets)?.Video ?? _timeLapses;
+        init => _timeLapses = value;
+    }
+
+    // Installer defaults can only be pinned after startup resolves the actual rig and graph.
+    // Publish the validated presets together because automation and the UI share this options snapshot.
+    internal void ApplyInstalledProductPresets(NightlyProductOptions stills, TimeLapseOptions video) =>
+        Volatile.Write(ref _installedProductPresets, new(stills, video));
+
+    private sealed record InstalledProductPresets(NightlyProductOptions Stills, TimeLapseOptions Video);
 
     [Required]
     public TimeLapseSampleOptions TimeLapseSample { get; init; } = new();

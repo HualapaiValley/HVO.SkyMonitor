@@ -98,6 +98,22 @@ bridge: `BeforeCapture`, `AfterCapture`, `EveryNthCapture`, and `RegimeChange`
 remain environmental behaviour driven by the capture lane and are not operator
 definable here.
 
+### Installer defaults
+
+Installer deployments start with ordinary enabled keogram, star trail, daily
+summary, and time-lapse definitions. In **Operations → Automations →
+Definitions**, use the same edit, disable, or remove controls as for an
+operator-created definition. The CLI and API expose the same stored definitions.
+
+The defaults use `SourceWindowClosed` with a `SunriseDay` policy and a 15-minute
+processing allowance. Star trails select `DarkNightActualSources`. The other
+defaults select `AllActualSources`. On upgrade, explicit producer settings take
+precedence, and a compatible fixed-transfer preview must be present in the
+active graph for automatic still-product binding. CameraAgent seeds available
+defaults together only if there are no nightly-product or time-lapse
+definitions, including disabled ones, and no retained revision history for
+those task kinds. See [installer nightly defaults](deployment-installer.md#nightly-products-and-time-lapses).
+
 ## Storage
 
 `<raw-ingress-root>/.automation/local-automations.db`, a dedicated SQLite database

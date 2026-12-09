@@ -25,13 +25,19 @@ public sealed class NightlyProductSourceCatalogue(
 
         var profile = await configuration.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
         var registry = await graphs.GetRegistryAsync(cancellationToken).ConfigureAwait(false);
-        var revision = await graphs.ReadRevisionDefinitionAsync(registry.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+        return await ReadActiveSourcesAsync(profile, registry.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask<NightlyProductSourceCatalogueState> ReadActiveSourcesAsync(
+        CameraModuleConfig profile, string activeRevisionId, CancellationToken cancellationToken)
+    {
+        var revision = await graphs.ReadRevisionDefinitionAsync(activeRevisionId, cancellationToken).ConfigureAwait(false);
         var rigIdentity = RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig);
         if (revision is null)
-            return new(registry.ActiveRevisionId, rigIdentity, []);
+            return new(activeRevisionId, rigIdentity, []);
 
         var plan = factory.PreviewRetainedPlan(profile with { Pipeline = revision.Pipeline });
-        return new(registry.ActiveRevisionId, rigIdentity, Project(plan, profile.Rig, registry.ActiveRevisionId, rigIdentity));
+        return new(activeRevisionId, rigIdentity, Project(plan, profile.Rig, activeRevisionId, rigIdentity));
     }
 
     /// <summary>Checks a draft against the same published still-source contract as the active graph.</summary>

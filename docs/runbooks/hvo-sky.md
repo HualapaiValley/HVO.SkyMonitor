@@ -271,15 +271,11 @@ includes revision history, `automation catalog` lists the available producer tar
 `automation products` lists the active graph's eligible published still sources and the meteor
 drain status. `automation usage` shows the scheduled-product links the graph builder can display.
 
-On a fresh install, stage the shared producer presets and restart CameraAgent before scheduling
-products. The installer publishes a fixed-transfer source called `NightlyPreview`.
-
-```sh
-hvo-sky config set timeLapses.enabled=true
-hvo-sky config set nightlyProducts.enabled=true nightlyProducts.sourceNodeId=NightlyPreview
-hvo-sky restart
-hvo-sky automation catalog
-```
+On a fresh install, use `hvo-sky automation list` to find the enabled keogram, star trail,
+daily summary, and time-lapse definitions. The installer enables the producers using the
+active rig and the graph's fixed-transfer `NightlyPreview`. Use `automation show` and
+`automation save` to edit or disable a default definition. Upgrades keep existing
+definitions, including disabled ones. See the [installer defaults](deployment-installer.md#nightly-products-and-time-lapses).
 
 Give `automation source-windows`, `automation preview` and `automation save` a definition JSON
 file, or pass `-` to read it from standard input. Use the exact active target from the catalogue,

@@ -18,7 +18,8 @@ public sealed class CameraAgentConfigurationInitializer(
     SqliteCalibrationLibraryStore? calibrationLibrary = null,
     SqliteNamedRigProfileStore? namedRigProfiles = null,
     DeploymentLocation.IDeploymentLocationStore? deploymentLocationStore = null,
-    IHostApplicationLifetime? hostLifetime = null) : IHostedService
+    IHostApplicationLifetime? hostLifetime = null,
+    Func<CameraModuleConfig, CancellationToken, Task>? applyProductDefaults = null) : IHostedService
 {
     private readonly ICameraAgentConfigurationLoader _loader = loader;
     private readonly ICameraAgentConfigurationAccessor _accessor = accessor;
@@ -76,6 +77,8 @@ public sealed class CameraAgentConfigurationInitializer(
         }
         var graph = _scheduleStore is null ? _pipelineFactory.CreateBootstrapGraph(config) : _pipelineFactory.CreateActiveProfileGraph(config);
         graph.DisposeSteps();
+        if (applyProductDefaults is not null)
+            await applyProductDefaults(config, cancellationToken).ConfigureAwait(false);
         _accessor.SetConfiguration(config);
         _logger.ConfigurationInitialized(config.ModuleType);
     }

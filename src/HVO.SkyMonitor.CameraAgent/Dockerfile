@@ -107,13 +107,13 @@ COPY --from=build /app/publish /
 FROM ${DOTNET_ASPNET_IMAGE}
 WORKDIR /app
 
-# Install health-check and ASI SDK runtime dependencies. The proprietary SDK is mounted separately.
+# Install health-check, time-lapse encoding and ASI SDK runtime dependencies. The proprietary SDK is mounted separately.
 # Freeze package bytes for both native architectures. Advance this snapshot with dependency updates;
 # never replace it with a moving mirror, even when the base-image digest remains pinned.
 RUN sed -i -E 's@https?://[^ ]*(archive.ubuntu.com/ubuntu/?|security.ubuntu.com/ubuntu/?|ports.ubuntu.com/ubuntu-ports/?)@https://snapshot.ubuntu.com/ubuntu/20261021T000000Z@g' /etc/apt/sources.list.d/ubuntu.sources \
     && awk '/^URIs:/ { count++; if (NF < 2) bad=1; for (i=2; i<=NF; i++) if ($i !~ /^https:\/\/snapshot\.ubuntu\.com\/ubuntu\/[0-9]+T[0-9]+Z\/?$/) bad=1 } END { exit (count == 0 || bad) }' /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get -o Acquire::Check-Valid-Until=false update \
-    && apt-get install -y --no-install-recommends curl libusb-1.0-0 \
+    && apt-get install -y --no-install-recommends curl ffmpeg libusb-1.0-0 \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/cache/ldconfig/aux-cache \
     && rm -f /var/lib/dpkg/status-old /var/lib/apt/extended_states \
     && find /var/log -type f -delete

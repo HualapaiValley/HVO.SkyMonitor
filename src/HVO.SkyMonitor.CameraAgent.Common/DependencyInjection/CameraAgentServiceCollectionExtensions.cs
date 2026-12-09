@@ -65,6 +65,14 @@ public static class CameraAgentServiceCollectionExtensions
 
         services.TryAddSingleton(configuration);
         services.TryAddSingleton(TimeProvider.System);
+        var useInstallerNightlyDefaults = configuration is ConfigurationManager && InstalledNightlyDefaultsSource.Requested(configuration);
+        if (useInstallerNightlyDefaults && configuration is ConfigurationManager manager)
+        {
+            var defaults = new InstalledNightlyDefaultsSource(manager);
+            manager.Sources.Insert(0, defaults);
+            services.AddSingleton(defaults);
+            services.AddSingleton<InstalledNightlyDefaults>();
+        }
         services.AddOptions<CameraAgentHostOptions>()
             .Bind(configuration.GetSection("CameraAgent"))
             .Configure(options => options.SpaceWeather.BindProducts(configuration, isOperatorSettings))
@@ -413,12 +421,22 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<SiloArtifactStorage>()));
         services.AddSingleton<TimeLapseGenerator>();
         services.AddSingleton<ILocalAutomationWindowTaskAdapter, TimeLapseAutomationAdapter>();
-        services.AddHostedService<TimeLapseWorker>();
+        services.AddHostedService(provider => new TimeLapseWorker(
+            provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(), provider.GetRequiredService<SqliteTimeLapseStore>(),
+            provider.GetRequiredService<TimeLapseGenerator>(), provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<TimeLapseWorker>>(),
+            useInstallerNightlyDefaults ? provider.GetRequiredService<ICameraAgentConfigurationAccessor>() : null));
         services.AddSingleton<ICameraAgentPresentationMaterializer, CameraAgentPresentationMaterializer>();
         services.AddSingleton<CameraAgentClearReferenceLoader>();
         services.AddSingleton<SyntheticCalibrationReferenceStore>();
         services.AddSingleton<CalibrationLibraryProcessingInputLoader>();
-        services.AddSingleton<CameraAgentConfigurationInitializer>();
+        services.AddSingleton(provider => new CameraAgentConfigurationInitializer(
+            provider.GetRequiredService<ICameraAgentConfigurationLoader>(), provider.GetRequiredService<ICameraAgentConfigurationAccessor>(),
+            provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), provider.GetRequiredService<ILogger<CameraAgentConfigurationInitializer>>(),
+            provider.GetRequiredService<SqliteCaptureScheduleStore>(), provider.GetRequiredService<SqliteCalibrationLibraryStore>(),
+            provider.GetRequiredService<SqliteNamedRigProfileStore>(), provider.GetService<IDeploymentLocationStore>(),
+            provider.GetService<IHostApplicationLifetime>(),
+            useInstallerNightlyDefaults ? provider.GetRequiredService<InstalledNightlyDefaults>().ApplyAsync : null));
         services.AddHostedService(provider => provider.GetRequiredService<CameraAgentConfigurationInitializer>());
         services.AddHostedService(provider => new RetainedIntegrityScrubService(
             provider.GetRequiredService<ICameraAgentConfigurationLoader>(), provider.GetRequiredService<ILogger<RetainedIntegrityScrubService>>(),
