@@ -2173,6 +2173,7 @@ release_scripts_paths=(
   "scripts/test:cameraagent-image-reproducibility"
   "scripts/release:check-cameraagent-image"
   "scripts/test:cameraagent-arm64-ci"
+  "scripts/build:cameraagent-arm64-advisory"
   "src/HVO.SkyMonitor.CameraAgent/Dockerfile"
   "scripts/release:cameraagent-publish"
   "scripts/release:check-cameraagent-publish"

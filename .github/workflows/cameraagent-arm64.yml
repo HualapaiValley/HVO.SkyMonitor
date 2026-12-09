@@ -106,11 +106,112 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  build-arm64:
+    name: Hosted ARM64 Build, Unit, and Package
+    needs: catalog-contracts
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    outputs:
+      artifact_id: ${{ steps.payload.outputs.artifact-id }}
+      payload_sha256: ${{ steps.build.outputs.payload_sha256 }}
+      producer_attempt: ${{ steps.build.outputs.producer_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download exact production catalog contract
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: arm64-catalog-contracts-${{ github.run_id }}
+          path: ${{ runner.temp }}/hyg-v44-contract-artifact-${{ github.run_id }}-${{ github.run_attempt }}
+          digest-mismatch: error
+      - name: Restore exact production catalog contract
+        run: |
+          catalog_root="$RUNNER_TEMP/hyg-v44-contracts-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -m 700 "$catalog_root"
+          tar -xzf "$RUNNER_TEMP/hyg-v44-contract-artifact-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/catalog-contracts.tar.gz" -C "$catalog_root"
+          bundle_path="$catalog_root/build/hyg-v4.4-p4-s3-r1.bundle"
+          openngc_bundle="$catalog_root/openngc/openngc-v20260501-p6-s5-r1.bundle"
+          # The Deployment.Cli installer and lifecycle contracts skip themselves with
+          # Assert.Inconclusive when this bundle is absent, and a skipped MSTest records
+          # notExecuted="0" and inconclusive="0" in its TRX, so the job stays green having
+          # executed none of them. Fail here, where the cause is visible, rather than let a
+          # broken artifact restore turn into a green run that proved nothing.
+          test -d "$bundle_path" ||
+            { printf 'Catalog bundle missing after restore: %s\n' "$bundle_path" >&2; exit 1; }
+          test -d "$openngc_bundle" ||
+            { printf 'OpenNGC bundle missing after restore: %s\n' "$openngc_bundle" >&2; exit 1; }
+          # A build-only retry can reuse the catalog artifact from an earlier attempt of this run.
+          jq -e --arg head "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
+            '.headSha == $head and .runId == $run' "$catalog_root/openngc-fixture.json" >/dev/null ||
+            { printf 'OpenNGC bundle provenance does not match the workflow run and commit.\n' >&2; exit 1; }
+          database="$openngc_bundle/openngc.sqlite"
+          [[ -f "$database" && ! -L "$database" ]] ||
+            { printf 'Restored OpenNGC database must be a regular file: %s\n' "$database" >&2; exit 1; }
+          (cd "$catalog_root" && sha256sum --check --strict openngc.sha256)
+          # The transfer ledger travels with the artifact. Check the bytes against the reviewed checkout.
+          digest="$(sha256sum < "$database")"
+          length="$(stat -c %s -- "$database")"
+          jq -e --arg hash "${digest%% *}" --argjson bytes "$length" '
+            [.specifications[] | select(.catalogId == "openngc-production")] |
+            length == 1 and (.[0].database | .sha256 == $hash and .length == $bytes)
+          ' src/HVO.SkyMonitor.Catalog.Sqlite/ApprovedCatalogSpecifications.json >/dev/null ||
+            { printf 'Restored OpenNGC database does not match the approved SHA-256 and length.\n' >&2; exit 1; }
+          {
+            printf 'HVO_PRODUCTION_CATALOG_BUNDLE=%s\n' "$bundle_path"
+            printf 'HVO_OPENNGC_CATALOG_BUNDLE=%s\n' "$openngc_bundle"
+          } >> "$GITHUB_ENV"
+      - name: Setup .NET from global.json
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          version: v0.36.1
+          driver-opts: image=moby/buildkit:v0.26.1@sha256:8290a3b1183f45fb0c7ccd2faa7aa88eeb9af0ea85ff54458cbd8cbdb576e721
+      - name: Build, run ARM64 Unit tests, and package smoke inputs
+        id: build
+        run: |
+          # CameraAgent's full Unit assembly opens many configuration file watchers.
+          instances="$(sysctl -n fs.inotify.max_user_instances)"
+          if (( instances < 1024 )); then
+            sudo sysctl -w fs.inotify.max_user_instances=1024
+          fi
+          output="$RUNNER_TEMP/arm64-producer"
+          ./scripts/build:cameraagent-arm64-advisory "$output"
+          sha="$(sha256sum < "$output/payload.tar")"
+          {
+            printf 'payload_sha256=%s\n' "${sha%% *}"
+            printf 'producer_attempt=%s\n' "$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload verified producer payload
+        id: payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cameraagent-arm64-payload-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arm64-producer/payload.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Upload hosted ARM64 build and Unit evidence
+        if: ${{ always() && steps.build.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hosted-arm64-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/arm64-producer/producer.json
+            ${{ runner.temp }}/arm64-producer/evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
   cameraagent-arm64:
     name: Native CameraAgent Evidence
-    needs: catalog-contracts
+    needs: build-arm64
     runs-on: [self-hosted, linux, ARM64, hvo-skymonitor-arm64]
-    timeout-minutes: 90
+    timeout-minutes: 25
     steps:
       - name: Initialize pre-checkout evidence
         run: |
@@ -128,55 +229,25 @@ jobs:
           evidence="TestResults/issue-381/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           mkdir -p "$evidence"
           cp "$RUNNER_TEMP/arm64-workflow-start-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/workflow-start.json" "$evidence/"
-      - name: Download exact production catalog contract
+      - name: Download producer payload from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: arm64-catalog-contracts-${{ github.run_id }}
-          path: ${{ runner.temp }}/hyg-v44-contract-artifact-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Restore exact production catalog contract
-        run: |
-          catalog_root="$RUNNER_TEMP/hyg-v44-contracts-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          mkdir -m 700 "$catalog_root"
-          tar -xzf "$RUNNER_TEMP/hyg-v44-contract-artifact-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/catalog-contracts.tar.gz" -C "$catalog_root"
-          bundle_path="$catalog_root/build/hyg-v4.4-p4-s3-r1.bundle"
-          openngc_bundle="$catalog_root/openngc/openngc-v20260501-p6-s5-r1.bundle"
-          # The Deployment.Cli installer and lifecycle contracts skip themselves with
-          # Assert.Inconclusive when this bundle is absent, and a skipped MSTest records
-          # notExecuted="0" and inconclusive="0" in its TRX, so the job stays green having
-          # executed none of them. Fail here, where the cause is visible, rather than let a
-          # broken artifact restore turn into a green run that proved nothing.
-          test -d "$bundle_path" ||
-            { printf 'Catalog bundle missing after restore: %s\n' "$bundle_path" >&2; exit 1; }
-          test -d "$openngc_bundle" ||
-            { printf 'OpenNGC bundle missing after restore: %s\n' "$openngc_bundle" >&2; exit 1; }
-          # A native-only retry can reuse the producer artifact from an earlier attempt of this same run.
-          jq -e --arg head "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
-            '.headSha == $head and .runId == $run' "$catalog_root/openngc-fixture.json" >/dev/null ||
-            { printf 'OpenNGC bundle provenance does not match the workflow run and commit.\n' >&2; exit 1; }
-          database="$openngc_bundle/openngc.sqlite"
-          [[ -f "$database" && ! -L "$database" ]] ||
-            { printf 'Restored OpenNGC database must be a regular file: %s\n' "$database" >&2; exit 1; }
-          (cd "$catalog_root" && sha256sum --check --strict openngc.sha256)
-          # The transfer ledger travels with the artifact. Check the bytes against the reviewed checkout.
-          digest="$(sha256sum < "$database")"
-          length="$(stat -c %s -- "$database")"
-          jq -e --arg hash "${digest%% *}" --argjson bytes "$length" '
-            [.specifications[] | select(.catalogId == "openngc-production")] |
-            length == 1 and (.[0].database | .sha256 == $hash and .length == $bytes)
-          ' src/HVO.SkyMonitor.Catalog.Sqlite/ApprovedCatalogSpecifications.json >/dev/null ||
-            { printf 'Restored OpenNGC database does not match the approved SHA-256 and length.\n' >&2; exit 1; }
-          cp "$catalog_root/"{openngc-fixture.json,openngc.sha256} \
-            "$RUNNER_TEMP/arm64-workflow-start-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/"
-          {
-            printf 'HVO_PRODUCTION_CATALOG_BUNDLE=%s\n' "$bundle_path"
-            printf 'HVO_OPENNGC_CATALOG_BUNDLE=%s\n' "$openngc_bundle"
-          } >> "$GITHUB_ENV"
-      - name: Setup .NET from global.json
+          artifact-ids: ${{ needs.build-arm64.outputs.artifact_id }}
+          path: ${{ runner.temp }}/arm64-payload-${{ github.run_id }}-${{ github.run_attempt }}
+          digest-mismatch: error
+          merge-multiple: true
+      - name: Provide the shared runtime from the pinned .NET SDK
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: Run native ARM64 build, test, publish, and smoke
-        run: ./scripts/test:cameraagent-arm64-ci "$HVO_PRODUCTION_CATALOG_BUNDLE"
+      - name: Verify and run prebuilt ARM64 smoke artifacts
+        env:
+          PAYLOAD_SHA256: ${{ needs.build-arm64.outputs.payload_sha256 }}
+          PRODUCER_ATTEMPT: ${{ needs.build-arm64.outputs.producer_attempt }}
+        run: |
+          ./scripts/test:cameraagent-arm64-ci \
+            "$RUNNER_TEMP/arm64-payload-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/payload.tar" \
+            "$PAYLOAD_SHA256" "$PRODUCER_ATTEMPT"
       - name: Upload native ARM64 evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -190,11 +261,6 @@ jobs:
       - name: Remove run-scoped workflow inputs
         if: always()
         run: |
-          chmod -R u+w \
-            "$RUNNER_TEMP/hyg-v44-contracts-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            "$RUNNER_TEMP/hyg-v44-contract-artifact-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            "$RUNNER_TEMP/arm64-workflow-start-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" 2>/dev/null || true
           rm -rf -- \
-            "$RUNNER_TEMP/hyg-v44-contracts-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            "$RUNNER_TEMP/hyg-v44-contract-artifact-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            "$RUNNER_TEMP/arm64-payload-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             "$RUNNER_TEMP/arm64-workflow-start-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

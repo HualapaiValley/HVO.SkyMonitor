@@ -53,7 +53,7 @@ Use a dedicated native Linux ARM64 host with:
 - active cooling and stable power;
 - a native ARM64 Docker daemon;
 - the SDK pinned by `global.json`, Git, Bash 5.1 or newer, `curl`, `file`,
-  `cc`, `jq`, `python3`, `readelf`, exactly SQLite 3.45.1, and standard GNU utilities; and
+  `jq`, `python3`, `readelf`, exactly SQLite 3.45.1, and standard GNU utilities; and
 - no production application state, camera access, interactive credentials,
   passwordless sudo, or unrelated workloads.
 
@@ -65,9 +65,9 @@ entries. Docker access remains the runner's only host-root-equivalent boundary.
 The runner service account needs access to Docker. Docker-group membership is
 host-root-equivalent, so the host is disposable CI infrastructure and must be
 network-isolated from observatory, camera, deployment, and administrative
-systems. Allow only the outbound endpoints needed for GitHub Actions, NuGet,
-Microsoft container/package sources, Debian packages, Docker Hub for the pinned
-stock Silo image, and the canonical catalog source. Prefer rootless Docker when
+systems. Allow only the outbound endpoints needed for GitHub Actions and
+artifact downloads, the pinned .NET SDK, and Docker Hub for the pinned stock
+Silo image. Prefer rootless Docker when
 it has been proven compatible with the container smoke.
 
 For Raspberry Pi hosts, `vcgencmd get_throttled` must report `0x0` before and
@@ -175,7 +175,6 @@ Environment="HOME=/home/actions"
 # Environment="XDG_RUNTIME_DIR=/srv/runner-data/cache/dotnet-runtime"
 Environment="DOTNET_INSTALL_DIR=/srv/runner-data/cache/dotnet-install"
 Environment="DOTNET_CLI_HOME=/srv/runner-data/cache/dotnet-cli"
-Environment="NUGET_PACKAGES=/srv/runner-data/cache/nuget/packages"
 UnsetEnvironment=DOTNET_ROOT
 NoNewPrivileges=true
 ```
@@ -203,59 +202,69 @@ update interval. Subscribe to `actions/runner` security and release notices.
 
 The hosted x64 catalog job builds the approved HYG 4.4 and standalone OpenNGC
 bundles on `ubuntu-24.04` using the pinned public inputs and repository recipes.
-Before archiving the catalog for the native job, the hosted contract phase
-replays the native restore with disposable synthetic fixtures and copies of the
-approved bundles. It verifies same-run retry and refusal of changed database
-bytes even with a regenerated transfer ledger. It then runs the approved
-OpenNGC catalog reader case and the eleven bundle-dependent installer and
-lifecycle cases in Release with Docker disabled. Every expected case and data
-row must report Passed in the retained TRX files. The
+Before archiving the catalogs, it replays the restore against synthetic fixtures
+and the approved bundles, and runs the OpenNGC reader and eleven bundle-dependent
+installer and lifecycle cases in Release with Docker disabled. Every expected
+case and data row must report Passed. The
 `hosted-openngc-contracts-<run-id>-<attempt>` artifact retains all 12 results,
-the restore replay log, producer architecture, commit, run and attempt,
-package identity, source URL, build duration, and file SHA-256 checksums.
+the restore replay log, catalog identity, source URL, checksums, commit, run,
+producer architecture, attempt, and build duration.
 
-The native job downloads the catalog artifact from the same workflow run and
-checks its run ID and commit. The bundled SHA-256 ledger checks transfer
-integrity. Before exporting both paths for the native tests, the job verifies
-the restored OpenNGC database's SHA-256 and byte length against the approved
-catalog specification in the checkout. A native-only retry can reuse a
-retained artifact from an earlier attempt of the same run at the same commit.
-The OpenNGC bundle is a test input. The runtime smoke installs and verifies the
-canonical HYG 4.4 catalog.
+The `ubuntu-24.04-arm` hosted ARM64 VM verifies the same-run catalog transfer
+and checks the OpenNGC database SHA-256 and byte length against the approved
+specification in its checkout. It builds CameraAgent, ReplayRunner, and the four
+Unit projects in Release with warnings as errors. It runs the CameraAgent,
+acceptance, SQLite catalog, and deployment CLI Unit suites with an invalid Docker
+endpoint and both verified catalog bundles. The disposable hosted job raises
+inotify and process file descriptor limits when needed for configuration watcher
+coverage. Deployment CLI tests use a short disk-backed temporary path for
+installer free-space and owner socket checks. The job publishes the `linux-arm64`
+apphost, ReplayRunner and deployment CLI, records ELF and publish checksums, and
+exports the production CameraAgent image with immutable base-image digests.
+OpenNGC is a hosted test input. The canonical HYG bundle travels with the
+published runtime for the downstream install smoke.
 
-The native job then:
+The `cameraagent-arm64-payload-<run-id>-<attempt>` artifact contains a tar
+archive with both published apphosts, the installer, the CameraAgent image, the
+HYG bundle, and the producer evidence. The native job downloads it by artifact ID
+from the same run and fails on a GitHub artifact digest mismatch. Before
+extracting the tar, it checks its SHA-256 against the hosted job output and
+checks `producer.json` against the exact checkout SHA, workflow run ID, producer
+attempt, hosted ARM64 environment, target platform, and image tag. A native-only
+retry can reuse the verified artifact from an earlier successful producer attempt
+of the same commit and run while the payload is retained for seven days.
+
+On `[self-hosted, linux, ARM64, hvo-skymonitor-arm64]`, the native job:
 
 1. verifies native host and Docker architecture, memory, physical network link
    and transport, SSD/NVMe placement, service-account privilege, temperature,
    and throttle state;
-2. builds CameraAgent and its CameraAgent, acceptance, SQLite catalog, and
-   deployment CLI Unit projects in Release with warnings as errors and runs
-   them with an invalid Docker endpoint and both catalog bundles exported,
-   requiring every selected result to pass;
-3. publishes `linux-arm64`, inspects AArch64 ELF identities, rejects test
-   assemblies, and writes a sorted SHA-256 manifest;
-4. installs and integrity-checks the canonical SQLite catalog;
-5. resolves and retains immutable base-image digests, builds the production
-   CameraAgent image natively, verifies Linux/ARM64, source revision, and
-   content-addressed image identity, and retains image history for inspection;
-6. starts the pinned native stock Silo with durable sync on, a run-owned
+2. restores the verified producer payload and checks the published apphost and
+   ReplayRunner ELF architecture and ReplayRunner protocol warmup;
+3. runs the prebuilt installer to install and integrity-check the canonical HYG
+   SQLite catalog;
+4. loads the prebuilt image, verifies Linux/ARM64, source revision and image
+   identity, checks the bundled ReplayRunner warmup, and retains image history;
+5. starts the pinned native stock Silo with durable sync on, a run-owned
    internal-only bridge, and no published ports. It provisions separate
    versioned buckets and fenced writers for the two smoke paths. Credentials
    use owner-only key files created under umask 077;
-7. starts the published apphost with an ephemeral loopback HTTP listener. It
+6. starts the published apphost with an ephemeral loopback HTTP listener. It
    verifies VirtualSky initialization and Silo binding readiness, then stops the
-   apphost gracefully;
-8. starts one read-only, run-scoped VirtualSky container with central and
+   apphost gracefully. The small disposable Mono16 graph uses a single-frame
+   stack and the supported presentation materializer to produce the annotated
+   preview required by the Silo check;
+7. starts one read-only, run-scoped VirtualSky container with central and
    environmental delivery disabled. It verifies that CameraAgent and Silo are
    the only members of the internal bridge, that CameraAgent also has no
    published ports, and that module selection and catalog identity are correct;
-9. checks three consecutive committed raw captures and their cadence. It verifies
+8. checks three consecutive committed raw captures and their cadence. It verifies
    the exact Silo journal, manifest, and payload versions by length and SHA-256,
    including required preview and annotated artifacts. The gate also checks
    completed-only processing drain, SQLite integrity, throttle state, and
    owned-resource cleanup. Both CameraAgent logs must have zero `ERR` or `FTL`
    lines and no unhandled exception; and
-10. uploads sanitized evidence for 30 days even when the native job fails.
+9. uploads sanitized evidence for 30 days even when the native job fails.
 
 The apphost reaches Silo through the local Docker bridge address. CameraAgent in
 the container uses the Silo service name on that bridge. `silo-runtime.json`
@@ -263,23 +272,26 @@ records Silo's image digests and sync mode. `capture-evidence.json` names the
 committed manifest key and exact raw object version. The container smoke provides
 the durable-capture evidence.
 
-To replay the restore step locally with disposable fixtures, run
-`./scripts/test:cameraagent-arm64-restore` with PyYAML installed. Pass
-`--pinned-bundles HYG_BUNDLE OPENNGC_BUNDLE` to also exercise the approved
-bundles and verify refusal of a changed copy with a regenerated ledger.
+To replay the transfers locally, run `./scripts/test:cameraagent-arm64-restore`
+with PyYAML installed. Pass `--pinned-bundles HYG_BUNDLE OPENNGC_BUNDLE` to also
+exercise the approved catalogs. The replay checks altered payloads, mismatched
+provenance, and same-run retry.
+
+`producer.json` records `virtualized-arm64` execution and `arm64-on-arm64`
+build mode. A cross-built artifact fails this workflow's provenance check.
+`preflight.json` identifies the native smoke as `native-arm64-hardware`.
+`hosted-arm64-build-<run-id>-<attempt>` retains producer evidence even if a hosted
+Unit case fails. The native artifact carries the verified producer evidence at
+the existing relative paths, including `unit-*`, with hosted timings in
+`producer-phase-durations.csv` and native timings in `phase-durations.csv`.
+Use the source SHA and image identity when checking whether the evidence applies
+to the exact release under test for #1974.
 
 Trigger a trusted default-branch run manually with:
 
 ```bash
 gh api --method POST repos/HualapaiValley/HVO.SkyMonitor/dispatches \
   -f event_type=cameraagent-arm64
-```
-
-The harness is also locally callable on a qualified native host:
-
-```bash
-HVO_OPENNGC_CATALOG_BUNDLE=/absolute/path/to/openngc-v20260501-p6-s5-r1.bundle \
-  ./scripts/test:cameraagent-arm64-ci /absolute/path/to/hyg-v4.4-p4-s3-r1.bundle
 ```
 
 Raw evidence is ignored under `TestResults/issue-381/<run>-<attempt>/`. Workflow
@@ -301,7 +313,7 @@ finish. After maintenance or reboot:
 3. dispatch one bounded advisory workflow; and
 4. restore scheduling only after preflight, smoke, postflight, and cleanup pass.
 
-Review disk headroom and BuildKit/NuGet cache growth monthly. Remove only
+Review disk headroom and Docker image storage monthly. Remove only
 inactive cache owned by this runner; never use an unbounded global Docker prune
 while a job may be active. Quarantine the runner after any unexplained reboot,
 disconnect, throttle bit, undervoltage bit, filesystem error, SQLite integrity
@@ -344,6 +356,7 @@ Keep the workflow advisory for at least 20 successful scheduled runs spanning
 SQLite integrity failures, leaked resources, runner disconnects, or unexplained
 reboots; stable queue and execution time; documented memory/storage/thermal
 headroom; and a demonstrated update/reboot recovery. Even then, promote only
-the bounded native build, Unit, publish, catalog, image, and VirtualSky smoke.
+the bounded hosted ARM64 build, Unit and publish, and native catalog, image and
+VirtualSky smoke.
 SQL Server Integration, full deployment contracts, physical ZWO work, and long
 soaks remain separate.

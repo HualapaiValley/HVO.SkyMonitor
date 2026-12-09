@@ -33,7 +33,6 @@ def evaluate(project, arguments):
 
 def lane_calls(phase, directory):
     (directory / "results").mkdir(exist_ok=True)
-    (directory / "upload").mkdir(exist_ok=True)
     calls = directory / "calls.jsonl"
     calls.write_text("")
     fake = directory / "dotnet"
@@ -45,10 +44,10 @@ set -euo pipefail
 CAMERA_PROJECT=camera.csproj REPLAY_RUNNER_PROJECT=replay.csproj
 CAMERA_TESTS=camera-tests.csproj ACCEPTANCE_TESTS=acceptance.csproj
 CATALOG_TESTS=catalog-tests.csproj CLI_TESTS=cli-tests.csproj
-BUNDLE=fixture UNIT_FILTER=TestCategory=Unit DOCKER_SERVER_ID=fixture
-UPLOAD_RESULTS="$TEMP_ROOT/upload"
-PHASE_DURATIONS="$UPLOAD_RESULTS/phase-durations.csv"
-docker() { printf '%s\\n' fixture; }
+BUNDLE=fixture OPENNGC=fixture UNIT_FILTER=TestCategory=Unit
+PHASE_DURATIONS="$RESULTS/producer-phase-durations.csv"
+deployment_tmp=""
+trap 'if [[ -n "$deployment_tmp" ]]; then rm -rf -- "$deployment_tmp"; fi' EXIT
 trx_assert_executed_and_passed() { :; }
 """
     subprocess.run(["bash", "-c", setup + phase], check=True, cwd=ROOT,
@@ -165,9 +164,9 @@ def main():
                 assert properties["SelfContained"] == "false", (project, scenario, properties)
                 evaluations.append({"project": project, "scenario": scenario, "command": command, "properties": properties})
 
-        harness = (ROOT / "scripts/test:cameraagent-arm64-ci").read_text()
+        harness = (ROOT / "scripts/build:cameraagent-arm64-advisory").read_text()
         assert not (ROOT / ".github/workflows/m5-mac-validation.yml").exists(), "Obsolete Mac advisory workflow must stay retired"
-        functions = harness[harness.index("start_phase() {"):harness.index("copy_missing_evidence() {")]
+        functions = harness[harness.index("start_phase() {"):harness.index("readonly CAMERA_PROJECT=")]
         loop_start = harness.index('for project in "$CAMERA_PROJECT"')
         phase = functions + "start_phase build\n" + harness[loop_start:harness.index("\nstart_phase publish", loop_start)]
         calls = lane_calls(phase, directory)

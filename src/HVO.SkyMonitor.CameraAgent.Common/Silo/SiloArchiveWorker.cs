@@ -36,13 +36,18 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
 
     public CameraAgentSiloArchiveStatus Status => Volatile.Read(ref _status);
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => RunLoopAsync(stoppingToken);
+
+    internal async Task RunLoopAsync(CancellationToken stoppingToken,
+        Func<CancellationToken, Task<bool>>? beforeBatch = null)
     {
         var pollSeconds = IdlePollSeconds;
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                if (beforeBatch is not null && !await beforeBatch(stoppingToken).ConfigureAwait(false))
+                    return;
                 var (result, continuePromptly) = await RunBatchAsync(stoppingToken).ConfigureAwait(false);
                 pollSeconds = result.State is "blocked" or "failed" ? Math.Min(2 * pollSeconds, MaxFaultPollSeconds) : IdlePollSeconds;
                 if (continuePromptly)
