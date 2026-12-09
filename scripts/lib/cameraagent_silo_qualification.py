@@ -3790,7 +3790,9 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
     total, _, free = shutil.disk_usage(source)
     target = max(10 * 2**30, (total + 19) // 20) - 128 * 2**20
     amount = free - target
-    require(0 < amount <= args.max_fill_mib * 2**20, "dedicated pressure allocation exceeds its explicit maximum")
+    require(amount > 0, "free space is already at or below the target fill level after warmup. "
+            "Provide additional storage headroom on the dedicated pressure filesystem")
+    require(amount <= args.max_fill_mib * 2**20, "dedicated pressure allocation exceeds its explicit maximum")
     status, _ = agent.api(base + "/policy", method="PUT", payload=policy)
     require(status == 204, "disposable pressure policy was refused")
     filler = root / "pressure-allocation"

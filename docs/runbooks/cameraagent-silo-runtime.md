@@ -1563,8 +1563,10 @@ bytes. The archive windows read and hash exact versions directly for each
 window.
 
 Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
-have initial installer headroom and room for the test allocations. Supply the
-maximum permitted filler allocation in MiB. For archive-enabled trials supply
+have initial installer headroom and room for the test allocations. Allow extra
+storage headroom for the warmup of at least 100 captures so free space is still
+above the target when the filler allocation begins. Supply the maximum
+permitted filler allocation in MiB. For archive-enabled trials supply
 a fresh archive profile each time. On the qualifier's request file, apply the
 archive-only disconnect or cap, then write the corresponding owner-only
 `disconnect-archive-observed` or `fill-archive-observed` control file.

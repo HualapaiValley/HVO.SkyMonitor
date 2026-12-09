@@ -1,6 +1,6 @@
 """Off-host contract checks for the qualification tool."""
 
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout, suppress
 import datetime as dt
 import errno
 import hashlib
@@ -33,7 +33,8 @@ import cameraagent_silo_qualification as qualification
 from cameraagent_silo_evidence import (BUDGETS, CADENCE, FORMAT, POWER_LOSS_WINDOWS, SCENARIOS, Ledger, WEEK,
                                       Witness, admissions, fixture, report, verify_publication, witness_lines)
 from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
-from cameraagent_silo_runtime import CHILDREN, Docker, PIN, QualificationError, S3, check_silo, create_file, digest
+from cameraagent_silo_runtime import (CHILDREN, Docker, PIN, QualificationError, S3, S3StartupError,
+                                     check_silo, create_file, digest)
 from wave4_release import BASELINE_TAG
 
 BASELINE_VERSION = BASELINE_TAG[1:]
@@ -476,10 +477,66 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(4, sleep.call_count)
         for request_call in request.call_args_list:
             self.assertEqual(("GET", "p/witness"), request_call.args)
-            self.assertEqual("v1", request_call.kwargs["version"])
-            self.assertLessEqual(request_call.kwargs["timeout"], 2)
+            self.assertEqual({"version": "v1"}, request_call.kwargs)
         for connection, _ in reads:
             connection.close.assert_called_once()
+
+    def test_healthy_exact_read_uses_full_socket_timeout_with_one_ms_left(self):
+        clock = Mock()
+        clock.monotonic.return_value = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(.03)
+                clock.monotonic.return_value = .03
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "7")
+                    self.send_header("x-amz-version-id", "v1")
+                    self.end_headers()
+                    self.wfile.write(b"capture")
+
+            def log_message(self, *_args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            host, port = server.server_address
+            store = S3(host, port, "fixture", "example", "secret")
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
+            thread.start()
+            try:
+                with patch("cameraagent_silo_runtime.time", clock), \
+                        patch("cameraagent_silo_runtime.http.client.HTTPConnection",
+                              wraps=qualification.http.client.HTTPConnection) as connect:
+                    self.assertEqual((7, None), store.verify(self.exact_locator(), recovery_deadline=.001))
+                connect.assert_called_once_with(host, port, timeout=10)
+                clock.sleep.assert_not_called()
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_exact_read_body_timeout_is_reported_and_can_retry(self):
+        store = S3("localhost", 9000, "fixture", "example", "secret")
+        for deadline in (None, 1):
+            with self.subTest(deadline=deadline):
+                connection, response = self.exact_read()
+                response.read.side_effect = [b"cap", TimeoutError()]
+                retry_connection, retry_response = self.exact_read()
+                with patch.object(store, "open", side_effect=[(connection, response),
+                                                              (retry_connection, retry_response)]) as request, \
+                        patch("cameraagent_silo_runtime.time") as clock:
+                    clock.monotonic.return_value = 0
+                    if deadline is None:
+                        with self.assertRaisesRegex(S3StartupError, r"HTTP=200 .*returnedVersionId='v1' \(TimeoutError\)"):
+                            store.verify(self.exact_locator())
+                        request.assert_called_once()
+                        clock.sleep.assert_not_called()
+                    else:
+                        self.assertEqual((7, None), store.verify(self.exact_locator(), recovery_deadline=deadline))
+                        self.assertEqual(2, request.call_count)
+                        clock.sleep.assert_called_once_with(.2)
+                        retry_connection.close.assert_called_once()
+                connection.close.assert_called_once()
 
     def test_exact_read_keeps_terminal_http_version_and_integrity_diagnostics(self):
         for status, code, returned, payload in (
@@ -507,19 +564,19 @@ class StartupTests(unittest.TestCase):
                 connection.close.assert_called_once()
                 sleep.assert_not_called()
 
-    def test_exact_read_preserves_last_startup_error_at_deadline_and_does_not_retry_normal_reads(self):
+    def test_exact_read_preserves_last_startup_error_without_retry_budget(self):
         store = S3("localhost", 9000, "fixture", "example", "secret")
-        for deadline in (None, .1):
+        for deadline in (None, 0, .1):
             with self.subTest(deadline=deadline):
                 connection, response = self.exact_read(503, version=None, code="XMinioServerNotInitialized")
                 with patch.object(store, "open", return_value=(connection, response)) as request, \
-                        patch.object(qualification.time, "monotonic", side_effect=[0, 0, deadline]), \
+                        patch.object(qualification.time, "monotonic", side_effect=[0, deadline]), \
                         patch.object(qualification.time, "sleep") as sleep, \
-                        self.assertRaisesRegex(QualificationError, "HTTP=503 s3Code='XMinioServerNotInitialized'"):
+                        self.assertRaisesRegex(S3StartupError, "HTTP=503 s3Code='XMinioServerNotInitialized'"):
                     store.verify(self.exact_locator(), recovery_deadline=deadline)
-                request.assert_called_once()
+                request.assert_called_once_with("GET", "p/witness", version="v1")
                 connection.close.assert_called_once()
-                self.assertEqual([] if deadline is None else [call(.1)], sleep.call_args_list)
+                self.assertEqual([call(.1)] if deadline else [], sleep.call_args_list)
 
     def test_s3_retries_initialization_503_and_closes_each_connection(self):
         store = S3("localhost", 9000, "fixture", "example", "secret")
@@ -2908,6 +2965,32 @@ class CampaignTests(unittest.TestCase):
 
 
 class PressureTests(unittest.TestCase):
+    def test_pressure_trial_distinguishes_warmup_headroom_and_allocation_cap(self):
+        total = 20 * 2**30
+        target = 10 * 2**30 - 128 * 2**20
+        max_bytes = 2**20
+        args = SimpleNamespace(pressure="disabled", max_fill_mib=1)
+        witness = {"groupId": "group", "revisionId": "raw-1"}
+        for amount, error in (
+                (-1, "at or below the target fill level after warmup.*storage headroom"),
+                (0, "at or below the target fill level after warmup.*storage headroom"),
+                (max_bytes + 1, "allocation exceeds its explicit maximum")):
+            with self.subTest(amount=amount), tempfile.TemporaryDirectory() as parent:
+                agent, docker, evidence = Mock(), Mock(), Mock()
+                agent.api.return_value = (204, b"")
+                docker.command.deadline = time.monotonic() + 60
+                root = Path(parent)
+                with patch.multiple(qualification, read_sql=Mock(return_value=[{"artifact_id": "raw"}]),
+                                    pressure_eligible_allocations=Mock(return_value=({"raw": 4096}, {"raw": "v1"})),
+                                    capture_metrics=Mock(return_value={"admissionMisses": 0})), \
+                        patch.object(qualification.shutil, "disk_usage", return_value=(total, 0, target + amount)), \
+                        self.assertRaisesRegex(QualificationError, error):
+                    qualification.pressure_trial(agent, docker, "app", "silo", root, {"instance": "instance"},
+                                                 None, args, evidence, witness)
+                agent.api.assert_called_once()
+                self.assertFalse((root / "pressure-allocation").exists())
+                docker.run.assert_not_called()
+
     def test_pressure_campaign_does_not_report_clean_local(self):
         self.addCleanup(os.umask, os.umask(0o077))
         for mode in ("disabled", "unreachable", "full"):

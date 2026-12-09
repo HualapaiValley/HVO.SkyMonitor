@@ -374,17 +374,14 @@ class S3:
     def verify(self, locator, *, document=False, recovery_deadline=None):
         require(locator["bucket"] == self.bucket, "publication names a different bucket")
         while True:
-            options = {}
-            if recovery_deadline is not None and (remaining := recovery_deadline - time.monotonic()) > 0:
-                options["timeout"] = min(10, remaining)
             try:
-                return self._verify_exact(locator, document, options)
-            except S3StartupError as error:
+                return self._verify_exact(locator, document)
+            except S3StartupError:
                 if recovery_deadline is None or (remaining := recovery_deadline - time.monotonic()) <= 0:
                     raise
                 time.sleep(min(0.2, remaining))
                 if time.monotonic() >= recovery_deadline:
-                    raise error
+                    raise
 
     @staticmethod
     def _error_code(response):
@@ -396,11 +393,11 @@ class S3:
             code = None
         return code or header
 
-    def _verify_exact(self, locator, document, options):
+    def _verify_exact(self, locator, document):
         key, version = locator["key"], locator["versionId"]
         witness = f"Silo exact read key={key!r} requestedVersionId={version!r}"
         try:
-            connection, response = self.open("GET", key, version=version, **options)
+            connection, response = self.open("GET", key, version=version)
         except (ConnectionError, TimeoutError) as error:
             raise S3StartupError(f"{witness} HTTP=unavailable s3Code=None returnedVersionId=None "
                                  f"({type(error).__name__})") from None
@@ -418,12 +415,16 @@ class S3:
             hasher = hashlib.sha256()
             size = 0
             content = bytearray()
-            for block in iter(lambda: response.read(1024 * 1024), b""):
-                size += len(block)
-                require(size <= locator.get("length", 16 * 1024 * 1024), f"{detail}: object exceeds its committed length bound")
-                hasher.update(block)
-                if document:
-                    content.extend(block)
+            try:
+                for block in iter(lambda: response.read(1024 * 1024), b""):
+                    size += len(block)
+                    require(size <= locator.get("length", 16 * 1024 * 1024),
+                            f"{detail}: object exceeds its committed length bound")
+                    hasher.update(block)
+                    if document:
+                        content.extend(block)
+            except TimeoutError as error:
+                raise S3StartupError(f"{detail} ({type(error).__name__})") from None
             require(hasher.hexdigest() == locator["sha256"] and size == locator.get("length", size),
                     f"{detail}: unequal SHA-256 or length")
             return (size, json.loads(content) if document else None)
