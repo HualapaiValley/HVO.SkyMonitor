@@ -250,9 +250,10 @@ def validate_publication(row, bucket):
             require(type(obj["length"]) is int and obj["length"] >= 0, "invalid object length in witness")
 
 
-def verify_publication(s3, row):
+def verify_publication(s3, row, *, recovery_deadline=None):
     validate_publication(row, s3.bucket)
-    length, segment = s3.verify(row["segment"], document=True)
+    options = {"recovery_deadline": recovery_deadline} if recovery_deadline is not None else {}
+    length, segment = s3.verify(row["segment"], document=True, **options)
     require(segment["generation"] == row["generation"] and segment["sequence"] == row["sequence"],
             "exact segment has a different journal position")
     record = segment["records"][row["ordinal"]]
@@ -262,7 +263,7 @@ def verify_publication(s3, row):
     required = [exact(item) for item in record["members"] if item["required"]]
     require(row["objects"] == [exact(record["manifest"]), *required], "witness differs from committed exact locators")
     for index, obj in enumerate(row["objects"]):
-        size, manifest = s3.verify(obj, document=index == 0)
+        size, manifest = s3.verify(obj, document=index == 0, **options)
         if manifest:
             require(manifest["groupId"] == row["groupId"] and manifest["revisionId"] == row["revisionId"],
                     "exact manifest has a different logical identity")

@@ -1,6 +1,6 @@
 """Off-host contract checks for the qualification tool."""
 
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout, suppress
 import datetime as dt
 import errno
 import hashlib
@@ -33,7 +33,8 @@ import cameraagent_silo_qualification as qualification
 from cameraagent_silo_evidence import (BUDGETS, CADENCE, FORMAT, POWER_LOSS_WINDOWS, SCENARIOS, Ledger, WEEK,
                                       Witness, admissions, fixture, report, verify_publication, witness_lines)
 from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
-from cameraagent_silo_runtime import CHILDREN, Docker, PIN, QualificationError, S3, check_silo, create_file, digest
+from cameraagent_silo_runtime import (CHILDREN, Docker, PIN, QualificationError, S3, S3StartupError,
+                                     check_silo, create_file, digest)
 from wave4_release import BASELINE_TAG
 
 BASELINE_VERSION = BASELINE_TAG[1:]
@@ -453,6 +454,130 @@ class ExactReadTests(unittest.TestCase):
 
 
 class StartupTests(unittest.TestCase):
+    def exact_read(self, status=200, *, version="v1", payload=b"capture", code=None):
+        response = Mock(status=status)
+        headers = {"x-amz-version-id": version, "x-minio-error-code": code}
+        response.getheader.side_effect = headers.get
+        response.read.side_effect = io.BytesIO(payload).read
+        return Mock(), response
+
+    def exact_locator(self):
+        return {"bucket": "fixture", "key": "p/witness", "versionId": "v1", "length": 7,
+                "sha256": hashlib.sha256(b"capture").hexdigest()}
+
+    def test_exact_read_recovery_retries_only_transient_startup_failures(self):
+        store = S3("localhost", 9000, "fixture", "example", "secret")
+        reads = [self.exact_read(503, version=None, payload=b""),
+                 self.exact_read(429, version=None, payload=b"<Error xmlns='urn:s3'><Code>SlowDown</Code></Error>"),
+                 self.exact_read(503, version=None, code="ServiceUnavailable"), self.exact_read()]
+        with patch.object(store, "open", side_effect=[ConnectionRefusedError(), *reads]) as request, \
+                patch.object(qualification.time, "sleep") as sleep:
+            self.assertEqual((7, None), store.verify(self.exact_locator(), recovery_deadline=time.monotonic() + 2))
+        self.assertEqual(5, request.call_count)
+        self.assertEqual(4, sleep.call_count)
+        for request_call in request.call_args_list:
+            self.assertEqual(("GET", "p/witness"), request_call.args)
+            self.assertEqual({"version": "v1"}, request_call.kwargs)
+        for connection, _ in reads:
+            connection.close.assert_called_once()
+
+    def test_healthy_exact_read_uses_full_socket_timeout_with_one_ms_left(self):
+        clock = Mock()
+        clock.monotonic.return_value = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(.03)
+                clock.monotonic.return_value = .03
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "7")
+                    self.send_header("x-amz-version-id", "v1")
+                    self.end_headers()
+                    self.wfile.write(b"capture")
+
+            def log_message(self, *_args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            host, port = server.server_address
+            store = S3(host, port, "fixture", "example", "secret")
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
+            thread.start()
+            try:
+                with patch("cameraagent_silo_runtime.time", clock), \
+                        patch("cameraagent_silo_runtime.http.client.HTTPConnection",
+                              wraps=qualification.http.client.HTTPConnection) as connect:
+                    self.assertEqual((7, None), store.verify(self.exact_locator(), recovery_deadline=.001))
+                connect.assert_called_once_with(host, port, timeout=10)
+                clock.sleep.assert_not_called()
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_exact_read_body_timeout_is_reported_and_can_retry(self):
+        store = S3("localhost", 9000, "fixture", "example", "secret")
+        for deadline in (None, 1):
+            with self.subTest(deadline=deadline):
+                connection, response = self.exact_read()
+                response.read.side_effect = [b"cap", TimeoutError()]
+                retry_connection, retry_response = self.exact_read()
+                with patch.object(store, "open", side_effect=[(connection, response),
+                                                              (retry_connection, retry_response)]) as request, \
+                        patch("cameraagent_silo_runtime.time") as clock:
+                    clock.monotonic.return_value = 0
+                    if deadline is None:
+                        with self.assertRaisesRegex(S3StartupError, r"HTTP=200 .*returnedVersionId='v1' \(TimeoutError\)"):
+                            store.verify(self.exact_locator())
+                        request.assert_called_once()
+                        clock.sleep.assert_not_called()
+                    else:
+                        self.assertEqual((7, None), store.verify(self.exact_locator(), recovery_deadline=deadline))
+                        self.assertEqual(2, request.call_count)
+                        clock.sleep.assert_called_once_with(.2)
+                        retry_connection.close.assert_called_once()
+                connection.close.assert_called_once()
+
+    def test_exact_read_keeps_terminal_http_version_and_integrity_diagnostics(self):
+        for status, code, returned, payload in (
+                (404, "NoSuchKey", None, b"<Error><Code>NoSuchKey</Code></Error>"),
+                (404, "NoSuchVersion", None, b"<Error><Code>NoSuchVersion</Code></Error>"),
+                (503, "NoSuchVersion", None, b"<Error><Code>NoSuchVersion</Code></Error>"),
+                (403, "AccessDenied", None, b"non-XML"),
+                (200, None, "v2", b"capture"),
+                (200, None, "v1", b"corrupt"),
+                (200, None, "v1", b"")):
+            with self.subTest(status=status, code=code, version=returned, payload=payload):
+                store = S3("localhost", 9000, "fixture", "example", "secret")
+                connection, response = self.exact_read(status, version=returned, payload=payload,
+                                                       code=code if status == 403 else None)
+                with patch.object(store, "open", return_value=(connection, response)) as request, \
+                        patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaises(QualificationError) as failure:
+                    store.verify(self.exact_locator(), recovery_deadline=time.monotonic() + 2)
+                for detail in ("key='p/witness'", "requestedVersionId='v1'", f"HTTP={status}",
+                               f"s3Code={code!r}", f"returnedVersionId={returned!r}"):
+                    self.assertIn(detail, str(failure.exception))
+                if status == 200 and returned == "v1":
+                    self.assertIn("unequal SHA-256 or length", str(failure.exception))
+                request.assert_called_once()
+                connection.close.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_exact_read_preserves_last_startup_error_without_retry_budget(self):
+        store = S3("localhost", 9000, "fixture", "example", "secret")
+        for deadline in (None, 0, .1):
+            with self.subTest(deadline=deadline):
+                connection, response = self.exact_read(503, version=None, code="XMinioServerNotInitialized")
+                with patch.object(store, "open", return_value=(connection, response)) as request, \
+                        patch.object(qualification.time, "monotonic", side_effect=[0, deadline]), \
+                        patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(S3StartupError, "HTTP=503 s3Code='XMinioServerNotInitialized'"):
+                    store.verify(self.exact_locator(), recovery_deadline=deadline)
+                request.assert_called_once_with("GET", "p/witness", version="v1")
+                connection.close.assert_called_once()
+                self.assertEqual([call(.1)] if deadline else [], sleep.call_args_list)
+
     def test_s3_retries_initialization_503_and_closes_each_connection(self):
         store = S3("localhost", 9000, "fixture", "example", "secret")
         early = Mock(status=503)
@@ -511,11 +636,12 @@ class StartupTests(unittest.TestCase):
 
     def test_restore_plan_retries_after_restart(self):
         agent = Mock()
+        obj = {"version": {"tier": "local", "versionId": "exact"}, "bytes": 5, "inputs": [], "state": "transfer-ready"}
         plans = [{"page": {"position": i}, "next": {"position": 2} if i == 1 else None,
                   "publications": [{"groupId": str(i), "revisionId": "1"}],
-                  "selectionSha256": "selection", "availabilitySha256": "availability"} for i in (1, 2)]
+                  "selectionSha256": "selection", "availabilitySha256": "availability", "objects": [obj]} for i in (1, 2)]
         batches = [dict(state="complete", availabilityChanged=False, next=plan["next"], objects=[
-            dict(version={"tier": "local"}, bytes=5)]) for plan in plans]
+            {**obj, "state": "verified", "reused": False}]) for plan in plans]
         agent.api.side_effect = [(503, b""), (200, json.dumps(plans[0])), (200, json.dumps(batches[0])),
                                  (503, b""), (200, json.dumps(plans[0])),
                                  (200, json.dumps(plans[1])), (200, json.dumps(batches[1]))]
@@ -1036,6 +1162,32 @@ class ScopeTests(unittest.TestCase):
         mounts.append({"Source": str(docker.root.parent)})
         with self.assertRaisesRegex(QualificationError, "overlapping mount"):
             docker.inventory(check_mounts=True)
+
+    def test_retirement_ignores_stopped_helpers_but_detects_all_managed_containers(self):
+        docker = Docker.__new__(Docker)
+        docker.root = Path.cwd() / "fixture"
+        docker.invocation, docker.instance, docker.project = "invocation", "instance", "hvo-skymonitor-instance"
+        names = [docker.project + suffix for suffix in ("", "-silo", "-replay")]
+        docker.names = {"container": set(names), "network": set()}
+        docker.ids = {"container": set(), "network": set()}
+
+        instance = {"io.hvo.skymonitor.instance-id": docker.instance}
+        project = {"com.docker.compose.project": docker.project}
+        def stopped(name, labels):
+            return {"Name": "/" + name, "Config": {"Labels": labels}, "State": {"Running": False}, "Mounts": []}
+
+        items = {"compression": stopped("hvo-qual-invocation-compression-off", {"io.hvo.qualification.invocation": docker.invocation}),
+                 "probe": stopped("silo-probe", {**instance, **project, "io.hvo.skymonitor.component": "SiloProbe"}),
+                 "other": stopped("other-application", {**project, "com.docker.compose.service": "cameraagent"})}
+        docker.listing = lambda kind: list(items) if kind == "container" else []
+        docker.inspect = lambda _kind, identity: items[identity]
+        docker.require_retired_instance()
+
+        for name in [*names, "renamed-cameraagent"]:
+            with self.subTest(name=name):
+                items["managed"] = stopped(name, {**instance, **project, "com.docker.compose.service": "cameraagent"})
+                with self.assertRaisesRegex(QualificationError, "survived retirement"):
+                    docker.require_retired_instance()
 
     def test_cleanup_continues_if_ephemeral_container_disappeared_after_inventory(self):
         docker = Docker.__new__(Docker)
@@ -2197,7 +2349,7 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(qualification, "private", side_effect=QualificationError("witness opened")) as witness, \
                 patch.object(qualification, "canonical"), patch.object(qualification.time, "sleep"), \
                 self.assertRaisesRegex(QualificationError, "witness opened"):
-            qualification.verify(agent, {}, SimpleNamespace(witness="fixture"), Mock(), 0, {})
+            qualification.verify(agent, {}, SimpleNamespace(witness="fixture", max_seconds=60), Mock(), 0, {})
         self.assertEqual(2, agent.ready.call_count)
         witness.assert_called_once()
 
@@ -2225,6 +2377,7 @@ class RecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as parent:
             archive = qualification.Archive.__new__(qualification.Archive)
             archive.control = Path(parent)
+            archive.profile = {"storeId": "archive"}
             reconnected = archive.control / "reconnected"
             reconnected.touch()
             os.utime(reconnected, ns=(10_000_000_000, 10_000_000_000))
@@ -2238,6 +2391,7 @@ class RecoveryTests(unittest.TestCase):
             with patch.multiple(qualification, read_sql=Mock(return_value=[{"cursor": 1}]),
                                 admissions=Mock(return_value=[{}]), verify_publication=Mock(),
                                 restore_selection=Mock(return_value={"verifiedBytes": 1}),
+                                archive_journal_snapshot=Mock(return_value={}),
                                 capture_metrics=Mock(return_value={"admissionMisses": 0}),
                                 unix_ms=Mock(return_value=12300)), \
                     patch.object(qualification.time, "sleep"):
@@ -2250,6 +2404,68 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(0, evidence.write.call_args.args[0]["remainingBacklog"])
             self.assertEqual([call("archive-catch-up")] * 2 + [call("archive-catch-up", force=True)],
                              resources.sample.call_args_list[-3:])
+
+    def test_archive_catch_up_retains_periodic_error_and_final_timeout_snapshots(self):
+        with tempfile.TemporaryDirectory() as parent:
+            raw = Path(parent)
+            (raw / ".silo").mkdir()
+            archive = qualification.Archive.__new__(qualification.Archive)
+            archive.profile = {"storeId": "archive"}
+            publisher = raw / ".silo/publisher.db"
+            with closing(sqlite3.connect(raw / ".silo/archive.db")) as db, db:
+                db.execute("CREATE TABLE silo_meta(key, value)")
+                db.execute("INSERT INTO silo_meta VALUES ('prefixGeneration', '1')")
+                db.execute("CREATE TABLE archive_prefix(row_id, sequence, sha256)")
+                db.execute("INSERT INTO archive_prefix VALUES (1, 42, 'prefix-sha')")
+            with closing(sqlite3.connect(publisher)) as db, db:
+                db.execute("CREATE TABLE journal_head(head_key, generation, sequence, sha256)")
+                db.execute("INSERT INTO journal_head VALUES (1, 1, 44, 'head-sha')")
+
+            now = 0
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            def status(_agent, *, deadline):
+                self.assertEqual(300, deadline)
+                self.assertLess(now, deadline)
+                if 3 < now < 6:
+                    raise ConnectionResetError()
+                return {"state": "pending", "reason": "archive-journal-version-pending", "backlogCount": 2}
+
+            archive.status = Mock(side_effect=status)
+            events = raw / "events.jsonl"
+            ledger = Ledger(events)
+            try:
+                with patch.multiple(qualification.time, monotonic=lambda: now, sleep=advance), \
+                        patch.object(qualification, "unix_ms", side_effect=lambda: 10000 + int(now * 1000)), \
+                        self.assertRaisesRegex(QualificationError, "did not reach verified state"):
+                    archive.finish_catch_up(SimpleNamespace(raw=raw, publisher=publisher), ledger, Mock(), CADENCE, 10000)
+            finally:
+                ledger.close()
+            rows = [json.loads(line) for line in events.read_text().splitlines()]
+            self.assertGreater(len(rows), 25)
+            self.assertLess(len(rows), 40)
+            self.assertEqual(1, sum(row["error"] == "ConnectionResetError" for row in rows))
+            self.assertTrue(all(row["status"]["reason"] == "archive-journal-version-pending" for row in rows))
+            self.assertEqual(2, rows[-1]["status"]["backlogCount"])
+            self.assertEqual({"generation": 1, "sequence": 42, "sha256": "prefix-sha"}, rows[-1]["verifiedPrefix"])
+            self.assertEqual(44, rows[-1]["writerHead"]["sequence"])
+            self.assertTrue(rows[-1]["final"])
+            self.assertEqual("fail", rows[-1]["outcome"])
+
+    def test_archive_catch_up_rejects_late_zero_backlog(self):
+        archive = qualification.Archive.__new__(qualification.Archive)
+        archive.profile = {"storeId": "archive"}
+        archive.status = Mock(return_value={"state": "reachable", "backlogCount": 0})
+        evidence, metrics = Mock(), Mock()
+        with patch.multiple(qualification, unix_ms=Mock(side_effect=[10000, 310001]),
+                            archive_journal_snapshot=Mock(return_value={}), capture_metrics=metrics), \
+                self.assertRaisesRegex(QualificationError, "within 300 seconds"):
+            archive.finish_catch_up(Mock(), evidence, Mock(), CADENCE, 10000)
+        metrics.assert_not_called()
+        self.assertEqual("fail", evidence.write.call_args.args[0]["outcome"])
+        self.assertEqual(0, evidence.write.call_args.args[0]["status"]["backlogCount"])
 
     def test_week_capture_deadline_has_headroom_but_respects_command_deadline(self):
         agent, docker = Mock(), Mock()
@@ -2624,8 +2840,9 @@ class CaptureContinuityTests(unittest.TestCase):
                     docker.run.side_effect = lambda *args, **_: advance(2) if args[:2] == ("container", "stop") else None
                     witness = {"groupId": "old"}
 
-                    def verify_prior(_s3, row):
+                    def verify_prior(_s3, row, *, recovery_deadline):
                         self.assertIs(witness, row)
+                        self.assertGreater(recovery_deadline, now / 1000)
                         advance(.75)
 
                     def verify_continuity(*_args, **_kwargs):
@@ -2635,7 +2852,7 @@ class CaptureContinuityTests(unittest.TestCase):
                     continuity = Mock(side_effect=verify_continuity)
                     with patch.multiple(qualification, unix_ms=lambda: now, raw_publication_cursor=Mock(return_value=(1, 1, 0)),
                                         installed_agent=Mock(return_value=(agent, "new", None, None)),
-                                        wait_store=Mock(side_effect=lambda *_: advance(.5)),
+                                        wait_store=Mock(side_effect=lambda *_, **__: advance(.5)),
                                         verify_publication=verify_prior, verify_capture_continuity=continuity), \
                             patch.multiple(qualification.time, monotonic=lambda: now / 1000, sleep=advance):
                         _, _, metrics = qualification.replace_silo(
@@ -2748,6 +2965,32 @@ class CampaignTests(unittest.TestCase):
 
 
 class PressureTests(unittest.TestCase):
+    def test_pressure_trial_distinguishes_warmup_headroom_and_allocation_cap(self):
+        total = 20 * 2**30
+        target = 10 * 2**30 - 128 * 2**20
+        max_bytes = 2**20
+        args = SimpleNamespace(pressure="disabled", max_fill_mib=1)
+        witness = {"groupId": "group", "revisionId": "raw-1"}
+        for amount, error in (
+                (-1, "at or below the target fill level after warmup.*storage headroom"),
+                (0, "at or below the target fill level after warmup.*storage headroom"),
+                (max_bytes + 1, "allocation exceeds its explicit maximum")):
+            with self.subTest(amount=amount), tempfile.TemporaryDirectory() as parent:
+                agent, docker, evidence = Mock(), Mock(), Mock()
+                agent.api.return_value = (204, b"")
+                docker.command.deadline = time.monotonic() + 60
+                root = Path(parent)
+                with patch.multiple(qualification, read_sql=Mock(return_value=[{"artifact_id": "raw"}]),
+                                    pressure_eligible_allocations=Mock(return_value=({"raw": 4096}, {"raw": "v1"})),
+                                    capture_metrics=Mock(return_value={"admissionMisses": 0})), \
+                        patch.object(qualification.shutil, "disk_usage", return_value=(total, 0, target + amount)), \
+                        self.assertRaisesRegex(QualificationError, error):
+                    qualification.pressure_trial(agent, docker, "app", "silo", root, {"instance": "instance"},
+                                                 None, args, evidence, witness)
+                agent.api.assert_called_once()
+                self.assertFalse((root / "pressure-allocation").exists())
+                docker.run.assert_not_called()
+
     def test_pressure_campaign_does_not_report_clean_local(self):
         self.addCleanup(os.umask, os.umask(0o077))
         for mode in ("disabled", "unreachable", "full"):
@@ -2759,7 +3002,7 @@ class PressureTests(unittest.TestCase):
                 docker = Mock()
                 docker.native_arch.return_value = "arm64"
                 archive = Mock() if mode != "disabled" else None
-                measure = Mock(return_value=({}, {"clean-local": "pass"}, {}))
+                measure = Mock(return_value=({"admissionMisses": 0}, {"clean-local": "pass"}, {}))
                 args = ["--root", str(root), "--output", str(output), "--docker-socket", str(docker_socket),
                         "--release-dir", "release", "--camera-config", "fixture", "--pressure", mode,
                         "--max-fill-mib", "1"]
@@ -2771,7 +3014,8 @@ class PressureTests(unittest.TestCase):
                                     Commands=Mock(return_value=runner),
                                     pressure_mount=Mock(), full_fixture=Mock(return_value={}), measure_trial=measure,
                                     install_release=Mock(return_value=(None, "silo", 0, {}, {}, {"source": {}}, "app", archive)),
-                                    pressure_trial=Mock(return_value=("pass", {})), compare_compression=Mock(),
+                                    pressure_trial=Mock(return_value=("pass", {"pressureWarmupAdmissionMisses": 0})),
+                                    compare_compression=Mock(),
                                     ResourceSamples=Mock(return_value=Mock(metrics=Mock(return_value={}))),
                                     switchover=Mock(return_value={}), semantic_readiness=Mock(),
                                     replace_silo=Mock(return_value=(None, "replacement", {})), cleanup_run=Mock()):
@@ -2795,6 +3039,8 @@ class PressureTests(unittest.TestCase):
             expired = {"artifactId": "b" * 32, "revision": "raw", "captureId": "c" * 32, "key": key}
             expired_other = {**expired, "captureId": "e" * 32, "key": fresh_other}
             agent, docker, evidence = Mock(), Mock(), Mock()
+            now = 0
+            docker.command.deadline = 10000
             archive = Mock(control=root)
             archive.status.return_value = {"state": "blocked"}
             agent.s3.bucket = "fixture"
@@ -2819,8 +3065,11 @@ class PressureTests(unittest.TestCase):
                 if "ORDER BY generation DESC" in query:
                     archive.status.assert_called_once_with(agent)
                     return [{"generation": 2, "sequence": 10, "ordinal": 1}]
+                if "OFFSET" in query:
+                    self.assertEqual((1, 100), params)
+                    return [{"capture": "fresh"}] if now >= 2020 else []
                 if "SELECT m.key" in query:
-                    self.assertEqual((2, 10, 1), params)
+                    self.assertEqual((2, 10, 1, '["fresh"]'), params)
                     return next(snapshots)
                 if "policy-expired" in query:
                     self.assertEqual({key: "version", fresh_other: "version"}, json.loads(params[0]))
@@ -2830,6 +3079,9 @@ class PressureTests(unittest.TestCase):
             def api(route, *, method, payload, bounded=None):
                 if route.endswith(("/pin", "/policy")):
                     self.assertEqual("PUT", method)
+                    if route.endswith("/policy"):
+                        self.assertGreaterEqual(now, 2020)
+                        self.assertEqual(2, archive.status.call_count)
                     return 204, b""
                 if route.endswith("/preview"):
                     self.assertTrue(payload["underPressure"])
@@ -2843,21 +3095,30 @@ class PressureTests(unittest.TestCase):
             target = 10 * 2**30 - 128 * 2**20
             usage = [(20 * 2**30, 0, target + 4096), SimpleNamespace(free=target)]
 
-            def reclaim(_source, _bucket, allocations, _started):
+            def reclaim(_source, _bucket, allocations, started):
                 self.assertEqual({key, fresh_other, older, survivor}, allocations.keys())
+                self.assertGreaterEqual(started, 2020)
+                self.assertEqual(started, now)
                 create_file(source / "unrelated-growth", "bookkeeping grew")
                 return sum(allocations.values()), sum(allocations.values())
 
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
             with patch.multiple(qualification, read_sql=Mock(side_effect=sql),
                                 admissions=Mock(return_value=[{}]), pressure_reclamation=Mock(side_effect=reclaim),
-                                verify_publication=Mock()), patch.object(qualification.shutil, "disk_usage", side_effect=usage), \
-                    patch.object(qualification.os, "posix_fallocate", create=True), patch.object(qualification.time, "sleep"):
+                                verify_publication=Mock(), capture_metrics=Mock(return_value={"admissionMisses": 0}),
+                                unix_ms=lambda: now * 1000), \
+                    patch.object(qualification.shutil, "disk_usage", side_effect=usage), \
+                    patch.object(qualification.os, "posix_fallocate", create=True), \
+                    patch.multiple(qualification.time, monotonic=lambda: now, sleep=advance):
                 result, metrics = qualification.pressure_trial(
                     agent, docker, "app", "silo", root, {"instance": "instance"}, archive,
                     SimpleNamespace(pressure="unreachable", max_fill_mib=1), evidence,
                     {"groupId": "d" * 32, "revisionId": "raw-1"})
             self.assertEqual("pass", result)
-            self.assertEqual({"reclaimedFractionWithin600Seconds": 1}, metrics)
+            self.assertEqual({"reclaimedFractionWithin600Seconds": 1, "pressureWarmupAdmissionMisses": 0}, metrics)
             pressure = evidence.write.call_args.args[0]
             self.assertEqual(expired["captureId"], pressure["policyExpiredCapture"])
             self.assertLess(pressure["siloNetReclaimedBytes"], 0)
@@ -2869,6 +3130,45 @@ class PressureTests(unittest.TestCase):
             plans = [c.kwargs["payload"]["selection"]["purpose"] for c in agent.api.call_args_list
                      if c.args[0].endswith("/plan")]
             self.assertEqual(["All", "Display", "All", "Display"], plans)
+
+    def test_disabled_pressure_waits_for_protected_window_and_unpinned_exact_preview(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            agent = Mock(admissions=root / "raw.db")
+            agent.s3.bucket = "bucket"
+            key, version = "p/full/aa/" + "a" * 64, "version"
+            payload = root / agent.s3.bucket / key
+            payload.mkdir(parents=True)
+            (payload / "xl.meta").write_bytes(b"exact raw")
+            agent.s3.object_versions.return_value = {version}
+            with closing(sqlite3.connect(agent.admissions)) as db, db:
+                db.execute("CREATE TABLE raw_captures(raw_capture_row_id, capture_sequence, capture_id, state)")
+                db.executemany("INSERT INTO raw_captures VALUES (?, ?, ?, 'committed')",
+                               [(i, i, str(i)) for i in range(1, 101)])
+
+            now = 0
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+                if now in (20, 40):
+                    with closing(sqlite3.connect(agent.admissions)) as db, db:
+                        row = 100 + now // 20
+                        db.execute("INSERT INTO raw_captures VALUES (?, ?, ?, 'committed')", (row, row, str(row)))
+
+            previews = []
+            def preview(_route, **_options):
+                previews.append(now)
+                decision = "keep" if now < 40 else "expire-role"
+                return 200, json.dumps([{"roles": ["raw"], "decision": decision, "key": key, "version": version}])
+
+            agent.api.side_effect = preview
+            with patch.multiple(qualification.time, monotonic=lambda: now, sleep=advance):
+                allocations, last_copies = qualification.pressure_eligible_allocations(agent, root, {}, 50)
+            self.assertEqual(20, previews[0])
+            self.assertEqual(40, previews[-1])
+            self.assertGreater(allocations[key], 0)
+            self.assertEqual({key: version}, last_copies)
+            agent.s3.object_versions.assert_called_once_with(key)
 
     def test_physical_reclamation_waits_until_moved_blocks_leave_trash(self):
         with tempfile.TemporaryDirectory() as parent:
@@ -2900,6 +3200,67 @@ class PressureTests(unittest.TestCase):
 
 
 class RestoreTests(unittest.TestCase):
+    def test_nested_restore_windows_count_verified_cache_hits_without_inflating_transfer_bytes(self):
+        agent, resources, evidence = Mock(), Mock(), Mock()
+        windows = iter((range(16), range(18), range(18)))
+        objects = [{"state": "transfer-ready", "bytes": 100,
+                    "version": {"tier": "local", "versionId": f"v{i}"},
+                    "inputs": [{"sha256": f"{i:064x}", "required": True}]} for i in range(18)]
+        cached = set()
+        current = None
+        plan = None
+
+        def api(route, *, method, payload, bounded):
+            nonlocal current, plan
+            self.assertEqual("POST", method)
+            if route.endswith("/plan"):
+                cursor = payload["cursor"]
+                if cursor is None:
+                    current = next(windows)
+                start = cursor["position"] if cursor else 0
+                indices = current[start:start + 16]
+                plan = {"page": {"position": start}, "next": {"position": start + 16} if len(current) > start + 16 else None,
+                        "publications": [{"groupId": str(i), "revisionId": "raw-1"} for i in indices],
+                        "selectionSha256": "selection", "availabilitySha256": "availability",
+                        "objects": [objects[i] for i in indices]}
+                return 200, json.dumps(plan)
+            self.assertTrue(route.endswith("/batch"))
+            outcomes = []
+            for obj in plan["objects"]:
+                version = obj["version"]["versionId"]
+                outcomes.append({**obj, "state": "verified", "reused": version in cached})
+                cached.add(version)
+            return 200, json.dumps({"state": "complete", "availabilityChanged": False,
+                                    "next": plan["next"], "objects": outcomes})
+
+        agent.api.side_effect = api
+        with patch.multiple(qualification, read_sql=Mock(return_value=[{"ended": 359999}]),
+                            capture_metrics=Mock(return_value={})), \
+                patch.object(qualification.time, "monotonic", side_effect=range(30)):
+            rates, _ = qualification.local_restores(agent, CADENCE, 18, {}, resources, evidence, None, smoke=False)
+        records = [entry.args[0] for entry in evidence.write.call_args_list]
+        self.assertEqual(["hour", "day", "week"], [row["window"] for row in records])
+        self.assertEqual([(1, 16, 16, 1600, 1600, 0), (2, 18, 18, 1800, 200, 1600), (2, 18, 18, 1800, 0, 1800)],
+                         [tuple(row[field] for field in ("pages", "publications", "verifiedObjects", "verifiedBytes",
+                                                        "newlyFetchedBytes", "cacheReusedBytes")) for row in records])
+        self.assertEqual(0, rates["localRestoreWeekMbps"])
+
+    def test_warm_restore_rejects_missing_substituted_and_unverified_objects(self):
+        obj = {"state": "transfer-ready", "bytes": 100, "version": {"tier": "local", "versionId": "exact"},
+               "inputs": [{"sha256": "a" * 64, "required": True}]}
+        verified = {**obj, "state": "verified", "reused": True}
+        plan = {"page": {"position": 1}, "next": None, "publications": [{"groupId": "a", "revisionId": "1"}],
+                "selectionSha256": "selection", "availabilitySha256": "available", "objects": [obj]}
+        for rows, message in (([], "different object count"),
+                              ([{**verified, "version": {"tier": "local", "versionId": "wrong"}}], "different exact object"),
+                              ([{**verified, "state": "integrity-failed"}], "did not verify")):
+            with self.subTest(message=message):
+                agent = Mock()
+                agent.api.side_effect = [(200, json.dumps(plan)), (200, json.dumps({"state": "complete",
+                    "availabilityChanged": False, "next": None, "objects": rows}))]
+                with self.assertRaisesRegex(QualificationError, message):
+                    restore_selection(agent, {"captureId": "a"}, allow_reuse=True)
+
     def metrics_agent(self, root):
         agent = SimpleNamespace(raw=root, admissions=root / "admissions.db", publisher=root / "publisher.db")
         with closing(sqlite3.connect(agent.admissions)) as db, db:

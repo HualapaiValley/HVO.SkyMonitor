@@ -37,6 +37,10 @@ class QualificationError(Exception):
     pass
 
 
+class S3StartupError(QualificationError):
+    """A known temporary failure before an exact object can be read."""
+
+
 def require(condition, message):
     if not condition:
         raise QualificationError(message)
@@ -207,6 +211,21 @@ class Docker:
                                 "an existing container has an overlapping mount")
         return owned, foreign
 
+    def require_retired_instance(self):
+        owned, foreign = self.inventory(check_mounts=True)
+        names = {self.project + suffix for suffix in ("", "-silo", "-replay")}
+        for kind, identity in owned + foreign:
+            if kind != "container":
+                continue
+            item = self.inspect_if_present(kind, identity)
+            if item is None:
+                continue
+            labels = self.labels(kind, item)
+            managed_service = (labels.get(INSTANCE_LABEL) == self.instance and labels.get(PROJECT_LABEL) == self.project
+                               and labels.get("com.docker.compose.service") in ("cameraagent", "silo", "replay-runner"))
+            require(item["Name"].lstrip("/") not in names and not managed_service,
+                    "previous CameraAgent or Silo container survived retirement")
+
     def require_fresh(self):
         owned, foreign = self.inventory(check_mounts=True)
         require(not owned and not foreign, "Docker resources already occupy the reserved identity or names")
@@ -261,7 +280,7 @@ def check_silo(item, arch, *, sync="on"):
     return {"indexDigest": PIN, "manifestDigest": manifest, "configDigest": config, "osync": sync}, networks[0]
 
 
-def retry(action, seconds, message, *, process=None):
+def retry(action, seconds, message, *, process=None, interval=0.2):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if process is not None:
@@ -275,11 +294,13 @@ def retry(action, seconds, message, *, process=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(0.2, remaining))
+        time.sleep(min(interval, remaining))
     raise QualificationError(message)
 
 
 class S3:
+    STARTUP_CODES = {"SlowDown", "ServiceUnavailable", "XMinioServerNotInitialized"}
+
     def __init__(self, host, port, bucket, access, secret):
         self.host = host
         self.port = port
@@ -287,7 +308,7 @@ class S3:
         self.access = access
         self.secret = secret
 
-    def open(self, method, key, *, version=None, body=b"", content_type=None, query=None):
+    def open(self, method, key, *, version=None, body=b"", content_type=None, query=None, timeout=10):
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         scope = f"{stamp[:8]}/us-east-1/s3/aws4_request"
         payload_hash = hashlib.sha256(body).hexdigest()
@@ -314,7 +335,7 @@ class S3:
             signing_key = hmac.digest(signing_key, part.encode(), "sha256")
         signature = hmac.digest(signing_key, message.encode(), "sha256").hex()
         headers["authorization"] = f"AWS4-HMAC-SHA256 Credential={self.access}/{scope}, SignedHeaders={signed}, Signature={signature}"
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
             connection.request(method, path + ("?" + query if query else ""), body=body, headers=headers)
             return connection, connection.getresponse()
@@ -350,23 +371,62 @@ class S3:
         return {item.findtext("{*}VersionId") for item in listing
                 if item.tag.rsplit("}", 1)[-1] in ("Version", "DeleteMarker") and item.findtext("{*}Key") == key}
 
-    def verify(self, locator, *, document=False):
+    def verify(self, locator, *, document=False, recovery_deadline=None):
         require(locator["bucket"] == self.bucket, "publication names a different bucket")
-        connection, response = self.open("GET", locator["key"], version=locator["versionId"])
+        while True:
+            try:
+                return self._verify_exact(locator, document)
+            except S3StartupError:
+                if recovery_deadline is None or (remaining := recovery_deadline - time.monotonic()) <= 0:
+                    raise
+                time.sleep(min(0.2, remaining))
+                if time.monotonic() >= recovery_deadline:
+                    raise
+
+    @staticmethod
+    def _error_code(response):
+        header = response.getheader("x-minio-error-code") or response.getheader("x-amz-error-code")
         try:
-            require(response.status == 200 and response.getheader("x-amz-version-id") == locator["versionId"],
-                    "exact Silo version is unavailable")
+            body = response.read(8192)
+            code = ET.fromstring(body).findtext("{*}Code") if body else None
+        except (OSError, http.client.HTTPException, ET.ParseError):
+            code = None
+        return code or header
+
+    def _verify_exact(self, locator, document):
+        key, version = locator["key"], locator["versionId"]
+        witness = f"Silo exact read key={key!r} requestedVersionId={version!r}"
+        try:
+            connection, response = self.open("GET", key, version=version)
+        except (ConnectionError, TimeoutError) as error:
+            raise S3StartupError(f"{witness} HTTP=unavailable s3Code=None returnedVersionId=None "
+                                 f"({type(error).__name__})") from None
+        try:
+            status = response.status
+            returned = response.getheader("x-amz-version-id")
+            code = self._error_code(response) if status != 200 else (
+                response.getheader("x-minio-error-code") or response.getheader("x-amz-error-code"))
+            detail = f"{witness} HTTP={status} s3Code={code!r} returnedVersionId={returned!r}"
+            if status != 200 or returned != version:
+                if (status == 503 and code is None or
+                        status in (429, 500, 503) and code in self.STARTUP_CODES):
+                    raise S3StartupError(detail)
+                raise QualificationError(detail)
             hasher = hashlib.sha256()
             size = 0
             content = bytearray()
-            for block in iter(lambda: response.read(1024 * 1024), b""):
-                size += len(block)
-                require(size <= locator.get("length", 16 * 1024 * 1024), "Silo object length exceeds its committed bound")
-                hasher.update(block)
-                if document:
-                    content.extend(block)
+            try:
+                for block in iter(lambda: response.read(1024 * 1024), b""):
+                    size += len(block)
+                    require(size <= locator.get("length", 16 * 1024 * 1024),
+                            f"{detail}: object exceeds its committed length bound")
+                    hasher.update(block)
+                    if document:
+                        content.extend(block)
+            except TimeoutError as error:
+                raise S3StartupError(f"{detail} ({type(error).__name__})") from None
             require(hasher.hexdigest() == locator["sha256"] and size == locator.get("length", size),
-                    "exact Silo version has an unequal SHA-256 or length")
+                    f"{detail}: unequal SHA-256 or length")
             return (size, json.loads(content) if document else None)
         finally:
             connection.close()
