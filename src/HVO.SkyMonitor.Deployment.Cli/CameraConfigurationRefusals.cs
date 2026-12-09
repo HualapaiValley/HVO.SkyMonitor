@@ -11,6 +11,10 @@ namespace HVO.SkyMonitor.Deployment;
 /// </summary>
 internal static class CameraConfigurationRefusals
 {
+    public static InstallerException CustomRetiredPresentation(Guid instanceId)
+        => InstallerException.Refused(
+            $"Instance {instanceId:D} has custom wiring or options around retired presentation steps in camera-module.json. Back up the file, then migrate the scene and environment layers, OverlayManifest, PresentationMaterializer, and their dependents to the current presentation configuration before retrying cameraagent upgrade.");
+
     /// <summary>
     /// A change description as the refusal prints it: its arrows in words, since every field of a composed message is
     /// escaped as JSON text, which would print an arrow as its escape. The plan names the change exactly.

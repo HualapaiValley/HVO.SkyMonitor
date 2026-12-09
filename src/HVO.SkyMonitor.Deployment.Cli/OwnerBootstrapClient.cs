@@ -44,7 +44,8 @@ internal sealed record InstallationVerificationExpectation(
     HVO.SkyMonitor.Deployment.Contracts.CatalogInstallationIdentity Catalog,
     bool AllowCompletedPasswordReplacement = false,
     CatalogInstallationIdentity? DeepSkyCatalog = null,
-    bool AllowNewerDeploymentLocation = false);
+    bool AllowNewerDeploymentLocation = false,
+    LifecycleConfigurationIdentity? AlternateConfiguration = null);
 
 internal sealed record VerifiedInstallation(string OwnerBootstrapState, long DeploymentLocationVersion, string DeploymentLocationSha256)
 {
@@ -221,15 +222,22 @@ internal sealed class OwnerBootstrapClient(
         var replayProfileMatches = value.TryGetProperty("replayProfile", out var replayProfile)
             ? replayProfile.GetString() == expectation.ReplayProfile.ToString()
             : expectation.ReplayProfile == HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.InProcess;
+        var configurationSha256 = Lower(value, "configurationSha256");
+        var rigSha256 = Lower(value, "rigProfileSha256");
+        var scheduleSha256 = Lower(value, "scheduleSha256");
+        var configurationMatches =
+            (configurationSha256 == expectation.ConfigurationSha256 &&
+             rigSha256 == expectation.RigProfileSha256 && scheduleSha256 == expectation.ScheduleSha256) ||
+            (expectation.AlternateConfiguration is { } alternate &&
+             configurationSha256 == alternate.ConfigurationSha256 &&
+             rigSha256 == alternate.RigProfileSha256 && scheduleSha256 == alternate.ScheduleSha256);
         var matches = value.GetProperty("agentId").GetString() == expectation.AgentId &&
                       value.GetProperty("ownerEmail").GetString() == expectation.OwnerEmail &&
                       IsAllowedOwnerBootstrapState(
                           expectation.OwnerBootstrapState,
                           ownerBootstrapState,
                           expectation.AllowCompletedPasswordReplacement) &&
-                      Lower(value, "configurationSha256") == expectation.ConfigurationSha256 &&
-                      Lower(value, "rigProfileSha256") == expectation.RigProfileSha256 &&
-                      Lower(value, "scheduleSha256") == expectation.ScheduleSha256 &&
+                      configurationMatches &&
                       value.GetProperty("deploymentLocationId").GetString() == expectation.DeploymentLocationId &&
                       locationMatches &&
                       value.GetProperty("rawIngressRoot").GetString() == "/app/data/raw" &&

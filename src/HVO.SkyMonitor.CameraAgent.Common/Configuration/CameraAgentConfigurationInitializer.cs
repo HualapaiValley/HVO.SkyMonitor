@@ -18,7 +18,8 @@ public sealed class CameraAgentConfigurationInitializer(
     SqliteCalibrationLibraryStore? calibrationLibrary = null,
     SqliteNamedRigProfileStore? namedRigProfiles = null,
     DeploymentLocation.IDeploymentLocationStore? deploymentLocationStore = null,
-    IHostApplicationLifetime? hostLifetime = null) : IHostedService
+    IHostApplicationLifetime? hostLifetime = null,
+    CaptureProcessingState? processingState = null) : IHostedService
 {
     private readonly ICameraAgentConfigurationLoader _loader = loader;
     private readonly ICameraAgentConfigurationAccessor _accessor = accessor;
@@ -45,6 +46,7 @@ public sealed class CameraAgentConfigurationInitializer(
         // instead of leaving capture unpublished until the daily timer fires.
         if (deploymentLocationStore?.RequiresDeploymentLocationReconciliation == true)
             config = await _loader.LoadForRetainedIntegrityScrubAsync(cancellationToken).ConfigureAwait(false);
+        _pipelineFactory.SetFilePipeline(config.Pipeline);
         if (_scheduleStore is not null)
         {
             var schedule = await _scheduleStore.InitializeAsync(config,
@@ -76,6 +78,7 @@ public sealed class CameraAgentConfigurationInitializer(
         }
         var graph = _scheduleStore is null ? _pipelineFactory.CreateBootstrapGraph(config) : _pipelineFactory.CreateActiveProfileGraph(config);
         graph.DisposeSteps();
+        processingState?.SetPresentationOmissions(graph.PresentationOmissions);
         _accessor.SetConfiguration(config);
         _logger.ConfigurationInitialized(config.ModuleType);
     }

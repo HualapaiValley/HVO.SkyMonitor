@@ -571,12 +571,15 @@ public sealed partial class ProcessingGraphOperationsTests
                 Observatory = new ObservatoryLocation(0, 0, 0, "UTC")
             }), NullLogger<FileCameraAgentConfigurationLoader>.Instance).LoadAsync(token);
 
-    private static ServiceProvider CreateBeta1InstallerProvider(string root, RetiredGraphLogger logger)
+    private static ServiceProvider CreateBeta1InstallerProvider(string root, RetiredGraphLogger logger, bool bindAtAcquisition = false)
         => CreateProvider(root, configureServices: services =>
         {
             services.AddSingleton<ILogger<CaptureProcessingPipelineFactory>>(logger);
             services.AddSingleton<ICelestialCatalog>(new QueryFixtureCatalog());
             services.AddCameraModule<VirtualSkyCameraModule>("VirtualSky");
+            if (bindAtAcquisition)
+                services.AddSingleton<IVirtualSkyGraphSelection>(provider => new VirtualSkyGraphSelectionProvider(
+                    provider.GetRequiredService<ProcessingGraphOperationsCoordinator>(), enabled: true));
         });
 
     private static CameraAgentScheduleUiService CreateScheduleUi(IServiceProvider provider, CameraAgentOperatorTelemetry telemetry)

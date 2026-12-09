@@ -24,7 +24,7 @@ internal sealed partial class CameraAgentLifecycleManager
     /// again while nothing is written (#1315 PR-1355-R3 R3-1), and for an image change the host limits it was admitted
     /// with.
     /// </summary>
-    private static async Task<(AcquiredImage? Release, IReadOnlyList<string> Imported, HostPrerequisiteReport? HostLimits)> AdmitBeforeWritingAsync(
+    private static async Task<(AcquiredImage? Release, IReadOnlyList<string> Imported, HostPrerequisiteReport? HostLimits, bool CandidateAlreadyActive)> AdmitBeforeWritingAsync(
         LifecycleRequest request,
         InstallationPaths paths,
         InstanceManifest manifest,
@@ -101,20 +101,23 @@ internal sealed partial class CameraAgentLifecycleManager
                 await docker.HasApplicationDiskPressureAsync(container, cancellationToken).ConfigureAwait(false);
             EnsureSiloUpgradeStorage(paths, manifest.Silo, request.ImageArchive, diskPressure);
         }
+        var candidateAlreadyActive = false;
         if (imageChange && resumed is null)
         {
-            EnsureUpgradeStorage(paths, request.ImageArchive, snapshotRequired: true);
-            await AdmitCandidateAsync(request, paths, manifest, docker, signedImage, cancellationToken).ConfigureAwait(false);
+            candidateAlreadyActive = await AdmitCandidateAsync(request, paths, manifest, docker, signedImage, cancellationToken)
+                .ConfigureAwait(false);
+            if (!candidateAlreadyActive)
+                EnsureUpgradeStorage(paths, request.ImageArchive, snapshotRequired: true);
         }
         // Every check that only reads has admitted the rollback, so it goes ahead: the warning comes now, before anything
         // changes, so a plan gives it too.
         await WarnOfUnenforcedLimitsAsync(request, hostLimits, error).ConfigureAwait(false);
         IReadOnlyList<string> imported = [];
-        if (kind == LifecycleOperationKind.Upgrade && signedImage is { ArchivedImage: null } && !request.DryRun)
+        if (kind == LifecycleOperationKind.Upgrade && !candidateAlreadyActive && signedImage is { ArchivedImage: null } && !request.DryRun)
         {
             imported = await PullReleaseCandidateAsync(request, manifest, docker, signedImage, cancellationToken).ConfigureAwait(false);
         }
-        return (signedImage, imported, hostLimits);
+        return (signedImage, imported, hostLimits, candidateAlreadyActive);
     }
 
     /// <summary>
@@ -234,7 +237,7 @@ internal sealed partial class CameraAgentLifecycleManager
     /// The checks of an upgrade's or a rollback's candidate that only read: the already-active and state-contract checks
     /// and, for a candidate known without importing it, the state preflight.
     /// </summary>
-    private static async Task AdmitCandidateAsync(
+    private static async Task<bool> AdmitCandidateAsync(
         LifecycleRequest request,
         InstallationPaths paths,
         InstanceManifest manifest,
@@ -245,22 +248,29 @@ internal sealed partial class CameraAgentLifecycleManager
         if (request.Operation == LifecycleOperationKind.Rollback)
         {
             if (manifest.PreviousImage!.ImageId == manifest.Image.ImageId) throw InstallerException.Refused(AlreadyActive);
-            return;
+            return false;
         }
         // A release names every identity Docker can give its image, so a release whose image is the active one is
         // known to be active before anything is imported.
         if (signedImage?.Image.ImageIds is { } releaseIdentities && releaseIdentities.Contains(manifest.Image.ImageId, StringComparer.Ordinal))
         {
+            if (await CanKeepActiveImageAsync(paths, cancellationToken).ConfigureAwait(false)) return true;
             throw InstallerException.Refused(AlreadyActive);
         }
         var candidate = await CandidateWithoutImportAsync(request, manifest, docker, signedImage, cancellationToken).ConfigureAwait(false);
         if (candidate is null)
         {
             // The candidate is known only once it is imported, after the journal entry; its checks run there.
-            return;
+            return false;
         }
-        if (candidate.ImageId == manifest.Image.ImageId) throw InstallerException.Refused(AlreadyActive);
+        if (candidate.ImageId == manifest.Image.ImageId)
+        {
+            if (await CanKeepActiveImageAsync(paths, cancellationToken).ConfigureAwait(false)) return true;
+            throw InstallerException.Refused(AlreadyActive);
+        }
         RequireLifecycleImageContract(manifest, candidate);
+        _ = await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false, cancellationToken)
+            .ConfigureAwait(false);
         // The state preflight the upgrade makes before it changes anything, read-only: a bind source the command would
         // create or normalize is evaluated as the command leaves it.
         var preparedSources = new HashSet<string>(
@@ -281,6 +291,7 @@ internal sealed partial class CameraAgentLifecycleManager
                 signedImage?.Release.Tag,
                 preparedSources: preparedSources)
             .ConfigureAwait(false);
+        return false;
     }
 
     /// <summary>

@@ -1,0 +1,186 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.Deployment.Contracts;
+
+namespace HVO.SkyMonitor.Deployment;
+
+internal sealed partial class CameraAgentLifecycleManager
+{
+    private const string ConfigurationFileName = "camera-module.json";
+    private const string PreviousConfigurationFileName = "previous-camera-module.json";
+    private const string CandidateConfigurationFileName = "candidate-camera-module.json";
+    private static readonly JsonSerializerOptions IndentedConfiguration = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions ConfigurationContractJson = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private sealed record ConfigurationFile(string Text, string Sha256, JsonObject Document)
+    {
+        internal JsonArray? Steps => (Document["pipeline"] as JsonObject)?["steps"] as JsonArray;
+    }
+
+    private sealed record ConfigurationTransition(ConfigurationFile Original, ConfigurationFile Candidate);
+
+    private static LifecycleConfigurationIdentity ConfigurationIdentity(InstanceManifest record)
+        => new(record.ConfigurationSha256, record.RigProfileSha256, record.ScheduleSha256,
+            record.RigProfileName, record.RigProfileVersion, record.ScheduleSchemaVersion);
+
+    private static LifecycleConfigurationIdentity ConfigurationIdentity(InstallationResult record)
+        => new(record.ConfigurationSha256, record.RigProfileSha256, record.ScheduleSha256,
+            record.RigProfileName, record.RigProfileVersion, record.ScheduleSchemaVersion);
+
+    private static LifecycleConfigurationIdentity ReadConfigurationIdentity(ConfigurationFile file)
+    {
+        try
+        {
+            if (file.Document["rig"]?.Deserialize<CameraRigConfig>(ConfigurationContractJson) is { } rig &&
+                file.Document["schedule"]?.Deserialize<CaptureScheduleDefinition>(ConfigurationContractJson) is { } schedule)
+                return new(file.Sha256, LowerSha256(CameraRigProfileIdentity.ComputeSha256(rig)),
+                    LowerSha256(CaptureScheduleContract.ComputeSha256(schedule)),
+                    rig.Sensor.Name, rig.ProfileVersion, schedule.SchemaVersion);
+        }
+        catch (JsonException exception)
+        {
+            throw InstallerException.Refused("camera-module.json has an unreadable rig or capture schedule. Correct the configuration before retrying cameraagent upgrade.", exception);
+        }
+        throw InstallerException.Refused("camera-module.json must include its rig and capture schedule before cameraagent upgrade can migrate its presentation steps.");
+    }
+
+    private static string LowerSha256(string value) => Convert.ToHexStringLower(Convert.FromHexString(value));
+
+    private static string ConfigurationPath(InstallationPaths paths) => Path.Combine(paths.ConfigRoot, ConfigurationFileName);
+
+    private static async Task<ConfigurationFile?> ReadConfigurationFileAsync(
+        string path, CancellationToken cancellationToken, bool retained = false)
+    {
+        if (NativeLinux.TryGetNodeIdentity(path) is null) return null;
+        // An operator may have edited the live configuration with ordinary file permissions.
+        await using var stream = retained ? SafeFileSystem.OpenOwnerFileRead(path) : SafeFileSystem.OpenRegularFileRead(path);
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false);
+        return ParseConfigurationFile(await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false));
+    }
+
+    private static ConfigurationFile ParseConfigurationFile(string text)
+    {
+        try
+        {
+            using var parsed = JsonDocument.Parse(text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text,
+                new JsonDocumentOptions { AllowDuplicateProperties = false });
+            if (JsonObject.Create(parsed.RootElement.Clone()) is { } document)
+                return new(text, LowerSha256(CaptureContractJson.ComputeCanonicalJsonSha256(parsed.RootElement)), document);
+        }
+        catch (JsonException exception)
+        {
+            throw InstallerException.Refused("camera-module.json is unreadable. Restore valid JSON from a backup before retrying cameraagent upgrade.", exception);
+        }
+        throw InstallerException.Refused("camera-module.json must contain a JSON object. Restore it from a backup before retrying cameraagent upgrade.");
+    }
+
+    private static bool HasRetiredPresentation(JsonArray steps)
+        => steps.OfType<JsonObject>().Any(step =>
+            InstallerPresentationGraph.IsRetiredLayer(InstallerPresentationGraph.StringValue(step["type"])));
+
+    private static async Task<bool> CanKeepActiveImageAsync(InstallationPaths paths, CancellationToken cancellationToken)
+        => (await ReadConfigurationFileAsync(ConfigurationPath(paths), cancellationToken).ConfigureAwait(false))?.Steps is
+        { Count: > 0 } steps && !HasRetiredPresentation(steps);
+
+    private static ConfigurationFile? MigratePresentation(ConfigurationFile file, Guid instanceId)
+    {
+        if (file.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
+        if (file.Document["pipeline"] is not JsonObject pipeline ||
+            InstallerPresentationGraph.StringValue(pipeline["schemaVersion"]) != CapturePipelineSchemaVersions.ExplicitV2 ||
+            steps.Any(static step => step is not JsonObject) ||
+            InstallerPresentationGraph.MatchLegacy(steps.Cast<JsonObject>().ToArray()) is not { } replacements)
+            throw CameraConfigurationRefusals.CustomRetiredPresentation(instanceId);
+
+        var migrated = (JsonObject)file.Document.DeepClone();
+        var migratedSteps = migrated["pipeline"]!["steps"]!.AsArray();
+        for (var index = 0; index < migratedSteps.Count; index++)
+        {
+            var id = InstallerPresentationGraph.StringValue(migratedSteps[index]!["id"])!;
+            if (replacements.TryGetValue(id, out var replacement))
+                migratedSteps[index] = InstallerPresentationGraph.ToJson(replacement);
+        }
+        return ParseConfigurationFile(migrated.ToJsonString(IndentedConfiguration));
+    }
+
+    private static async Task<ConfigurationTransition?> PlanConfigurationTransitionAsync(
+        InstallationPaths paths, InstanceManifest manifest, ImageInstallationIdentity candidate, DockerClient docker,
+        bool rollback, CancellationToken cancellationToken)
+    {
+        var current = await ReadConfigurationFileAsync(ConfigurationPath(paths), cancellationToken).ConfigureAwait(false);
+        if (current is null) return null;
+        if (!rollback)
+        {
+            if (current.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
+
+            // Earlier releases keep their existing re-run contract. The beta.4 target declares the
+            // current presentation generation, including dynamic Frame Facts preview geometry.
+            var (_, label) = await docker.TryReadImageLabelAsync(candidate.ImmutableReference, CameraConfigurationDefaults.ImageLabel,
+                cancellationToken).ConfigureAwait(false);
+            if (CameraConfigurationDefaults.DeclaredByImage(label) < InstallerPresentationGraph.PreviewGeometryGeneration)
+                return null;
+
+            return new(current, MigratePresentation(current, manifest.InstanceId)!);
+        }
+
+        if (manifest.PreviousStateSnapshot is not { } previous) return null;
+        var previousRoot = Path.Combine(paths.OperationsRoot, "lifecycle", previous.OperationId.ToString("D"));
+        var priorCandidate = await ReadConfigurationFileAsync(Path.Combine(previousRoot, CandidateConfigurationFileName),
+            cancellationToken, retained: true).ConfigureAwait(false);
+        if (priorCandidate is null || priorCandidate.Sha256 != manifest.ConfigurationSha256) return null;
+        if (current.Sha256 != priorCandidate.Sha256)
+            throw InstallerException.Refused("camera-module.json changed after the image upgrade. Back up the edits and restore the configuration used by the current image before rolling back.");
+        var priorOriginal = await ReadConfigurationFileAsync(Path.Combine(previousRoot, PreviousConfigurationFileName),
+            cancellationToken, retained: true).ConfigureAwait(false);
+        if (priorOriginal is null ||
+            MigratePresentation(priorOriginal, manifest.InstanceId)?.Sha256 != priorCandidate.Sha256 &&
+            MigratePresentation(priorCandidate, manifest.InstanceId)?.Sha256 != priorOriginal.Sha256)
+            throw new InstallerException("The previous image's camera-module.json backup cannot be verified.");
+        return new(current, priorOriginal);
+    }
+
+    private static async Task<ConfigurationTransition?> ReadConfigurationTransitionAsync(
+        string operationRoot, LifecycleOperationState operation, CancellationToken cancellationToken)
+    {
+        if (operation.ConfigurationChange is not { } change) return null;
+        var original = await ReadConfigurationFileAsync(Path.Combine(operationRoot, PreviousConfigurationFileName),
+            cancellationToken, retained: true).ConfigureAwait(false);
+        var candidate = await ReadConfigurationFileAsync(Path.Combine(operationRoot, CandidateConfigurationFileName),
+            cancellationToken, retained: true).ConfigureAwait(false);
+        if (original is null || candidate is null ||
+            original.Sha256 != change.OriginalFileSha256 || ReadConfigurationIdentity(candidate) != change.Candidate)
+            throw new InstallerException("The camera-module.json recovery files do not match the retained image operation.");
+        return new(original, candidate);
+    }
+
+    private static async Task PublishConfigurationAsync(
+        InstallationPaths paths, ConfigurationFile expected, ConfigurationFile target, CancellationToken cancellationToken)
+    {
+        var path = ConfigurationPath(paths);
+        var current = await ReadConfigurationFileAsync(path, cancellationToken).ConfigureAwait(false);
+        if (current?.Sha256 == target.Sha256) return;
+        if (current?.Sha256 != expected.Sha256)
+            throw new InstallerException("camera-module.json changed during the image operation. Preserve the edited file and restore the expected configuration from the operation's backup before resuming.");
+        SafeFileSystem.WriteTextAtomic(path, target.Text);
+    }
+
+    internal static GeneratedConfiguration RecognizeMigratedPresentation(GeneratedConfiguration historical)
+    {
+        var file = ParseConfigurationFile(historical.Json);
+        var migrated = MigratePresentation(file, Guid.Empty);
+        return migrated is null ? historical : historical with { Json = migrated.Text, Sha256 = migrated.Sha256 };
+    }
+
+    private static bool ValidConfigurationIdentity(LifecycleConfigurationIdentity identity)
+        => IsSha256(identity.ConfigurationSha256) && IsSha256(identity.RigProfileSha256) &&
+            IsSha256(identity.ScheduleSha256) && !string.IsNullOrWhiteSpace(identity.RigProfileName) &&
+            !string.IsNullOrWhiteSpace(identity.RigProfileVersion) && !string.IsNullOrWhiteSpace(identity.ScheduleSchemaVersion);
+}
