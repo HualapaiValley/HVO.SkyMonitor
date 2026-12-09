@@ -164,6 +164,50 @@ public sealed partial class QuarantinedReadinessTests
     }
 
     [TestMethod]
+    public async Task WaitForHealth_DeadlineCancelsNextProbe_PreservesDiskPressureDiagnostic()
+    {
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
+        var probeStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new ScriptedHandler(async (request, count, token) =>
+        {
+            if (count == 4)
+            {
+                Assert.AreEqual("/health", request.RequestUri!.AbsolutePath);
+                var responseDelay = Task.Delay(Timeout.InfiniteTimeSpan, token);
+                probeStarted.SetResult(token);
+                await responseDelay;
+            }
+
+            return count switch
+            {
+                1 or 3 => new HttpResponseMessage(HttpStatusCode.OK),
+                2 => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent(Health(0, null, "disk-pressure"))
+                },
+                _ => throw new AssertFailedException("Unexpected readiness probe.")
+            };
+        });
+        var wait = StartHealthWait(CreateClient(handler, clock), HealthTimeout);
+
+        var deadline = await ExpectTimerAsync(clock, HealthTimeout);
+        var poll = await ExpectPollAsync(clock, handler, requests: 2);
+        clock.Advance(poll, PollInterval);
+        var probeToken = await probeStarted.Task.WaitAsync(TestWatchdog);
+        Assert.IsFalse(probeToken.IsCancellationRequested);
+        clock.Advance(deadline, HealthTimeout - PollInterval);
+
+        var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() => wait.WaitAsync(TestWatchdog));
+        Assert.IsTrue(probeToken.IsCancellationRequested);
+        Assert.AreEqual(4, handler.RequestCount);
+        StringAssert.Contains(failure.Message, "Unhealthy checks: disk-pressure.", StringComparison.Ordinal);
+        StringAssert.Contains(failure.Message, "HTTP 503", StringComparison.Ordinal);
+        StringAssert.Contains(failure.Message, "Check the affected volume and free space or grow it if capacity is low.", StringComparison.Ordinal);
+        Assert.DoesNotContain("No complete health report was received.", failure.Message);
+    }
+
+    [TestMethod]
+    [DataRow("catalog-mismatch", "CameraAgent readiness report or catalog identity does not match the instance.")]
     [DataRow("http-error", "CameraAgent /alive returned HTTP 200 and /health returned HTTP 502.")]
     [DataRow("invalid-json", "invalid start of a value")]
     [DataRow("no-unhealthy-checks", "CameraAgent /health returned HTTP 503.")]
@@ -181,6 +225,10 @@ public sealed partial class QuarantinedReadinessTests
             },
             4 => finalProbe switch
             {
+                "catalog-mismatch" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(Health(0, null).Replace("\"4.4\"", "\"4.5\"", StringComparison.Ordinal))
+                },
                 "http-error" => new HttpResponseMessage(HttpStatusCode.BadGateway),
                 "invalid-json" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("x") },
                 "no-unhealthy-checks" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent(Health(0, null)) },

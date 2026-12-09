@@ -119,11 +119,6 @@ internal sealed class OwnerBootstrapClient(
             while (true)
             {
                 probeToken.ThrowIfCancellationRequested();
-                if (unhealthyChecks.Length > 0)
-                {
-                    unhealthyChecks = [];
-                    latest = null;
-                }
                 try
                 {
                     using var alive = await client.GetAsync(new Uri("/alive", UriKind.Relative), probeToken).ConfigureAwait(false);
@@ -139,6 +134,7 @@ internal sealed class OwnerBootstrapClient(
                             probeToken.ThrowIfCancellationRequested();
                             return;
                         }
+                        unhealthyChecks = [];
                         latest = "CameraAgent readiness report or catalog identity does not match the instance.";
                     }
                     else if (health.StatusCode == HttpStatusCode.ServiceUnavailable)
@@ -158,15 +154,18 @@ internal sealed class OwnerBootstrapClient(
                     }
                     else
                     {
+                        unhealthyChecks = [];
                         latest = $"CameraAgent /alive returned HTTP {(int)alive.StatusCode} and /health returned HTTP {(int)health.StatusCode}.";
                     }
                 }
                 catch (OperationCanceledException) when (!probeToken.IsCancellationRequested)
                 {
+                    unhealthyChecks = [];
                     latest = "A CameraAgent health probe timed out.";
                 }
                 catch (Exception exception) when (exception is HttpRequestException or JsonException or InvalidOperationException or KeyNotFoundException)
                 {
+                    unhealthyChecks = [];
                     latest = exception.Message;
                 }
                 await Task.Delay(TimeSpan.FromSeconds(2), timeProvider, probeToken).ConfigureAwait(false);
