@@ -9,7 +9,7 @@ using Microsoft.Extensions.Logging;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Configuration;
 
-public sealed class CameraAgentConfigurationInitializer(
+public sealed partial class CameraAgentConfigurationInitializer(
     ICameraAgentConfigurationLoader loader,
     ICameraAgentConfigurationAccessor accessor,
     ICaptureProcessingPipelineFactory pipelineFactory,
@@ -18,7 +18,9 @@ public sealed class CameraAgentConfigurationInitializer(
     SqliteCalibrationLibraryStore? calibrationLibrary = null,
     SqliteNamedRigProfileStore? namedRigProfiles = null,
     DeploymentLocation.IDeploymentLocationStore? deploymentLocationStore = null,
-    IHostApplicationLifetime? hostLifetime = null) : IHostedService
+    IHostApplicationLifetime? hostLifetime = null,
+    Func<CameraModuleConfig, CancellationToken, Task>? applyProductDefaults = null,
+    Func<CancellationToken, Task>? seedNightlyDefaults = null) : IHostedService
 {
     private readonly ICameraAgentConfigurationLoader _loader = loader;
     private readonly ICameraAgentConfigurationAccessor _accessor = accessor;
@@ -29,7 +31,7 @@ public sealed class CameraAgentConfigurationInitializer(
     private readonly SqliteNamedRigProfileStore? _namedRigProfiles = namedRigProfiles;
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "A failed pending physical SDK check must not block startup of the independently verified active rig; no exception detail is exposed.")]
+        Justification = "Optional product initialization failures must leave capture available; no exception detail is exposed.")]
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         var config = await _loader.LoadAsync(cancellationToken).ConfigureAwait(false);
@@ -76,9 +78,35 @@ public sealed class CameraAgentConfigurationInitializer(
         }
         var graph = _scheduleStore is null ? _pipelineFactory.CreateBootstrapGraph(config) : _pipelineFactory.CreateActiveProfileGraph(config);
         graph.DisposeSteps();
+        try
+        {
+            if (applyProductDefaults is not null)
+                await applyProductDefaults(config, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            NightlyPresetsUnavailable(_logger, exception);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
         _accessor.SetConfiguration(config);
         _logger.ConfigurationInitialized(config.ModuleType);
+
+        try
+        {
+            if (seedNightlyDefaults is not null)
+                await seedNightlyDefaults(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            NightlySeedUnavailable(_logger, exception);
+        }
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    [LoggerMessage(11304, LogLevel.Warning, "Installer nightly product presets could not be resolved. Capture configuration can still be used.")]
+    private static partial void NightlyPresetsUnavailable(ILogger logger, Exception exception);
+
+    [LoggerMessage(11305, LogLevel.Warning, "Installer nightly automation defaults could not be saved. Seeding will retry on the next start.")]
+    private static partial void NightlySeedUnavailable(ILogger logger, Exception exception);
 }

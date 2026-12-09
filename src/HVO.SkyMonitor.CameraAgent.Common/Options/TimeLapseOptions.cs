@@ -10,7 +10,9 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Options;
 /// <summary>Local-only background video settings; automation definitions choose hourly and/or sunrise-day windows.</summary>
 public sealed class TimeLapseOptions : IValidatableObject
 {
-    public bool Enabled { get; init; }
+    private bool _enabled;
+
+    public bool Enabled { get => _enabled; init => _enabled = value; }
     public string? RigProfileSha256 { get; init; }
     [Range(128, 1280)]
     public int MaximumDimension { get; init; } = 1280;
@@ -21,6 +23,12 @@ public sealed class TimeLapseOptions : IValidatableObject
     public long MaximumPublishedBytes { get; init; } = 32L * 1024 * 1024 * 1024;
     [Range(0L, 1024L * 1024 * 1024 * 1024)]
     public long MinimumFreeBytes { get; init; } = 2L * 1024 * 1024 * 1024;
+
+    internal void DeferIfUnpinned()
+    {
+        if (RigProfileSha256 is null)
+            _enabled = false;
+    }
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {

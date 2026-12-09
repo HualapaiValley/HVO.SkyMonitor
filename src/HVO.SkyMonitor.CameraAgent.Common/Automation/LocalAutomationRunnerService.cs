@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -28,19 +30,32 @@ public sealed partial class LocalAutomationRunnerService(
     LocalAutomationTelemetry? telemetry = null,
     LocalAutomationWindowPlanner? windowPlanner = null,
     LocalAutomationOffSweepWorker? offSweepWorker = null,
-    IOptions<SmallBodyOptions>? smallBodies = null) : BackgroundService
+    IOptions<SmallBodyOptions>? smallBodies = null,
+    ICameraAgentConfigurationAccessor? installedConfiguration = null,
+    IConfiguration? configuration = null) : BackgroundService
 {
     private readonly LocalAutomationOptions _options = options.Value.Automation;
+    private bool _storeInitializationPending;
     private string? _lastOffSweepDefinitionId;
 
     /// <summary>
-    /// Initializes the durable store before the host is considered started. Doing it here rather than in
-    /// <see cref="ExecuteAsync"/> makes the fail-closed contract structural: a drifted, corrupt, or
-    /// unreadable store fails host startup instead of letting the host serve traffic and stop later.
+    /// Verifies durable automation state before running any task. On installer deployments, capture can
+    /// start independently of automation and the runner retries verification on its own poll.
     /// </summary>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Installer capture startup is independent of the optional automation store.")]
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
-        await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException &&
+            configuration is not null && InstalledNightlyDefaultsSource.Requested(configuration))
+        {
+            _storeInitializationPending = true;
+            InstalledStoreUnavailable(logger, exception);
+        }
         await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -100,6 +115,11 @@ public sealed partial class LocalAutomationRunnerService(
         IReadOnlyList<LocalAutomationRunnerEntry> entries;
         try
         {
+            if (_storeInitializationPending)
+            {
+                await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+                _storeInitializationPending = false;
+            }
             entries = await store.GetRunnerViewAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -164,6 +184,10 @@ public sealed partial class LocalAutomationRunnerService(
         long? captureSequence,
         CancellationToken cancellationToken)
     {
+        if (installedConfiguration is { IsConfigured: false } && entry.Definition.TaskKind is
+            LocalAutomationTaskKind.StillImageGeneration or LocalAutomationTaskKind.TimeLapseGeneration)
+            return;
+
         var occurrenceStore = store as ILocalAutomationOccurrenceStore;
         var queuedDefinition = occurrenceStore is null ? null
             : await occurrenceStore.GetQueuedDefinitionAsync(entry.Definition.DefinitionId, cancellationToken).ConfigureAwait(false);
@@ -423,6 +447,9 @@ public sealed partial class LocalAutomationRunnerService(
 
     [LoggerMessage(7404, LogLevel.Warning, "The local automation sweep could not read durable state.")]
     private static partial void SweepFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(11306, LogLevel.Warning, "The installer automation store could not be verified. Capture can start while automation retries.")]
+    private static partial void InstalledStoreUnavailable(ILogger logger, Exception exception);
 
     [LoggerMessage(7405, LogLevel.Warning,
         "The durable capture sequence is unavailable; capture-relative automations stay pending.")]

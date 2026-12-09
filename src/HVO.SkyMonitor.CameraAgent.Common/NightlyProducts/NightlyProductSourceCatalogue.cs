@@ -18,6 +18,11 @@ public sealed record NightlyProductSourceCatalogueState(
 public sealed class NightlyProductSourceCatalogue(
     IProcessingGraphOperations graphs, ICameraAgentConfigurationAccessor configuration, ICaptureProcessingPipelineFactory factory)
 {
+    /// <summary>Selects the standard installer preview, or the sole eligible preview in a custom graph.</summary>
+    public static NightlyProductSourceChoice? SelectInstallerSource(IReadOnlyList<NightlyProductSourceChoice> sources) =>
+        sources.SingleOrDefault(static source => string.Equals(source.NodeId, "NightlyPreview", StringComparison.OrdinalIgnoreCase))
+        ?? (sources is [var soleSource] ? soleSource : null);
+
     public async ValueTask<NightlyProductSourceCatalogueState> ReadAsync(CancellationToken cancellationToken)
     {
         if (!configuration.IsConfigured)
@@ -25,13 +30,19 @@ public sealed class NightlyProductSourceCatalogue(
 
         var profile = await configuration.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
         var registry = await graphs.GetRegistryAsync(cancellationToken).ConfigureAwait(false);
-        var revision = await graphs.ReadRevisionDefinitionAsync(registry.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+        return await ReadActiveSourcesAsync(profile, registry.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask<NightlyProductSourceCatalogueState> ReadActiveSourcesAsync(
+        CameraModuleConfig profile, string activeRevisionId, CancellationToken cancellationToken)
+    {
+        var revision = await graphs.ReadRevisionDefinitionAsync(activeRevisionId, cancellationToken).ConfigureAwait(false);
         var rigIdentity = RigProjectionContextFactory.CreateProfileHashSha256(profile.Rig);
         if (revision is null)
-            return new(registry.ActiveRevisionId, rigIdentity, []);
+            return new(activeRevisionId, rigIdentity, []);
 
         var plan = factory.PreviewRetainedPlan(profile with { Pipeline = revision.Pipeline });
-        return new(registry.ActiveRevisionId, rigIdentity, Project(plan, profile.Rig, registry.ActiveRevisionId, rigIdentity));
+        return new(activeRevisionId, rigIdentity, Project(plan, profile.Rig, activeRevisionId, rigIdentity));
     }
 
     /// <summary>Checks a draft against the same published still-source contract as the active graph.</summary>

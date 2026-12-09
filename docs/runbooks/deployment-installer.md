@@ -480,6 +480,50 @@ continues to hash that baseline file. Upgrade and reinstall preserve it and its
 canonical identity. Canonical JSON hashing ignores whitespace and property order.
 Use the active-rig setting to change lighting on an existing installation.
 
+### Nightly products and time-lapses
+
+Fresh installs enable `NightlyProducts` and `TimeLapses`. At startup, CameraAgent
+binds the still-product preset to the durable fixed-transfer `NightlyPreview`
+in the active graph and pins both producers to the active rig. The CameraAgent
+image includes FFmpeg and ffprobe for video generation.
+
+Open **Operations → Automations → Definitions** to edit or disable the four
+enabled defaults, **Keogram**, **Star trail**, **Daily summary**, and **Time-lapse**.
+They run when the local sunrise-to-sunrise reporting period closes, after a
+15-minute publication allowance. The star trail selects captures at or below
+−18° geometric solar altitude. The other definitions select all actual
+sources in the period.
+
+After an upgrade, CameraAgent derives defaults from the active rig and graph
+and respects explicit producer settings. It checks still and time-lapse
+definitions independently. A saved definition, including a disabled one, or
+retained revision history prevents seeding defaults of that task kind.
+Restarting preserves definition versions and disabled states. New schedules
+start with the next eligible close. Use **Backfill** for earlier reporting
+periods within the supported lookback. A rig or fixed-transfer recipe change
+can require rebinding an older definition to the new preset in Automations.
+See the [local automation runbook](cameraagent-local-automation.md#installer-defaults).
+
+An image upgrade from `v0.10.0-beta.3` keeps the generation 4 graph. Its
+`CombinedPreview` uses an adaptive transfer, so the upgrade enables time-lapses
+and seeds **Time-lapse**. To adopt the generation 6 graph on the existing Silo
+installation, open **Operations → Pipeline → Named graphs → New draft graph**.
+This starts with the current installer template. Review it, choose **Save as
+draft**, then **Validate** and **Activate** the new revision in **Named graphs**.
+For a customized graph, keep your settings by adding the
+[durable fixed-transfer preview](cameraagent-still-products.md#source-configuration-and-preset-identity)
+to a draft of the active revision and activating that revision instead.
+With the new graph active, choose **Operations → Control → Restart
+CameraAgent** or run `hvo-sky restart`. CameraAgent binds `NightlyPreview` and
+seeds the three still schedules if the still task kind has no saved definitions
+or retained history.
+
+Fresh installs write the `CameraAgent__InstallerNightlyDefaults` setting in
+`config/secrets`. On the prior filesystem layout, the first installer re-run
+after upgrade writes the new secret file and redeploys once. On Silo, completed
+installer re-runs verify the retained deployment. The upgraded image uses the
+retained installer location setting to enable defaults.
+
 ### Re-running an install
 
 For a completed Silo installation, supply its recorded instance ID (`--instance-id`,

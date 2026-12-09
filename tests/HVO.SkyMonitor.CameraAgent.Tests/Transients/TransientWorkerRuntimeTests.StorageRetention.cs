@@ -126,9 +126,13 @@ public sealed partial class TransientWorkerRuntimeTests
                 Enabled = automaticTimeLapses,
                 RigProfileSha256 = RigProjectionContextFactory.CreateProfileHashSha256(configuration.Rig)
             };
+            var captureConfiguration = new Mock<ICameraAgentConfigurationAccessor>();
+            var captureReady = true;
+            captureConfiguration.SetupGet(accessor => accessor.IsConfigured).Returns(() => captureReady);
+            captureConfiguration.Setup(accessor => accessor.WaitForConfigurationAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync(configuration);
             using var provider = CreateProvider(root, timeProvider: clock, timeLapses: presetOptions, optionalMaximumPendingCount: 150,
-                configureServices: services => services.AddSingleton(locations.Object));
-            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+                configureServices: services => services.AddSingleton(locations.Object).AddSingleton(captureConfiguration.Object));
             await StageVirtualFramesAsync(provider, configuration, epoch, firstDistinctByte: 0).ConfigureAwait(false);
             await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
 
@@ -156,6 +160,10 @@ public sealed partial class TransientWorkerRuntimeTests
             await StageVirtualFramesAsync(provider, configuration, epoch.AddSeconds(25), frameCount: 100, firstDistinctByte: 5)
                 .ConfigureAwait(false);
             await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+            captureReady = false;
+            Assert.AreEqual("within-policy", await DecisionAsync().ConfigureAwait(false),
+                "The initial sweep waits for capture configuration before trusting the shorter detection age.");
+            captureReady = true;
             Assert.AreEqual(automaticTimeLapses ? "held-reference" : "expire-role", await DecisionAsync().ConfigureAwait(false));
 
             var policy = new LocalAutomationSourceWindowPolicy(LocalAutomationSourceWindowPolicy.CurrentVersion,

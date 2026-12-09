@@ -198,7 +198,15 @@ public sealed class LocalAutomationStoreTests
     public async Task SaveAsync_RetiresTheOldestRevisionsBeyondTheRetentionBound()
     {
         using var store = await CreateInitializedStoreAsync().ConfigureAwait(false);
-        await store.SaveAsync(SaveRequest(), CancellationToken.None).ConfigureAwait(false);
+        _registry.Triggers.Add(LocalAutomationTriggerKind.SourceWindowClosed);
+        var original = SaveRequest() with
+        {
+            TaskKind = LocalAutomationTaskKind.StillImageGeneration,
+            TriggerKind = LocalAutomationTriggerKind.SourceWindowClosed,
+            TriggerInterval = 1,
+            SourceWindow = LocalAutomationWindowTests.Policy(LocalAutomationSourceWindowKind.SunriseDay)
+        };
+        Assert.AreEqual(LocalAutomationCommandStatus.Applied, (await store.SaveAsync(original, default).ConfigureAwait(false)).Status);
         for (var version = 1; version <= LocalAutomationContract.MaximumRetainedRevisions + 5; version++)
         {
             var result = await store.SaveAsync(
@@ -218,6 +226,10 @@ public sealed class LocalAutomationStoreTests
             await CountAsync("automation_definition_revisions").ConfigureAwait(false));
         Assert.AreEqual(LocalAutomationContract.MaximumProjectedRevisions, definition.History.Count);
         Assert.AreEqual(definition.Version, definition.History[0].Version);
+        await store.SeedNightlyDefaultsAsync([original with { DefinitionId = "default-still", IdempotencyKey = "seed-still" }], default)
+            .ConfigureAwait(false);
+        Assert.AreEqual(definition.Definition.DefinitionId,
+            Assert.ContainsSingle((await store.GetStateAsync(default).ConfigureAwait(false)).Definitions).Definition.DefinitionId);
     }
 
     [TestMethod]
@@ -284,6 +296,17 @@ public sealed class LocalAutomationStoreTests
     public async Task RemoveAsync_BoundsTheRevisionsAndRunsOfDefinitionsThatNoLongerExist()
     {
         using var store = await CreateInitializedStoreAsync().ConfigureAwait(false);
+        _registry.Triggers.Add(LocalAutomationTriggerKind.SourceWindowClosed);
+        var video = SaveRequest(definitionId: "video", key: "save-video") with
+        {
+            TaskKind = LocalAutomationTaskKind.TimeLapseGeneration,
+            TriggerKind = LocalAutomationTriggerKind.SourceWindowClosed,
+            TriggerInterval = 1,
+            SourceWindow = LocalAutomationWindowTests.Policy(LocalAutomationSourceWindowKind.SunriseDay)
+        };
+        Assert.AreEqual(LocalAutomationCommandStatus.Applied, (await store.SaveAsync(video, default).ConfigureAwait(false)).Status);
+        Assert.AreEqual(LocalAutomationCommandStatus.Applied, (await store.RemoveAsync(
+            new("video", 1, "remove-video", "owner", null), default).ConfigureAwait(false)).Status);
         // A live definition must survive the prune untouched.
         await store.SaveAsync(SaveRequest(definitionId: "kept", key: "kept"), CancellationToken.None)
             .ConfigureAwait(false);
@@ -329,6 +352,8 @@ public sealed class LocalAutomationStoreTests
 
         // Removal frees the definition slot, so the definition cap cannot bound the orphan tail. Without
         // the prune these would be 4 * 90 revisions and 3 * 90 runs.
+        await store.SeedNightlyDefaultsAsync([video with { DefinitionId = "default-video", IdempotencyKey = "seed-video" }], default)
+            .ConfigureAwait(false);
         var state = await store.GetStateAsync(CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual("kept", state.Definitions.Single().Definition.DefinitionId);
         Assert.AreEqual(

@@ -210,7 +210,9 @@ public sealed partial class SqliteLocalAutomationStore
             }
             // The queue head can change after admission was planned. Never claim a retained script
             // without its worker slot, even when the current definition is an inline built-in.
-            if (offSweepAdmission is { } admitted && admitted != _registry.RunsOffSweep(occurrence.Definition))
+            if ((_captureConfiguration is { IsConfigured: false } && occurrence.Definition.TaskKind is
+                    LocalAutomationTaskKind.StillImageGeneration or LocalAutomationTaskKind.TimeLapseGeneration) ||
+                (offSweepAdmission is { } admitted && admitted != _registry.RunsOffSweep(occurrence.Definition)))
             {
                 await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
                 return null;
