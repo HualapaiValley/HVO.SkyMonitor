@@ -44,7 +44,10 @@ if __name__ == "__main__":
 
 from cameraagent_silo_evidence import BASELINE, POWER_LOSS_WINDOWS, SAFE_ID
 from cameraagent_silo_runtime import PIN, sync_directory
-from wave4_release import BASELINE_TAG, WAVE4_TAG, add_release_arguments, check_release_artifact, check_release_claims, select_release
+from wave4_release import (
+    BASELINE_TAG, COMMIT_IDENTITY_FIELDS, add_release_arguments, check_release_artifact, check_release_claims,
+    commit_identity, is_commit_release, release_selector_fields, select_release,
+)
 
 
 SYNTHETIC = "synthetic-example"
@@ -70,6 +73,9 @@ DECISION_NOTES = (
     "approved tag, source commit and release authorization. Verify the selected release's published assets and "
     "attestations before installed trials.",
 )
+BUILD_DECISION_NOTES = (DECISION_NOTES[0],
+                        "Decision 2 pending. Record the approved development/v1 commit, image digests and local "
+                        "asset checksums before installed trials.")
 NANOSECOND = 1_000_000_000
 UTC = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]((?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
@@ -313,27 +319,32 @@ def read_campaign(path):
 
 def release_gate(record, expected_release):
     fields(record, "release")
-    if "tag" in record and record["tag"] != expected_release["tag"]:
+    dev = is_commit_release(expected_release)
+    if "tag" in record and record["tag"] != expected_release.get("tag"):
         raise UnsafeInput("unexpected release tag in campaign sheet")
+    approval = "ownerBuildRef" if dev else "ownerReleaseCutRef"
     extra_fields = ("sourceCommit", "cameraAgentImageDigest", "checksumsSha256", "checksumsVerified",
-                    "provenanceVerified", "ownerReleaseCutRef", "verificationEvidence")
+                    "provenanceVerified", approval, "verificationEvidence")
     for key, expected in expected_release.items():
         if key in record:
             require(record[key] == expected, f"unexpected release {key}")
     for key, pattern in (("sourceCommit", COMMIT), ("cameraAgentImageDigest", IMAGE_DIGEST), ("checksumsSha256", SHA256)):
         if key in record:
             token(record[key], key, pattern)
-    if "ownerReleaseCutRef" in record:
-        text(record["ownerReleaseCutRef"], "ownerReleaseCutRef")
+    if approval in record:
+        text(record[approval], approval)
     if "verificationEvidence" in record:
         proof_reference(record["verificationEvidence"])
     for key in ("checksumsVerified", "provenanceVerified"):
         if key in record:
             require(type(record[key]) is bool, f"{key} must be a boolean")
     fields(record, "release", (*expected_release, *extra_fields))
-    for key in ("checksumsVerified", "provenanceVerified"):
-        if not record[key]:
-            raise MissingEvidence(f"{key} is pending")
+    if not record["checksumsVerified"]:
+        raise MissingEvidence("checksumsVerified is pending")
+    if dev:
+        require(record["provenanceVerified"] is False, "development evidence cannot claim release provenance")
+    elif not record["provenanceVerified"]:
+        raise MissingEvidence("provenanceVerified is pending")
     return record
 
 
@@ -457,8 +468,10 @@ def witness_counts(window, witness, verified, cut, checkpoint):
 def preserved_identity(verified, release):
     identity_fields = ("runRootRef", "containersRef", "journalRef", "checksumsSha256", "cameraAgentImageId",
                        "cameraAgentImageDigest", "stockSiloIndexDigest", "osync")
-    before = fields(verified["identityBefore"], "pre-cut identity", identity_fields)
-    after = fields(verified["identityAfter"], "post-cut identity", identity_fields)
+    dev = release and is_commit_release(release)
+    required_identity = (*identity_fields, "sourceCommit") if dev else identity_fields
+    before = fields(verified["identityBefore"], "pre-cut identity", required_identity)
+    after = fields(verified["identityAfter"], "post-cut identity", required_identity)
     require(before == after, "run root, containers, journal or runtime identity changed")
     for key in ("runRootRef", "containersRef", "journalRef"):
         text(before[key], key)
@@ -468,7 +481,8 @@ def preserved_identity(verified, release):
     require(before["stockSiloIndexDigest"] == PIN and before["osync"] == "on",
             "stock Silo pin or MINIO_FS_OSYNC differs")
     if release:
-        require(all(before[key] == release[key] for key in ("checksumsSha256", "cameraAgentImageDigest")),
+        expected = COMMIT_IDENTITY_FIELDS if dev else ("checksumsSha256", "cameraAgentImageDigest")
+        require(all(before[key] == release[key] for key in expected),
                 "runtime identity differs from the approved release")
     return before["runRootRef"]
 
@@ -476,10 +490,11 @@ def preserved_identity(verified, release):
 def verify_window(window, row, release, authorization, mode):
     fields(row, "window receipt", ("windowId", "executionMode", "cutUtc", "checkpointUtc",
                                    "recoveryCompletedUtc", "elapsedFromCutSeconds", "bootIdBefore", "bootIdAfter",
-                                   "equipment", "witness", "verification", "proof"), optional=("releaseTag",))
+                                   "equipment", "witness", "verification", "proof"),
+           optional=("releaseTag", *COMMIT_IDENTITY_FIELDS))
     require(row["windowId"] == window and row["executionMode"] == mode, "window or execution mode does not match")
     if release:
-        check_release_claims(row, release, window)
+        check_release_claims(row, release, window, required=is_commit_release(release))
     cut, cut_utc = utc(row["cutUtc"], "cutUtc")
     checkpoint, checkpoint_utc = utc(row["checkpointUtc"], "checkpointUtc")
     recovered, _ = utc(row["recoveryCompletedUtc"], "recoveryCompletedUtc")
@@ -565,8 +580,9 @@ def collect(sheet, source, files, mode, expected_release):
     published_release = expected_release
     if release:
         with assessment.check("Decision 2 release proof"):
+            identity = {**release, "verificationEvidence": release["verificationEvidence"]["path"]}
             proof = files.copy_proof(source, release["verificationEvidence"],
-                                     release=release if mode == "live" else None, decision2=True)
+                                     release=identity if mode == "live" else None, decision2=True)
             published_release = {**release, "verificationEvidence": proof}
 
     windows = {}
@@ -592,7 +608,8 @@ def collect(sheet, source, files, mode, expected_release):
 
     with assessment.check("Campaign sequence"):
         verify_sequence(windows, recorded_at)
-    checks = {"failed": assessment.failed, "blocked": assessment.blocked, "validatedWindows": list(windows),
+    binding = commit_identity(release) if release and is_commit_release(release) else {}
+    checks = {**binding, "failed": assessment.failed, "blocked": assessment.blocked, "validatedWindows": list(windows),
               "baseline": BASELINE}
     files.write("checks.json", (json_bytes(checks),))
     results = {"evidence": sorted(files.digests)}
@@ -600,13 +617,14 @@ def collect(sheet, source, files, mode, expected_release):
         verdict, note = "fail", " ".join(assessment.failed + assessment.blocked)
     elif assessment.blocked or mode == SYNTHETIC:
         verdict = "blocked"
-        note = " ".join(DECISION_NOTES if mode == SYNTHETIC else assessment.blocked)
+        notes = BUILD_DECISION_NOTES if is_commit_release(expected_release) else DECISION_NOTES
+        note = " ".join(notes if mode == SYNTHETIC else assessment.blocked)
     else:
         verdict, note = "pass", BASELINE_NOTE
         results.update(authorization)
         results["faultWindows"] = {name: {"verdict": "pass", **window.result} for name, window in windows.items()}
     if mode == SYNTHETIC:
-        published_release = expected_release
+        published_release = {**expected_release, **binding}
     return make_manifest(mode, verdict, recorded_at, published_release, results, note, files)
 
 
@@ -641,27 +659,27 @@ def write_bundle(output, build):
 
 def dry_run(sheet_path=None, output=None, *, release_tag=BASELINE_TAG):
     """Publish deterministic planning evidence and report invalid sheet fields."""
-    token(release_tag, "Wave 4 release tag", WAVE4_TAG)
-    expected_release = {"tag": release_tag, **RELEASE_CONTRACT}
+    expected_release = {**release_selector_fields(release_tag), **RELEASE_CONTRACT}
     sheet = read_campaign(sheet_path) if sheet_path is not None else {
         "executionMode": SYNTHETIC, "recordedAt": "2026-12-01T00:00:00Z", "release": expected_release,
     }
     assessment = Assessment()
     recorded_at, _, _ = campaign_header(sheet, assessment, expected_release)
-    report = {"decisionGates": list(DECISION_NOTES), "invalid": assessment.failed, "missing": assessment.blocked,
+    notes = BUILD_DECISION_NOTES if is_commit_release(expected_release) else DECISION_NOTES
+    report = {"decisionGates": list(notes), "invalid": assessment.failed, "missing": assessment.blocked,
               "windowIds": list(POWER_LOSS_WINDOWS)}
 
     def build(files):
         files.write("checks.json", (json_bytes(report),))
         return make_manifest(SYNTHETIC, "blocked", recorded_at, expected_release, {"evidence": ["checks.json"]},
-                             " ".join(DECISION_NOTES), files)
+                             " ".join(notes), files)
 
     return write_bundle(output, build), bool(assessment.failed)
 
 
 def package(sheet_path, receipts, output, *, release_tag=BASELINE_TAG):
     """Publish live evidence from an operator's sanitized local inputs."""
-    token(release_tag, "Wave 4 release tag", WAVE4_TAG)
+    expected_release = {**release_selector_fields(release_tag), **RELEASE_CONTRACT}
     source = argument_path(receipts)
     source_info = source.lstat()
     if not stat.S_ISDIR(source_info.st_mode):
@@ -673,17 +691,20 @@ def package(sheet_path, receipts, output, *, release_tag=BASELINE_TAG):
     ):
         raise UnsafeInput("output must be outside the receipts directory")
     sheet = read_campaign(sheet_path)
-    expected_release = {"tag": release_tag, **RELEASE_CONTRACT}
     return write_bundle(output, lambda files: collect(sheet, source, files, "live", expected_release))
 
 
 def rehearsal_inputs(release_tag=BASELINE_TAG):
     """Generate only synthetic observations with deterministic times and digests."""
-    token(release_tag, "Wave 4 release tag", WAVE4_TAG)
+    selection = release_selector_fields(release_tag)
+    dev = is_commit_release(selection)
+    approval = "ownerBuildRef" if dev else "ownerReleaseCutRef"
     artifacts = {}
+    binding = {**selection, "cameraAgentImageDigest": "sha256:" + "b" * 64,
+               "checksumsSha256": "c" * 64, "stockSiloIndexDigest": PIN} if dev else {}
 
     def proof(path, label):
-        data = json_bytes({"executionMode": SYNTHETIC, "observation": label})
+        data = json_bytes({**binding, "executionMode": SYNTHETIC, "observation": label})
         artifacts[path] = data
         return {"path": path, "sha256": hashlib.sha256(data).hexdigest()}
 
@@ -694,10 +715,10 @@ def rehearsal_inputs(release_tag=BASELINE_TAG):
         "executionMode": SYNTHETIC, "recordedAt": "2026-12-01T00:05:00Z",
         "powerLoss": {**auth, **TARGET, "authorizedFromUtc": "2026-12-01T00:00:00Z",
                       "authorizedUntilUtc": "2026-12-01T00:05:00Z", "recoveryLimitSeconds": 30},
-        "release": {"tag": release_tag, **RELEASE_CONTRACT,
-                    "sourceCommit": "a" * 40, "cameraAgentImageDigest": "sha256:" + "b" * 64,
-                    "checksumsSha256": "c" * 64, "checksumsVerified": True, "provenanceVerified": True,
-                    "ownerReleaseCutRef": "example-release-decision",
+        "release": {"sourceCommit": "a" * 40, **selection, **RELEASE_CONTRACT,
+                    "cameraAgentImageDigest": "sha256:" + "b" * 64,
+                    "checksumsSha256": "c" * 64, "checksumsVerified": True, "provenanceVerified": not dev,
+                    approval: "example-build-decision" if dev else "example-release-decision",
                     "verificationEvidence": proof("proof/release.json", "simulated release verification")},
     }
     receipts = {}
@@ -711,12 +732,15 @@ def rehearsal_inputs(release_tag=BASELINE_TAG):
             "cameraAgentImageId": "sha256:" + "d" * 64, "cameraAgentImageDigest": sheet["release"]["cameraAgentImageDigest"],
             "stockSiloIndexDigest": PIN, "osync": "on",
         }
+        if dev:
+            identity["sourceCommit"] = release_tag
         acknowledged = {"groupId": f"{window}-ack", "revisionId": "raw-1"}
         visible = {"groupId": f"{window}-complete", "revisionId": "raw-1"}
         hidden = {"groupId": f"{window}-hidden", "revisionId": "raw-1"}
         boundary = "staging" if window == "admission" else window
         receipts[window] = {
-            "executionMode": SYNTHETIC, "releaseTag": release_tag, "windowId": window,
+            "executionMode": SYNTHETIC, "windowId": window,
+            **(commit_identity(sheet["release"]) if dev else {"releaseTag": release_tag}),
             "cutUtc": cut, "checkpointUtc": checkpoint,
             "recoveryCompletedUtc": prefix + "15.000000002Z", "elapsedFromCutSeconds": 10.000000001,
             "bootIdBefore": f"00000000-0000-4000-8000-{minute:012x}",
@@ -746,7 +770,7 @@ def rehearsal_inputs(release_tag=BASELINE_TAG):
 
 def simulate(output=None, *, release_tag=BASELINE_TAG):
     sheet, receipts, artifacts = rehearsal_inputs(release_tag)
-    expected_release = {"tag": release_tag, **RELEASE_CONTRACT}
+    expected_release = {**release_selector_fields(release_tag), **RELEASE_CONTRACT}
     with tempfile.TemporaryDirectory(prefix=".wave4-input-") as directory:
         source = Path(directory)
         for path, contents in artifacts.items():

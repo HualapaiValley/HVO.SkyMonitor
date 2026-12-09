@@ -25,7 +25,10 @@ from urllib.parse import urlsplit
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wave4_release import BASELINE_TAG, WAVE4_TAG, add_release_arguments, select_release
+from wave4_release import (
+    BASELINE_TAG, add_release_arguments, check_release_claims, check_release_receipt, check_release_selection,
+    commit_identity, is_commit, release_selector_fields, select_release,
+)
 
 
 SILO = "/api/v1/operations/silo/"
@@ -544,6 +547,7 @@ class CampaignOptions:
     pin_min_bytes: int = DEFAULT_PIN_MIN_BYTES
     interrupt_batch_hook: Optional[Callable[[dict], dict]] = None
     release_tag: str = BASELINE_TAG
+    release_receipt: Optional[dict] = None
 
 
 def selections(options):
@@ -568,11 +572,17 @@ def selections(options):
     return result
 
 
-def call_hook(hook, context, purpose):
+def call_hook(hook, context, purpose, identity=None):
     try:
-        return hook(dict(context))
+        observation = hook({**context, **({"releaseIdentity": identity.copy()} if identity else {})})
     except Exception:
         raise QualificationError(f"restore {purpose} hook failed") from None
+    if identity:
+        try:
+            check_release_claims(observation, identity, f"restore {purpose} observation", required=True)
+        except ValueError as error:
+            raise QualificationError(str(error)) from error
+    return observation
 
 
 class TransferTiming:
@@ -605,10 +615,10 @@ class TransferTiming:
             require(elapsed >= 0, "restore transfer interval must not be negative")
             self.transfer_seconds += elapsed
 
-    def control(self, hook, context, purpose):
+    def control(self, hook, context, purpose, identity=None):
         started = self.now()
         try:
-            return call_hook(hook, context, purpose)
+            return call_hook(hook, context, purpose, identity)
         finally:
             self.control_seconds += self.since(started)
 
@@ -665,7 +675,7 @@ class WindowCoverage:
 
 
 class Campaign:
-    def __init__(self, options, api, output, restart_hook, lease_expiry_hook, telemetry_probe, clock):
+    def __init__(self, options, api, output, restart_hook, lease_expiry_hook, telemetry_probe, clock, identity):
         self.options = options
         self.api = api
         self.output = output
@@ -673,16 +683,17 @@ class Campaign:
         self.lease_expiry_hook = lease_expiry_hook
         self.telemetry_probe = telemetry_probe
         self.clock = clock
+        self.identity = identity
         self.artifacts = []
         self.baseline = Decimal(str(options.same_route_tcp_mbps)) if options.same_route_tcp_mbps is not None else None
-        self.report = {"formatVersion": 1, "releaseTag": options.release_tag,
+        self.report = {"formatVersion": 1, **(identity or {"releaseTag": options.release_tag}),
                        "windows": {}, "restartCheckpointAudit": None, "leasePinAudit": None,
                        "batchInterruptionAudit": None, "statusCacheMaximumBytes": None,
                        "sameRouteTcpMbps": float(self.baseline) if self.baseline is not None else None,
                        "thresholds": {"restoreMbps": int(MIN_MBPS), "restoreToTcpFraction": float(MIN_TCP_FRACTION)}}
 
     def save_artifact(self, path, record):
-        checksum = save_record(self.output, path, record)
+        checksum = save_record(self.output, path, {**record, **self.identity})
         self.artifacts.append({"path": path, "sha256": checksum})
         return checksum
 
@@ -759,7 +770,7 @@ class Campaign:
                  "inputId": item["id"], "inputRevision": item["revision"], "inputRole": item["role"],
                  "inputBytes": length, "verified": False}
         self.report["leasePinAudit"] = audit
-        witness = timing.control(self.lease_expiry_hook, audit, "lease-expiry")
+        witness = timing.control(self.lease_expiry_hook, audit, "lease-expiry", self.identity)
         require(isinstance(witness, dict) and witness.get("expiryObserved") is True
                 and witness.get("pinActiveAtExpiry") is True, "restore lease expiry and active pin were not witnessed")
         audit.update(expiryObserved=True, pinActiveAtExpiry=True, witnessedAt=utc_now())
@@ -768,7 +779,7 @@ class Campaign:
         audit = {"window": name, "batch": number, "selectionSha256": frozen.selection_sha,
                  "pageCursorSha256": fingerprint(frozen.page), "retryObserved": False}
         self.report["batchInterruptionAudit"] = audit
-        witness = timing.control(self.options.interrupt_batch_hook, audit, "batch interruption")
+        witness = timing.control(self.options.interrupt_batch_hook, audit, "batch interruption", self.identity)
         audit["triggered"] = field(witness, "triggered", bool)
 
     def batch(self, name, number, selection, frozen, preview, window, timing, coverage):
@@ -837,7 +848,7 @@ class Campaign:
         audit = {"window": name, "afterBatch": number, "checkpointFile": checkpoint, "checkpointSha256": checksum,
                  "nextCursorSha256": fingerprint(page.next), "startedAt": utc_now(), "verified": False}
         self.report["restartCheckpointAudit"] = audit
-        witness = timing.control(self.restart_hook, audit, "isolated writer restart")
+        witness = timing.control(self.restart_hook, audit, "isolated writer restart", self.identity)
         require(isinstance(witness, dict) and witness.get("ready") is True,
                 "restore writer restart and readiness were not witnessed")
         before, after = (string(witness, key, maximum=256) for key in ("writerBefore", "writerAfter"))
@@ -873,7 +884,7 @@ class Campaign:
         window["exactVersionsAndChecksumsVerified"] = True
         window.update(endedAt=utc_now(), **throughput(window["verifiedRemoteBytes"], timing.transfer_seconds, self.baseline))
         context = {"window": name, "startedAt": window["startedAt"], "endedAt": window["endedAt"]}
-        sample = call_hook(self.telemetry_probe, context, "telemetry") if self.telemetry_probe else {}
+        sample = call_hook(self.telemetry_probe, context, "telemetry", self.identity) if self.telemetry_probe else {}
         require(isinstance(sample, dict), "restore telemetry must return an object")
         measurements = {key: count(sample, key) if key in sample else None for key in TELEMETRY_FIELDS}
         measured_cache = measurements["configuredCacheBytes"]
@@ -987,11 +998,11 @@ class Campaign:
         for key in ("peakPhysicalCacheBytes", "peakStagingBytes"):
             self.report[key] = max((window[key] for window in windows.values() if window.get(key) is not None), default=None)
         self.save_artifact(EVIDENCE, self.report)
-        # The bundle describes this one restore slice. Full Track 1 requires both architectures and release provenance.
+        # The bundle describes this one restore slice. Full Track 1 requires paired installed evidence.
         track_verdict = "fail" if verdict == "failed" else "blocked"
         save_record(self.output, MANIFEST, {"schemaVersion": 1, "executionMode": "live", "verdict": track_verdict,
                     "recordedAt": self.report["recordedAt"],
-                    "release": {"tag": self.options.release_tag, **RELEASE_CONTRACT},
+                    "release": {**RELEASE_CONTRACT, **(self.identity or {"tag": self.options.release_tag})},
                     "tracks": {"populated": {"verdict": track_verdict, "results": {"evidence": [EVIDENCE]},
                                              "note": "Restore campaign only. Full populated qualification requires paired "
                                                      "installed trials and exact-release verification."}},
@@ -1010,8 +1021,21 @@ def run_campaign(options, *, restart_hook=None, lease_expiry_hook=None, telemetr
     A lease hook must witness an active pin at expiry while the file response is open.
     The restart hook must witness a changed writer identity and readiness. An interruption hook arms one batch.
     """
-    require(isinstance(options.release_tag, str) and WAVE4_TAG.fullmatch(options.release_tag),
-            "invalid Wave 4 release tag")
+    release_selector_fields(options.release_tag)
+    identity = {}
+    if is_commit(options.release_tag):
+        receipt = options.release_receipt
+        require(isinstance(receipt, dict) and isinstance(receipt.get("release"), dict),
+                "a pinned commit requires --release-proof with the local build verification receipt")
+        require(telemetry_probe is not None, "a pinned commit requires --telemetry-command to observe the installed identity")
+        release = receipt["release"]
+        check_release_selection(release, options.release_tag)
+        check_release_receipt(receipt, release, "--release-proof")
+        require(all(release.get(key) == value for key, value in RELEASE_CONTRACT.items()),
+                "local build receipt differs from the Wave 4 release contract")
+        identity = commit_identity(release)
+    else:
+        require(options.release_receipt is None, "--release-proof requires a pinned commit")
     requested = selections(options)
     require((options.restart_after_batch is None) == (restart_hook is None)
             and (options.restart_after_batch is None or
@@ -1040,7 +1064,7 @@ def run_campaign(options, *, restart_hook=None, lease_expiry_hook=None, telemetr
     api = RestoreApi(options.base_url, owner_headers(options.owner_headers), options.allow_loopback_http,
                      options.timeout_seconds)
     with evidence_directory(options.output) as output:
-        campaign = Campaign(options, api, output, restart_hook, lease_expiry_hook, telemetry_probe, clock)
+        campaign = Campaign(options, api, output, restart_hook, lease_expiry_hook, telemetry_probe, clock, identity)
         try:
             campaign.preflight()
             for name, selection in requested.items():
@@ -1089,6 +1113,7 @@ def main(argv=None):
         "The restore-campaign.json bundle references the driver result and checkpoints for the wider qualification."))
     parser.add_argument("--base-url", required=True, help="approved isolated CameraAgent origin")
     add_release_arguments(parser, default_help=f"default: {BASELINE_TAG}")
+    parser.add_argument("--release-proof", type=Path, help="owner-only local build verification receipt for a pinned commit")
     parser.add_argument("--owner-headers", default=os.environ.get("OWNER_HEADERS"), type=Path,
                         help="private curl-format header file (defaults to OWNER_HEADERS)")
     parser.add_argument("--output", required=True, type=Path, help="new or empty private evidence directory")
@@ -1128,6 +1153,8 @@ def main(argv=None):
                      if args.interrupt_batch_command is not None else None)
         expected = (decode(read_private_file(args.expected_items, "expected restore items", MAX_EXPECTED_ITEMS_JSON))
                     if args.expected_items else None)
+        receipt = (decode(read_private_file(args.release_proof, "local build verification receipt", MAX_JSON))
+                   if args.release_proof else None)
         options = CampaignOptions(args.base_url, args.owner_headers, args.output, args.to_utc, window=args.window,
                                   from_utc=args.from_utc, purpose=args.purpose, roles=tuple(args.role), page_size=args.page_size,
                                   restart_after_batch=args.restart_after_batch, max_batch_retries=args.max_batch_retries,
@@ -1135,7 +1162,7 @@ def main(argv=None):
                                   lease_expiry_timeout_seconds=args.lease_expiry_timeout_seconds, pin_min_bytes=args.pin_min_bytes,
                                   configured_cache_bytes=args.configured_cache_bytes, same_route_tcp_mbps=args.same_route_tcp_mbps,
                                   allow_loopback_http=args.allow_loopback_http, interrupt_batch_hook=interrupt,
-                                  release_tag=release_tag)
+                                  release_tag=release_tag, release_receipt=receipt)
         report = run_campaign(options, expected_items=expected, **hooks)
         print(report["verdict"])
         for reason in report["reasons"]:

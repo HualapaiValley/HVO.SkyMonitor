@@ -12,11 +12,13 @@ import shutil
 import sqlite3
 import sys
 
-from cameraagent_silo_runtime import CHILDREN, PIN, create_file, encode, require, sync_directory
-from wave4_release import RELEASE_SERIES, WAVE4_TAG
+from cameraagent_silo_runtime import CHILDREN, PIN, QualificationError, create_file, encode, require, sync_directory
+from wave4_release import (
+    DEV_PROVENANCE, DEV_VERSION as PRE_BETA_VERSION, STATE_CONTRACT as STATE, WAVE4_TAG, check_release_claims, is_commit,
+    observed_installation as release_installation, read_json_object,
+)
 
 FORMAT = "cameraagent-silo-qualification/1"
-STATE = "cameraagent-silo-state-v1"
 CADENCE = 20
 WEEK = 7 * 24 * 60 * 60 // CADENCE
 EPOCH = dt.datetime(2026, 1, 5, tzinfo=dt.timezone.utc)
@@ -71,8 +73,6 @@ PRE_BETA_LABELS = {"githubProvenance": "unattested-pre-beta", "qualificationMode
 PRE_BETA_MODE_FIELDS = {"qualificationMode", "canarySignOffEligible"}
 PRE_BETA_NOTICE = ("Pre-beta unattested run. MUST NOT be counted toward #1975 canary sign-off. "
                    "Re-confirm on the attested Wave 4 release approved for qualification.")
-_PRERELEASE_IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-PRE_BETA_VERSION = re.compile(rf"{re.escape(RELEASE_SERIES)}-dev(?:\.{_PRERELEASE_IDENTIFIER})*")
 CAMERA_PIXEL_FORMATS = ("Mono16", "BayerRggb16")
 POPULATED_PROFILES = {
     ("Mono16", "clean-local"): "monoLocal",
@@ -118,13 +118,16 @@ def pre_beta_labels_match(record):
             record.get("canarySignOffEligible") is False)
 
 
-def release_mode_matches(source, pre_beta_unattested):
+def release_mode_matches(source, pre_beta_unattested, release_tag=None):
     if not isinstance(source, dict):
         return False
     version = source.get("version")
     if pre_beta_unattested:
         return (isinstance(version, str) and len(version) <= 128 and PRE_BETA_VERSION.fullmatch(version) and
                 pre_beta_labels_match(source))
+    if is_commit(release_tag):
+        return (source.get("commit") == source.get("sourceCommit") == release_tag and
+                source.get("githubProvenance") == DEV_PROVENANCE and PRE_BETA_MODE_FIELDS.isdisjoint(source))
     return (isinstance(version, str) and WAVE4_TAG.fullmatch(f"v{version}") and
             source.get("githubProvenance") == "verified" and PRE_BETA_MODE_FIELDS.isdisjoint(source))
 
@@ -358,23 +361,36 @@ def native_reports(paths, *, pre_beta_unattested=False, release_tag=None):
         sha256 = hashlib.sha256(data).hexdigest()
         require(sha256 not in seen, "aggregate inputs contain a duplicate report")
         seen.add(sha256)
-        run = json.loads(data)
-        require(isinstance(run, dict) and run.get("format") == FORMAT and run.get("mode") == "release" and
+        try:
+            run = read_json_object(data, "native report")
+        except ValueError as error:
+            raise QualificationError(str(error)) from error
+        require(run.get("format") == FORMAT and run.get("mode") == "release" and
                 run.get("architecture") in tuple(CHILDREN) and isinstance(run.get("source"), dict) and
                 isinstance(run.get("observations"), dict) and isinstance(run.get("scenarios"), dict) and
                 all(isinstance(status, str) for status in run["scenarios"].values()),
                 "aggregate inputs must be native release reports")
         identity = {name: run["source"].get(name) for name in RELEASE_IDENTITY_FIELDS}
-        require(release_mode_matches(run["source"], pre_beta_unattested) and
+        if source is None and release_tag is None and not pre_beta_unattested:
+            if run["source"].get("githubProvenance") == DEV_PROVENANCE:
+                release_tag = run["source"].get("sourceCommit")
+        require(release_mode_matches(run["source"], pre_beta_unattested, release_tag) and
                 (pre_beta_labels_match(run) if pre_beta_unattested else PRE_BETA_LABELS.keys().isdisjoint(run)),
-                "aggregate inputs must match the requested qualification mode (attested release or explicitly pre-beta unattested)")
+                "aggregate inputs must match the selected commit and qualification mode "
+                "(pinned development commit, attested release or explicitly pre-beta unattested)")
         require(all(isinstance(value, str) and value for value in identity.values()) and
                 re.fullmatch("[0-9a-f]{40}", identity["commit"]) and
                 HASH.fullmatch(identity["checksumsSha256"]) and
                 re.fullmatch("sha256:[0-9a-f]{64}", identity["imageIndexDigest"]),
                 "aggregate inputs must identify their pinned release")
-        require(release_tag in (None, f"v{identity['version']}"),
-                "native report does not match the selected Wave 4 release")
+        if is_commit(release_tag):
+            try:
+                check_release_claims(run, release_from_source(run["source"]), "native report", required=True)
+            except ValueError as error:
+                raise QualificationError(str(error)) from error
+        else:
+            require(release_tag in (None, f"v{identity['version']}"),
+                    "native report does not match the selected Wave 4 release")
         if source is None:
             source = identity
         require(source == identity, "aggregate reports identify different releases")
@@ -388,6 +404,15 @@ def native_reports(paths, *, pre_beta_unattested=False, release_tag=None):
             scenarios.pop("clean-local")
         yield run, sha256, data
     require(seen, "supply at least one native release report")
+
+
+def release_from_source(source):
+    release = {"stateContract": STATE, "stockSiloIndexDigest": PIN,
+               "sourceCommit": source["commit"], "cameraAgentImageDigest": source["imageIndexDigest"],
+               "checksumsSha256": source["checksumsSha256"], "checksumsVerified": True}
+    if source["githubProvenance"] == DEV_PROVENANCE:
+        return {**release, "provenanceVerified": False}
+    return {**release, "tag": f"v{source['version']}", "provenanceVerified": True}
 
 
 def least_favorable(observations, budgets):
@@ -444,33 +469,6 @@ def populated_budget_failures(rows):
     return failures
 
 
-def observed_installation(source, arch):
-    installation = source.get("installation")
-    if installation is None:
-        return {}
-    manifest, config = CHILDREN[arch]
-    expected_silo = {"indexDigest": PIN, "manifestDigest": manifest, "configDigest": config, "osync": "on"}
-    require(isinstance(installation, dict) and installation.get("stateContract") == STATE and
-            installation.get("filesystem") == "ext4" and installation.get("silo") == expected_silo,
-            "reported Silo runtime does not match the release platform and sync setting")
-    if "siloReadOnlyRoot" in installation:
-        require(installation["siloReadOnlyRoot"] is True, "reported Silo root filesystem is not read-only")
-    rid = "linux-x64" if arch == "amd64" else "linux-arm64"
-    installer = installation.get("installerSha256")
-    assets = source.get("assetsSha256", {})
-    require(isinstance(assets, dict) and isinstance(installer, str) and HASH.fullmatch(installer) and
-            assets.get("hvo-sky-install-" + rid) == installer, "reported installer differs from the release checksums")
-    digests = tuple(installation.get(name) for name in ("cameraAgentManifestDigest", "cameraAgentConfigDigest"))
-    require(all(isinstance(value, str) and re.fullmatch("sha256:[0-9a-f]{64}", value) for value in digests) and
-            installation.get("cameraAgentImageId") in (*digests, source["imageIndexDigest"]),
-            "reported CameraAgent image does not match the native release identity")
-    result = {"filesystem": installation["filesystem"], "siloManifestDigest": manifest, "osync": expected_silo["osync"]}
-    if "nvme" in installation:
-        require(type(installation["nvme"]) is bool, "invalid NVMe observation")
-        result["nvme"] = installation["nvme"]
-    return result
-
-
 def restore_concurrency(window, *additional_windows):
     windows = (window, *window.get("byWindow", {}).values(), *additional_windows)
     budget_names = ("admissionMisses", "publicationP95Seconds", "publicationP99Seconds")
@@ -480,6 +478,13 @@ def restore_concurrency(window, *additional_windows):
            for name in ("admissionsObserved", "publicationsObserved")):
         return "insufficient-overlap"
     return "pass"
+
+
+def observed_installation(source, arch):
+    try:
+        return release_installation(source, arch)
+    except ValueError as error:
+        raise QualificationError(str(error)) from error
 
 
 def observed_restore_overlap(metrics, archive):
@@ -610,9 +615,7 @@ def export_populated(output, paths, *, release_tag=None):
     manifest = {
         "schemaVersion": 1, "executionMode": "live", "verdict": verdict,
         "recordedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
-        "release": {"tag": f"v{source['version']}", "stateContract": STATE, "stockSiloIndexDigest": PIN,
-                    "sourceCommit": source["commit"], "cameraAgentImageDigest": source["imageIndexDigest"],
-                    "checksumsSha256": source["checksumsSha256"], "checksumsVerified": True, "provenanceVerified": True},
+        "release": release_from_source(source),
         "tracks": {"populated": {"verdict": verdict, "note": note,
                                  "results": {"platforms": platforms, "evidence": [entry["path"] for entry in artifacts]}}},
         "artifacts": artifacts,
@@ -640,6 +643,9 @@ def aggregate_reports(output, paths, *, pre_beta_unattested=False, release_tag=N
         fingerprints.append({"architecture": run["architecture"], "sha256": sha256,
                              "cameraPixelFormat": run["source"].get("cameraPixelFormat")})
     source = {name: runs[0]["source"][name] for name in RELEASE_IDENTITY_FIELDS}
+    dev = source["githubProvenance"] == DEV_PROVENANCE
+    if dev:
+        source.update({key: runs[0]["source"][key] for key in ("sourceCommit", "stockSiloIndexDigest", "assetsSha256")})
     if pre_beta_unattested:
         source.update(PRE_BETA_LABELS)
     metrics = least_favorable([run["observations"] for run in runs], BUDGETS)
@@ -673,6 +679,14 @@ def aggregate_reports(output, paths, *, pre_beta_unattested=False, release_tag=N
             all(item["status"] == "pass" for item in result["budgets"].values())):
         result["decision"] = "awaiting-product-owner-go-ahead"
         result["siteChecklist"]["nativeAmd64AndArm64Reports"] = "paired native evidence complete"
+    if dev:
+        statuses = [item["status"] for item in result["budgets"].values()]
+        statuses.extend(status for cases in coverage.values() for status in cases.values())
+        statuses.extend(status for formats in pixel_coverage.values() for profiles in formats.values()
+                        for status in profiles.values())
+        statuses.extend(scenarios.values())
+        result["verdict"] = ("pass" if result["decision"] == "awaiting-product-owner-go-ahead" else
+                             "fail" if "fail" in statuses else "blocked")
     output.mkdir()
     write_report(output, result)
 

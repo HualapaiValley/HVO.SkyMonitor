@@ -9,7 +9,11 @@
     "executionMode": { "enum": ["live", "synthetic-example"] },
     "verdict": { "$ref": "#/$defs/verdict" },
     "recordedAt": { "$ref": "#/$defs/utc" },
-    "release": { "$ref": "#/$defs/release" },
+    "release": {
+      "$ref": "#/$defs/release",
+      "dependentRequired": { "ownerReleaseCutRef": ["tag"] },
+      "anyOf": [{ "required": ["tag"] }, { "$ref": "#/$defs/developmentCommit" }]
+    },
     "tracks": {
       "type": "object",
       "minProperties": 1,
@@ -37,7 +41,7 @@
         "canary": {
           "$ref": "#/$defs/track",
           "if": { "$ref": "#/$defs/passingTrack" },
-          "then": { "required": ["results"], "properties": { "results": { "$ref": "#/$defs/canaryPass" } } }
+          "then": { "required": ["results"] }
         }
       },
       "if": { "required": ["canary"], "properties": { "canary": { "$ref": "#/$defs/passingTrack" } } },
@@ -69,7 +73,21 @@
         "verdict": { "const": "blocked" },
         "tracks": { "required": ["canary"], "properties": { "canary": {} }, "additionalProperties": false }
       } },
-      "else": { "properties": { "release": { "$ref": "#/$defs/wave4ReleaseTag" } } }
+      "else": { "properties": { "release": { "$ref": "#/$defs/wave4Selector" } } }
+    },
+    {
+      "if": { "properties": { "release": { "$ref": "#/$defs/developmentCommit" } } },
+      "then": { "properties": { "tracks": { "properties": { "canary": {
+        "if": { "$ref": "#/$defs/passingTrack" },
+        "then": { "properties": { "results": { "$ref": "#/$defs/rehearsalPass" } } },
+        "else": { "properties": { "results": { "not": { "anyOf": [
+          { "required": ["site"] }, { "required": ["siteAuthorizationRef"] }, { "required": ["siteSignOffRef"] }
+        ] } } } }
+      } } } } },
+      "else": { "properties": { "tracks": { "properties": { "canary": {
+        "if": { "$ref": "#/$defs/passingTrack" },
+        "then": { "properties": { "results": { "$ref": "#/$defs/canaryPass" } } }
+      } } } } }
     },
     {
       "if": { "properties": { "tracks": { "additionalProperties": { "$ref": "#/$defs/passingTrack" } } } },
@@ -88,7 +106,7 @@
     {
       "if": { "properties": { "tracks": { "not": { "$ref": "#/$defs/noPassingTracks" } } } },
       "then": { "properties": {
-        "release": { "$ref": "#/$defs/verifiedRelease" },
+        "release": { "$ref": "#/$defs/verifiedCandidate" },
         "artifacts": { "minItems": 1 }
       } }
     }
@@ -128,7 +146,7 @@
     "release": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["tag", "stateContract", "stockSiloIndexDigest"],
+      "required": ["stateContract", "stockSiloIndexDigest"],
       "properties": {
         "tag": { "type": "string", "pattern": "^v(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)){2}(-(beta|rc)\\.[1-9][0-9]*)?(?![\\s\\S])" },
         "stateContract": { "const": "cameraagent-silo-state-v1" },
@@ -139,12 +157,35 @@
         "checksumsVerified": { "type": "boolean" },
         "provenanceVerified": { "type": "boolean" },
         "ownerReleaseCutRef": { "$ref": "#/$defs/text" },
+        "ownerBuildRef": { "$ref": "#/$defs/text" },
         "verificationEvidence": { "$ref": "#/$defs/artifactPath" }
       }
     },
     "wave4ReleaseTag": {
       "required": ["tag"],
+      "not": { "required": ["ownerBuildRef"] },
       "properties": { "tag": { "pattern": "^v0\\.10\\.0-beta\\.[1-9][0-9]*(?![\\s\\S])" } }
+    },
+    "developmentCommit": {
+      "required": ["sourceCommit"],
+      "not": { "anyOf": [{ "required": ["tag"] }, { "required": ["ownerReleaseCutRef"] }] },
+      "properties": { "provenanceVerified": { "const": false } }
+    },
+    "wave4Selector": {
+      "if": { "required": ["tag"] },
+      "then": { "$ref": "#/$defs/wave4ReleaseTag" },
+      "else": { "$ref": "#/$defs/developmentCommit" }
+    },
+    "verifiedCandidate": {
+      "if": { "$ref": "#/$defs/developmentCommit" },
+      "then": {
+        "required": [
+          "cameraAgentImageDigest", "checksumsSha256", "checksumsVerified",
+          "provenanceVerified", "ownerBuildRef", "verificationEvidence"
+        ],
+        "properties": { "checksumsVerified": { "const": true } }
+      },
+      "else": { "$ref": "#/$defs/verifiedRelease" }
     },
     "verifiedRelease": {
       "required": [
@@ -340,6 +381,32 @@
       }
     },
     "bootId": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])" },
+    "rehearsalPass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["labAuthorizationRef", "operator", "activeOwner", "qualificationEvidence", "evidence", "rehearsal"],
+      "properties": {
+        "labAuthorizationRef": { "$ref": "#/$defs/text" },
+        "operator": { "$ref": "#/$defs/text" },
+        "activeOwner": { "$ref": "#/$defs/text" },
+        "qualificationEvidence": { "$ref": "#/$defs/canaryQualificationEvidence" },
+        "evidence": { "$ref": "#/$defs/evidencePaths" },
+        "rehearsal": { "$ref": "#/$defs/disposableRehearsal" }
+      }
+    },
+    "disposableRehearsal": {
+      "$ref": "#/$defs/canaryObserved",
+      "properties": { "stages": { "prefixItems": [{ "const": "identify-disposable" }] } }
+    },
+    "canaryQualificationEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["populated", "powerLoss"],
+      "properties": {
+        "populated": { "$ref": "#/$defs/artifactPath" },
+        "powerLoss": { "$ref": "#/$defs/artifactPath" }
+      }
+    },
     "canaryPass": {
       "type": "object",
       "additionalProperties": false,
@@ -353,21 +420,10 @@
         "siteSignOffRef": { "$ref": "#/$defs/text" },
         "operator": { "$ref": "#/$defs/text" },
         "activeOwner": { "$ref": "#/$defs/text" },
-        "qualificationEvidence": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["populated", "powerLoss"],
-          "properties": {
-            "populated": { "$ref": "#/$defs/artifactPath" },
-            "powerLoss": { "$ref": "#/$defs/artifactPath" }
-          }
-        },
+        "qualificationEvidence": { "$ref": "#/$defs/canaryQualificationEvidence" },
         "retentionStartUtc": { "$ref": "#/$defs/utc" },
         "evidence": { "$ref": "#/$defs/evidencePaths" },
-        "rehearsal": {
-          "$ref": "#/$defs/canaryObserved",
-          "properties": { "stages": { "prefixItems": [{ "const": "identify-disposable" }] } }
-        },
+        "rehearsal": { "$ref": "#/$defs/disposableRehearsal" },
         "site": {
           "$ref": "#/$defs/canaryObserved",
           "properties": { "stages": { "prefixItems": [{ "const": "identify-site" }] } }

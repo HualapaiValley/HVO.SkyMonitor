@@ -103,6 +103,25 @@ def bundle_cases(workspace):
         selected = deepcopy(live)
         selected["release"]["tag"] = f"v0.10.0-beta.{number}"
         yield f"live beta {number}", bundle_path(workspace, f"beta-{number}", json.dumps(selected), artifacts), None
+    pinned = deepcopy(live)
+    release = pinned["release"]
+    del release["tag"], release["ownerReleaseCutRef"]
+    build_asset = "d" * 64
+    sums = hashlib.sha256(f"{build_asset}  release.json\n".encode()).hexdigest()
+    release.update(ownerBuildRef="approved test build", checksumsSha256=sums, provenanceVerified=False)
+    canary = pinned["tracks"]["canary"]["results"]
+    for key in ("site", "siteAuthorizationRef", "siteSignOffRef", "retentionStartUtc"):
+        del canary[key]
+    binding = {key: release[key] for key in
+               ("sourceCommit", "checksumsSha256", "cameraAgentImageDigest", "stockSiloIndexDigest")}
+    pinned_artifacts = {name: json.dumps(binding).encode() for name in ("a.json", "b.json")}
+    pinned_artifacts[receipt] = json.dumps({
+        "checksumsVerified": True, "attestationsVerified": False, "verdict": "pass",
+        "release": release, "assetChecksums": {"release.json": build_asset},
+    }).encode()
+    pinned["artifacts"] = [{"path": name, "sha256": hashlib.sha256(content).hexdigest()}
+                           for name, content in pinned_artifacts.items()]
+    yield "live pinned commit", bundle_path(workspace, "commit", json.dumps(pinned), pinned_artifacts), None
     invalid = deepcopy(live)
     invalid["release"]["tag"] = "v0.10.0-beta.04"
     yield "invalid live tag", bundle_path(workspace, "invalid-tag", json.dumps(invalid), artifacts), "release.*tag"

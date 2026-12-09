@@ -1,7 +1,7 @@
 # Priority 1 Epic #1964 Wave 4 exact-release Silo qualification
 
 **Planning only.** #1974, #2126, #1975 and #1964 remain **OPEN** pending execution
-on the attested Wave 4 release approved by Roy under Decisions 1 and 2. **#1976 is
+on the build and targets approved by Roy under Decisions 1 and 2. **#1976 is
 ON HOLD and outside this protocol.** This handoff authorizes documentation and
 synthetic validation only. In the epic’s sequence, #1974 and #2126 are Wave 4
 hardware qualification and #1975 is its dependent Wave 5 adoption gate.
@@ -13,8 +13,8 @@ The initial Wave 4 qualification baseline was `v0.10.0-beta.1`.
 | Gate | Required record before proceeding |
 | --- | --- |
 | **Decision 1 — disposable targets and power interruption** | Roy approves the exact non-production ARM64 NVMe target and the disposable ext4/NVMe power-cut device, physical cut method, named physical operator and UTC window. Bind the amd64 rig, daemons, mount identities, fixture profiles, archive/controller and independent witness/backup storage to the lab allocation. Keep real identities and credentials in the private evidence store. |
-| **Decision 2 — release cut** | Roy approves release cut timing after the release dependencies are satisfied. Record the approved Wave 4 tag, source commit and release authorization. Verify the complete published assets and attestations for that tag before installed trials. |
-| **Canary rehearsal and site** | The installed disposable rehearsal requires its own lab authorization and accepted #1974 and #2126 results on the same release. After the rehearsal, Roy separately signs the exact site, host, daemon, camera, operator, UTC window and containment/recovery plan. Atlas executes the approved handoff. Roy records the site result after observation and independent recovery verification. |
+| **Decision 2 — pinned build** | For qualification and disposable rehearsal, record Roy's approved `development/v1` SHA and verify the full local asset set and image digests. An attested beta uses its own release approval, exact tag, source commit, published assets and GitHub attestations. |
+| **Canary rehearsal and site** | The installed disposable rehearsal requires its own lab authorization and accepted #1974 and #2126 results on the same pinned build. Site cutover uses a separately approved attested release. Roy signs the exact site, host, daemon, camera, operator, UTC window and containment/recovery plan. Atlas executes the approved handoff. Roy records the site result after observation and independent recovery verification. |
 
 Before starting, record the approved interruption, observation duration,
 recovery time and workspace, physical reserves, thermal/NVMe limits, archive
@@ -46,7 +46,13 @@ Silo network, zero published Silo ports and `MINIO_FS_OSYNC=on`.
 · [Compose](../../src/HVO.SkyMonitor.Deployment.Cli/ComposeDeployment.cs)
 · [Silo runtime profile](../../src/HVO.SkyMonitor.Deployment.Cli/SiloRuntime.cs)
 
-On the trusted controller, set `RELEASE_TAG` and `RELEASE_COMMIT` from Roy’s
+For the approved development build, follow the
+[pinned development commit trials](../runbooks/cameraagent-silo-runtime.md#pinned-development-commit-trials).
+Use `--commit "$RELEASE_COMMIT"` wherever the commands below select a beta
+tag. Verify the transferred assets against the checksum-list digest retained
+by the trusted builder.
+
+For an attested beta, set `RELEASE_TAG` and `RELEASE_COMMIT` from Roy’s
 release decision and `RELEASE_DIR` to a new private directory. Wave 4 accepts
 `v0.10.0-beta.N` with a positive integer `N` and no leading zeros. Run the block in Bash. Retain the
 checksum and attestation transcripts outside the asset directory, with the
@@ -241,6 +247,11 @@ Retain `restore-campaign-evidence.json` and its hashed page checkpoints alongsid
 the driver manifest. A passing driver run produces a blocked Track 1 manifest
 until the wider qualification is complete. The driver records the selected tag.
 Match the target installation to the Decision 2 receipt before running it.
+For a pinned commit, pass that receipt with `--release-proof "$BUILD_RECEIPT"`.
+Supply `--telemetry-command` and have it and any other restore hook report the
+observed `sourceCommit`, `cameraAgentImageDigest`, `stockSiloIndexDigest` and
+`checksumsSha256` in its JSON reply. The input's `releaseIdentity` records the
+expected values for comparison.
 Keep this bundle as supplemental evidence beside the native `report.json`
 inputs to `aggregate`.
 [Restore API and cursor contract](../runbooks/cameraagent-silo-runtime.md#restore-through-the-instance-cache)
@@ -391,16 +402,16 @@ lowercase for comparison. Record the tool SHA and fix lineage.
 · [Verifier correction](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2126#issuecomment-7314405335)
 · [Runbook](../runbooks/cameraagent-silo-runtime.md#abrupt-power-loss-evidence)
 
-The qualifier supports a [pre-beta unattested run](../runbooks/cameraagent-silo-runtime.md#pre-beta-unattested-power-loss-qualification)
-on an approved pinned `development/v1` build after Decision 1. Use
-`--pre-beta-unattested` for both arm and verify. **These results MUST NOT count
-toward #1975 canary sign-off.** Keep them outside this exact-release bundle and
-re-confirm all four windows on the selected attested Wave 4 release under
-Decisions 1 and 2.
+Use the same selector for arm and verify. For a pinned commit, the sheet records
+the receipt's release object, with `verificationEvidence` expressed as a
+`{path, sha256}` reference. Each window receipt and JSON proof carries the
+pinned commit and digests. Record the same commit in `identityBefore` and
+`identityAfter` alongside the installed runtime digests. The legacy
+[`--pre-beta-unattested` mode](../runbooks/cameraagent-silo-runtime.md#pre-beta-unattested-power-loss-qualification)
+remains limited to exploratory evidence.
 
 After collecting the four live window receipts and their proof files, package
-them with the same tag used for arm and verify. The campaign sheet records that
-tag, the Decision 2 release verification receipt and its SHA-256.
+them with the same selector used for arm and verify.
 
 ```bash
 ./scripts/package:silo-power-loss-evidence --package --release-tag "$RELEASE_TAG" \
@@ -485,11 +496,11 @@ separate from the lab. Use the selected Silo-only `cameraagent-silo-state-v1`
 release, new UUID, empty history and separate backup custody. Verify HYG 4.4 and
 all configured catalog pins. [Canary runbook and identity sheet](../runbooks/cameraagent-silo-canary-cutover.md#private-identity-sheet)
 
-Set `RELEASE` to the approved lab version or tag. With `--release` omitted the
-runner uses the checkout's product version. The sheet's `release` and
-`releaseProof.tag` must agree with the selection. Alternate releases in a dry
-run or simulation produce a blocked synthetic canary manifest. For live Wave 4 evidence, use the same approved beta tag as the populated and
-power-loss tracks and the Decision 2 receipt.
+For the approved lab build, set `RELEASE` to its full commit SHA. Match the
+sheet and every driver's observation to the populated and power-loss tracks
+and the Decision 2 receipt. For a beta rehearsal, set `RELEASE` to the approved
+version or tag and match `releaseProof.tag`. Dry run and simulation produce
+blocked synthetic manifests for either selector.
 
 ```bash
 ./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --dry-run --output "$LAB_PLAN"
@@ -581,7 +592,7 @@ for real exact-release evidence. Set the run verdict to `fail` exactly when any
 declared track fails, `pass` when every declared track passes, and `blocked`
 otherwise. Record the outstanding gate and any observations for a blocked run.
 A track with no `results` needs a nonblank `note`. Every passing track needs
-complete results, verified release provenance and listed evidence even in a
+complete results, verified build or release identity and listed evidence even in a
 `blocked` or `fail` run. Synthetic runs and tracks can carry `blocked` or `fail`
 only.
 
@@ -602,14 +613,18 @@ only.
   must occur at or after the previous window’s recovery completion. Set
   `recordedAt` at or after the last recovery completion. Attach the independent
   equipment/witness proof, preserved identity checks and verification output.
-- **`canary`** records the installed lab and live site observations, their
+- **`canary`** records the installed lab and, for the approved attested beta,
+  live site observations, their
   approved limits, both fault outcomes and the post-observation sign-off.
   Use the driver’s stage IDs for `rehearsal`. Use `identify-site` as the first
   `site` stage and the equivalent eight subsequent IDs. Reference the
   accepted exact-release #1974 and #2126 records in `qualificationEvidence`,
   including for a `canary`-only bundle. A passing `canary` requires any
-  co-present `populated` and `powerLoss` tracks to pass. Use distinct references
-  for `labAuthorizationRef`, `siteAuthorizationRef` and `siteSignOffRef`.
+  co-present `populated` and `powerLoss` tracks to pass. For a pinned build,
+  use the live disposable driver summary and supply only the rehearsal,
+  lab authorization, operator, active owner and evidence references. Use
+  distinct lab authorization, site authorization and site sign-off references
+  when including the attested beta site results.
   Attach UI/API/health and capture receipts, independent backup read and
   observation data.
 
@@ -617,7 +632,15 @@ The checker verifies the manifest structure, related measurements and local
 file bytes. Put the same approved tag in the root release, any per-track release
 claims and each release proof. The CLI cross-checks those claims in the manifest
 and its referenced JSON evidence, and checks a structured Decision 2 receipt
-for a passing verdict and matching identity. The accountable reviewer also verifies issuer, release provenance,
+for a passing verdict and matching identity. For a pinned build, every
+evidence file is a JSON object bound to `sourceCommit`,
+`cameraAgentImageDigest`, `stockSiloIndexDigest` and `checksumsSha256`.
+Native qualifier reports and canary driver summaries carry those values in
+their existing source or release proof objects. Supply the local build
+verification receipt with `--release-proof` when packaging and `--commit`
+when selecting or checking that identity. The adoption report can return
+`ready-for-disposable-rehearsal` after passing populated and power-loss tracks.
+The accountable reviewer also verifies issuer, recorded build or release provenance,
 fault witnesses and observations against the referenced records. A passing
 subset records only its declared track results. Epic acceptance still needs
 the complete executed scope, including separately held work.
@@ -850,13 +873,14 @@ def verify_results(bundle):
             for prerequisite in ("populated", "powerLoss"):
                 if prerequisite in tracks:
                     require(tracks[prerequisite]["verdict"] == "pass", f"canary: declared {prerequisite} prerequisite must pass")
-            authorization_refs = {
-                results[field].strip()
-                for field in ("labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef")
-            }
-            require(len(authorization_refs) == 3, "canary: lab authorization, site authorization and sign-off must be distinct")
+            if "tag" in bundle["release"]:
+                authorization_refs = {
+                    results[field].strip()
+                    for field in ("labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef")
+                }
+                require(len(authorization_refs) == 3, "canary: lab authorization, site authorization and sign-off must be distinct")
             references.update(results["qualificationEvidence"].values())
-            for stage in ("rehearsal", "site"):
+            for stage in (("rehearsal", "site") if "tag" in bundle["release"] else ("rehearsal",)):
                 row = results[stage]
                 require(row["interruptionSeconds"] <= row["interruptionLimitSeconds"]
                         and row["minimumFreeBytes"] >= row["freeBytesFloor"]

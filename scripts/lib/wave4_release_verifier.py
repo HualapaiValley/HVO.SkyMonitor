@@ -15,12 +15,14 @@ import subprocess
 import sys
 
 from cameraagent_silo_runtime import CHILDREN as SILO_PLATFORMS, IMAGE as SILO_IMAGE
-from wave4_release import BASELINE_TAG, add_release_arguments, select_release
+from wave4_release import (
+    BASELINE_TAG, STATE_CONTRACT, add_release_arguments, check_asset_checksums, check_commit_manifest, is_commit,
+    read_json_object, release_selector_fields, select_release,
+)
 
 
 REPOSITORY = "HualapaiValley/HVO.SkyMonitor"
 CAMERA_REPOSITORY = "ghcr.io/hualapaivalley/skymonitor-cameraagent"
-STATE_CONTRACT = "cameraagent-silo-state-v1"
 STATE_LABEL = "io.hvo.skymonitor.state-contract"
 SILO_REPOSITORY, SILO_INDEX = SILO_IMAGE.split("@")
 CHECKSUMS = "SHA256SUMS"
@@ -50,14 +52,15 @@ def require(condition, message):
 def parser():
     cli = ReceiptParser(
         prog="verify:wave4-release-assets",
-        description="Verify a local release directory using Python 3.11+ and GitHub attestations.",
+        description="Verify local development assets or an attested Wave 4 beta release using Python 3.11+.",
         epilog="Exit 0 for a verified Wave 4 release, 1 for failure, or 2 for blocked evidence.",
         allow_abbrev=False,
     )
     cli.add_argument("--release-dir", required=True, help="Directory of already-downloaded release files.")
-    cli.add_argument("--release-commit", required=True, help="Owner-approved 40-character lowercase source SHA.")
+    cli.add_argument("--release-commit", help="Owner-approved 40-character lowercase source SHA for a beta release.")
     add_release_arguments(cli, default_help=f"default: {BASELINE_TAG}", legacy=True)
     cli.add_argument("--owner-release-cut-ref", help="Reference to the owner's release approval, required for a pass.")
+    cli.add_argument("--owner-build-ref", help="Reference to the owner's pinned development build approval.")
     cli.add_argument("--verification-evidence", help="Bundle-relative path for the receipt, required for a pass.")
     cli.add_argument("--expect-checksums-sha256", help="SHA-256 of SHA256SUMS recorded on the trusted controller.")
     cli.add_argument("--platform", choices=SILO_PLATFORMS, help="OCI architecture of the installed Silo image.")
@@ -72,25 +75,34 @@ def parser():
                       help="Require GitHub attestations (default).")
     mode.add_argument("--offline-checksums-only", dest="verify_attestations", action="store_false",
                       help="Check local bytes and identity only. Always returns a non-passing verdict.")
-    cli.set_defaults(verify_attestations=True)
+    cli.set_defaults(verify_attestations=None)
     cli.add_argument("--output", help="Write a private JSON receipt outside the release directory under a 0700 parent.")
     return cli
 
 
 def validate_arguments(args):
-    require(re.fullmatch(r"[0-9a-f]{40}", args.release_commit), "--release-commit must be 40 lowercase hex digits")
-    args.tag = select_release(args)
+    args.selection = select_release(args)
+    dev = is_commit(args.selection)
+    if dev:
+        require(args.release_commit in (None, args.selection), "--release-commit must match the selected development commit")
+        require(args.verify_attestations is not True, "GitHub release attestations require a beta tag")
+        require(args.owner_release_cut_ref is None, "use --owner-build-ref for a pinned development commit")
+        args.release_commit = args.selection
+    else:
+        require(is_commit(args.release_commit), "--release-commit must be 40 lowercase hex digits")
+        require(args.owner_build_ref is None, "--owner-build-ref requires a pinned development commit")
     if args.expect_checksums_sha256 is not None:
         require(re.fullmatch(r"[0-9a-f]{64}", args.expect_checksums_sha256),
                 "--expect-checksums-sha256 must be 64 lowercase hex digits")
     require(math.isfinite(args.attestation_timeout) and args.attestation_timeout > 0,
             "--attestation-timeout must be a positive finite number of seconds")
     require(not args.installed_silo_digest or args.platform is not None, "--installed-silo-digest requires --platform")
-    can_pass = args.verify_attestations
-    owner_ref = args.owner_release_cut_ref
+    can_pass = args.verify_attestations is not False
+    owner_ref = args.owner_build_ref if dev else args.owner_release_cut_ref
+    owner_option = "--owner-build-ref" if dev else "--owner-release-cut-ref"
     if can_pass or owner_ref is not None:
         require(owner_ref and re.search(r"\S", owner_ref) and not re.search(r"[\x00-\x1f\x7f]", owner_ref),
-                "--owner-release-cut-ref must contain a non-blank release approval reference without controls")
+                f"{owner_option} must contain a non-blank approval reference without controls")
     evidence = args.verification_evidence
     if can_pass or evidence is not None:
         require(evidence and len(evidence) <= 512 and ARTIFACT_PATH.fullmatch(evidence),
@@ -152,26 +164,6 @@ def read_checksums(directory_fd, files):
     return checksums, digest.hexdigest()
 
 
-def read_manifest(content):
-    def unique_object(pairs):
-        result = dict(pairs)
-        require(len(result) == len(pairs), "release.json contains duplicate JSON keys")
-        return result
-
-    def finite_number(value):
-        number = float(value)
-        require(math.isfinite(number), "release.json contains a non-finite number")
-        return number
-
-    try:
-        manifest = json.loads(content.decode("utf-8"), object_pairs_hook=unique_object,
-                              parse_constant=finite_number, parse_float=finite_number)
-    except (ValueError, RecursionError) as error:
-        raise VerificationError(f"release.json must be strict UTF-8 JSON: {error}") from error
-    require(isinstance(manifest, dict), "release.json must be a JSON object")
-    return manifest
-
-
 def verify_platforms(silo, args):
     if "platforms" not in silo:
         require(args.platform is None and not args.installed_silo_digest and args.installed_cameraagent_label is None,
@@ -197,10 +189,14 @@ def verify_platforms(silo, args):
 
 
 def verify_manifest(content, args):
-    manifest = read_manifest(content)
-    for field, expected in {"tag": args.tag, "version": args.tag[1:], "commit": args.release_commit}.items():
-        require(manifest.get(field) == expected, f"release.json {field} does not match the approved release")
-    require(manifest.get("prerelease") is True, "release.json prerelease must be boolean true")
+    manifest = read_json_object(content, "release.json")
+    if is_commit(args.selection):
+        check_commit_manifest(manifest, args.selection)
+        require(manifest.get("repository") == f"https://github.com/{REPOSITORY}", "development asset repository differs")
+    else:
+        for field, expected in {"tag": args.selection, "version": args.selection[1:], "commit": args.release_commit}.items():
+            require(manifest.get(field) == expected, f"release.json {field} does not match the approved release")
+        require(manifest.get("prerelease") is True, "release.json prerelease must be boolean true")
 
     state = manifest.get("stateContracts")
     inventory = state.get("cameraAgent") if isinstance(state, dict) else None
@@ -225,6 +221,10 @@ def verify_manifest(content, args):
     camera_digest = camera.get("digest")
     require(isinstance(camera_digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", camera_digest),
             "release.json images.cameraAgent.digest must be sha256: followed by 64 lowercase hex digits")
+    if is_commit(args.selection):
+        version = manifest["version"]
+        require(camera.get("tag") == version and camera.get("reference") == f"{CAMERA_REPOSITORY}:{version}@{camera_digest}",
+                "development CameraAgent image reference differs from the release manifest")
     return camera_digest
 
 
@@ -233,7 +233,7 @@ def verify_attestations(args, path, checksums, camera_digest, transcript):
     require(gh, f"gh binary could not be found or executed: {args.gh_bin!r}")
     # The executable may be relative to the caller, while gh must read the subjects from the release directory.
     gh = Path(gh).absolute()
-    source_ref = f"refs/tags/{args.tag}"
+    source_ref = f"refs/tags/{args.selection}"
     flags = ["--repo", REPOSITORY,
              "--cert-identity", f"https://github.com/{REPOSITORY}/.github/workflows/release.yml@{source_ref}",
              "--source-ref", source_ref, "--source-digest", args.release_commit, "--deny-self-hosted-runners"]
@@ -261,6 +261,9 @@ def verify_release(args, path, directory_fd, receipt):
     receipt["checksumsSha256"] = checksum_digest
     require(args.expect_checksums_sha256 in (None, checksum_digest),
             "SHA256SUMS SHA-256 does not match --expect-checksums-sha256")
+    dev = is_commit(args.selection)
+    if dev:
+        check_asset_checksums(checksums, checksum_digest, "development assets")
 
     manifest = b""
     for name, expected in sorted(checksums.items()):
@@ -272,24 +275,29 @@ def verify_release(args, path, directory_fd, receipt):
 
     camera_digest = verify_manifest(manifest, args)
     require_unchanged(path, directory_fd, snapshot)
-    receipt.update(checksumsVerified=True, assetChecksums=checksums, tag=args.tag, sourceCommit=args.release_commit)
+    selection = release_selector_fields(args.selection)
+    receipt.update(selection, checksumsVerified=True, assetChecksums=checksums, sourceCommit=args.release_commit)
     if any((args.platform, args.installed_silo_digest, args.installed_cameraagent_label)):
         receipt["installedObservations"] = {"platform": args.platform, "siloDigests": args.installed_silo_digest,
                                             "cameraAgentStateContractLabel": args.installed_cameraagent_label}
 
-    if not args.verify_attestations:
-        receipt.update(verdict="blocked", reason="Offline checksums matched. A passing receipt requires GitHub attestations.")
+    if args.verify_attestations is False:
+        reason = ("Offline checksums matched. Build approval is required for a passing receipt." if dev else
+                  "Offline checksums matched. A passing receipt requires GitHub attestations.")
+        receipt.update(verdict="blocked", reason=reason)
         return
 
-    receipt["attestations"] = []
-    verify_attestations(args, path, checksums, camera_digest, receipt["attestations"])
-    require_unchanged(path, directory_fd, snapshot)
-    receipt["attestationsVerified"] = True
+    if not dev:
+        receipt["attestations"] = []
+        verify_attestations(args, path, checksums, camera_digest, receipt["attestations"])
+        require_unchanged(path, directory_fd, snapshot)
+        receipt["attestationsVerified"] = True
+    approval = {"ownerBuildRef": args.owner_build_ref} if dev else {"ownerReleaseCutRef": args.owner_release_cut_ref}
     receipt["verdict"] = "pass"
     receipt["release"] = {
-        "tag": args.tag, "stateContract": STATE_CONTRACT, "stockSiloIndexDigest": SILO_INDEX,
+        **selection, "stateContract": STATE_CONTRACT, "stockSiloIndexDigest": SILO_INDEX,
         "sourceCommit": args.release_commit, "cameraAgentImageDigest": camera_digest, "checksumsSha256": checksum_digest,
-        "checksumsVerified": True, "provenanceVerified": True, "ownerReleaseCutRef": args.owner_release_cut_ref,
+        "checksumsVerified": True, "provenanceVerified": not dev, **approval,
         "verificationEvidence": args.verification_evidence,
     }
 

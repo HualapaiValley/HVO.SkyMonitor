@@ -17,7 +17,10 @@ from uuid import UUID
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wave4_release import check_release_artifact, check_release_claims
+from wave4_release import (
+    add_release_arguments, check_release_artifact, check_release_claims, check_release_selection,
+    is_commit_release, select_release,
+)
 
 _EVIDENCE_DIR = Path(__file__).resolve().parents[2] / "docs" / "silo-qualification"
 DEFAULT_SCHEMA = _EVIDENCE_DIR / "wave4-silo-qualification-evidence.schema.json"
@@ -455,17 +458,18 @@ def _verify_power_loss(results, recorded_at):
     _require(recorded_at >= latest_completion, "recordedAt precedes power-loss recovery completion")
 
 
-def _verify_canary(results, tracks):
+def _verify_canary(results, tracks, *, dev):
     for prerequisite in ("populated", "powerLoss"):
         if prerequisite in tracks:
             _require(tracks[prerequisite]["verdict"] == "pass", f"canary: declared {prerequisite} prerequisite must pass")
 
-    authorization_refs = {
-        results[field].strip() for field in ("labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef")
-    }
-    _require(len(authorization_refs) == 3, "canary: lab authorization, site authorization and sign-off must be distinct")
-    _utc_ns(results["retentionStartUtc"], "canary.retentionStartUtc")
-    for stage in ("rehearsal", "site"):
+    if not dev:
+        authorization_refs = {
+            results[field].strip() for field in ("labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef")
+        }
+        _require(len(authorization_refs) == 3, "canary: lab authorization, site authorization and sign-off must be distinct")
+        _utc_ns(results["retentionStartUtc"], "canary.retentionStartUtc")
+    for stage in (("rehearsal",) if dev else ("rehearsal", "site")):
         row = results[stage]
         _require(row["interruptionSeconds"] <= row["interruptionLimitSeconds"], f"canary {stage}: interruption exceeds limit")
         _require(row["minimumFreeBytes"] >= row["freeBytesFloor"], f"canary {stage}: free bytes below floor")
@@ -496,7 +500,7 @@ def _verify_results(bundle):
         elif name == "powerLoss":
             _verify_power_loss(results, recorded_at)
         elif name == "canary":
-            _verify_canary(results, tracks)
+            _verify_canary(results, tracks, dev=is_commit_release(bundle["release"]))
             references.update(results["qualificationEvidence"].values())
     return references
 
@@ -586,6 +590,7 @@ def _inventory(root_fd, root_info, live):
 
 def _verify_artifacts(root_fd, root_info, name, manifest_info, entries, references, live, release):
     expected = {}
+    bound = is_commit_release(release) and (live or "cameraAgentImageDigest" in release)
     for entry in entries:
         relative = entry["path"]
         _require(len(relative) <= 512 and _ARTIFACT_PATH.fullmatch(relative), f"noncanonical artifact path: {relative!r}")
@@ -604,10 +609,10 @@ def _verify_artifacts(root_fd, root_info, name, manifest_info, entries, referenc
             with _open_bundle_file(directory_fd, filename, info, relative) as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
                 _require(digest == expected.pop(relative), f"SHA-256 mismatch: {relative!r}")
-                if live and relative in references:
+                if bound or (live and relative in references):
                     check_release_artifact(
                         source, release, relative, lambda stream: _load_json(stream, relative, BundleError),
-                        decision2=relative == release.get("verificationEvidence"),
+                        decision2=relative == release.get("verificationEvidence"), live=live,
                     )
     _require(name in initial, f"manifest filename is not canonical inside the bundle: {name!r}")
     _require(not expected, f"missing files: {sorted(expected)!r}")
@@ -623,6 +628,7 @@ def verify_bundle(
     schema: Path | str = DEFAULT_SCHEMA,
     *,
     require_jsonschema: bool = False,
+    selection: str | None = None,
 ) -> VerificationResult:
     """Return the result for a valid bundle or raise BundleError or ConfigurationError."""
     schema = Path(schema)
@@ -646,6 +652,7 @@ def verify_bundle(
             except RecursionError as error:
                 raise ConfigurationError(f"schema {schema}: validation exceeded the nesting limit") from error
             try:
+                check_release_selection(bundle["release"], selection)
                 references = _verify_results(bundle)
                 mode = bundle["executionMode"]
                 entries = bundle["artifacts"]
@@ -676,10 +683,16 @@ def main(argv=None):
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="bundle manifest (default: committed example)")
     parser.add_argument("--json", action="store_true", help="emit the verification result as JSON")
     parser.add_argument("--require-jsonschema", action="store_true", help="require a working jsonschema >= 4.2 installation")
+    add_release_arguments(parser, default_help="default: identity in the manifest")
     args = parser.parse_args(argv)
 
     try:
-        result = verify_bundle(args.manifest, args.schema, require_jsonschema=args.require_jsonschema)
+        selection = select_release(args, default=None)
+    except ValueError as error:
+        parser.error(str(error))
+
+    try:
+        result = verify_bundle(args.manifest, args.schema, require_jsonschema=args.require_jsonschema, selection=selection)
     except (BundleError, ConfigurationError) as error:
         if args.json:
             print(json.dumps({"valid": False, "error": str(error)}))
