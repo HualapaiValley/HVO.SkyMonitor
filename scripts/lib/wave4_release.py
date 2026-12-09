@@ -54,7 +54,12 @@ def select_release(args, *, default=BASELINE_TAG, version_pattern=None):
                     raise ValueError("--commit must be a 40-character lowercase hex commit SHA")
             elif not ((option == "--release" and is_commit(tag)) or WAVE4_TAG.fullmatch(tag) or
                       (version_pattern and tag.startswith("v") and version_pattern.fullmatch(tag[1:]))):
-                raise ValueError(f"invalid release selector: {option} must select a Wave 4 release of the form v{RELEASE_SERIES}-beta.N"
+                expected = f"a Wave 4 release of the form v{RELEASE_SERIES}-beta.N"
+                if version_pattern:
+                    expected = "a version of the form X.Y.Z, X.Y.Z-beta.N or X.Y.Z-rc.N"
+                    if option == "--release-tag":
+                        expected += " with a leading v"
+                raise ValueError(f"invalid release selector: {option} must select {expected}"
                                  + (" or a 40-character lowercase hex commit SHA" if option == "--release" else ""))
             selections.append(tag)
     if selections and any(tag != selections[0] for tag in selections[1:]):
@@ -90,6 +95,17 @@ def commit_identity(release):
             raise ValueError(f"pinned development evidence requires a valid {key}")
         identity[key] = value
     return identity
+
+
+def check_commit_binding(release, tracks):
+    """Return whether development artifacts must carry the full bundle identity."""
+    required = is_commit_release(release) and (
+        bool({"checksumsSha256", "cameraAgentImageDigest"} & release.keys()) or
+        any(track["verdict"] == "pass" for track in tracks.values())
+    )
+    if required:
+        commit_identity(release)
+    return required
 
 
 def read_json_object(content, label):
@@ -191,7 +207,7 @@ def _check_commit_claims(record, release, label, *, required):
         _check_fields(native, source, label, required=native)
         if not isinstance(source.get("version"), str) or not DEV_VERSION.fullmatch(source["version"]):
             raise ValueError(f"{label}: expected a development asset version")
-        check_asset_checksums(source.get("assetsSha256"), source["checksumsSha256"], label)
+        check_asset_checksums(source.get("assetsSha256"), source.get("checksumsSha256"), label)
         if record.get("mode") != "aggregate":
             arch = record.get("architecture")
             if not isinstance(arch, str) or arch not in CHILDREN or not observed_installation(source, arch):
@@ -309,35 +325,32 @@ def check_release_receipt(record, release, label):
             raise ValueError(f"{label}: Decision 2 requires a passing release verification receipt")
 
 
-def check_release_artifact(source, release, label, load_json, *, decision2=False, live=True):
+def check_release_artifact(source, release, label, load_json, *, decision2=False, live=True, required=True):
     """Inspect JSON evidence while retaining support for manually reviewed proof files."""
-    if is_commit_release(release):
-        source.seek(0)
-        record = load_json(source)
-        if live and isinstance(record, dict):
-            if record.get("executionMode") == "synthetic-example" or record.get("mode") in ("dry-run", "simulation"):
-                raise ValueError(f"{label}: synthetic evidence cannot be used for live qualification")
-            if (record.get("format") == 1 and "sheetSha256" in record and
-                    (record.get("mode") != "disposable-driver" or record.get("status") != "passed")):
-                raise ValueError(f"{label}: live rehearsal requires a passing disposable driver summary")
-        if decision2:
-            check_release_receipt(record, release, label)
+    dev = is_commit_release(release)
+    source.seek(0)
+    if not dev:
+        if not decision2 and not label.lower().endswith(".json"):
+            return
+        for block in iter(lambda: source.read(4096), b""):
+            if prefix := block.lstrip():
+                break
         else:
-            check_release_claims(record, release, label, required=True)
-        return
-    if not decision2 and not label.lower().endswith(".json"):
-        return
-    source.seek(0)
-    for block in iter(lambda: source.read(4096), b""):
-        if prefix := block.lstrip():
-            break
-    else:
-        return
-    if not prefix.startswith(b"{"):
-        return
-    source.seek(0)
-    record = load_json(source)
+            return
+        if not prefix.startswith(b"{"):
+            return
+        source.seek(0)
+    try:
+        record = load_json(source)
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{label}: {error}") from error
+    if dev and live and isinstance(record, dict):
+        if record.get("executionMode") == "synthetic-example" or record.get("mode") in ("dry-run", "simulation"):
+            raise ValueError(f"{label}: synthetic evidence cannot be used for live qualification")
+        if (record.get("format") == 1 and "sheetSha256" in record and
+                (record.get("mode") != "disposable-driver" or record.get("status") != "passed")):
+            raise ValueError(f"{label}: live rehearsal requires a passing disposable driver summary")
     if decision2:
         check_release_receipt(record, release, label)
     else:
-        check_release_claims(record, release, label)
+        check_release_claims(record, release, label, required=dev and required)

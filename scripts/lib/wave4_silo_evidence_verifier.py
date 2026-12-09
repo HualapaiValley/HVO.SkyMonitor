@@ -18,7 +18,7 @@ from uuid import UUID
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wave4_release import (
-    add_release_arguments, check_release_artifact, check_release_claims, check_release_selection,
+    add_release_arguments, check_commit_binding, check_release_artifact, check_release_claims, check_release_selection,
     is_commit_release, select_release,
 )
 
@@ -84,14 +84,18 @@ def _unique_keys(pairs):
     return result
 
 
+def _decode_json(source):
+    return json.loads(
+        source.read().decode("utf-8"),
+        parse_constant=_reject_constant,
+        parse_float=_finite_number,
+        object_pairs_hook=_unique_keys,
+    )
+
+
 def _load_json(source, label, error_type):
     try:
-        return json.loads(
-            source.read().decode("utf-8"),
-            parse_constant=_reject_constant,
-            parse_float=_finite_number,
-            object_pairs_hook=_unique_keys,
-        )
+        return _decode_json(source)
     except (OSError, ValueError, RecursionError) as error:
         raise error_type(f"{label}: {error}") from error
 
@@ -588,10 +592,13 @@ def _inventory(root_fd, root_info, live):
     yield from walk(root_fd, Path("."), root_info)
 
 
-def _verify_artifacts(root_fd, root_info, name, manifest_info, entries, references, live, release):
+def _verify_artifacts(root_fd, root_info, name, manifest_info, bundle, references):
+    release = bundle["release"]
+    live = bundle["executionMode"] == "live"
+    required = check_commit_binding(release, bundle["tracks"])
+    inspect_commit_artifacts = is_commit_release(release) and (live or required)
     expected = {}
-    bound = is_commit_release(release) and (live or "cameraAgentImageDigest" in release)
-    for entry in entries:
+    for entry in bundle["artifacts"]:
         relative = entry["path"]
         _require(len(relative) <= 512 and _ARTIFACT_PATH.fullmatch(relative), f"noncanonical artifact path: {relative!r}")
         _require(relative != name and relative not in expected, f"duplicate or reserved artifact path: {relative!r}")
@@ -609,10 +616,10 @@ def _verify_artifacts(root_fd, root_info, name, manifest_info, entries, referenc
             with _open_bundle_file(directory_fd, filename, info, relative) as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
                 _require(digest == expected.pop(relative), f"SHA-256 mismatch: {relative!r}")
-                if bound or (live and relative in references):
+                if inspect_commit_artifacts or (live and relative in references):
                     check_release_artifact(
-                        source, release, relative, lambda stream: _load_json(stream, relative, BundleError),
-                        decision2=relative == release.get("verificationEvidence"), live=live,
+                        source, release, relative, _decode_json,
+                        decision2=relative == release.get("verificationEvidence"), live=live, required=required,
                     )
     _require(name in initial, f"manifest filename is not canonical inside the bundle: {name!r}")
     _require(not expected, f"missing files: {sorted(expected)!r}")
@@ -654,10 +661,7 @@ def verify_bundle(
             try:
                 check_release_selection(bundle["release"], selection)
                 references = _verify_results(bundle)
-                mode = bundle["executionMode"]
-                entries = bundle["artifacts"]
-                _verify_artifacts(root_fd, root_info, manifest.name, info, entries, references, mode == "live",
-                                  bundle["release"])
+                _verify_artifacts(root_fd, root_info, manifest.name, info, bundle, references)
             except BundleError:
                 raise
             except ValueError as error:
@@ -668,7 +672,7 @@ def verify_bundle(
     except (OSError, RuntimeError) as error:
         raise BundleError(f"cannot verify bundle at {manifest}: {error}") from error
 
-    return VerificationResult(mode, bundle["verdict"], backend, len(entries))
+    return VerificationResult(bundle["executionMode"], bundle["verdict"], backend, len(bundle["artifacts"]))
 
 
 def main(argv=None):

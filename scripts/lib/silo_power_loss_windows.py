@@ -291,7 +291,7 @@ class BundleFiles:
         if inventory:
             self.digests[path] = digest.hexdigest()
 
-    def copy_proof(self, root, record, *, release=None, decision2=False):
+    def copy_proof(self, root, record, *, release=None, decision2=False, required=True):
         path, expected = proof_reference(record)
         if path in self.digests:
             raise UnsafeInput(f"proof files must be distinct: {path!r}")
@@ -304,7 +304,8 @@ class BundleFiles:
         require(self.digests[path] == expected, f"proof SHA-256 mismatch for {path!r}")
         if release is not None:
             with (self.root / path).open("rb") as source:
-                check_release_artifact(source, release, path, lambda stream: read_json(stream.read()), decision2=decision2)
+                check_release_artifact(source, release, path, lambda stream: read_json(stream.read()),
+                                       decision2=decision2, required=required)
         return path
 
     def inventory(self):
@@ -487,14 +488,15 @@ def preserved_identity(verified, release):
     return before["runRootRef"]
 
 
-def verify_window(window, row, release, authorization, mode):
+def verify_window(window, row, release, authorization, mode, *, expected_release=None):
     fields(row, "window receipt", ("windowId", "executionMode", "cutUtc", "checkpointUtc",
                                    "recoveryCompletedUtc", "elapsedFromCutSeconds", "bootIdBefore", "bootIdAfter",
                                    "equipment", "witness", "verification", "proof"),
            optional=("releaseTag", *COMMIT_IDENTITY_FIELDS))
     require(row["windowId"] == window and row["executionMode"] == mode, "window or execution mode does not match")
-    if release:
-        check_release_claims(row, release, window, required=is_commit_release(release))
+    claims_release = release or expected_release
+    if claims_release:
+        check_release_claims(row, claims_release, window, required=release is not None)
     cut, cut_utc = utc(row["cutUtc"], "cutUtc")
     checkpoint, checkpoint_utc = utc(row["checkpointUtc"], "checkpointUtc")
     recovered, _ = utc(row["recoveryCompletedUtc"], "recoveryCompletedUtc")
@@ -577,13 +579,17 @@ def make_manifest(mode, verdict, recorded_at, release, results, note, files):
 def collect(sheet, source, files, mode, expected_release):
     assessment = Assessment()
     recorded_at, release, authorization = campaign_header(sheet, assessment, expected_release, mode=mode)
-    published_release = expected_release
+    binding = commit_identity(release) if release and is_commit_release(release) else {}
+    published_release = {**expected_release, **binding}
+    live = mode == "live"
+    proof_release = (release or expected_release) if live else None
     if release:
         with assessment.check("Decision 2 release proof"):
             identity = {**release, "verificationEvidence": release["verificationEvidence"]["path"]}
             proof = files.copy_proof(source, release["verificationEvidence"],
-                                     release=identity if mode == "live" else None, decision2=True)
-            published_release = {**release, "verificationEvidence": proof}
+                                     release=identity if live else None, decision2=True)
+            if live:
+                published_release = {**release, "verificationEvidence": proof}
 
     windows = {}
     for window in POWER_LOSS_WINDOWS:
@@ -595,22 +601,22 @@ def collect(sheet, source, files, mode, expected_release):
             assessment.blocked.append(f"{window}: missing window receipt")
             continue
         row = read_json(contents)
-        if mode == "live" and row.get("executionMode") == SYNTHETIC:
+        if live and row.get("executionMode") == SYNTHETIC:
             raise UnsafeInput("synthetic-example receipt cannot be packaged as live")
         files.write(path, (contents,))
         with assessment.check(window):
             proofs = fields(row.get("proof", {}), "window proof", PROOF_ROLES)
             for role in PROOF_ROLES:
                 with assessment.check(f"{window} {role} proof"):
-                    files.copy_proof(source, proofs[role], release=release if mode == "live" else None)
+                    files.copy_proof(source, proofs[role], release=proof_release, required=release is not None)
         with assessment.check(window):
-            windows[window] = verify_window(window, row, release, authorization, mode)
+            windows[window] = verify_window(window, row, release, authorization, mode,
+                                            expected_release=expected_release if live else None)
 
     with assessment.check("Campaign sequence"):
         verify_sequence(windows, recorded_at)
-    binding = commit_identity(release) if release and is_commit_release(release) else {}
-    checks = {**binding, "failed": assessment.failed, "blocked": assessment.blocked, "validatedWindows": list(windows),
-              "baseline": BASELINE}
+    checks = {**binding, "executionMode": mode, "failed": assessment.failed, "blocked": assessment.blocked,
+              "validatedWindows": list(windows), "baseline": BASELINE}
     files.write("checks.json", (json_bytes(checks),))
     results = {"evidence": sorted(files.digests)}
     if assessment.failed or (mode == SYNTHETIC and assessment.blocked):
@@ -623,8 +629,6 @@ def collect(sheet, source, files, mode, expected_release):
         verdict, note = "pass", BASELINE_NOTE
         results.update(authorization)
         results["faultWindows"] = {name: {"verdict": "pass", **window.result} for name, window in windows.items()}
-    if mode == SYNTHETIC:
-        published_release = {**expected_release, **binding}
     return make_manifest(mode, verdict, recorded_at, published_release, results, note, files)
 
 
@@ -666,8 +670,8 @@ def dry_run(sheet_path=None, output=None, *, release_tag=BASELINE_TAG):
     assessment = Assessment()
     recorded_at, _, _ = campaign_header(sheet, assessment, expected_release)
     notes = BUILD_DECISION_NOTES if is_commit_release(expected_release) else DECISION_NOTES
-    report = {"decisionGates": list(notes), "invalid": assessment.failed, "missing": assessment.blocked,
-              "windowIds": list(POWER_LOSS_WINDOWS)}
+    report = {"executionMode": SYNTHETIC, "decisionGates": list(notes), "invalid": assessment.failed,
+              "missing": assessment.blocked, "windowIds": list(POWER_LOSS_WINDOWS)}
 
     def build(files):
         files.write("checks.json", (json_bytes(report),))

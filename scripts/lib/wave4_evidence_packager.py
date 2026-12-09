@@ -22,7 +22,7 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wave4_release import (
-    add_release_arguments, check_release_artifact, check_release_claims, check_release_receipt,
+    add_release_arguments, check_commit_binding, check_release_artifact, check_release_claims, check_release_receipt,
     check_release_selection, is_commit_release, select_release,
 )
 
@@ -538,13 +538,13 @@ def create_file(root_fd, path):
             yield destination
 
 
-def copy_artifact(source_fd, leaf, stage_fd, path, *, release=None, live=True):
+def copy_artifact(source_fd, leaf, stage_fd, path, *, release=None, live=True, required=False):
     with open_regular(source_fd, leaf) as (source, _):
         if stage_fd is None:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
             if release is not None:
                 check_release_artifact(source, release, path, lambda stream: decode_json(stream.read()),
-                                       decision2=path == release.get("verificationEvidence"), live=live)
+                                       decision2=path == release.get("verificationEvidence"), live=live, required=required)
             return digest
         digest = hashlib.sha256()
         with create_file(stage_fd, path) as destination:
@@ -554,10 +554,12 @@ def copy_artifact(source_fd, leaf, stage_fd, path, *, release=None, live=True):
         return digest.hexdigest()
 
 
-def collect_artifacts(args, output_ancestors, stage_fd, *, release=None):
+def collect_artifacts(args, output_ancestors, stage_fd, *, release=None, required=False):
     inventory = ArtifactPaths()
     entries = []
-    copy = copy_artifact if release is None else partial(copy_artifact, release=release, live=args.execution_mode == "live")
+    copy = copy_artifact
+    if release is not None:
+        copy = partial(copy_artifact, release=release, live=args.execution_mode == "live", required=required)
     if args.artifacts_dir is not None:
         with open_directory(args.artifacts_dir) as (root_fd, _):
             ensure_disjoint(root_fd, output_ancestors, args.artifacts_dir)
@@ -589,6 +591,9 @@ def verify_bundle_files(root_fd, schema_documents):
         check_darwin_acl(source.fileno(), MANIFEST)
         bundle, references = validate_manifest_json(source.read(), schema_documents)
     release = bundle["release"]
+    live = bundle["executionMode"] == "live"
+    required = check_commit_binding(release, bundle["tracks"])
+    inspect_commit_artifacts = is_commit_release(release) and (live or required)
     expected = {entry["path"]: entry["sha256"] for entry in bundle["artifacts"]}
     seen = {identity(root)}
     inventory = ArtifactPaths()
@@ -612,12 +617,10 @@ def verify_bundle_files(root_fd, schema_documents):
             check_darwin_acl(source.fileno(), path)
             digest = hashlib.file_digest(source, "sha256").hexdigest()
             require(digest == expected.pop(path), f"SHA-256 mismatch: {path!r}")
-            dev = is_commit_release(release)
-            if ((dev and (bundle["executionMode"] == "live" or "cameraAgentImageDigest" in release)) or
-                    (bundle["executionMode"] == "live" and path in references)):
+            if inspect_commit_artifacts or (live and path in references):
                 check_release_artifact(source, release, path, lambda stream: decode_json(stream.read()),
                                        decision2=path == release.get("verificationEvidence"),
-                                       live=bundle["executionMode"] == "live")
+                                       live=live, required=required)
     require(not expected, f"missing files: {sorted(expected)!r}")
     return bundle
 
@@ -709,8 +712,12 @@ def package(args):
         tracks = load_tracks(args, output_ancestors)
         staging = nullcontext(None) if args.dry_run else private_stage(parent_fd, output.name)
         with staging as stage_fd:
-            bound = is_commit_release(release) and (args.execution_mode == "live" or "cameraAgentImageDigest" in release)
-            entries = collect_artifacts(args, output_ancestors, stage_fd, release=release if bound else None)
+            required = check_commit_binding(release, tracks) if args.dry_run else False
+            inspect_commit_artifacts = args.dry_run and is_commit_release(release) and (
+                args.execution_mode == "live" or required
+            )
+            entries = collect_artifacts(args, output_ancestors, stage_fd,
+                                        release=release if inspect_commit_artifacts else None, required=required)
             recorded_at = args.recorded_at
             if recorded_at is None:
                 recorded_at = datetime.now(UTC).isoformat().removesuffix("+00:00") + "Z"

@@ -10,10 +10,13 @@ import sys
 import tempfile
 import unittest
 
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(SCRIPTS / "lib")]
+
 from test_cameraagent_silo_canary import make_sheet
 from test_wave4_silo_evidence_verifier import populated_results
 
-from cameraagent_silo_canary import SUMMARY, WAVE4_MANIFEST
+from cameraagent_silo_canary import RELEASE_VERSION, SUMMARY, WAVE4_MANIFEST
 from cameraagent_silo_evidence import BUDGETS, POWER_LOSS_WINDOWS, report_data
 from cameraagent_silo_runtime import CHILDREN, PIN
 import silo_power_loss_windows as power_loss
@@ -21,11 +24,11 @@ from wave4_release import DEV_PROVENANCE, add_release_arguments, commit_identity
 from wave4_release_verifier import CAMERA_REPOSITORY, REPOSITORY, SILO_REPOSITORY, STATE_CONTRACT
 
 
-SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 COMMIT = "a1" * 20
 OTHER_COMMIT = "f1" * 20
 CAMERA_DIGEST = "sha256:" + "b" * 64
 BUILD_PROOF = "proof/build.json"
+PENDING_RELEASE = {**power_loss.RELEASE_CONTRACT, "sourceCommit": COMMIT}
 
 
 def digest(path):
@@ -58,6 +61,16 @@ class DevCommitSelectorTests(unittest.TestCase):
         ):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 select_release(parser.parse_args(selection))
+
+    def test_rehearsal_selector_lists_all_supported_versions(self):
+        parser = argparse.ArgumentParser()
+        add_release_arguments(parser, default_help="test")
+        for version in ("1.2.3", "1.2.3-beta.4", "1.2.3-rc.4"):
+            args = parser.parse_args(["--release", version])
+            self.assertEqual(select_release(args, version_pattern=RELEASE_VERSION), f"v{version}")
+        args = parser.parse_args(["--release", "invalid"])
+        with self.assertRaisesRegex(ValueError, r"X\.Y\.Z, X\.Y\.Z-beta\.N or X\.Y\.Z-rc\.N"):
+            select_release(args, version_pattern=RELEASE_VERSION)
 
 
 class DevCommitEvidenceTests(unittest.TestCase):
@@ -176,6 +189,132 @@ class DevCommitEvidenceTests(unittest.TestCase):
             self.assertFalse(output.exists())
         return output / "manifest.json", result
 
+    def package_pending(self, output, release, track, artifact, *, status=0, dry_run=False):
+        options = ["--release-proof", save(self.inputs / "pending-release.json", release), "--commit", COMMIT,
+                   "--populated", save(self.inputs / "pending-track.json", track), "--output", output,
+                   "--artifact", f"checks.json={artifact}"]
+        if dry_run:
+            options.append("--dry-run")
+        return self.cli("package:wave4-silo-evidence", *options, status=status)
+
+    def assert_blocked_report(self, manifest):
+        verified = self.cli("verify:wave4-silo-evidence", "--commit", COMMIT, "--manifest", manifest, "--json")
+        self.assertEqual(json.loads(verified.stdout)["verdict"], "blocked")
+        report = self.cli("report:wave4-silo-adoption", "--manifest", manifest, "--commit", COMMIT, "--json")
+        row = json.loads(report.stdout)
+        self.assertTrue(row["verification"]["valid"])
+        self.assertEqual((row["adoptionDecision"], row["verdict"], row["sourceCommit"]), ("blocked", "blocked", COMMIT))
+
+    def test_pending_decision_two_bundles_package_verify_and_report_as_blocked(self):
+        receipts = self.inputs / "empty-receipts"
+        receipts.mkdir(mode=0o700)
+        sheet = save(self.inputs / "pending-sheet.json", {
+            "executionMode": "live", "recordedAt": "2026-12-09T00:00:00Z", "release": PENDING_RELEASE,
+        })
+        power_output = self.outputs / "power-pending"
+        self.cli("package:silo-power-loss-evidence", "--package", "--commit", COMMIT, "--sheet", sheet,
+                 "--receipts", receipts, "--output", power_output, status=3)
+        manifest = power_output / "manifest.json"
+        self.assertEqual(read(manifest)["release"], PENDING_RELEASE)
+        self.assert_blocked_report(manifest)
+
+        track = {"verdict": "blocked", "results": {"evidence": ["checks.json"]}}
+        output = self.outputs / "repackaged-pending"
+        for dry_run in (True, False):
+            result = self.package_pending(output, PENDING_RELEASE, track, power_output / "checks.json", dry_run=dry_run)
+            manifest = json.loads(result.stdout) if dry_run else read(output / "manifest.json")
+            self.assertEqual(manifest["verdict"], "blocked")
+        self.assert_blocked_report(output / "manifest.json")
+
+    def test_missing_decision_two_proof_retains_digest_binding_in_blocked_bundle(self):
+        sheet, receipts = self.power_loss_inputs()
+        (receipts / BUILD_PROOF).unlink()
+        output = self.outputs / "missing-build-proof"
+        self.cli("package:silo-power-loss-evidence", "--package", "--commit", COMMIT, "--sheet", sheet,
+                 "--receipts", receipts, "--output", output, status=3)
+        manifest = output / "manifest.json"
+        self.assertEqual(read(manifest)["release"], {**PENDING_RELEASE, **self.identity})
+        checks = read(output / "checks.json")
+        self.assertEqual(commit_identity(checks), self.identity)
+        self.assertTrue(any("missing proof 'proof/build.json'" in reason for reason in checks["blocked"]))
+        self.assert_blocked_report(manifest)
+
+    def test_pending_decision_two_still_rejects_mixed_window_receipts(self):
+        sheet, receipts = self.power_loss_inputs()
+        save(sheet, {**read(sheet), "release": PENDING_RELEASE})
+        receipt = receipts / "receipts/admission.json"
+        original = read(receipt)
+        for claim, value, error in (("sourceCommit", OTHER_COMMIT, "sourceCommit does not match"),
+                                    ("releaseTag", "v0.10.0-beta.3", "tag-based evidence")):
+            with self.subTest(claim=claim):
+                save(receipt, {**original, claim: value})
+                output = self.outputs / claim
+                refused = self.cli("package:silo-power-loss-evidence", "--package", "--commit", COMMIT,
+                                   "--sheet", sheet, "--receipts", receipts, "--output", output, status=2)
+                self.assertIn(error, refused.stderr)
+                self.assertFalse(output.exists())
+
+    def test_pending_commit_artifacts_must_be_live_json_objects_for_the_selected_commit(self):
+        track = {"verdict": "blocked", "results": {"evidence": ["checks.json"]}}
+        output = self.outputs / "pending"
+        artifact = save(self.inputs / "checks.json", {"sourceCommit": COMMIT})
+        self.package_pending(output, PENDING_RELEASE, track, artifact)
+        manifest = output / "manifest.json"
+        for contents, error in (
+            (b"not JSON", "Expecting value"),
+            (b"[]", "expected a development evidence object"),
+            (b'{"sourceCommit": 1, "sourceCommit": 2}', "duplicate JSON key"),
+            (b'{"executionMode": "synthetic-example"}', "synthetic evidence"),
+            (b'{"mode": "dry-run"}', "synthetic evidence"),
+            (b'{"mode": "simulation"}', "synthetic evidence"),
+            (json.dumps({"sourceCommit": OTHER_COMMIT}).encode(), "sourceCommit does not match"),
+            (b'{"releaseTag": "v0.10.0-beta.3"}', "tag-based evidence"),
+        ):
+            with self.subTest(contents=contents):
+                artifact.write_bytes(contents)
+                for dry_run in (True, False):
+                    refused = self.package_pending(self.outputs / "refused", PENDING_RELEASE, track, artifact,
+                                                   status=1, dry_run=dry_run)
+                    self.assertIn(f"checks.json: {error}", refused.stderr)
+                self.assertFalse((self.outputs / "refused").exists())
+                (output / "checks.json").write_bytes(contents)
+                edited = read(manifest)
+                edited["artifacts"][0]["sha256"] = digest(artifact)
+                save(manifest, edited)
+                refused = self.cli("verify:wave4-silo-evidence", "--commit", COMMIT, "--manifest", manifest,
+                                   "--json", status=1)
+                self.assertIn(f"checks.json: {error}", json.loads(refused.stdout)["error"])
+
+    def test_passing_track_or_partial_digest_binding_requires_both_digests(self):
+        track = {"verdict": "blocked", "results": {"evidence": ["checks.json"]}}
+        checks = save(self.inputs / "checks.json", {"sourceCommit": COMMIT})
+        output = self.outputs / "digest-required"
+        self.package_pending(output, PENDING_RELEASE, track, checks)
+        manifest = output / "manifest.json"
+        original = read(manifest)
+        passed = {"verdict": "pass", "results": {**populated_results(), "evidence": ["checks.json"],
+                                                 "publicationPowerLossEvidence": "checks.json"}}
+        for release, row, verdict, missing in (
+            (PENDING_RELEASE, passed, "pass", "checksumsSha256|cameraAgentImageDigest"),
+            ({**PENDING_RELEASE, "cameraAgentImageDigest": CAMERA_DIGEST}, track, "blocked", "checksumsSha256"),
+            ({**PENDING_RELEASE, "checksumsSha256": self.identity["checksumsSha256"]}, track, "blocked",
+             "cameraAgentImageDigest"),
+        ):
+            with self.subTest(release=release, verdict=verdict):
+                for dry_run in (True, False):
+                    refused = self.package_pending(self.outputs / "refused", release, row, checks, status=1,
+                                                   dry_run=dry_run)
+                    self.assertRegex(refused.stderr, missing)
+                self.assertFalse((self.outputs / "refused").exists())
+                save(manifest, {**original, "release": release, "tracks": {"populated": row}, "verdict": verdict})
+                refused = self.cli("verify:wave4-silo-evidence", "--commit", COMMIT, "--manifest", manifest,
+                                   "--json", status=1)
+                self.assertRegex(json.loads(refused.stdout)["error"], missing)
+        save(manifest, {**original, "tracks": {"populated": passed, "powerLoss": track}})
+        refused = self.cli("verify:wave4-silo-evidence", "--commit", COMMIT, "--manifest", manifest,
+                           "--json", status=1)
+        self.assertRegex(json.loads(refused.stdout)["error"], "checksumsSha256|cameraAgentImageDigest")
+
     def test_qualify_package_verify_report_and_rehearse_one_development_commit(self):
         self.assertNotIn("tag", self.release)
         self.assertIs(self.receipt["attestationsVerified"], False)
@@ -197,6 +336,7 @@ class DevCommitEvidenceTests(unittest.TestCase):
             self.cli("package:silo-power-loss-evidence", flag, "--release", COMMIT, "--output", output)
             self.cli("verify:wave4-silo-evidence", "--commit", COMMIT, "--manifest", output / "manifest.json")
             self.assertEqual(read(output / "manifest.json")["verdict"], "blocked")
+            self.assertEqual(read(output / "checks.json")["executionMode"], "synthetic-example")
         power_output = self.outputs / "power"
         self.cli("package:silo-power-loss-evidence", "--package", "--commit", COMMIT, "--sheet", power_sheet,
                  "--receipts", power_inputs, "--output", power_output)
