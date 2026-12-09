@@ -46,20 +46,16 @@ internal sealed partial class SiloCatalogIndex
         return result;
     }
 
-    internal async ValueTask<IReadOnlyDictionary<SiloExactLocator, IReadOnlyList<SiloRetentionReference>>> ReadRetentionReferencesAsync(
-        CancellationToken cancellationToken, SiloExactLocator? only = null, bool includeCapturePolicy = false)
-    {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        // Drive the final join from the selected versions so SQLite seeks each exact locator
-        // instead of rescanning the materialized physical CTE for every locator in the bucket.
-        using var command = CreateCommand(connection, null, """
+    // Drive both joins from the selected versions so SQLite seeks each exact locator,
+    // including when the delete fence revalidates a single version.
+    internal const string ReadRetentionReferencesSql = """
             WITH physical AS (
                 SELECT DISTINCT key, version_id FROM locators
                 WHERE store_id = $store AND bucket = $bucket AND eligible = 1 AND copy_state = 'active'
                     AND (key GLOB 'p/*' OR key GLOB 'm/*') AND ($key IS NULL OR (key = $key AND version_id = $version))
             ), sources AS (
                 SELECT DISTINCT source.id, source.revision
-                FROM physical JOIN locators source USING(key, version_id)
+                FROM physical CROSS JOIN locators source USING(key, version_id)
                 WHERE source.kind = 'member' AND source.store_id = $store AND source.bucket = $bucket
                     AND source.eligible = 1 AND source.copy_state <> 'evicted'
             ), member_publications AS (
@@ -109,7 +105,14 @@ internal sealed partial class SiloCatalogIndex
                 AND target.eligible = 1 AND target.copy_state <> 'evicted'
             ORDER BY source.key, source.version_id, r.kind, r.id, r.revision,
                 target.store_id, target.bucket, target.key, target.version_id;
-            """, ("$store", Binding.StoreId), ("$bucket", Binding.Bucket), ("$key", only?.Key), ("$version", only?.VersionId),
+            """;
+
+    internal async ValueTask<IReadOnlyDictionary<SiloExactLocator, IReadOnlyList<SiloRetentionReference>>> ReadRetentionReferencesAsync(
+        CancellationToken cancellationToken, SiloExactLocator? only = null, bool includeCapturePolicy = false)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, ReadRetentionReferencesSql,
+            ("$store", Binding.StoreId), ("$bucket", Binding.Bucket), ("$key", only?.Key), ("$version", only?.VersionId),
             ("$capturePolicy", includeCapturePolicy));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var physical = new Dictionary<SiloExactLocator, Dictionary<SiloRoleKey, (SiloRetentionReference Reference, List<SiloExactLocator> Copies)>>();

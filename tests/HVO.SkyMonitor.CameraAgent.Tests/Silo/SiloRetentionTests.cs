@@ -304,7 +304,7 @@ public sealed partial class SiloRetentionTests
                 ? new CancellationTokenSource() : null,
             reportEvaluation: item => evaluation = item).ConfigureAwait(false));
         Assert.IsNotNull(evaluation);
-        Assert.AreEqual(1, evaluation.Skipped["maintenance-held"]);
+        Assert.AreEqual(1, evaluation.Skipped["fence:maintenance-held"]);
         var records = silo.JournalRecords().OfType<SiloExpiryAttemptRecord>().ToArray();
         Assert.AreEqual(closeAt == 3, records.Any(record => record.Phase == "issued"));
         Assert.AreEqual(SiloExpiryOutcome.NotDeleted, records.Single(record => record.Phase == "observed").Outcome);

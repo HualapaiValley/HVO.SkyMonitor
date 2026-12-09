@@ -3,6 +3,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,7 +17,43 @@ public sealed partial class SiloRetentionTests
     private static readonly string[] Issue2451Roles = ["AnnotatedPreview", "Combined", "Preview", "Calibrated", "raw"];
     private static readonly TimeSpan Issue2451LiveAge = new(days: 1, hours: 14, minutes: 22, seconds: 0);
     private static readonly string[] ExpectedSkipReasons =
-        ["pin", "metadata-hold", "younger-than-maximum-age", "last-copy", "role-without-rule", "runtime-hold"];
+        ["pin", "metadata-hold", "younger-than-maximum-age", "last-copy", "role-without-rule", "fence:pin"];
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RetentionReferenceQueriesSeekExactSourceVersionsAndAgreeOnSharedReferences(bool includeCapturePolicy)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (first, second, _) = await PublishSharedAsync(silo, token).ConfigureAwait(false);
+        var all = await silo.Index.ReadRetentionReferencesAsync(token, includeCapturePolicy: includeCapturePolicy).ConfigureAwait(false);
+        Assert.HasCount(5, all);
+        var shared = all[first.Locator];
+        CollectionAssert.AreEqual(new[] { first.Identity, second.Identity }, shared.Select(static reference => reference.Identity).ToArray());
+
+        var exact = await silo.Index.ReadRetentionReferencesAsync(token, first.Locator, includeCapturePolicy).ConfigureAwait(false);
+        Assert.HasCount(1, exact);
+        CollectionAssert.AreEqual(SiloJson.Serialize(shared), SiloJson.Serialize(exact[first.Locator]));
+
+        using var connection = await SiloSqlite.OpenAsync(silo.StateRoot.IndexDatabasePath, token).ConfigureAwait(false);
+        foreach (var only in new[] { null, first.Locator })
+        {
+            using var command = SiloSqlite.CreateCommand(connection, null, "EXPLAIN QUERY PLAN " + SiloCatalogIndex.ReadRetentionReferencesSql,
+                ("$store", first.Locator.StoreId), ("$bucket", first.Locator.Bucket), ("$key", only?.Key), ("$version", only?.VersionId),
+                ("$capturePolicy", includeCapturePolicy));
+            using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            var plan = new List<(long Id, long Parent, string Detail)>();
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                plan.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetString(3)));
+            var sources = Assert.ContainsSingle(plan.Where(static step => step.Detail is "CO-ROUTINE sources" or "MATERIALIZE sources"));
+            var seek = Assert.ContainsSingle(plan.Where(step => step.Parent == sources.Id &&
+                step.Detail.StartsWith("SEARCH source ", StringComparison.Ordinal)));
+            TestContext.WriteLine($"{(only is null ? "Full store" : "Exact locator")}: {seek.Detail}");
+            Assert.Contains("USING INDEX locators_version (store_id=? AND bucket=? AND key=? AND version_id=?)", seek.Detail,
+                StringComparison.Ordinal);
+        }
+    }
 
     [TestMethod]
     [DataRow(false)]
@@ -120,11 +157,11 @@ public sealed partial class SiloRetentionTests
             true, "operator pin", token).ConfigureAwait(false);
 
         SiloRetentionHold metadata = new(SiloHoldKind.Recovery, "held-products-Preview", "1");
-        SiloRetentionHold pending = new(SiloHoldKind.ProcessingInput, "held-products-AnnotatedPreview", "1");
+        SiloRetentionHold newPin = new(SiloHoldKind.ManualPin, "held-products-AnnotatedPreview", "1");
         var reads = 0;
         SiloRetentionSweepDiagnostics? evaluation = null;
         Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true,
-            _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>(reads++ == 0 ? [metadata] : [metadata, pending]),
+            _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>(reads++ == 0 ? [metadata] : [metadata, newPin]),
             null, token, reportEvaluation: item => evaluation = item).ConfigureAwait(false));
 
         Assert.AreEqual(0, store.Deletes);
@@ -136,7 +173,7 @@ public sealed partial class SiloRetentionTests
     }
 
     [TestMethod]
-    public async Task LiveWorkerLogsPerReasonSkipCounts()
+    public async Task LiveWorkerLogsEvaluationChangesAndResumptionWithCurrentSkipCounts()
     {
         var token = TestContext.CancellationToken;
         var root = Directory.CreateTempSubdirectory("silo-retention-log-");
@@ -147,6 +184,7 @@ public sealed partial class SiloRetentionTests
             var configuration = new ConfigurationManager { ["CameraAgent:RawIngressRoot"] = root.FullName };
             var bucket = SiloInfrastructureFixture.GetOrCreateBucket(root.FullName);
             var removal = new TestRemoval(bucket.Store);
+            var capacity = new RetentionTestCapacity();
             var services = new ServiceCollection().AddLogging().AddSingleton<TimeProvider>(clock)
                 .AddSingleton<IDeploymentLocationProtector, DataProtectionDeploymentLocationProtector>()
                 .AddSingleton<ILogger<SiloRetentionWorker>>(logger).AddSiloTestInfrastructure(configuration)
@@ -155,37 +193,98 @@ public sealed partial class SiloRetentionTests
                     var settings = provider.GetRequiredService<SiloInstalledSettings>();
                     return new SiloInstalledStorage(settings, provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(),
                         clock, null, null, new SiloInstalledStore(settings, removal, _ => ValueTask.FromResult(true)),
-                        payloadSpool: null, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+                        payloadSpool: null, capacity: capacity);
                 });
             using var provider = services.BuildServiceProvider();
             var storage = provider.GetRequiredService<SiloInstalledStorage>();
             await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
             await provider.GetRequiredService<RawCaptureIngress>().InitializeAsync(token).ConfigureAwait(false);
 
-            var bytes = SiloDrafts.Bytes("retention-log-fixture", 64);
-            var draft = new SiloGroupDraft("product", "log-product", "1", SiloHarness.Start, SiloHarness.Start.AddMinutes(-1),
-                SiloHarness.Start,
-                [SiloArtifactStorage.Member(Guid.NewGuid(), "1", "raw", SiloRetentionClass.Full, "application/octet-stream",
-                    bytes.Length, SiloHash.Sha256(bytes))],
-                [], new([]));
-            await provider.GetRequiredService<SiloArtifactStorage>().PublishAsync(draft,
-                (_, readToken) => SiloArtifactStorage.OpenMemoryAsync(bytes, readToken), token).ConfigureAwait(false);
+            var artifacts = provider.GetRequiredService<SiloArtifactStorage>();
             var worker = provider.GetRequiredService<SiloRetentionWorker>();
-            await worker.SetPolicyAsync(new(false, [new("raw", Issue2451LiveAge, false, true)]), token).ConfigureAwait(false);
+            var policy = new CameraAgentSiloRetentionPolicy(false, [new("raw", Issue2451LiveAge, false, true)]);
+            await PublishProductAsync("first").ConfigureAwait(false);
+            await worker.SetPolicyAsync(policy, token).ConfigureAwait(false);
 
-            for (var pass = 0; pass < 2; pass++)
-                Assert.AreEqual("no-eligible-versions", await worker.RunAsync(token, reclaimSatelliteWork: false).ConfigureAwait(false));
-
+            Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
+            Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
             var record = Assert.ContainsSingle(logger.Evaluations);
             Assert.AreEqual(0, record["EligibleVersions"]);
             Assert.AreEqual(false, record["UnderPressure"]);
             Assert.AreEqual("role-without-rule=1, younger-than-maximum-age=1", record["SkippedVersionsByReason"]);
+
+            await worker.SetPolicyAsync(policy with { ExpiryHeld = true }, token).ConfigureAwait(false);
+            Assert.AreEqual("expiry-held", await SweepWorkerAsync().ConfigureAwait(false));
+            Assert.HasCount(1, logger.Evaluations);
+            await worker.SetPolicyAsync(policy, token).ConfigureAwait(false);
+            Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
+            Assert.HasCount(2, logger.Evaluations);
+            Assert.AreEqual(record["SkippedVersionsByReason"], logger.Evaluations[^1]["SkippedVersionsByReason"]);
+
+            await PublishProductAsync("second").ConfigureAwait(false);
+            Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
+            Assert.HasCount(2, logger.Evaluations, "Count-only drift should stay quiet.");
+
+            capacity.AvailableBytes = 5 * SiloDiskBudget.GiB;
+            Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
+            Assert.HasCount(3, logger.Evaluations, "Pressure changed while eligibility and skip keys stayed the same.");
+            Assert.AreEqual(true, logger.Evaluations[^1]["UnderPressure"]);
+            Assert.AreEqual("role-without-rule=2, younger-than-maximum-age=2", logger.Evaluations[^1]["SkippedVersionsByReason"]);
+
+            await worker.SetPolicyAsync(policy with { Roles = [new("raw", null, false, true)] }, token).ConfigureAwait(false);
+            Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
+            Assert.HasCount(4, logger.Evaluations, "The reason changed while pressure and eligibility stayed the same.");
+            Assert.AreEqual("no-expiry-trigger=2, role-without-rule=2", logger.Evaluations[^1]["SkippedVersionsByReason"]);
+
+            using var cancelled = new CancellationTokenSource();
+            await cancelled.CancelAsync().ConfigureAwait(false);
+            await Assert.ThrowsAsync<OperationCanceledException>(() => worker.RunAsync(cancelled.Token, reclaimSatelliteWork: false).AsTask())
+                .ConfigureAwait(false);
+            Assert.HasCount(4, logger.Evaluations);
+            Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
+            Assert.HasCount(5, logger.Evaluations, "A cancelled sweep should reset evaluation logging.");
+
+            await worker.SetPolicyAsync(policy with { Roles = [new("raw", TimeSpan.Zero, false, true)] }, token).ConfigureAwait(false);
+            var storageLifecycle = StorageLifecycleLock.ForRoot(root.FullName);
+            await storageLifecycle.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                Assert.AreEqual("no-eligible-versions", await SweepWorkerAsync().ConfigureAwait(false));
+            }
+            finally
+            {
+                storageLifecycle.Release();
+            }
+            Assert.HasCount(6, logger.Evaluations);
+            Assert.AreEqual(2, logger.Evaluations[^1]["EligibleVersions"]);
+            Assert.AreEqual("fence:storage-lifecycle-busy=2, role-without-rule=2", logger.Evaluations[^1]["SkippedVersionsByReason"]);
             Assert.AreEqual(0, removal.Deletes);
+
+            ValueTask<string> SweepWorkerAsync() => worker.RunAsync(token, reclaimSatelliteWork: false);
+
+            async Task PublishProductAsync(string id)
+            {
+                var bytes = SiloDrafts.Bytes(id, 64);
+                var draft = new SiloGroupDraft("product", $"log-product-{id}", "1", SiloHarness.Start, SiloHarness.Start.AddMinutes(-1),
+                    SiloHarness.Start,
+                    [SiloArtifactStorage.Member(Guid.NewGuid(), "1", "raw", SiloRetentionClass.Full, "application/octet-stream",
+                        bytes.Length, SiloHash.Sha256(bytes))],
+                    [], new([]));
+                await artifacts.PublishAsync(draft, (_, readToken) => SiloArtifactStorage.OpenMemoryAsync(bytes, readToken), token)
+                    .ConfigureAwait(false);
+            }
         }
         finally
         {
             root.Delete(recursive: true);
         }
+    }
+
+    private sealed class RetentionTestCapacity : IStorageCapacityProvider
+    {
+        public long AvailableBytes { get; set; } = 80 * SiloDiskBudget.GiB;
+
+        public StorageCapacity GetCapacity(string path) => new(100 * SiloDiskBudget.GiB, AvailableBytes);
     }
 
     private sealed class RetentionEvaluationLogger : ILogger<SiloRetentionWorker>
@@ -199,7 +298,7 @@ public sealed partial class SiloRetentionTests
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            if (eventId.Name == "ReportEvaluation" && state is IReadOnlyList<KeyValuePair<string, object?>> fields)
+            if (logLevel == LogLevel.Information && eventId.Id == 7401 && state is IReadOnlyList<KeyValuePair<string, object?>> fields)
                 Evaluations.Add(fields.ToDictionary(StringComparer.Ordinal));
         }
     }

@@ -176,13 +176,13 @@ internal sealed class SiloRetention(
             cancellationToken.ThrowIfCancellationRequested();
             if (select?.Invoke(candidate.Locator) == false)
             {
-                CountSkip("selection-filter");
+                CountFenceSkip("selection-filter");
                 continue;
             }
             var before = budget.ObserveReclamation();
             if (before is null)
             {
-                CountSkip("capacity-unavailable");
+                CountFenceSkip("capacity-unavailable");
                 return Report("capacity-unavailable");
             }
             var allocation = budget.ReadExactAllocationBytes(candidate.Locator);
@@ -190,14 +190,14 @@ internal sealed class SiloRetention(
             if (!SiloReclaimLedger.CanDelete(pending.Reclaim, before.Value, budget.ReclaimCaptureHourBytes, allocation, clock.GetUtcNow()))
             {
                 status = "awaiting-physical-reclamation";
-                CountSkip(status);
+                CountFenceSkip(status);
                 continue;
             }
             var (attempt, preparationSkip) = await PrepareAsync(candidate, before.Value, allocation,
                 pending.SurvivorReleases.Count < MaximumPendingSurvivors ? archive : null, cancellationToken).ConfigureAwait(false);
             if (attempt is null)
             {
-                CountSkip(preparationSkip!);
+                CountFenceSkip(preparationSkip!);
                 continue;
             }
             var (fenced, fenceSkip) = await TryFenceAsync(candidate, attempt, readHolds, canIssue, lifecycle, enterMaintenance,
@@ -205,13 +205,13 @@ internal sealed class SiloRetention(
                 .ConfigureAwait(false);
             if (fenced is null)
             {
-                CountSkip(fenceSkip!);
+                CountFenceSkip(fenceSkip!);
                 if (attempt.Survivors.Count > 0)
                     await ReleaseUnfencedSurvivorsAsync(attempt, cancellationToken).ConfigureAwait(false);
                 continue;
             }
             var (result, issueSkip) = await IssueAsync(fenced, archive, canIssue, enterMaintenance, cancellationToken).ConfigureAwait(false);
-            if (issueSkip is not null) CountSkip(issueSkip);
+            if (issueSkip is not null) CountFenceSkip(issueSkip);
             return Report(result);
         }
         return Report(status);
@@ -219,6 +219,11 @@ internal sealed class SiloRetention(
         void CountSkip(string reason)
         {
             if (skipped is not null) skipped[reason] = skipped.GetValueOrDefault(reason) + 1;
+        }
+
+        void CountFenceSkip(string reason)
+        {
+            if (skipped is not null) CountSkip("fence:" + reason);
         }
 
         string Report(string result)
