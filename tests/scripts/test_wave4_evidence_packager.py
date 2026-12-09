@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -603,6 +604,27 @@ class PackagerTests(unittest.TestCase):
                 del release[key]
                 self.release.write_text(json.dumps(release), encoding="utf-8")
                 self.rejected(self.arguments({"populated": populated()}), key)
+
+    def test_newer_beta_receipts_and_tracks_must_agree_before_publication(self):
+        for tag in ("v0.10.0-beta.3", "v0.10.0-beta.4"):
+            with self.subTest(tag=tag):
+                self.output = self.outputs / tag
+                release = exact_release() | {"tag": tag}
+                receipt = {"verdict": "pass", "tag": tag, "release": release,
+                           "checksumsVerified": True, "attestationsVerified": True}
+                self.release.write_text(json.dumps(receipt), encoding="utf-8")
+                source = self.sources[RELEASE_PROOF]
+                track = populated()
+                mismatched = {"verdict": "blocked", "results": {"releaseTag": "v0.10.0-beta.1"}}
+                self.rejected(self.arguments({"populated": mismatched}), "releaseTag does not match")
+                args = self.arguments({"populated": track})
+                source.write_text(json.dumps(receipt | {"tag": "v0.10.0-beta.1"}), encoding="utf-8")
+                self.rejected(args, "tag does not match")
+                source.write_text(json.dumps(receipt | {"attestationsVerified": False}), encoding="utf-8")
+                self.rejected(args, "Decision 2 requires a passing release verification receipt")
+                source.write_text(json.dumps(receipt), encoding="utf-8")
+                self.assertEqual(self.packaged(args)["release"]["tag"], tag)
+                shutil.rmtree(self.output)
         for key, wrong in (("checksumsVerified", False), ("provenanceVerified", 1), ("tag", "v0.10.0")):
             with self.subTest(invalid=key):
                 self.release.write_text(json.dumps(exact_release() | {key: wrong}), encoding="utf-8")

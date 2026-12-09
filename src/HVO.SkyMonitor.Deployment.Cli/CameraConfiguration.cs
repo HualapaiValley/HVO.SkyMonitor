@@ -2,7 +2,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment;
 
@@ -19,6 +21,7 @@ internal sealed record GeneratedConfiguration(
 internal static class CameraConfiguration
 {
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions StepOptionsJson = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private static readonly Lazy<string> HistoricalDependencyPolicy = new(ReadHistoricalDependencyPolicy);
     private static readonly string[] ConstellationIds = ["ORI", "UMA", "UMI", "CAS", "CYG", "LYR"];
     private static readonly string[] FrameFactsEnvironmentalKinds = ["AirTemperature", "RelativeHumidity", "AtmosphericPressure", "WindSpeed", "RainState", "CloudCover"];
@@ -28,6 +31,7 @@ internal static class CameraConfiguration
     private static readonly string[] RollingDependency = ["RollingCombination"];
     private static readonly string[] CombinedPreviewDependencies = ["ProjectedScene", "CombinedPreview"];
     private static readonly string[] CloudDependency = ["CloudAssessment"];
+    private static readonly string[] CloudAndPreviewDependencies = ["CloudAssessment", "CombinedPreview"];
     private static readonly string[] ManifestDependencies = ["CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "CloudPresentation"];
     private static readonly string[] MaterializerDependencies = ["CombinedPreview", "ScenePresentation", "EnvironmentPresentation", "CloudPresentation", "OverlayManifest"];
     // Generation 1 (installer-defaults-1), before the cloud layer: what every release up to v0.9.1-dev.11 installed.
@@ -54,7 +58,7 @@ internal static class CameraConfiguration
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentOutOfRangeException.ThrowIfLessThan(generation, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(generation, LatestGeneration);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(generation, CameraConfigurationDefaultsVersion.LatestGeneration);
         var schedule = CreateSchedule();
         var scheduleValidation = CaptureScheduleContract.Validate(schedule);
         if (!scheduleValidation.IsValid)
@@ -179,9 +183,6 @@ internal static class CameraConfiguration
             FrameStoredCodeTransform.RightAlignedV1, FrameLevelCodeSpace.NativeSample,
             64, 4095, 3872));
 
-    /// <summary>The newest generation <see cref="Generate(InstallRequest, Guid, int)"/> writes.</summary>
-    internal const int LatestGeneration = 4;
-
     private static string ReadHistoricalDependencyPolicy()
     {
         using var record = typeof(CameraConfiguration).Assembly.GetManifestResourceStream(
@@ -196,11 +197,16 @@ internal static class CameraConfiguration
     /// The processing pipeline of <paramref name="generation"/>. Generation 2 (Refs #1722) adds the cloud assessment and its
     /// presentation layer. Generation 3 (Refs #2399) replaces the scene and environment layer kinds.
     /// Generation 4 (Refs #2397) writes the hard-dependent policy for the same steps.
+    /// Generation 5 (Refs #2400) publishes a fixed-transfer preview for nightly products.
+    /// Generation 6 (Refs #2454) sizes the installed overlay layers from CombinedPreview.
     /// </summary>
     private static List<CaptureProcessingStepConfig> CreateProcessingSteps(int generation, CameraAgentStorageLayout storageLayout)
     {
         var cloud = generation >= 2;
         var modernPresentation = generation >= 3;
+        var usePreviewGeometry = generation >= 6;
+        int? overlayWidth = usePreviewGeometry ? null : 1936;
+        int? overlayHeight = usePreviewGeometry ? null : 1216;
         var steps = new List<CaptureProcessingStepConfig>
         {
             Step("ProjectedScene", "ProjectedScene", 5, new
@@ -228,6 +234,15 @@ internal static class CameraConfiguration
                 asinhStrength = 8.0
             }, RollingDependency)
         };
+        if (generation >= 5)
+        {
+            steps.Add(Step("NightlyPreview", "Preview", 55, new
+            {
+                recipeVersion = "fixed-native-gamma-v1",
+                outputVariant = "nightly-preview",
+                fixedTransfer = new { blackLevel = 64, whiteLevel = 4095, gamma = 2.2 }
+            }, RawDependency, durable: true, required: false));
+        }
         if (cloud)
         {
             steps.Add(Step("CloudAssessment", "CloudAssessment", 60, new
@@ -247,15 +262,16 @@ internal static class CameraConfiguration
         {
             steps.Add(Step("CloudPresentation", "CloudPresentationLayer", 71, new
             {
-                widthPixels = 1936,
-                heightPixels = 1216,
+                widthPixels = overlayWidth,
+                heightPixels = overlayHeight,
+                previewVariant = usePreviewGeometry ? "combined-preview" : null,
                 requireQuantifiedAssessment = true
-            }, CloudDependency, durable: true, required: false));
+            }, usePreviewGeometry ? CloudAndPreviewDependencies : CloudDependency, durable: true, required: false));
         }
         steps.Add(Step("EnvironmentPresentation", modernPresentation ? "FrameFactsPresentationLayerV1" : "EnvironmentPresentationLayer", 72, modernPresentation ? new
         {
-            widthPixels = 1936,
-            heightPixels = 1216,
+            widthPixels = overlayWidth,
+            heightPixels = overlayHeight,
             stackPreviewVariant = "combined-preview",
             environmentalKinds = FrameFactsEnvironmentalKinds,
             topLeftTemplate = "CAPTURE {{capture.sequence}}\n{{capture.width}} × {{capture.height}} PIXELS\nUTC {{time.captureLegacyUtc}}",
@@ -318,7 +334,7 @@ internal static class CameraConfiguration
         IReadOnlyList<string>? dependsOn = null,
         bool durable = false,
         bool required = true)
-        => new(type, id, order, JsonSerializer.SerializeToElement(options), dependsOn,
+        => new(type, id, order, JsonSerializer.SerializeToElement(options, StepOptionsJson), dependsOn,
             Required: required,
             Publication: durable ? new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.DurableLocal) : null);
 

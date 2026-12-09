@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Mvc;
 
@@ -26,6 +27,26 @@ internal static class CameraAgentAutomationOperationsEndpoints
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
+
+        group.MapGet("/products", GetProductsAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("GetCameraAgentAutomationProducts")
+            .Produces<CameraAgentAutomationProductsState>()
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+        group.MapGet("/usage", GetUsageAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("GetCameraAgentAutomationGraphUsage")
+            .Produces<CameraAgentAutomationGraphUsage>()
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+        group.MapPost("/preview", PreviewAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("PreviewCameraAgentAutomation");
+        group.MapPost("/source-windows", SourceWindowsAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("GetCameraAgentAutomationSourceWindows");
+        group.MapGet("/definitions/{definitionId}/backfill", PreviewBackfillAsync)
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .WithName("PreviewCameraAgentAutomationBackfill");
 
         group.MapPost("/definitions", SaveAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
@@ -99,16 +120,32 @@ internal static class CameraAgentAutomationOperationsEndpoints
             new(definitionId, body.RunKey, version, actor), cancellationToken), cancellationToken);
     }
 
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
-        Justification = "The authenticated operator boundary returns only fixed failure details.")]
-    private static async Task<IResult> GetAsync(
+    private static Task<IResult> GetAsync(
         ILocalAutomationStore store,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
+        => ReadAsync(store.GetStateAsync, loggerFactory, cancellationToken);
+
+    private static Task<IResult> GetProductsAsync(
+        [FromServices] CameraAgentAutomationProducts products,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+        => ReadAsync(products.ReadAsync, loggerFactory, cancellationToken);
+
+    private static Task<IResult> GetUsageAsync(
+        [FromServices] CameraAgentAutomationProducts products,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+        => ReadAsync(products.ReadGraphUsageAsync, loggerFactory, cancellationToken);
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "The authenticated operator boundary returns only fixed failure details.")]
+    private static async Task<IResult> ReadAsync<T>(
+        Func<CancellationToken, ValueTask<T>> read, ILoggerFactory loggerFactory, CancellationToken cancellationToken)
     {
         try
         {
-            return Results.Ok(await store.GetStateAsync(cancellationToken).ConfigureAwait(false));
+            return Results.Ok(await read(cancellationToken).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -131,37 +168,56 @@ internal static class CameraAgentAutomationOperationsEndpoints
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(body);
-        if (body.ExpectedVersion is not { } expectedVersion ||
-            body.Enabled is not { } enabled ||
-            body.TriggerInterval is not { } triggerInterval ||
-            body.TaskKind is not { } taskKind ||
-            body.TriggerKind is not { } triggerKind)
-        {
-            return Task.FromResult(Results.Problem(
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "The expected version, enablement, task kind, trigger kind, and interval are required."));
-        }
-        return ExecuteAsync(
-            context,
-            loggerFactory,
-            actor => store.SaveAsync(
-                new LocalAutomationSaveRequest(
-                    body.DefinitionId ?? string.Empty,
-                    body.Name ?? string.Empty,
-                    enabled,
-                    taskKind,
-                    body.TaskTarget ?? string.Empty,
-                    triggerKind,
-                    triggerInterval,
-                    expectedVersion,
-                    ReadIdempotencyKey(context),
-                    actor,
-                    body.Reason,
-                    body.SourceWindow),
-                cancellationToken),
-            cancellationToken);
+        if (BuildSaveRequest(body, ReadIdempotencyKey(context)) is not { } request)
+            return Task.FromResult(InvalidDefinitionRequest());
+
+        return ExecuteAsync(context, loggerFactory,
+            actor => store.SaveAsync(request with { Actor = actor }, cancellationToken), cancellationToken);
     }
+
+    private static async Task<IResult> PreviewAsync(HttpContext context, AutomationSaveRequestBody body,
+        [FromServices] CameraAgentAutomationUiService automation, CancellationToken cancellationToken)
+    {
+        if (BuildSaveRequest(body) is not { } request)
+            return InvalidDefinitionRequest();
+
+        return request.TriggerKind == LocalAutomationTriggerKind.SourceWindowClosed
+            ? PreviewResult(await automation.PreviewWindowAsync(request, context.User, cancellationToken).ConfigureAwait(false))
+            : PreviewResult(await automation.PreviewScheduleAsync(request, context.User, cancellationToken).ConfigureAwait(false));
+    }
+
+    private static async Task<IResult> SourceWindowsAsync(HttpContext context, AutomationSaveRequestBody body,
+        [FromServices] CameraAgentAutomationUiService automation, CancellationToken cancellationToken)
+        => BuildSaveRequest(body) is { } request
+            ? PreviewResult(await automation.GetSourceChoicesAsync(request, context.User, cancellationToken).ConfigureAwait(false))
+            : InvalidDefinitionRequest();
+
+    private static async Task<IResult> PreviewBackfillAsync(HttpContext context, string definitionId,
+        long expectedVersion, DateOnly reportDate, [FromServices] CameraAgentAutomationUiService automation, CancellationToken cancellationToken)
+        => PreviewResult(await automation.PreviewBackfillAsync(
+            definitionId, expectedVersion, reportDate, context.User, cancellationToken).ConfigureAwait(false));
+
+    private static IResult PreviewResult<T>(OperatorUiResult<T> result) => result.Kind switch
+    {
+        OperatorUiResultKind.Success => Results.Ok(result.Value),
+        OperatorUiResultKind.Unauthorized => Results.Forbid(),
+        OperatorUiResultKind.Conflict => Results.Problem(statusCode: 409, title: result.Message),
+        OperatorUiResultKind.Invalid => Results.Problem(statusCode: 400, title: result.Message),
+        _ => Results.Problem(statusCode: 503, title: result.Message)
+    };
+
+    private static LocalAutomationSaveRequest? BuildSaveRequest(AutomationSaveRequestBody body, string idempotencyKey = "")
+        => body is
+        {
+            ExpectedVersion: { } version, Enabled: { } enabled, TriggerInterval: { } interval,
+            TaskKind: { } taskKind, TriggerKind: { } triggerKind
+        }
+            ? new(body.DefinitionId ?? string.Empty, body.Name ?? string.Empty, enabled, taskKind,
+                body.TaskTarget ?? string.Empty, triggerKind, interval, version, idempotencyKey, string.Empty, body.Reason, body.SourceWindow)
+            : null;
+
+    private static IResult InvalidDefinitionRequest() => Results.Problem(statusCode: 400,
+        title: "The expected version, enablement, task kind, trigger kind, and interval are required.");
 
     private static Task<IResult> BackfillAsync(HttpContext context, string definitionId,
         [FromBody] AutomationBackfillRequestBody body, ILocalAutomationStore store,

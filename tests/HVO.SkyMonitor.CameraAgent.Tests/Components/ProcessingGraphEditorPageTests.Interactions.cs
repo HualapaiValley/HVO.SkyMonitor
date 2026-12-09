@@ -6,12 +6,14 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
+using HVO.SkyMonitor.CameraAgent.Settings;
+using HVO.SkyMonitor.CameraAgent.Tests.Settings;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 using HVO.SkyMonitor.Processing;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.AspNetCore.Components.Web;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
@@ -19,7 +21,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 public sealed partial class ProcessingGraphEditorPageTests
 {
-    private static readonly string[] CloudAssessmentDependency = ["CloudAssessment"];
+    private static readonly string[] CloudPresentationDependencies = ["CloudAssessment", "CombinedPreview"];
 
     [TestMethod]
     public void InspectorToggleShowsBlockingDependentAndOneUndoRestoresEnabledNode()
@@ -33,7 +35,7 @@ public sealed partial class ProcessingGraphEditorPageTests
             Assert.AreEqual(false, pipeline.Steps.Single(step => step.Id == "CloudAssessment").Enabled);
             var layer = pipeline.Steps.Single(step => step.Id == "CloudPresentation");
             Assert.AreNotEqual(false, layer.Enabled);
-            CollectionAssert.AreEqual(CloudAssessmentDependency, layer.DependsOn!.ToArray());
+            CollectionAssert.AreEqual(CloudPresentationDependencies, layer.DependsOn!.ToArray());
             return ValueTask.FromResult(new BuilderGraphPreview(
                 OperatorUiResult<CaptureProcessingPlanPreview>.Failure(OperatorUiResultKind.Invalid, "Enabled processing nodes require disabled inputs."),
                 [new("CloudAssessment", ["CloudPresentation"])]));
@@ -430,7 +432,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     }
 
     [TestMethod]
-    public void InspectorExtensionsAndConfiguredSchedulePinsRenderFromServices()
+    public void InspectorExtensionsRenderAndHostOptionsAloneDoNotInventUsage()
     {
         using var context = new BunitContext();
         var extension = new InspectorExtension();
@@ -446,35 +448,132 @@ public sealed partial class ProcessingGraphEditorPageTests
         Assert.IsNotNull(extension.LastContext?.Options);
         Assert.IsFalse(extension.LastContext.ReadOnly);
         Assert.IsTrue(extension.LastContext.Changed.HasDelegate);
-        Assert.HasCount(1, cut.FindAll("[data-node-id='$raw'] .product-pin"));
-        Assert.HasCount(2, cut.FindAll("[data-node-id='CombinedPreview'] .product-pin"));
-        Assert.IsEmpty(ConfiguredScheduledProductPins.From(new() { NightlyProducts = new() { Enabled = true, SourceNodeId = "" } }));
+        Assert.IsEmpty(cut.FindAll(".product-pin"));
 
         cut.Find("[data-node-id='$raw'] .select-node").Click();
         Assert.IsEmpty(cut.FindAll(".builder-inspector output"));
     }
 
     [TestMethod]
-    public void HostInspectorsRenderConfiguredValuesAndScheduledLinks()
+    public async Task HostInspectorsLoadEachSettingsGroupAndKeepScheduledControlsInAutomations()
     {
-        using var context = new BunitContext();
-        context.Services.AddSingleton<IConfiguration>(new ConfigurationBuilder().AddInMemoryCollection(
-            new Dictionary<string, string?> { ["CameraAgent:OrbitalElements:RequestTimeoutSeconds"] = "25" }).Build());
-        var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
-        foreach (var (alias, field) in new[]
+        var context = new BunitContext();
+        await using var lifetime = context.ConfigureAwait(false);
+        using var settings = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        var module = context.JSInterop.SetupModule("./Components/Operations/SceneSettingsEditor.razor.js");
+        var expected = new[]
         {
-            ("OrbitalElements", "Request timeout"), ("TransientDetection", "Mode"),
-            ("MeasuredTransientTrails", "Enabled"), ("ReplayRunner", "Replay deadline"),
-            ("SpaceWeather", "Enabled"), ("TimeLapse", "Maximum dimension")
-        })
+            ("EnvironmentalAcquisition", "environmentalAcquisition", "queueCapacity"),
+            ("OrbitalElements", "orbitalElements", "requestTimeoutSeconds"),
+            ("TransientDetection", "transientDetection", "starSupportRadiusSourcePixels"),
+            ("MeasuredTransientTrails", "artifactRead", "measuredTransientTrailsEnabled"),
+            ("ReplayRunner", "processingGraphs", "replayDeadlineSeconds"),
+            ("SpaceWeather", "spaceWeather", "products")
+        };
+        foreach (var (_, group, _) in expected)
         {
-            cut.Find($"button[data-module='{alias}']").Click();
-            Assert.IsTrue(cut.FindAll(".host-settings dt").Any(term => term.TextContent == field), alias);
-            if (alias == "OrbitalElements")
-                Assert.IsTrue(cut.FindAll(".host-settings dd").Any(value => value.TextContent == "25"));
-            if (alias == "TimeLapse")
-                Assert.IsNotNull(cut.Find(".builder-inspector a[href='/operations/schedule']"));
+            module.Setup<CameraAgentSettingsGroupState>("loadGroup", group)
+                .SetResult(await settings.GroupAsync(group).ConfigureAwait(false));
         }
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
+        foreach (var (alias, group, field) in expected)
+        {
+            await cut.Find($"button[data-module='{alias}']").ClickAsync(new()).ConfigureAwait(false);
+            cut.WaitForAssertion(() =>
+            {
+                if (field == "products")
+                    Assert.HasCount(4, cut.FindAll(".builder-inspector input[type=checkbox]"));
+                else
+                    Assert.IsNotNull(cut.Find($"[id='host-setting-{group}.{field}']"));
+            });
+            if (group == "transientDetection")
+            {
+                Assert.IsEmpty(cut.FindAll("[id='host-setting-transientDetection.mode']"));
+                Assert.IsNotNull(cut.Find(".builder-inspector a[href='/operations/automations#transientDetection']"));
+            }
+        }
+
+        await cut.Find("button[data-module='TimeLapse']").ClickAsync(new()).ConfigureAwait(false);
+        Assert.IsNotNull(cut.Find(".builder-inspector a[href='/operations/automations']"));
+        Assert.IsEmpty(cut.FindAll(".builder-inspector form"));
+    }
+
+    [TestMethod]
+    public async Task HostInspectorSavesAChangedFieldAndRequiresReloadAfterAConflict()
+    {
+        var context = new BunitContext();
+        await using var lifetime = context.ConfigureAwait(false);
+        using var settings = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        const string group = "processingGraphs";
+        const string setting = "processingGraphs.liveDeadlineSeconds";
+        var before = await settings.GroupAsync(group).ConfigureAwait(false);
+        var saved = await settings.WriteAsync(group, before.Version, new Dictionary<string, object?> { [setting] = 240 }).ConfigureAwait(false);
+        var module = context.JSInterop.SetupModule("./Components/Operations/SceneSettingsEditor.razor.js");
+        var load = module.Setup<CameraAgentSettingsGroupState>("loadGroup", group);
+        load.SetResult(before);
+        var save = module.Setup<SettingsEditorSaveResult>("saveGroup", invocation =>
+            ((CameraAgentSettingsUpdateRequest)invocation.Arguments[1]!).ExpectedVersion == before.Version);
+        save.SetResult(new(new(CameraAgentSettingsWriteStatus.PendingRestart, saved.Group!, []), null, false));
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
+        await cut.Find("button[data-module='ReplayRunner']").ClickAsync(new()).ConfigureAwait(false);
+        var input = cut.WaitForElement($"[id='host-setting-{setting}']");
+        Assert.IsTrue(cut.Find(".builder-inspector button[type=submit]").HasAttribute("disabled"));
+        await input.InputAsync(new() { Value = "240" }).ConfigureAwait(false);
+        Assert.IsFalse(cut.Find(".builder-inspector button[type=submit]").HasAttribute("disabled"));
+        await cut.Find(".builder-inspector form").SubmitAsync(new()).ConfigureAwait(false);
+        cut.WaitForAssertion(() => StringAssert.Contains(cut.Find(".builder-inspector").TextContent,
+            "Restart CameraAgent to apply saved settings", StringComparison.Ordinal));
+        var request = (CameraAgentSettingsUpdateRequest)save.Invocations.Single().Arguments[1]!;
+        Assert.IsTrue(string.Equals(before.Version, request.ExpectedVersion, StringComparison.Ordinal));
+        Assert.HasCount(1, request.Values!);
+        Assert.AreEqual(240, request.Values![setting].GetInt32());
+        Assert.IsTrue(cut.Find(".builder-inspector button[type=submit]").HasAttribute("disabled"));
+
+        module.Setup<SettingsEditorSaveResult>("saveGroup", invocation =>
+            ((CameraAgentSettingsUpdateRequest)invocation.Arguments[1]!).ExpectedVersion == saved.Group!.Version)
+            .SetResult(new(null, "The settings group changed since it was read.", true));
+        await cut.Find($"[id='host-setting-{setting}']").InputAsync(new() { Value = "250" }).ConfigureAwait(false);
+        await cut.Find(".builder-inspector form").SubmitAsync(new()).ConfigureAwait(false);
+        Assert.IsNotNull(cut.Find(".builder-inspector [role=alert]"));
+        Assert.IsTrue(cut.Find(".builder-inspector button[type=submit]").HasAttribute("disabled"));
+    }
+
+    [TestMethod]
+    public async Task SceneInspectorDeepLinkUsesTheSharedEditorAndSavesOnlyInstanceSettings()
+    {
+        var context = new BunitContext();
+        await using var lifetime = context.ConfigureAwait(false);
+        using var settings = await CameraAgentSettingsHarness.CreateAsync(withSceneContent: true).ConfigureAwait(false);
+        const string group = CameraAgentSettingsCatalogue.SceneContentGroup;
+        var before = await settings.GroupAsync(group).ConfigureAwait(false);
+        var saved = await settings.WriteAsync(group, before.Version, new Dictionary<string, object?>
+        {
+            [CameraAgentSettingsCatalogue.DepthPresetKey] = "Deep",
+            [CameraAgentSettingsCatalogue.ConstellationIdsKey] = Array.Empty<string>()
+        }).ConfigureAwait(false);
+        var module = context.JSInterop.SetupModule("./Components/Operations/SceneSettingsEditor.razor.js");
+        module.Setup<CameraAgentSettingsGroupState>("load").SetResult(before);
+        module.Setup<SceneContentPreview>("preview", _ => true).SetResult(null!);
+        var save = module.Setup<SettingsEditorSaveResult>("save", _ => true);
+        save.SetResult(new(new(CameraAgentSettingsWriteStatus.PendingRestart, saved.Group!, []), null, false));
+        var service = Configure(context, new([new("SceneStylePresentationLayerV1", "scene-layer", DependsOn: ["ProjectedScene"])]));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var revision = service.RevisionDetail!.State.RevisionId;
+        navigation.NavigateTo(BuilderRoute + $"?from={Uri.EscapeDataString(revision)}&section=constellations");
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        Assert.IsNotNull(cut.Find(".canvas-node.selected[data-node-id='scene-layer']"));
+        Assert.IsNotNull(cut.Find(".builder-inspector a[href='/operations/pipeline/scene-settings']"));
+        Assert.IsNotNull(cut.Find(".builder-inspector #constellations[open]"));
+        await cut.Find("#scene-depth-preset").ChangeAsync(new() { Value = "Deep" }).ConfigureAwait(false);
+        StringAssert.Contains(cut.Find("#scene-depth-readout").TextContent, "5000 results", StringComparison.Ordinal);
+        await cut.Find("#scene-constellation-preset").ChangeAsync(new() { Value = "None" }).ConfigureAwait(false);
+        await cut.Find(".builder-inspector form").SubmitAsync(new()).ConfigureAwait(false);
+        Assert.IsNotNull(cut.Find("#scene-restart-required"));
+        var request = (CameraAgentSettingsUpdateRequest)save.Invocations.Single().Arguments[0]!;
+        Assert.IsTrue(string.Equals(before.Version, request.ExpectedVersion, StringComparison.Ordinal));
+        Assert.AreEqual(5_000, request.Values![CameraAgentSettingsCatalogue.ProjectedResultsKey].GetInt32());
+        Assert.AreEqual(0, request.Values[CameraAgentSettingsCatalogue.ConstellationIdsKey].GetArrayLength());
+        Assert.IsEmpty(service.Created);
     }
 
     private sealed class InspectorExtension : IBuilderInspectorExtension

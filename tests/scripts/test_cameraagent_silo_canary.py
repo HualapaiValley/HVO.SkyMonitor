@@ -31,11 +31,11 @@ def inventory(root, name):
             "containers": [sha(name)], "services": [name + ".service"]}
 
 
-def make_sheet(root):
+def make_sheet(root, release="0.10.0-beta.1"):
     old, active = inventory(root, "retired"), inventory(root, "current")
     return {
-        "release": canary.RELEASE, "startHistory": "empty", "initialExpiryHeld": True,
-        "releaseProof": {"commit": "a" * 40, "checksumsSha256": sha("SHA256SUMS"),
+        "release": release, "startHistory": "empty", "initialExpiryHeld": True,
+        "releaseProof": {"tag": f"v{release}", "commit": "a" * 40, "checksumsSha256": sha("SHA256SUMS"),
                          "cameraAgentSha256": sha("cameraagent-image"), "siloSha256": sha("silo-image")},
         "hostId": "fixture-host-id", "daemonId": "fixture-daemon-id", "site": "laboratory",
         "rig": "virtual-rig", "camera": "disposable-camera", "owner": "capture-operator",
@@ -252,13 +252,14 @@ class CanaryTests(unittest.TestCase):
         sheet = self.write_json("sheet.json", self.sheet)
         for mode, status in (("--dry-run", "planned"), ("--simulate", "passed")):
             output = self.root / mode[2:]
-            result = self.cli("rehearse:cameraagent-silo-canary", "--sheet", sheet, "--output", output, mode)
+            args = ("--sheet", sheet, "--output", output, "--release", self.sheet["release"], mode)
+            result = self.cli("rehearse:cameraagent-silo-canary", *args)
             self.assertEqual(result.returncode, 0, result.stderr)
             summary = json.loads((output / canary.SUMMARY).read_text())
             self.assertEqual(summary, json.loads(result.stdout))
             self.assertEqual((summary["status"], summary["steps"]), (status, list(canary.STEPS)))
             self.assertEqual(set(summary["observations"]), set(canary.STEPS) if status == "passed" else set())
-            retry = self.cli("rehearse:cameraagent-silo-canary", "--sheet", sheet, "--output", output, mode)
+            retry = self.cli("rehearse:cameraagent-silo-canary", *args)
             self.assertNotEqual(retry.returncode, 0)
             self.assertEqual(summary, json.loads((output / canary.SUMMARY).read_text()))
 
@@ -269,7 +270,7 @@ class CanaryTests(unittest.TestCase):
         output = parent / "evidence"
         runner = Mock()
         with self.assertRaisesRegex(canary.QualificationError, "owner-only"):
-            canary.rehearse(self.sheet, output, "disposable-driver", runner)
+            canary.rehearse(self.sheet, output, "disposable-driver", runner, release=self.sheet["release"])
         self.assertFalse(output.exists())
         runner.assert_not_called()
 
@@ -279,7 +280,7 @@ class CanaryTests(unittest.TestCase):
             sheet["cutoverAuthorization"][key] = value
             runner = Mock()
             with self.subTest(key=key), self.assertRaises(canary.QualificationError):
-                canary.rehearse(sheet, self.root / key, "disposable-driver", runner)
+                canary.rehearse(sheet, self.root / key, "disposable-driver", runner, release=self.sheet["release"])
             runner.assert_not_called()
 
     def test_failed_step_never_runs_the_next_command_or_reports_a_pass(self):
@@ -307,7 +308,7 @@ class CanaryTests(unittest.TestCase):
 
             path, runner, calls = self.run_fixture(change)
             with self.subTest(step=target, key=key), self.assertRaises(canary.QualificationError):
-                canary.rehearse(self.sheet, path, "simulation", runner)
+                canary.rehearse(self.sheet, path, "simulation", runner, release=self.sheet["release"])
             summary = canary.read_json(path / canary.SUMMARY)
             self.assertEqual((calls[-1], summary["pending"], summary["status"]), (target, target, "refused"))
             self.assertNotIn(target, summary["observations"])
@@ -324,7 +325,7 @@ class CanaryTests(unittest.TestCase):
 
         path, runner, calls = self.run_fixture(change)
         with self.assertRaisesRegex(canary.QualificationError, "boot identity"):
-            canary.rehearse(self.sheet, path, "simulation", runner)
+            canary.rehearse(self.sheet, path, "simulation", runner, release=self.sheet["release"])
         self.assertNotIn("install-held", calls)
 
     def test_recovers_the_original_durable_bytes_or_stays_fenced(self):
@@ -334,7 +335,7 @@ class CanaryTests(unittest.TestCase):
 
         path, runner, calls = self.run_fixture(change)
         with self.assertRaisesRegex(canary.QualificationError, "sha256"):
-            canary.rehearse(self.sheet, path, "simulation", runner)
+            canary.rehearse(self.sheet, path, "simulation", runner, release=self.sheet["release"])
         self.assertEqual(calls[-1], "recover-new-layout")
 
     def test_retained_exposure_cannot_double_as_the_new_settlement(self):
@@ -346,7 +347,7 @@ class CanaryTests(unittest.TestCase):
 
         path, runner, _ = self.run_fixture(change)
         with self.assertRaisesRegex(canary.QualificationError, "a newly settled exposure is required"):
-            canary.rehearse(self.sheet, path, "simulation", runner)
+            canary.rehearse(self.sheet, path, "simulation", runner, release=self.sheet["release"])
 
     def test_backup_must_read_the_retained_exact_version(self):
         def change(step, row, fixture):
@@ -355,12 +356,12 @@ class CanaryTests(unittest.TestCase):
 
         path, runner, calls = self.run_fixture(change)
         with self.assertRaisesRegex(canary.QualificationError, "versionId"):
-            canary.rehearse(self.sheet, path, "simulation", runner)
+            canary.rehearse(self.sheet, path, "simulation", runner, release=self.sheet["release"])
 
     def test_mock_executable_driver_protocol_and_cancellation_preserve_checkpoints(self):
         self.sheet["profile"] = "local-plus-archive"
         path, runner, calls = self.run_fixture()
-        baseline = canary.rehearse(self.sheet, path, "simulation", runner)
+        baseline = canary.rehearse(self.sheet, path, "simulation", runner, release=self.sheet["release"])
         self.write_json("recorded.json", baseline["observations"])
         driver = self.root / "mock-driver"
         driver.write_text("""#!/usr/bin/env python3
@@ -375,7 +376,7 @@ print(json.dumps(row))
 """)
         driver.chmod(0o700)
         result = self.cli("rehearse:cameraagent-silo-canary", "--sheet", self.write_json("sheet", self.sheet),
-                          "--output", self.output, "--driver", driver)
+                          "--release", self.sheet["release"], "--output", self.output, "--driver", driver)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["observations"], baseline["observations"])
 
@@ -385,12 +386,13 @@ print(json.dumps(row))
 
         path, runner, calls = self.run_fixture(cancel)
         with self.assertRaises(KeyboardInterrupt):
-            canary.rehearse(self.sheet, path, "simulation", runner)
+            canary.rehearse(self.sheet, path, "simulation", runner, release=self.sheet["release"])
         summary = canary.read_json(path / canary.SUMMARY)
         self.assertEqual((summary["status"], summary["pending"]), ("refused", calls[-1]))
         self.assertNotIn("resume-and-fault-first-admission", calls)
 
     def test_decommission_cli_phases_and_actual_space_delta(self):
+        del self.sheet["releaseProof"]["tag"]  # Existing closeout sheets omit the rehearsal-only tag.
         path = self.write_json("sheet", self.sheet)
         observed = self.write_json("observed", self.sheet)
         evidence = self.write_json("evidence", closeout(self.sheet))

@@ -289,6 +289,46 @@ public sealed class HvoSkyUiFollowUpRenderTests
     }
 
     [TestMethod]
+    public void SkyUiSettingsPageF2PresetReviewShowsTheGraphRevisionAndRecipeHash()
+    {
+        using var harness = Operator();
+        const string group = CameraAgentSettingsCatalogue.NightlyProductsGroup;
+        const string key = "nightlyProducts.renditionJpegQuality";
+        const string revision = "graph-42";
+        var recipe = new string('A', 64);
+        var descriptor = CameraAgentSettingsCatalogue.Find(key)!.ToDescriptor();
+        var state = new CameraAgentSettingState(key, JsonSerializer.SerializeToElement(90),
+            true, CameraAgentSettingSource.SettingsFile, null, true, null, null, null, null);
+        harness.Api.Json("GET", Fake.SettingsRoute + "/catalogue", new CameraAgentSettingsCatalogueResponse(1,
+            [new(group, "Still-product preset", "Shared still settings", "settingsFile", [descriptor])]));
+        harness.Api.Json("GET", Fake.SettingsRoute, new CameraAgentSettingsResponse(1,
+            [new(group, "stills-v1", true, null, [state])]));
+        var previewRoute = $"{Fake.SettingsRoute}/{group}/preview";
+        harness.Api.Json("POST", previewRoute, new
+        {
+            affectedDefinitions = Array.Empty<object>(),
+            stillSource = new { graphRevisionId = revision, recipeIdentitySha256 = recipe }
+        });
+
+        using var driver = SkyUiDriver.Start(harness, width: 120, height: 32);
+        driver.ShowPage(1);
+        driver.Ui.Page.Press("Change");
+        var change = driver.Ui.Prompt!;
+        change.Fields[0].Text = "80";
+        change.Choose();
+        driver.WaitIdle("reviewing the still-product preset");
+
+        var review = driver.Ui.Prompt;
+        Assert.IsNotNull(review);
+        Assert.Contains($"Source recipe SHA-256 {recipe}", review.Describe(), StringComparison.Ordinal);
+        var screen = driver.Screen;
+        Assert.Contains($"Graph revision {revision}", screen, StringComparison.Ordinal);
+        Assert.Contains("Source recipe SHA-256", screen, StringComparison.Ordinal);
+        Assert.HasCount(1, harness.Api.RequestsTo("POST", previewRoute));
+        Assert.IsEmpty(harness.Api.RequestsTo("PUT", $"{Fake.SettingsRoute}/{group}"));
+    }
+
+    [TestMethod]
     public void AnOpenReview_RechecksTheKeysCurrentAccess()
     {
         using var harness = Operator();

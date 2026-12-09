@@ -17,7 +17,10 @@ from cameraagent_silo_runtime import (
 )
 
 
-RELEASE = "0.10.0-beta.1"
+DECOMMISSION_RELEASE = "0.10.0-beta.1"
+RELEASE_VERSION = re.compile(
+    r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-(?:beta|rc)\.[1-9][0-9]*)?"
+)
 SUMMARY = "canary-rehearsal-summary.json"
 WAVE4_MANIFEST = "wave4-silo-qualification-evidence.json"
 STEPS = (
@@ -150,8 +153,19 @@ def disjoint(left, right, label):
         require(not (ids[key] & other_ids[key]), f"{label}: {key} overlap")
 
 
-def validate_sheet(sheet, *, max_interruption=None):
-    matches(sheet, release=RELEASE, startHistory="empty", initialExpiryHeld=True)
+def resolve_release(value):
+    if value is None:
+        helper = Path(__file__).resolve().parents[1] / "release:version"
+        result = subprocess.run([str(helper)], text=True, capture_output=True, check=False)
+        require(result.returncode == 0, "could not read the repository release from scripts/release:version")
+        value = result.stdout.rstrip("\n")
+    version = value.removeprefix("v")
+    require(RELEASE_VERSION.fullmatch(version), "invalid release; expected X.Y.Z, X.Y.Z-beta.N or X.Y.Z-rc.N with optional v")
+    return version
+
+
+def validate_sheet(sheet, *, release=DECOMMISSION_RELEASE, max_interruption=None):
+    matches(sheet, release=release, startHistory="empty", initialExpiryHeld=True)
     for name in ("hostId", "daemonId", "site", "camera", "rig", "endpoint", "authPrincipal",
                  "owner", "store", "bucket", "retentionPolicy"):
         field(sheet, name)
@@ -234,10 +248,10 @@ def same_version(read, committed, sheet):
 
 
 def check_ready(row, sheet, admitted):
-    for key in ("site", "rig", "camera", "endpoint", "authPrincipal", "catalogs", "store", "bucket", "placement",
+    for key in ("release", "site", "rig", "camera", "endpoint", "authPrincipal", "catalogs", "store", "bucket", "placement",
                 "storageBindingId", "releaseProof"):
         matches(row, **{key: sheet[key]})
-    matches(row, instanceId=sheet["active"]["instanceId"], release=RELEASE, authenticated=True,
+    matches(row, instanceId=sheet["active"]["instanceId"], authenticated=True,
             bindingVerified=True, expiryHeld=True, admissionHeld=True, admissions=admitted, writers=[],
             cameraHolders=[sheet["active"]["instanceId"]], obsoleteDisabled=True)
     require(field(row, "anonymousStatus", int) in (401, 403), "anonymous operations request was not refused")
@@ -422,7 +436,7 @@ def planning_manifest(sheet, summary, summary_digest):
         "schemaVersion": 1, "executionMode": "synthetic-example", "verdict": "blocked",
         "recordedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         "release": {
-            "tag": "v" + sheet["release"], "stateContract": "cameraagent-silo-state-v1", "stockSiloIndexDigest": PIN,
+            "tag": proof["tag"], "stateContract": "cameraagent-silo-state-v1", "stockSiloIndexDigest": PIN,
             "sourceCommit": proof["commit"], "checksumsSha256": proof["checksumsSha256"],
             "cameraAgentImageDigest": "sha256:" + proof["cameraAgentSha256"],
         },
@@ -434,14 +448,16 @@ def planning_manifest(sheet, summary, summary_digest):
     }
 
 
-def rehearse(sheet, output, mode, run=None):
+def rehearse(sheet, output, mode, run=None, *, release):
     # Claim a new evidence directory before the first action. A killed driver
     # leaves an incomplete record identifying the last attempted command.
     private(output.parent)
     output.mkdir(mode=0o700)
     summary = {"format": 1, "mode": mode, "status": "incomplete", "steps": [], "observations": {}}
     try:
-        summary["sheetSha256"] = validate_sheet(sheet, max_interruption=1800)
+        fingerprint = validate_sheet(sheet, release=release, max_interruption=1800)
+        matches(sheet["releaseProof"], tag=f"v{release}")
+        summary["sheetSha256"] = fingerprint
         if "observationMinimumSeconds" in sheet:
             positive_seconds(sheet, "observationMinimumSeconds")
         hyg_catalogs = {"hyg-v44-production", "hyg-v44-openngc-production"}
@@ -549,9 +565,9 @@ class DisposableFixture:
                        writers=[old] if running else [], cameraHolders=[old] if running else [])
         elif step in ("install-held", "fix-forward-held", "recover-new-layout"):
             row.update({key: sheet[key] for key in
-                        ("site", "rig", "endpoint", "authPrincipal", "catalogs", "store", "bucket", "placement",
+                        ("release", "site", "rig", "endpoint", "authPrincipal", "catalogs", "store", "bucket", "placement",
                          "storageBindingId", "releaseProof")})
-            row.update(instanceId=active, release=RELEASE, authenticated=True, anonymousStatus=401,
+            row.update(instanceId=active, authenticated=True, anonymousStatus=401,
                        bindingVerified=True, expiryHeld=True, admissionHeld=True,
                        admissions=int(self.journal.exists()), writers=[], cameraHolders=[active],
                        obsoleteDisabled=not self.autostart.exists(), freeBytes=sheet["minFreeBytes"])
@@ -711,6 +727,8 @@ Track 3 driver observations supplement the runbook as follows.
   resume-and-verify reports peakWriters over the handoff, historyCaptureIds,
     measured cadenceSeconds, interruptionSeconds and observationSeconds.""")
     rehearsal.add_argument("--sheet", required=True, type=Path)
+    rehearsal.add_argument("--release", metavar="VERSION-OR-TAG",
+                           help="release to rehearse (default: the repository version from scripts/release:version)")
     rehearsal.add_argument("--output", required=True, type=Path, help="new owner-only evidence directory")
     rehearsal.add_argument("--max-seconds", type=int, default=3600, help="total deadline for the disposable driver")
     modes = rehearsal.add_mutually_exclusive_group(required=True)
@@ -724,6 +742,8 @@ Track 3 driver observations supplement the runbook as follows.
     verify.add_argument("--evidence", type=Path, help="authorization, recheck and phase observations")
     args = parser.parse_args(argv)
     try:
+        if args.command == "rehearse":
+            release = resolve_release(args.release)
         sheet = read_json(args.sheet)
         if args.command == "decommission":
             if args.phase == "inventory":
@@ -733,10 +753,11 @@ Track 3 driver observations supplement the runbook as follows.
                 require(not args.sheet.samefile(args.observed_sheet), "supply a separately collected ownership recheck")
                 result = verify_decommission(sheet, args.phase, read_json(args.observed_sheet), read_json(args.evidence))
         elif args.dry_run:
-            result = rehearse(sheet, args.output, "dry-run")
+            result = rehearse(sheet, args.output, "dry-run", release=release)
         elif args.simulate:
             with tempfile.TemporaryDirectory() as folder:
-                result = rehearse(sheet, args.output, "simulation", DisposableFixture(Path(folder)).run)
+                fixture = DisposableFixture(Path(folder))
+                result = rehearse(sheet, args.output, "simulation", fixture.run, release=release)
         else:
             driver = args.driver.resolve(strict=True)
             require(driver.is_file() and os.access(driver, os.X_OK), "expected an executable disposable driver")
@@ -748,7 +769,7 @@ Track 3 driver observations supplement the runbook as follows.
                                    seconds=args.max_seconds)
                 return parse_json(raw)
 
-            result = rehearse(sheet, args.output, "disposable-driver", run)
+            result = rehearse(sheet, args.output, "disposable-driver", run, release=release)
         print(encode(result))
         return 0
     except (QualificationError, OSError, ValueError, subprocess.TimeoutExpired) as error:

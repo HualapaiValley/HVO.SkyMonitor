@@ -104,9 +104,10 @@ public sealed class IlluminationModeTests
     }
 
     [TestMethod]
-    public void ControlledNight_MatchesTheSharedRuntimeAcceptanceFixture()
+    public void ControlledNight_MatchesTheRetainedGenerationFourRuntimeAcceptanceFixture()
     {
-        var generated = CameraConfiguration.Generate(Request("ControlledNight"), ApplicationIdentity);
+        var generation = CameraConfigurationDefaults.Shipped.Single(static defaults => defaults.Id == "installer-defaults-4");
+        var generated = generation.Generate(Request("ControlledNight"), ApplicationIdentity);
         using var fixture = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "installer-controlled-night.json")));
 
         Assert.AreEqual(generated.Sha256, CanonicalSha256(fixture.RootElement));

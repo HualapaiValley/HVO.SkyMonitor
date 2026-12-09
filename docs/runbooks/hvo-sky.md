@@ -258,6 +258,69 @@ sidecar is echoed by preview. Keep the source JSON to retain that layout for edi
 exports contain the executable graph. For disabled inputs required by enabled nodes, `--json` reports HTTP 422,
 code `processing-graph.disabled-required-dependency`, the dependency policy and each disabled node's blocking dependents.
 
+In the terminal UI, **F2 Settings** uses the same settings catalogue as the web builder's instance settings lane.
+Its **Change** form saves host-module settings independently of graph revisions. Use `hvo-sky pipeline` for
+graph revision operations from the terminal. An interactive graph builder in the terminal UI is tracked in [#2428].
+
+[#2428]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2428
+
+### Automations
+
+`hvo-sky automation list` shows definitions and their next runs. `automation show ID --json`
+includes revision history, `automation catalog` lists the available producer targets, and
+`automation products` lists the active graph's eligible published still sources and the meteor
+drain status. `automation usage` shows the scheduled-product links the graph builder can display.
+
+On a fresh install, stage the shared producer presets and restart CameraAgent before scheduling
+products. The installer publishes a fixed-transfer source called `NightlyPreview`.
+
+```sh
+hvo-sky config set timeLapses.enabled=true
+hvo-sky config set nightlyProducts.enabled=true nightlyProducts.sourceNodeId=NightlyPreview
+hvo-sky restart
+hvo-sky automation catalog
+```
+
+Give `automation source-windows`, `automation preview` and `automation save` a definition JSON
+file, or pass `-` to read it from standard input. Use the exact active target from the catalogue,
+and the current definition version from `automation show` when editing. A new definition uses
+`expectedVersion: 0`. This example schedules a keogram at the end of each observing day.
+
+```json
+{
+  "definitionId": "daily-keogram",
+  "name": "Daily keogram",
+  "enabled": true,
+  "taskKind": "StillImageGeneration",
+  "taskTarget": "keogram:<active-preset-identity>",
+  "triggerKind": "SourceWindowClosed",
+  "triggerInterval": 1,
+  "expectedVersion": 0,
+  "sourceWindow": {
+    "contractVersion": "hvo-automation-source-window-policy-v1",
+    "kind": "SunriseDay",
+    "selection": "AllActualSources",
+    "processingSettleAllowance": "00:15:00"
+  }
+}
+```
+
+Use `CompletedCivilHour` in a separate definition for hourly production. Star trails require
+`DarkNightActualSources`. Use `automation enable`, `disable` or `remove` with the definition ID
+to manage it. `preview-backfill`, `backfill` and `retry` expose the settled-window controls.
+
+Before changing a shared preset, `config set --dry-run` shows the affected definitions. Changing
+a fixed transfer on the same node requires a fresh source binding. Run
+`automation bind-source NODE --dry-run` to review its provenance, then repeat without
+`--dry-run` to stage it. After restarting, `automation rebind ID` explicitly records a new
+definition revision. Frozen video jobs and retained occurrences keep their original provenance.
+
+Meteor detection uses `config set transientDetection.mode=Edge` or `Off` and takes effect at
+restart. To turn an active lane off, run `automation pause-capture`, let durable meteor work
+drain, stage `Off`, and restart. Run `automation resume-capture` afterward. Staging `Edge` again cancels
+a pending deactivation. The F2 Settings page exposes the restart-applied controls and previews
+preset impact before saving.
+
 ## The terminal interface
 
 `hvo-sky ui` shows the same instance as the commands, on five pages, and makes the same changes with the same checks,

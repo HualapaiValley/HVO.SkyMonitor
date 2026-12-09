@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.Deployment.Contracts;
 using HVO.SkyMonitor.Processing;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
@@ -20,6 +21,7 @@ internal sealed class BuilderNode(BuilderModule module, ProcessingGraphDraftMode
     public bool Locked { get; } = locked;
     public bool IsSplitter => Module.Alias == BuilderModuleCatalog.Splitter;
     public bool IsGraphStep => !Module.IsHost && !IsSplitter && Id != BuilderModuleCatalog.Raw && !DisplayOnly;
+    public bool IsStillSourceKind => Module.Alias is "Preview" or "CalibratedPreview" or "CombinedPreview";
     public bool DisplayOnly { get; init; }
     public int Outputs { get; set; } = 3;
 }
@@ -45,9 +47,11 @@ internal sealed class BuilderDraft
     private static readonly Lazy<CapturePipelineConfig> InstallerPipeline = new(ReadInstallerPipeline);
     private const int MaximumCell = 255;
     internal const int MaximumImportBytes = 1024 * 1024;
+    internal static string InstallerPipelineVersion => CameraConfigurationDefaultsVersion.LatestId;
     private readonly ProcessingGraphDraftModel _rows;
     private readonly CapturePipelineConfig _loadedPipeline;
     private readonly HashSet<string> _registered;
+    private readonly Dictionary<string, (BuilderSlot Slot, int Cell)> _loadedPositions = new(StringComparer.OrdinalIgnoreCase);
 
     private BuilderDraft(CapturePipelineConfig pipeline, string name, string revision, string? source,
         ProcessingGraphNodeVersions? versions, IEnumerable<string> registered, BuilderLayout? layout)
@@ -102,6 +106,8 @@ internal sealed class BuilderDraft
         RefreshCenteredPrediction();
         if (layout is not null)
             ApplyLayout(layout);
+        foreach (var node in Nodes.Where(static node => node.Row.SourceStep is not null))
+            _loadedPositions.TryAdd(node.Id, (node.Slot, node.Cell));
     }
 
     public List<BuilderNode> Nodes { get; } = [];
@@ -231,6 +237,12 @@ internal sealed class BuilderDraft
 
     public BuilderNode? Find(string? id) => Nodes.Find(node => string.Equals(node.Id, id, StringComparison.OrdinalIgnoreCase));
 
+    public bool HasEnabledStillInput(BuilderNode node)
+    {
+        var inputs = node.Row.DependsOn.SelectMany(input => Resolve(input, [])).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return inputs is [var input] && Find(input) is { Row.Enabled: true };
+    }
+
     public BuilderNode? Add(BuilderModule module, BuilderSlot slot)
     {
         if (!BuilderModuleCatalog.Accepts(slot, module) || slot is BuilderSlot.Spine or BuilderSlot.Host ||
@@ -245,7 +257,9 @@ internal sealed class BuilderDraft
         var inputs = module.Inputs.Select(input => Find(input) ??
             Nodes.FirstOrDefault(other => other.Module.Alias == input && other.Row.Enabled))
             .OfType<BuilderNode>().Select(static node => node.Id);
-        var prototype = InstallerPipeline.Value.Steps.FirstOrDefault(step => step.Type == module.Alias);
+        // A named Preview such as NightlyPreview carries its own product variant and publication policy.
+        var prototype = InstallerPipeline.Value.Steps.FirstOrDefault(step => step.Type == module.Alias &&
+            (module.Alias != "Preview" || step.Id == module.Alias));
         var row = new ProcessingGraphDraftModel.NodeRow
         {
             Id = id,
@@ -443,7 +457,8 @@ internal sealed class BuilderDraft
             return false;
         }
         var graphNodes = Nodes.Where(static node => node.IsGraphStep).ToArray();
-        var reorderedSlots = graphNodes.Where(node => !node.Locked && node.Row.SourceStep is not null && node.Cell != OriginalCell(node))
+        var reorderedSlots = graphNodes.Where(node => !node.Locked && node.Row.SourceStep is not null &&
+                _loadedPositions.TryGetValue(node.Id, out var loaded) && loaded != (node.Slot, node.Cell))
             .Select(static node => node.Slot).ToHashSet();
         // Preserve stored step order and omitted fields on unmodified revisions.
         var byRow = graphNodes.ToDictionary(static node => node.Row);
@@ -513,12 +528,6 @@ internal sealed class BuilderDraft
         // Keep invalid duplicates removable without assigning them a position on the fixed spine.
         return module.Slot == BuilderSlot.Spine ? BuilderSlot.Analysis : module.Slot;
     }
-
-    private int OriginalCell(BuilderNode node) => _rows.Nodes
-        .Where(row => row.SourceStep is not null && InitialSlot(row) == node.Slot &&
-            !Nodes.Any(other => ReferenceEquals(other.Row, row) && other.Slot == BuilderSlot.Spine))
-        .OrderBy(static row => row.SourceStep?.Order ?? int.MaxValue).ThenBy(static row => row.Id, StringComparer.Ordinal)
-        .ToList().IndexOf(node.Row);
 
     private static int SlotOrder(BuilderSlot slot) => slot switch
     {
@@ -662,7 +671,7 @@ internal sealed class BuilderDraft
     private static CapturePipelineConfig ReadInstallerPipeline()
     {
         using var stream = typeof(BuilderDraft).Assembly.GetManifestResourceStream(
-            "HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder.installer-defaults-4.pipeline.json")!;
+            $"HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder.{InstallerPipelineVersion}.pipeline.json")!;
         return JsonSerializer.Deserialize<CapturePipelineConfig>(stream, Json)!;
     }
 }

@@ -38,7 +38,7 @@ internal static class BuilderModuleCatalog
         new("Storage", "Storage", BuilderCategory.Storage, BuilderSlot.Outputs, "stored", ["PresentationMaterializer"]),
         new("Telemetry", "Telemetry", BuilderCategory.Spine, BuilderSlot.Spine, "", ["LocalStorage", "ArchiveStorage"]),
         new("CloudAssessment", "Cloud assessment", BuilderCategory.Clouds, BuilderSlot.Analysis, "assessment", [Raw]),
-        new("CloudPresentationLayer", "Cloud layer", BuilderCategory.Clouds, BuilderSlot.Presentation, "layer", ["CloudAssessment"]),
+        new("CloudPresentationLayer", "Cloud layer", BuilderCategory.Clouds, BuilderSlot.Presentation, "layer", ["CloudAssessment", "CombinedPreview"]),
         new(RegionalStellarVisibilityProducts.StepAlias, "Regional stellar visibility", BuilderCategory.Clouds, BuilderSlot.Analysis, "visibility", [Raw]),
         new("WeatherCloudOverlay", "Weather & cloud overlay", BuilderCategory.Clouds, BuilderSlot.Post, "preview", ["PresentationMaterializer", "CloudAssessment"]),
         new("VirtualSkyCloudObservation", "Simulated cloud observations", BuilderCategory.Clouds, BuilderSlot.Analysis, "observations", [Raw]),

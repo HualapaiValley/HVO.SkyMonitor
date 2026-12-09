@@ -76,6 +76,10 @@ internal sealed class CameraAgentAutomationUiService(
 {
     public ValueTask<OperatorUiResult<IReadOnlyList<CameraAgentAutomationSourceChoice>>> GetSourceChoicesAsync(
         LocalAutomationSaveRequest request, CancellationToken cancellationToken)
+        => GetSourceChoicesAsync(request, principal: null, cancellationToken);
+
+    internal ValueTask<OperatorUiResult<IReadOnlyList<CameraAgentAutomationSourceChoice>>> GetSourceChoicesAsync(
+        LocalAutomationSaveRequest request, ClaimsPrincipal? principal, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         return ReadPreviewAsync<IReadOnlyList<CameraAgentAutomationSourceChoice>>(() =>
@@ -105,11 +109,15 @@ internal sealed class CameraAgentAutomationUiService(
                 ? OperatorUiResult<IReadOnlyList<CameraAgentAutomationSourceChoice>>.Success(choices)
                 : OperatorUiResult<IReadOnlyList<CameraAgentAutomationSourceChoice>>.Failure(
                     OperatorUiResultKind.Invalid, "No source period and selection are available for this task target."));
-        }, cancellationToken);
+        }, principal, cancellationToken);
     }
 
     public ValueTask<OperatorUiResult<CameraAgentAutomationSchedulePreview>> PreviewScheduleAsync(
         LocalAutomationSaveRequest request, CancellationToken cancellationToken)
+        => PreviewScheduleAsync(request, principal: null, cancellationToken);
+
+    internal ValueTask<OperatorUiResult<CameraAgentAutomationSchedulePreview>> PreviewScheduleAsync(
+        LocalAutomationSaveRequest request, ClaimsPrincipal? principal, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         return ReadPreviewAsync<CameraAgentAutomationSchedulePreview>(async () =>
@@ -161,11 +169,15 @@ internal sealed class CameraAgentAutomationUiService(
             var due = LocalAutomationSchedule.ResolvePeriodic(definition.TriggerEpochUtc, definition.TriggerInterval, cursor, now)
                 ?.OccurrenceUtc ?? LocalAutomationSchedule.NextPeriodicDueUtc(definition.TriggerEpochUtc, definition.TriggerInterval, cursor);
             return OperatorUiResult<CameraAgentAutomationSchedulePreview>.Success(new(now, due, null));
-        }, cancellationToken);
+        }, principal, cancellationToken);
     }
 
     public ValueTask<OperatorUiResult<IReadOnlyList<LocalAutomationSourceWindow>>> PreviewBackfillAsync(
         string definitionId, long version, DateOnly reportDate, CancellationToken cancellationToken)
+        => PreviewBackfillAsync(definitionId, version, reportDate, principal: null, cancellationToken);
+
+    internal ValueTask<OperatorUiResult<IReadOnlyList<LocalAutomationSourceWindow>>> PreviewBackfillAsync(
+        string definitionId, long version, DateOnly reportDate, ClaimsPrincipal? principal, CancellationToken cancellationToken)
         => ReadPreviewAsync<IReadOnlyList<LocalAutomationSourceWindow>>(async () =>
         {
             var current = await store.ReadDefinitionForPreviewAsync(definitionId, cancellationToken).ConfigureAwait(false);
@@ -191,7 +203,7 @@ internal sealed class CameraAgentAutomationUiService(
                 return OperatorUiResult<IReadOnlyList<LocalAutomationSourceWindow>>.Failure(
                     OperatorUiResultKind.Invalid, "The selected report date has no available source window.");
             }
-        }, cancellationToken);
+        }, principal, cancellationToken);
 
     private static OperatorUiResult<T> VersionConflict<T>() => OperatorUiResult<T>.Failure(
         OperatorUiResultKind.Conflict, "This automation changed since the page was read. Refresh before retrying.");
@@ -199,10 +211,12 @@ internal sealed class CameraAgentAutomationUiService(
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Preview failures return fixed guidance without disclosing host configuration or paths.")]
     private async ValueTask<OperatorUiResult<T>> ReadPreviewAsync<T>(
-        Func<ValueTask<OperatorUiResult<T>>> read, CancellationToken cancellationToken)
+        Func<ValueTask<OperatorUiResult<T>>> read, ClaimsPrincipal? principal, CancellationToken cancellationToken)
     {
-        if (await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
-                .ConfigureAwait(false) is null)
+        if (!(principal is null
+            ? await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false) is not null
+            : (await authorizationService.AuthorizeAsync(principal, resource: null,
+                CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false)).Succeeded))
         {
             return OperatorUiResult<T>.Failure(OperatorUiResultKind.Unauthorized, "Authorization is required.");
         }
@@ -230,14 +244,20 @@ internal sealed class CameraAgentAutomationUiService(
 
     private LocalAutomationRegistryRejection? Validate(LocalAutomationDefinition definition)
         => LocalAutomationDefinitionValidator.Validate(definition) ?? registry.Validate(definition);
+    public ValueTask<OperatorUiResult<CameraAgentAutomationWindowPreview>> PreviewWindowAsync(
+        LocalAutomationSaveRequest request, CancellationToken cancellationToken)
+        => PreviewWindowAsync(request, principal: null, cancellationToken);
+
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Preview failures return fixed guidance without disclosing host configuration or paths.")]
-    public async ValueTask<OperatorUiResult<CameraAgentAutomationWindowPreview>> PreviewWindowAsync(
-        LocalAutomationSaveRequest request, CancellationToken cancellationToken)
+    internal async ValueTask<OperatorUiResult<CameraAgentAutomationWindowPreview>> PreviewWindowAsync(
+        LocalAutomationSaveRequest request, ClaimsPrincipal? principal, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
-                .ConfigureAwait(false) is null)
+        if (!(principal is null
+            ? await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false) is not null
+            : (await authorizationService.AuthorizeAsync(principal, resource: null,
+                CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false)).Succeeded))
         {
             return OperatorUiResult<CameraAgentAutomationWindowPreview>.Failure(
                 OperatorUiResultKind.Unauthorized, "Authorization is required.");

@@ -119,7 +119,7 @@ class BundleTests(unittest.TestCase):
         if definition.get("additionalProperties") is False:
             self.assertLessEqual(value.keys(), definition["properties"].keys())
 
-    def assert_bundle(self, destination, mode, verdict):
+    def assert_bundle(self, destination, mode, verdict, *, tag="v0.10.0-beta.1"):
         manifest = load(destination / "manifest.json")
         # Validate the emitted schema subset and all local bytes without any third-party package.
         self.assert_properties(manifest, SCHEMA)
@@ -139,7 +139,8 @@ class BundleTests(unittest.TestCase):
 
         release = manifest["release"]
         self.assert_properties(release, DEFS["release"])
-        for key in DEFS["release"]["required"]:
+        self.assertEqual(release["tag"], tag)
+        for key in ("stateContract", "stockSiloIndexDigest"):
             self.assertEqual(release[key], DEFS["release"]["properties"][key]["const"])
         evidence = track["results"]["evidence"]
         paths = [entry["path"] for entry in manifest["artifacts"]]
@@ -191,13 +192,13 @@ class BundleTests(unittest.TestCase):
             VALIDATOR.validate(manifest)
         return manifest
 
-    def package(self, verdict=None, *, message=None, omit=(), receipts=None):
+    def package(self, verdict=None, *, message=None, omit=(), receipts=None, selection=None):
         write_json(self.sheet_path, self.sheet)
         for name in self.windows.keys() - set(omit):
             path = self.source / "receipts" / (name + ".json")
             write_json(path, self.windows[name])
         completed = self.run_cli("--package", "--sheet", self.sheet_path, "--receipts", receipts or self.source,
-                                 "--output", self.destination)
+                                 "--output", self.destination, *(("--release", selection) if selection else ()))
         if verdict is None:
             self.assertEqual(completed.returncode, 2, completed)
             self.assertFalse(self.destination.exists())
@@ -208,7 +209,8 @@ class BundleTests(unittest.TestCase):
             return None
         self.assertEqual(completed.returncode, {"pass": 0, "fail": 1, "blocked": 3}[verdict], completed)
         self.assertEqual(completed.stderr, "")
-        manifest = self.assert_bundle(self.destination, "live", verdict)
+        tag = f"v{selection.removeprefix('v')}" if selection else "v0.10.0-beta.1"
+        manifest = self.assert_bundle(self.destination, "live", verdict, tag=tag)
         self.assertEqual(json.loads(completed.stdout), manifest)
         if message:
             self.assertIn(message, manifest["tracks"]["powerLoss"]["note"])
@@ -225,7 +227,7 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Decision 1 pending.", notes["decisionGates"][0])
         self.assertIn("disposable ext4/NVMe power-cut device", notes["decisionGates"][0])
         self.assertIn("Decision 2 pending.", notes["decisionGates"][1])
-        self.assertIn("published v0.10.0-beta.1 assets and attestations", notes["decisionGates"][1])
+        self.assertIn("selected release's published assets and attestations", notes["decisionGates"][1])
         second = self.run_cli("--dry-run")
         self.assertEqual((second.returncode, second.stdout), (0, first.stdout))
 
@@ -300,6 +302,30 @@ class BundleTests(unittest.TestCase):
             self.assertEqual((row["witnessedAdmissions"], row["witnessedPublications"]), (1, 1))
             self.assertEqual((row["interruptedGroups"], row["visibleCompleteGroups"], row["hiddenGroups"]), (2, 1, 1))
         self.assertNotIn("private-original.json", {entry["path"] for entry in manifest["artifacts"]})
+
+    def test_live_release_selection_binds_release_receipt_and_all_four_windows(self):
+        release = self.sheet["release"]
+        proof_ref = release["verificationEvidence"]
+        proof_path = self.source / proof_ref["path"]
+        for tag in ("v0.10.0-beta.3", "v0.10.0-beta.4"):
+            with self.subTest(tag=tag):
+                release["tag"] = tag
+                proof = {"verdict": "pass", "tag": tag, "checksumsVerified": True, "attestationsVerified": True,
+                         "release": {**release, "verificationEvidence": proof_ref["path"]}}
+                for receipt in self.windows.values():
+                    receipt["releaseTag"] = tag
+                write_json(proof_path, proof)
+                proof_ref["sha256"] = hashlib.sha256(proof_path.read_bytes()).hexdigest()
+                manifest = self.package("pass", selection=tag[1:])
+                self.assertEqual(set(manifest["tracks"]["powerLoss"]["results"]["faultWindows"]), set(WINDOWS))
+                self.package(message="unexpected release tag")
+                self.windows["staging"]["releaseTag"] = "v0.10.0-beta.1"
+                self.package(message="releaseTag does not match", selection=tag)
+                self.windows["staging"]["releaseTag"] = tag
+                proof["release"]["tag"] = "v0.10.0-beta.1"
+                write_json(proof_path, proof)
+                proof_ref["sha256"] = hashlib.sha256(proof_path.read_bytes()).hexdigest()
+                self.package(message="tag does not match", selection=tag)
 
     def test_synthetic_sheet_and_receipt_rejected_in_live_mode(self):
         self.sheet["executionMode"] = SYNTHETIC

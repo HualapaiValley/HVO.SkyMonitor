@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -8,8 +9,10 @@ using System.Xml.Linq;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
@@ -38,6 +41,8 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
     internal ConfigurationManager Configuration { get; } = new();
     internal IConfigurationSection Settings => Configuration.GetSection(SettingsPath);
     internal SiloArchiveMarker Marker => _marker;
+    internal string? DisconnectKey { get; set; }
+    internal string? MissingRetentionKey { get; set; }
     internal string? UnavailableKey { get; set; }
     internal string? StallKey { get; set; }
     internal Func<CancellationToken, Task>? BeforeProfileCheckAsync { get; set; }
@@ -166,6 +171,18 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
         }
         if (HttpMethods.IsGet(request.Method))
             _gets.AddOrUpdate(key, 1, static (_, count) => count + 1);
+        if (key == DisconnectKey)
+        {
+            var socket = context.Features.GetRequiredFeature<IConnectionSocketFeature>().Socket;
+            socket.LingerState = new LingerOption(true, 0);
+            socket.Close(0);
+            return;
+        }
+        if (key == MissingRetentionKey && HttpMethods.IsHead(request.Method))
+        {
+            response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
         if (key == StallKey)
         {
             Stalled.TrySetResult();

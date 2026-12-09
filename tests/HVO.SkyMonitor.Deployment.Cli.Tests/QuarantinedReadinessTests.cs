@@ -1,7 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Channels;
+using System.Text.Json.Nodes;
 using HVO.SkyMonitor.Deployment;
 using HVO.SkyMonitor.Deployment.Contracts;
 
@@ -64,7 +64,7 @@ public sealed partial class QuarantinedReadinessTests
     [TestMethod]
     public async Task WaitForHealth_QuarantineOnly503_SucceedsWhenAllowed()
     {
-        var clock = new HealthPollTimeProvider();
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
         var timeout = TimeSpan.FromSeconds(5);
         using var handler = Script(Health(1, "terminal"));
 
@@ -87,7 +87,7 @@ public sealed partial class QuarantinedReadinessTests
     [TestMethod]
     public async Task WaitForHealth_QuarantineOnly503_StillFailsWithoutTheFlag()
     {
-        var clock = new HealthPollTimeProvider();
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
         using var handler = Script(Health(1, "terminal"));
         var wait = StartHealthWait(CreateClient(handler, clock), HealthTimeout);
 
@@ -111,7 +111,7 @@ public sealed partial class QuarantinedReadinessTests
     [TestMethod]
     public async Task WaitForHealth_AnotherUnhealthyCheck_FailsWithTheFlag()
     {
-        var clock = new HealthPollTimeProvider();
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
         using var handler = Script(Health(1, "terminal", "disk-pressure"));
         var client = CreateClient(handler, clock);
         var wait = StartHealthWait(client, HealthTimeout, allowQuarantinedReadiness: true);
@@ -137,9 +137,36 @@ public sealed partial class QuarantinedReadinessTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WaitForHealth_DiskPressureNamesFailingCheckAfterALongHealthReport(bool allowQuarantinedReadiness)
+    {
+        const string secret = "health-report-test-credential";
+        var report = JsonNode.Parse(Health(0, null, "disk-pressure"))!;
+        report["checks"]!.AsArray().Insert(0, JsonSerializer.SerializeToNode(new
+        {
+            name = $"broken\u001b[31m\t token=\"{secret}\"",
+            status = "Unhealthy"
+        }));
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
+        using var handler = Script(report.ToJsonString());
+        var wait = StartHealthWait(CreateClient(handler, clock), HealthTimeout, allowQuarantinedReadiness);
+
+        var deadline = await ExpectTimerAsync(clock, HealthTimeout);
+        await ExpectPollAsync(clock, handler, requests: 2);
+        clock.Advance(deadline, HealthTimeout);
+
+        var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() => wait.WaitAsync(TestWatchdog));
+        StringAssert.Contains(failure.Message, "Unhealthy checks: broken", StringComparison.Ordinal);
+        StringAssert.Contains(failure.Message, "disk-pressure", StringComparison.Ordinal);
+        Assert.IsFalse(failure.Message.Contains(secret, StringComparison.Ordinal), failure.Message);
+        Assert.IsFalse(failure.Message.Any(char.IsControl), failure.Message);
+    }
+
+    [TestMethod]
     public async Task WaitForHealth_DeploymentLocationDeferredThenReady_RequiresSuccessfulSemanticHealth()
     {
-        var clock = new HealthPollTimeProvider();
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
         using var handler = new ScriptedHandler((_, count, _) => Task.FromResult(count switch
         {
             2 => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
@@ -169,7 +196,7 @@ public sealed partial class QuarantinedReadinessTests
     [DataRow(true)]
     public async Task WaitForHealth_InFlightProbeHonorsDeadlineAndCallerCancellation(bool cancel)
     {
-        var clock = new HealthPollTimeProvider();
+        var clock = new ManualTimerTimeProvider(TestWatchdog);
         var timeout = TimeSpan.FromMilliseconds(200);
         var probeStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var handler = new ScriptedHandler(async (_, _, token) =>
@@ -250,16 +277,16 @@ public sealed partial class QuarantinedReadinessTests
             () => client.WaitForHealthAsync(Catalog, cancellationToken, timeout, allowQuarantinedReadiness),
             cancellationToken);
 
-    private static async Task<HealthPollTimeProvider.ScheduledTimer> ExpectPollAsync(
-        HealthPollTimeProvider clock, ScriptedHandler handler, int requests)
+    private static async Task<ManualTimerTimeProvider.ScheduledTimer> ExpectPollAsync(
+        ManualTimerTimeProvider clock, ScriptedHandler handler, int requests)
     {
         var poll = await ExpectTimerAsync(clock, PollInterval);
         Assert.AreEqual(requests, handler.RequestCount);
         return poll;
     }
 
-    private static async Task<HealthPollTimeProvider.ScheduledTimer> ExpectTimerAsync(
-        HealthPollTimeProvider clock, TimeSpan delay)
+    private static async Task<ManualTimerTimeProvider.ScheduledTimer> ExpectTimerAsync(
+        ManualTimerTimeProvider clock, TimeSpan delay)
     {
         var timer = await clock.NextTimerAsync();
         Assert.AreEqual(delay, timer.Due - clock.GetUtcNow());
@@ -281,58 +308,6 @@ public sealed partial class QuarantinedReadinessTests
                 Content = new StringContent(body, Encoding.UTF8, "application/json")
             });
         });
-
-    private sealed class HealthPollTimeProvider : TimeProvider
-    {
-        private readonly Channel<ScheduledTimer> _timers = Channel.CreateUnbounded<ScheduledTimer>();
-        private long _elapsedTicks;
-
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(Interlocked.Read(ref _elapsedTicks));
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            Assert.AreEqual(Timeout.InfiniteTimeSpan, period);
-            var timer = new ScheduledTimer(GetUtcNow() + dueTime, callback, state);
-            _timers.Writer.TryWrite(timer);
-            return timer;
-        }
-
-        public Task<ScheduledTimer> NextTimerAsync() => _timers.Reader.ReadAsync().AsTask().WaitAsync(TestWatchdog);
-
-        public void Advance(ScheduledTimer timer, TimeSpan elapsed)
-        {
-            var now = DateTimeOffset.UnixEpoch.AddTicks(Interlocked.Add(ref _elapsedTicks, elapsed.Ticks));
-            if (now >= timer.Due)
-            {
-                timer.Fire();
-            }
-        }
-
-        public sealed class ScheduledTimer(DateTimeOffset due, TimerCallback callback, object? state) : ITimer
-        {
-            private int _finished;
-
-            public DateTimeOffset Due { get; } = due;
-
-            public void Fire()
-            {
-                if (Interlocked.Exchange(ref _finished, 1) == 0)
-                {
-                    callback(state);
-                }
-            }
-
-            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
-
-            public void Dispose() => Interlocked.Exchange(ref _finished, 1);
-
-            public ValueTask DisposeAsync()
-            {
-                Dispose();
-                return ValueTask.CompletedTask;
-            }
-        }
-    }
 
     private static string Health(int laneQuarantine, string? processing, string? other = null)
     {

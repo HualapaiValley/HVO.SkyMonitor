@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
@@ -43,7 +44,7 @@ internal sealed class SiloDiskBudget(
     private long _nextCapture;
     private TaskCompletionSource? _release;
 
-    internal static long InstallerReserve(long total) => Math.Max(10 * GiB, total / 20 + (total % 20 == 0 ? 0 : 1));
+    internal static long InstallerReserve(long total) => SiloCapacityReserve.InstallerBytes(total);
 
     public Task? AdmissionRelease
     {

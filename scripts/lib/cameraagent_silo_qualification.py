@@ -34,13 +34,14 @@ import uuid
 from urllib.parse import urlencode, urlsplit
 
 from cameraagent_silo_evidence import (CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, PRE_BETA_LABELS,
-                                      PRE_BETA_NOTICE, PRE_BETA_VERSION, STATE, VERSION,
+                                      PRE_BETA_NOTICE, PRE_BETA_VERSION, STATE,
                                       Ledger, Witness, admissions, aggregate_reports, export_populated, fixture,
                                       in_flight, normalize_admission_sha256,
                                       percentile, publications, read_sql, release_mode_matches, report,
                                       restore_concurrency, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
+from wave4_release import BASELINE_TAG, WAVE4_TAG, add_release_arguments, select_release
 
 REPO = Path(__file__).resolve().parents[2]
 PROJECT = "HualapaiValley/HVO.SkyMonitor"
@@ -875,7 +876,9 @@ def copy_pre_beta_asset(source, destination):
             shutil.copyfileobj(asset, copy)
 
 
-def verified_release(path, runner, arch, work, *, pre_beta_unattested=False):
+def verified_release(path, runner, arch, work, *, pre_beta_unattested=False, release_tag=BASELINE_TAG):
+    if not pre_beta_unattested:
+        require(isinstance(release_tag, str) and WAVE4_TAG.fullmatch(release_tag), "invalid Wave 4 release tag")
     source = canonical(path)
     require(source.is_dir() and not work.is_relative_to(source), "release files must be staged outside the disposable root")
     if pre_beta_unattested:
@@ -901,13 +904,12 @@ def verified_release(path, runner, arch, work, *, pre_beta_unattested=False):
         copy_asset(asset, destination / name)
         require(digest(destination / name) == sums[name], "release SHA-256 mismatch")
     manifest = json.loads((destination / "release.json").read_text())
-    tag = "v" + VERSION
     if pre_beta_unattested:
         check_pre_beta_manifest(manifest, destination, sums)
     else:
-        require(manifest["version"] == VERSION and manifest["tag"] == tag and manifest["prerelease"] is True and
+        require(manifest["version"] == release_tag[1:] and manifest["tag"] == release_tag and manifest["prerelease"] is True and
                 manifest["repository"] == f"https://github.com/{PROJECT}" and
-                re.fullmatch("[0-9a-f]{40}", manifest["commit"]), "expected the exact 0.10.0-beta.1 prerelease manifest")
+                re.fullmatch("[0-9a-f]{40}", manifest["commit"]), f"expected the exact {release_tag} prerelease manifest")
     commit = manifest["commit"]
     image = manifest["images"]["cameraAgent"]
     image_hash = image.get("digest")
@@ -920,8 +922,9 @@ def verified_release(path, runner, arch, work, *, pre_beta_unattested=False):
         require(image.get("tag") == version and image.get("reference") == f"{repository}:{version}@{image_hash}",
                 "development CameraAgent image tag or pinned reference differs from the release manifest")
     else:
-        attest = ["--repo", PROJECT, "--cert-identity", f"https://github.com/{PROJECT}/.github/workflows/release.yml@refs/tags/{tag}",
-                  "--source-ref", f"refs/tags/{tag}", "--source-digest", commit, "--deny-self-hosted-runners"]
+        source_ref = f"refs/tags/{release_tag}"
+        attest = ["--repo", PROJECT, "--cert-identity", f"https://github.com/{PROJECT}/.github/workflows/release.yml@{source_ref}",
+                  "--source-ref", source_ref, "--source-digest", commit, "--deny-self-hosted-runners"]
         for name in sorted([*sums, "SHA256SUMS"]):
             runner.run(["gh", "attestation", "verify", str(destination / name), *attest], seconds=180)
         runner.run(["gh", "attestation", "verify", f"oci://{repository}@{image_hash}", "--bundle-from-oci", *attest],
@@ -3094,7 +3097,8 @@ def activate_camera_fixture(
 
 def install_release(args, runner, docker, root, arch, instance, invocation):
     install, release, catalog, source = verified_release(args.release_dir, runner, arch, root,
-                                                         pre_beta_unattested=args.pre_beta_unattested)
+                                                         pre_beta_unattested=args.pre_beta_unattested,
+                                                         release_tag=args.release_tag)
     port = free_port()
     common = ["--instance-id", instance, "--product-root", str(root / "p"), "--json"]
     log = root / "installer.log"
@@ -3906,6 +3910,13 @@ def verify(agent, state, args, evidence, started, runtime):
             "powerLossElapsedFromCutSeconds": round((dt.datetime.now(dt.timezone.utc) - fault_time).total_seconds(), 3)}
 
 
+def qualification_release(args, *, default=BASELINE_TAG):
+    try:
+        return select_release(args, default=default)
+    except ValueError as error:
+        raise QualificationError(str(error)) from error
+
+
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, epilog="See 'aggregate --help' to combine release reports "
                                      "or 'export-populated --help' for a Wave 4 Track 1 evidence bundle.")
@@ -3915,6 +3926,7 @@ def arguments(argv):
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--local-build", action="store_true")
     modes.add_argument("--release-dir")
+    add_release_arguments(parser, default_help=f"default for attested installs: {BASELINE_TAG}")
     parser.add_argument("--pre-beta-unattested", action="store_true",
                         help="use pinned development release assets without attestations (ineligible for #1975)")
     parser.add_argument("--smoke", action="store_true")
@@ -3934,6 +3946,10 @@ def arguments(argv):
     args = parser.parse_args(argv)
     require(not args.pre_beta_unattested or (args.release_dir and "--pre-beta-unattested" in argv),
             "use the explicit --pre-beta-unattested option with --release-dir")
+    release_tag = qualification_release(args, default=None)
+    require(release_tag is None or (args.release_dir and not args.pre_beta_unattested),
+            "a Wave 4 release selection requires attested --release-dir mode")
+    args.release_tag = release_tag or BASELINE_TAG
     args.max_seconds = args.max_seconds or (900 if args.smoke or args.phase != "campaign" else 8 * 86400)
     require(30 <= args.max_seconds <= 9 * 86400, "invalid qualification deadline")
     require(args.smoke == args.local_build and (not args.smoke or args.phase == "campaign"),
@@ -4480,24 +4496,27 @@ def main(argv):
             epilog = ("Use the same report.json format for independently measured cases. Include the matching release "
                       "source, native architecture, observations, scenarios and references to the retained evidence.")
         parser = argparse.ArgumentParser(prog="qualify:cameraagent-silo " + argv[0],
-                                         description=description, epilog=epilog)
+                                         description=description, epilog=epilog, allow_abbrev=False)
         parser.add_argument("--output", required=True, help="fresh evidence directory under an owner-only parent")
         parser.add_argument("reports", nargs="+", help="absolute paths to owner-only native release report.json files")
+        add_release_arguments(parser, default_help="default: the common release in the native reports")
         if not exporting:
             parser.add_argument("--pre-beta-unattested", action="store_true",
                                 help="combine only pre-beta unattested reports for one pinned development release")
         args = parser.parse_args(argv[1:])
+        release_tag = qualification_release(args, default=None)
         output = canonical(args.output, exists=False)
         private(output.parent)
         paths = [private(canonical(path), directory=False) for path in args.reports]
         if exporting:
-            export_populated(output, paths)
+            export_populated(output, paths, release_tag=release_tag)
         else:
             require(not args.pre_beta_unattested or "--pre-beta-unattested" in argv,
                     "use the explicit --pre-beta-unattested option")
             if args.pre_beta_unattested:
+                require(release_tag is None, "a Wave 4 release selection requires attested reports")
                 print(PRE_BETA_NOTICE, file=sys.stderr)
-            aggregate_reports(output, paths, pre_beta_unattested=args.pre_beta_unattested)
+            aggregate_reports(output, paths, pre_beta_unattested=args.pre_beta_unattested, release_tag=release_tag)
         return 0
     args = arguments(argv)
     labels = PRE_BETA_LABELS if args.pre_beta_unattested else None
@@ -4528,6 +4547,8 @@ def main(argv):
     if state is not None:
         require(release_mode_matches(state["source"], args.pre_beta_unattested),
                 "verification qualification mode differs from arm. Repeat the same --pre-beta-unattested choice")
+        require(args.pre_beta_unattested or args.release_tag == f"v{state['source']['version']}",
+                "verification requires the same Wave 4 release selection as arm")
     invocation = uuid.uuid4().hex if fresh else state["invocation"]
     instance = str(uuid.uuid4()) if fresh else state["instance"]
     require(re.fullmatch("[0-9a-f]{32}", invocation) and str(uuid.UUID(instance)) == instance,

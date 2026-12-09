@@ -118,3 +118,5 @@ dialog.automation-dialog footer { position: sticky; bottom: 0; z-index: 1; backg
 
 div.operations-dialog-note.automation-removed-note { border-left-color: var(--amber); background: var(--amber-soft); }
 div.operations-dialog-note.automation-removed-note .button { justify-self: start; margin-top: .3rem; }
+
+.automation-confirm-facts .preset-provenance dd { overflow-wrap: anywhere; }

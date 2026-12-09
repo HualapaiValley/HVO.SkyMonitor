@@ -336,8 +336,21 @@ class VerifierTests(unittest.TestCase):
                 (("provenanceVerified",), False, "provenanceVerified"),
                 (("checksumsVerified",), 1, "checksumsVerified"),
                 (("sourceCommit",), "a" * 39, "sourceCommit"),
-                (("tag",), "v0.10.0-beta.2", "release.tag"),
+                (("tag",), "v0.10.0-rc.2", "release.tag"),
             ], ("release",))
+
+    def test_live_release_series_and_historical_baseline_across_both_backends(self):
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+        for tag in ("v0.10.0-beta.1", "v0.10.0-beta.3", "v0.10.0-beta.4", "v0.10.0-beta.42"):
+            with self.subTest(tag=tag):
+                bundle["release"]["tag"] = tag
+                self.save(bundle)
+                self.assert_valid("pass")
+        self.assert_mutations(bundle, [
+            (("tag",), tag, "release.tag") for tag in (
+                "v0.10.0-beta.0", "v0.10.0-beta.04", "v0.10.0-beta.4\n", "v0.10.0", "v0.11.0-beta.4",
+            )
+        ], ("release",))
 
     def test_populated_platforms_and_budget_bounds(self):
         bundle = evidence({"populated": "pass"})

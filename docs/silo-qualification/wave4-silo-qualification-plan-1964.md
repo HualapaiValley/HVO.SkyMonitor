@@ -1,10 +1,11 @@
 # Priority 1 Epic #1964 Wave 4 exact-release Silo qualification
 
 **Planning only.** #1974, #2126, #1975 and #1964 remain **OPEN** pending execution
-on `v0.10.0-beta.1` and Roy’s explicit go-ahead on Decisions 1 and 2. **#1976 is
+on the attested Wave 4 release approved by Roy under Decisions 1 and 2. **#1976 is
 ON HOLD and outside this protocol.** This handoff authorizes documentation and
 synthetic validation only. In the epic’s sequence, #1974 and #2126 are Wave 4
 hardware qualification and #1975 is its dependent Wave 5 adoption gate.
+The initial Wave 4 qualification baseline was `v0.10.0-beta.1`.
 [Epic scope and sequencing](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964)
 
 ## Decision gates
@@ -12,7 +13,7 @@ hardware qualification and #1975 is its dependent Wave 5 adoption gate.
 | Gate | Required record before proceeding |
 | --- | --- |
 | **Decision 1 — disposable targets and power interruption** | Roy approves the exact non-production ARM64 NVMe target and the disposable ext4/NVMe power-cut device, physical cut method, named physical operator and UTC window. Bind the amd64 rig, daemons, mount identities, fixture profiles, archive/controller and independent witness/backup storage to the lab allocation. Keep real identities and credentials in the private evidence store. |
-| **Decision 2 — release cut** | Roy approves release cut timing after the release dependencies are satisfied. Record the approved source commit and release authorization. Verify the complete published `v0.10.0-beta.1` assets and attestations before installed trials. |
+| **Decision 2 — release cut** | Roy approves release cut timing after the release dependencies are satisfied. Record the approved Wave 4 tag, source commit and release authorization. Verify the complete published assets and attestations for that tag before installed trials. |
 | **Canary rehearsal and site** | The installed disposable rehearsal requires its own lab authorization and accepted #1974 and #2126 results on the same release. After the rehearsal, Roy separately signs the exact site, host, daemon, camera, operator, UTC window and containment/recovery plan. Atlas executes the approved handoff. Roy records the site result after observation and independent recovery verification. |
 
 Before starting, record the approved interruption, observation duration,
@@ -45,8 +46,9 @@ Silo network, zero published Silo ports and `MINIO_FS_OSYNC=on`.
 · [Compose](../../src/HVO.SkyMonitor.Deployment.Cli/ComposeDeployment.cs)
 · [Silo runtime profile](../../src/HVO.SkyMonitor.Deployment.Cli/SiloRuntime.cs)
 
-On the trusted controller, set `RELEASE_COMMIT` from Roy’s release decision and
-`RELEASE_DIR` to a new private directory. Run the block in Bash. Retain the
+On the trusted controller, set `RELEASE_TAG` and `RELEASE_COMMIT` from Roy’s
+release decision and `RELEASE_DIR` to a new private directory. Wave 4 accepts
+`v0.10.0-beta.N` with a positive integer `N` and no leading zeros. Run the block in Bash. Retain the
 checksum and attestation transcripts outside the asset directory, with the
 SHA-256 of `SHA256SUMS`. Recheck hashes after transfer to each rig. The two
 installers, OCI archives, catalog assets and `release.json` come from this same
@@ -59,7 +61,8 @@ release. Transfer the attested manifest set intact.
   set -euo pipefail
   umask 077
   repo=HualapaiValley/HVO.SkyMonitor
-  tag=v0.10.0-beta.1
+  tag=${RELEASE_TAG:?set the approved Wave 4 tag}
+  [[ $tag =~ ^v0\.10\.0-beta\.[1-9][0-9]*$ ]]
   silo=sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329
   [[ ${RELEASE_COMMIT:?set the approved source SHA} =~ ^[0-9a-f]{40}$ ]]
   mkdir -m 0700 -- "${RELEASE_DIR:?set a new release directory}"
@@ -89,7 +92,7 @@ release. Transfer the attested manifest set intact.
     gh attestation verify "./$asset" "${attest[@]}"
   done
   image_digest=$(jq -er --arg tag "$tag" --arg commit "$RELEASE_COMMIT" --arg silo "$silo" '
-    select(.version == "0.10.0-beta.1" and .tag == $tag and .prerelease == true and .commit == $commit
+    select(.version == ($tag | ltrimstr("v")) and .tag == $tag and .prerelease == true and .commit == $commit
       and (.stateContracts.cameraAgent | type) == "object"
       and .images.silo.repository == "docker.io/pgsty/silo" and .images.silo.digest == $silo
       and .images.cameraAgent.repository == "ghcr.io/hualapaivalley/skymonitor-cameraagent")
@@ -103,6 +106,23 @@ release. Transfer the attested manifest set intact.
   sha256sum SHA256SUMS
 )
 ```
+
+To produce the Decision 2 evidence record from the downloaded assets, run
+`verify:wave4-release-assets` with the same tag and owner-approved source SHA.
+Set `RELEASE_EVIDENCE_PATH` to the bundle-relative path of the receipt and keep
+`RELEASE_RECEIPT` outside the asset directory under an owner-only parent.
+
+```bash
+./scripts/verify:wave4-release-assets --release-dir "$RELEASE_DIR" --release-tag "$RELEASE_TAG" \
+  --release-commit "$RELEASE_COMMIT" --owner-release-cut-ref "$RELEASE_APPROVAL_REF" \
+  --verification-evidence "$RELEASE_EVIDENCE_PATH" --output "$RELEASE_RECEIPT"
+```
+
+The release verifier, installed qualifier, restore driver and power-loss packager
+also accept `--release VERSION-OR-TAG` or `--release-version VERSION`. Omitting
+the selector retains the initial baseline for these commands. For
+`aggregate` and `export-populated`, omission uses the common release in the
+native reports. Supply the approved tag explicitly for installed campaigns.
 
 Match the manifest’s Silo platform and config digests to the platform actually
 installed. In the installed CameraAgent image, verify the
@@ -145,9 +165,11 @@ sync cost on the disposable rig.
 ./scripts/qualify:silo-runtime --docker-socket "$DOCKER_SOCKET" \
   --root "$QUAL_PARENT/stock-runtime" --samples 20
 ./scripts/qualify:cameraagent-silo --docker-socket "$DOCKER_SOCKET" --release-dir "$RELEASE_DIR" \
+  --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --replacement-restore \
   --root "$QUAL_PARENT/$SENSOR-local" --output "$EVIDENCE_PARENT/$SENSOR-local"
 ./scripts/qualify:cameraagent-silo --docker-socket "$DOCKER_SOCKET" --release-dir "$RELEASE_DIR" \
+  --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --archive-profile "$ARCHIVE_PROFILE" --same-route-tcp \
   --root "$QUAL_PARENT/$SENSOR-archive" --output "$EVIDENCE_PARENT/$SENSOR-archive"
 ```
@@ -199,7 +221,7 @@ Exercise a mixed-role selection larger than the configured cache. Include
 archive-backed bytes that need fetching for each throughput measurement.
 
 ```bash
-./scripts/run:wave4-restore-campaign --base-url "$BASE_URL" \
+./scripts/run:wave4-restore-campaign --base-url "$BASE_URL" --release-tag "$RELEASE_TAG" \
   --owner-headers "$OWNER_HEADERS" --output "$EVIDENCE_PARENT/$SENSOR-restore" \
   --to-utc "$RESTORE_TO_UTC" --expected-items "$EXPECTED_RESTORE_ITEMS" \
   --same-route-tcp-mbps "$TCP_MBPS" --telemetry-command "$TELEMETRY_COMMAND" \
@@ -217,8 +239,10 @@ open. Have the telemetry hook record physical cache and staging peaks and actual
 overlap with admissions, publications and replica catch-up for each window.
 Retain `restore-campaign-evidence.json` and its hashed page checkpoints alongside
 the driver manifest. A passing driver run produces a blocked Track 1 manifest
-until the wider qualification is complete. Keep this bundle as supplemental
-evidence beside the native `report.json` inputs to `aggregate`.
+until the wider qualification is complete. The driver records the selected tag.
+Match the target installation to the Decision 2 receipt before running it.
+Keep this bundle as supplemental evidence beside the native `report.json`
+inputs to `aggregate`.
 [Restore API and cursor contract](../runbooks/cameraagent-silo-runtime.md#restore-through-the-instance-cache)
 
 On each architecture, use an authorized dedicated capped ext4 mount as
@@ -231,13 +255,16 @@ after version and trash cleanup and capture recovery when capacity returns.
 
 ```bash
 ./scripts/qualify:cameraagent-silo --docker-socket "$DOCKER_SOCKET" --release-dir "$RELEASE_DIR" \
+  --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --pressure disabled --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/disabled" --output "$EVIDENCE_PARENT/pressure-disabled"
 ./scripts/qualify:cameraagent-silo --docker-socket "$DOCKER_SOCKET" --release-dir "$RELEASE_DIR" \
+  --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --archive-profile "$UNREACHABLE_PROFILE" \
   --pressure unreachable --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/unreachable" --output "$EVIDENCE_PARENT/pressure-unreachable"
 ./scripts/qualify:cameraagent-silo --docker-socket "$DOCKER_SOCKET" --release-dir "$RELEASE_DIR" \
+  --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --archive-profile "$FULL_PROFILE" \
   --pressure full --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/full" --output "$EVIDENCE_PARENT/pressure-full"
@@ -321,7 +348,7 @@ release-format reports and source receipts. Feed their absolute paths (including
 Track 2 verification reports for shared coverage) to `RELEASE_REPORTS`.
 
 ```bash
-./scripts/qualify:cameraagent-silo aggregate --output "$EVIDENCE_PARENT/aggregate" "${RELEASE_REPORTS[@]}"
+./scripts/qualify:cameraagent-silo aggregate --release-tag "$RELEASE_TAG" --output "$EVIDENCE_PARENT/aggregate" "${RELEASE_REPORTS[@]}"
 ```
 
 An aggregate missing a case, budget observation, architecture or sensor/profile
@@ -368,8 +395,17 @@ The qualifier supports a [pre-beta unattested run](../runbooks/cameraagent-silo-
 on an approved pinned `development/v1` build after Decision 1. Use
 `--pre-beta-unattested` for both arm and verify. **These results MUST NOT count
 toward #1975 canary sign-off.** Keep them outside this exact-release bundle and
-re-confirm all four windows on the final attested `v0.10.0-beta.1` release under
+re-confirm all four windows on the selected attested Wave 4 release under
 Decisions 1 and 2.
+
+After collecting the four live window receipts and their proof files, package
+them with the same tag used for arm and verify. The campaign sheet records that
+tag, the Decision 2 release verification receipt and its SHA-256.
+
+```bash
+./scripts/package:silo-power-loss-evidence --package --release-tag "$RELEASE_TAG" \
+  --sheet "$POWER_LOSS_SHEET" --receipts "$POWER_LOSS_RECEIPTS" --output "$POWER_LOSS_BUNDLE"
+```
 
 Prepare a fresh root, arm/verify output directories and off-device witness for
 each of the four windows. Use an owner-only fresh file on independent durable
@@ -390,6 +426,7 @@ independent equipment event and exact UTC cut time.
 
 ```bash
 ./scripts/qualify:cameraagent-silo --docker-socket "$DOCKER_SOCKET" --release-dir "$RELEASE_DIR" \
+  --release-tag "$RELEASE_TAG" \
   --camera-config "$CAMERA_FIXTURE" --phase arm --fault-window "$FAULT_WINDOW" \
   --witness "$EXTERNAL_WITNESS" --root "$QUAL_PARENT/$FAULT_WINDOW" \
   --output "$EVIDENCE_PARENT/$FAULT_WINDOW-arm" --max-seconds 1800
@@ -405,6 +442,7 @@ recorded `CUT_UTC`. Run verify once per window, with a fresh output directory.
 
 ```bash
 ./scripts/qualify:cameraagent-silo --docker-socket "$DOCKER_SOCKET" --release-dir "$RELEASE_DIR" \
+  --release-tag "$RELEASE_TAG" \
   --phase verify --fault-utc "$CUT_UTC" --witness "$EXTERNAL_WITNESS" \
   --root "$QUAL_PARENT/$FAULT_WINDOW" --output "$EVIDENCE_PARENT/$FAULT_WINDOW-verify" --max-seconds 1800
 ```
@@ -447,10 +485,16 @@ separate from the lab. Use the selected Silo-only `cameraagent-silo-state-v1`
 release, new UUID, empty history and separate backup custody. Verify HYG 4.4 and
 all configured catalog pins. [Canary runbook and identity sheet](../runbooks/cameraagent-silo-canary-cutover.md#private-identity-sheet)
 
+Set `RELEASE` to the approved lab version or tag. With `--release` omitted the
+runner uses the checkout's product version. The sheet's `release` and
+`releaseProof.tag` must agree with the selection. Alternate releases in a dry
+run or simulation produce a blocked synthetic canary manifest. For live Wave 4 evidence, use the same approved beta tag as the populated and
+power-loss tracks and the Decision 2 receipt.
+
 ```bash
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --dry-run --output "$LAB_PLAN"
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --simulate --output "$LAB_SIMULATION"
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --driver "$LAB_DRIVER" --output "$LAB_REHEARSAL"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --dry-run --output "$LAB_PLAN"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --simulate --output "$LAB_SIMULATION"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --driver "$LAB_DRIVER" --output "$LAB_REHEARSAL"
 ```
 
 Run the following on only the authorized target. The lab driver performs the
@@ -489,7 +533,7 @@ archive state in Operations alongside process liveness.
 
 1. **Abort before resume.** Fault only the held candidate. If the journal,
    spool and publication evidence all prove zero admissions, fix forward on
-   `v0.10.0-beta.1`, then reverify held readiness. Unknown or positive admission
+   the selected release, then reverify held readiness. Unknown or positive admission
    requires preservation and new-layout recovery under fence.
 2. **First admission fault.** Arm the independent latch before explicitly
    resuming the sole writer. Fault the candidate immediately after the first
@@ -570,7 +614,10 @@ only.
   observation data.
 
 The checker verifies the manifest structure, related measurements and local
-file bytes. The accountable reviewer also verifies issuer, release provenance,
+file bytes. Put the same approved tag in the root release, any per-track release
+claims and each release proof. The CLI cross-checks those claims in the manifest
+and its referenced JSON evidence, and checks a structured Decision 2 receipt
+for a passing verdict and matching identity. The accountable reviewer also verifies issuer, release provenance,
 fault witnesses and observations against the referenced records. A passing
 subset records only its declared track results. Epic acceptance still needs
 the complete executed scope, including separately held work.
@@ -582,7 +629,7 @@ from the repository root with Python 3.11 or later. Both the CLI and the inline
 reference validate the manifest against the schema and use exact decimal
 arithmetic. When using `jsonschema`, both self-test `date-time` and `uniqueItems`
 validation. Only the CLI enforces owner-only permissions for live bundles and
-checks bundle quiescence during verification.
+checks bundle quiescence and structured release-identity consistency during verification.
 
 The CLI validates with `jsonschema >= 4.2` or uses its built-in standard-library
 fallback when the package is absent. Use `--require-jsonschema` to require the

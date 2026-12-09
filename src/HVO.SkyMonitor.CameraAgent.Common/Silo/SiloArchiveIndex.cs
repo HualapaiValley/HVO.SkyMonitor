@@ -13,7 +13,16 @@ internal sealed record SiloArchiveBacklog(long Count, long Bytes, DateTimeOffset
 /// <summary>Restartable work and reporting projection. The copy records in the journal are the authority.</summary>
 internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 {
+    internal const string ReceiptRefreshPending = "archive-receipt-refresh-pending";
     private const string SettledExpiry = "archive-publication-expiry-verified";
+    private static readonly string[] ReplicaVersionPendingReasons =
+    [
+        "archive-journal-version-pending",
+        "archive-exact-version-pending",
+        "archive-retention-version-pending",
+        ReceiptRefreshPending
+    ];
+    private static readonly string ReplicaVersionPendingReasonsJson = JsonSerializer.Serialize(ReplicaVersionPendingReasons);
 
     private static readonly SiloSqliteFormat Format = new("hvo.cameraagent.silo.archive-index/1", 0x48534149, 1, """
         CREATE TABLE silo_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -66,6 +75,30 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
     }
 
     internal bool Matches(SiloArchiveMarker archive) => marker == archive;
+
+    internal static bool IsReplicaVersionPending(string? reason) => ReplicaVersionPendingReasons.Contains(reason, StringComparer.Ordinal);
+
+    internal async ValueTask ClampReplicaRetryDeadlinesAsync(DateTimeOffset deadline, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        // A reachable receipt with attempts still recorded is waiting for a replacement to join the prefix.
+        await ExecuteAsync(connection, null, """
+            UPDATE archive_work SET next_ticks = $deadline
+            WHERE next_ticks > $deadline AND (
+                (state IN ('pending', 'blocked') AND reason IN (SELECT value FROM json_each($reasons))) OR
+                (state = 'reachable' AND attempts > 0));
+            """, cancellationToken, ("$deadline", Ticks(deadline)), ("$reasons", ReplicaVersionPendingReasonsJson)).ConfigureAwait(false);
+    }
+
+    internal async ValueTask ResumeUnavailableRetriesAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(connection, null, """
+            UPDATE archive_work SET next_ticks = $now
+            WHERE state = 'blocked' AND next_ticks > $now
+                AND reason IN ('archive-attempt-unavailable', 'archive-version-unreachable', 'archive-retention-unavailable');
+            """, cancellationToken, ("$now", Ticks(now))).ConfigureAwait(false);
+    }
 
     internal async ValueTask DiscoverAsync(SiloCatalogIndex index, int limit, CancellationToken cancellationToken)
     {

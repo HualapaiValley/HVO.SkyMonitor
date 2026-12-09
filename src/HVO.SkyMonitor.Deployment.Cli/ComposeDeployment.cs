@@ -25,6 +25,8 @@ internal sealed record ComposeFiles(
 
 internal static class ComposeDeployment
 {
+    private const string InstallerMeteorModeSetting = "CameraAgent__TransientDetection__Mode";
+
     public const string TemplateVersion = "cameraagent-compose-v2";
     public const string LocalRunnerTemplateVersion = "cameraagent-compose-v3";
 
@@ -233,6 +235,8 @@ services:
         // The camera name is operator-editable, so it lives only in the operator settings file the camera's UI
         // writes. An earlier installer also wrote it here as a read-only setting, which is removed.
         File.Delete(Path.Combine(secretsRoot, "CameraAgent__DisplayName"));
+        if (!rendering.Settings.ContainsKey(InstallerMeteorModeSetting))
+            File.Delete(Path.Combine(secretsRoot, InstallerMeteorModeSetting));
         // A state reset interrupted before it wrote the operator's settings back left them only in its carried copy;
         // they are put back before the seed, which would otherwise write a fresh file in their place.
         var operatorSettingsPath = CameraAgentStateLayout.OperatorSettingsPath(outputPaths.StateRoot);
@@ -312,12 +316,13 @@ services:
         var compactId = instanceId.ToString("N");
         var composeRoot = Path.Combine(outputPaths.ConfigRoot, "compose");
 
-        var configuration = (defaults ?? CameraConfigurationDefaults.Current).Generate(request, applicationIdentity);
+        var generation = defaults ?? CameraConfigurationDefaults.Current;
+        var configuration = generation.Generate(request, applicationIdentity);
         var settings = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["CameraAgent__ConfigFilePath"] = "/app/cameraagent.deploy.json",
             ["CameraAgent__RawIngressRoot"] = "/app/data/raw",
-            ["CameraAgent__TransientDetection__Mode"] = "Off",
+            [InstallerMeteorModeSetting] = "Off",
             ["CameraAgent__Observatory__LatitudeDegrees"] = request.LatitudeDegrees.ToString("R", CultureInfo.InvariantCulture),
             ["CameraAgent__Observatory__LongitudeDegrees"] = request.LongitudeDegrees.ToString("R", CultureInfo.InvariantCulture),
             ["CameraAgent__Observatory__ElevationMeters"] = request.ElevationMeters.ToString("R", CultureInfo.InvariantCulture),
@@ -338,6 +343,8 @@ services:
             ["LifecycleControl__Token"] = lifecycleControlToken,
             ["DeviceProvisioning__StateDirectory"] = "/app/data/provisioning"
         };
+        // From generation five, the production host defaults to Off and the operator may stage its own mode.
+        if (generation.Number >= 5) settings.Remove(InstallerMeteorModeSetting);
         settings["CameraAgent__ProcessingGraphs__ReplayProfile"] = request.ReplayProfile.ToString();
         settings["CameraAgent__ProcessingGraphs__LocalRunner__SocketPath"] = "/run/hvo-replay/runner.sock";
         settings["CameraAgent__ProcessingGraphs__LocalRunner__AuthorizationKeyFile"] =
@@ -484,6 +491,7 @@ services:
                 return false;
             }
             if (File.Exists(Path.Combine(secretsRoot, "CameraAgent__DisplayName")) ||
+                !rendering.Settings.ContainsKey(InstallerMeteorModeSetting) && File.Exists(Path.Combine(secretsRoot, InstallerMeteorModeSetting)) ||
                 !rendering.PasswordAuthorityEnabled && File.Exists(Path.Combine(secretsRoot, "LocalIdentity__AdminPasswordFile")))
             {
                 return false;

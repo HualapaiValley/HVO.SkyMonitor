@@ -2,12 +2,12 @@
 
 Use this procedure twice. Atlas first rehearses on an authorized disposable installation with the release candidate. Roy reviews that evidence and the populated amd64, ARM64 and abrupt power-loss results before authorizing a specific site, camera and window. Atlas then executes the site handoff. Keep filled sheets, device identities, addresses, credentials and receipts in the site's private evidence store. The repository contains the procedure and disposable tooling. [Wave 4 qualification](cameraagent-silo-runtime.md#wave-4-cameraagent-campaign) · [Canary acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1975)
 
-The Nov 27 release decision starts history and retention afresh on `0.10.0-beta.1`. Allocate a new instance UUID, empty CameraAgent state and an empty, versioned stock Silo store. Set the site configuration explicitly. The obsolete installation stays fenced through both fault drills and observation. Migration, historical import, rollback to the obsolete release and restoration of its state are outside this handoff. [Release scope decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964)
+The Nov 27 release decision starts history and retention afresh. Allocate a new instance UUID, empty CameraAgent state and an empty, versioned stock Silo store. Set the site configuration explicitly. The obsolete installation stays fenced through both fault drills and observation. Migration, historical import, rollback to the obsolete release and restoration of its state are outside this handoff. [Release scope decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964)
 
 ## Before opening the window
 
-1. Record the signed-off qualification reports for the release, architecture, storage and camera profile, including the witnessed physical cut and recovery on the attested `v0.10.0-beta.1` release. Pre-beta unattested runs are ineligible for canary sign-off. Record Roy's site go-ahead and Atlas's named executor. A rehearsal has its own lab authorization. The generated summary identifies the evidence mode.
-2. On a trusted workstation, bind the release to its tag `v0.10.0-beta.1`, source commit, target architecture, CameraAgent image digest and stock Silo platform digest. Stage the complete release. From the release directory run `sha256sum --check --strict SHA256SUMS`. Verify GitHub provenance for **every** listed asset, `SHA256SUMS` itself and the CameraAgent OCI image at its digest. Pin the release workflow, tag and source commit, and reject self-hosted signers. Match the Silo digest and platform child to the release manifest. Recheck the hashes after transport. Retain the verifier output. [Checking a release](releases.md#checking-a-release) · [Exact release trials](cameraagent-silo-runtime.md#exact-release-trials)
+1. Record the signed-off qualification reports for the release, architecture, storage and camera profile, including the witnessed physical cut and recovery on the same attested release. Unattested runs are ineligible for canary sign-off. Record Roy's site go-ahead and Atlas's named executor. A rehearsal has its own lab authorization. The generated summary identifies the evidence mode.
+2. On a trusted workstation, bind the selected release to its tag, source commit, target architecture, CameraAgent image digest and stock Silo platform digest. Stage the complete release. From the release directory run `sha256sum --check --strict SHA256SUMS`. Verify GitHub provenance for **every** listed asset, `SHA256SUMS` itself and the CameraAgent OCI image at its digest. Pin the release workflow, tag and source commit, and reject self-hosted signers. Match the Silo digest and platform child to the release manifest. Recheck the hashes after transport. Retain the verifier output. [Checking a release](releases.md#checking-a-release) · [Exact release trials](cameraagent-silo-runtime.md#exact-release-trials)
 3. Agree on the UTC window, maximum interruption from the last old capture to the first new durable admission, minimum physical headroom after reserves, expected cadence and observation duration. Record who can stop capture, who holds backup custody and who will sign adoption. Hold destructive expiry through initial observation **and** independent new-layout recovery validation.
 4. Prepare an independent witness and an administrator session outside both installations. Confirm how to reconnect after a real host reboot. Identify the owner of the camera mapping, every supervisor/restart path, the held first-boot configuration, and how the fault will be latched at admission. Stop on uncertain identity, missing authorization, insufficient capacity or an unobservable fault boundary.
 
@@ -19,9 +19,9 @@ Create one JSON object per target. Use measured identifiers and owner-record ref
 | --- | --- |
 | `hostId`, `daemonId`, `site`, `owner` | Stable machine identity, local Docker daemon ID, site and accountable capture owner. Verify the local Docker context and `docker info --format '{{.ID}}'` before each host operation. |
 | `camera`, `rig`, `endpoint`, `authPrincipal` | Stable camera serial/device identity, selected rig and settings revision, exact listener origin/port and local authenticated principal. Record location, orientation, site timezone, schedule and device mapping in the signed site settings. |
-| `release`, `startHistory`, `initialExpiryHeld` | Literal `"0.10.0-beta.1"`, `"empty"`, `true`. These fields describe first boot. |
+| `release`, `startHistory`, `initialExpiryHeld` | The selected version without `v`, `"empty"` and `true`. These fields describe first boot. |
 | `store`, `bucket`, `storageBindingId`, `profile`, `catalogs` | Instance-bound local store, bucket and binding digest, `local-only` or `local-plus-archive`, and a nonempty array of objects with `id`, `version` and lowercase 64-hex `sha256` for each pinned catalog. Include HYG 4.4 and each configured additional catalog. Record any archive endpoint, bucket, credential reference and custody separately. |
-| `releaseProof` | Object with the 40-hex source `commit`, and the 64-hex digests `checksumsSha256` (the attested list), `cameraAgentSha256` and `siloSha256` (release image digests without the algorithm prefix). |
+| `releaseProof` | Object with the verified release `tag` including `v`, the 40-hex source `commit`, and the 64-hex digests `checksumsSha256` (the attested list), `cameraAgentSha256` and `siloSha256` (release image digests without the algorithm prefix). Take all five values from verification of the same release. |
 | `interruptionSeconds`, `minFreeBytes`, `retentionPolicy` | Positive integer interruption/physical stop limits and the selected retention policy revision or description. Include per-mount reserves and pressure thresholds in the window record. |
 | `cutoverAuthorization` | Object with `scope` (`disposable` or `site`), `operator`, `record`, `hostId`, `daemonId`, `camera`, `oldInstance` and `newInstance`. Bind both UUIDs and the exact device to the approved window. Verify the referenced decision with its issuer. |
 | `obsolete`, `active`, `siblings` | One inventory for each of the first two and an array of sibling inventories. Use the new installation for `active` even while admission is held. Each contains a canonical `instanceId`, nonempty `roots`, and explicit arrays for `mounts`, `containers` and `services`. Use full lowercase Docker IDs and exact unit names. An empty array records a checked absence. Refresh planned resources with actual installed identities before closeout. |
@@ -38,8 +38,8 @@ Copy this skeleton to owner-only storage. Fill each blank, set positive limits a
 
 ```json
 {
-  "release": "0.10.0-beta.1", "startHistory": "empty", "initialExpiryHeld": true,
-  "releaseProof": {"commit": "", "checksumsSha256": "", "cameraAgentSha256": "", "siloSha256": ""},
+  "release": "", "startHistory": "empty", "initialExpiryHeld": true,
+  "releaseProof": {"tag": "", "commit": "", "checksumsSha256": "", "cameraAgentSha256": "", "siloSha256": ""},
   "hostId": "", "daemonId": "", "site": "", "owner": "", "camera": "", "rig": "",
   "endpoint": "", "authPrincipal": "", "store": "", "bucket": "", "storageBindingId": "", "profile": "",
   "catalogs": [{"id": "", "version": "", "sha256": ""}],
@@ -59,10 +59,14 @@ Copy this skeleton to owner-only storage. Fill each blank, set positive limits a
 
 On the controller, set `SHEET` to the filled private sheet. Each output directory below must be new, beneath a private existing parent. The plan checks identity and isolation. The simulation exercises the command sequence on disposable bytes. Only a driver run backed by the authorized installed fixture supplies observed host evidence.
 
+Set `RELEASE` to the selected release version or tag, for example `0.10.0-beta.3` or `v0.10.0-beta.3`. The command accepts `X.Y.Z`, `X.Y.Z-beta.N` and `X.Y.Z-rc.N` with an optional `v`. Omitting `--release` uses `scripts/release:version` to read the checkout's `VersionPrefix` from `Directory.Build.props` without a network lookup. Pass the exact tag explicitly for a beta or RC. The sheet's `release` and `releaseProof.tag` must both match the selection before any driver step runs. For an older rehearsal sheet, populate `releaseProof.tag` from its verified release evidence and use the same format in the driver observations.
+
+For a live Wave 4 adoption bundle, use the attested `v0.10.0-beta.N` tag approved under Decision 2 and match it to both prerequisite tracks and the release proof. Decommission closeout (`verify:cameraagent-silo-decommission`) still uses its original `0.10.0-beta.1` baseline.
+
 ```bash
-./scripts/rehearse:cameraagent-silo-canary --sheet "$SHEET" --dry-run --output "$PLAN"
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --simulate --output "$SIMULATION"
-./scripts/rehearse:cameraagent-silo-canary --sheet "$LAB_SHEET" --driver "$LAB_DRIVER" --output "$REHEARSAL"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$SHEET" --dry-run --output "$PLAN"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --simulate --output "$SIMULATION"
+./scripts/rehearse:cameraagent-silo-canary --release "$RELEASE" --sheet "$LAB_SHEET" --driver "$LAB_DRIVER" --output "$REHEARSAL"
 ```
 
 The driver is an operator-controlled executable on the surviving controller. It authenticates the disposable host independently and uses its lab-specific reboot, camera, fault actuator and installer controls. It receives one step name as an argument and JSON on stdin with `sheet` and the previously accepted `observations`. It writes one JSON observation on stdout and exits zero only for a completed measurement. Keep diagnostics and credentials out of stdout. All observations include the observed `hostId`, `daemonId` and `camera`. Each step after identification also measures `obsoleteRunning=false`. Set `--max-seconds` to the lab campaign deadline if it needs more than the default hour. The runner checks each before dispatching the next step. `--driver` requires disposable authorization. The site's operator follows the sequence below under separate authorization.

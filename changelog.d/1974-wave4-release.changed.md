@@ -1,0 +1,1 @@
+- Wave 4 qualification tools and evidence bundles accept the approved attested `v0.10.0-beta.N` release across qualification, restore, power-loss, and adoption workflows. (#1974)

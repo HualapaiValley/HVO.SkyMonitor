@@ -3,6 +3,9 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Settings;
 using HVO.SkyMonitor.CameraAgent.Tests.Settings;
@@ -15,6 +18,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Endpoints;
 
@@ -24,6 +28,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Endpoints;
 public sealed class CameraAgentSettingsEndpointsTests
 {
     private const string Put = "UpdateCameraAgentSettingsGroup";
+    private const string Preview = "PreviewCameraAgentAutomationSettings";
 
     [TestMethod]
     public async Task Endpoints_ReadWithTheReadPolicyAndWriteWithTheMutatePolicyAndAntiforgeryAsync()
@@ -59,9 +64,9 @@ public sealed class CameraAgentSettingsEndpointsTests
             .ConfigureAwait(false);
 
         Assert.AreEqual(StatusCodes.Status200OK, catalogue.Status);
-        Assert.AreEqual(12, JsonDocumentLength(catalogue.Body, "groups"));
+        Assert.AreEqual(CameraAgentSettingsCatalogue.Groups.Count, JsonDocumentLength(catalogue.Body, "groups"));
         Assert.AreEqual(StatusCodes.Status200OK, values.Status);
-        Assert.AreEqual(12, JsonDocumentLength(values.Body, "groups"));
+        Assert.AreEqual(CameraAgentSettingsCatalogue.Groups.Count, JsonDocumentLength(values.Body, "groups"));
         Assert.AreEqual(StatusCodes.Status404NotFound, unknown.Status);
     }
 
@@ -194,6 +199,35 @@ public sealed class CameraAgentSettingsEndpointsTests
         Assert.IsEmpty(harness.Location.Requests);
     }
 
+    [TestMethod]
+    [DataRow("GetCameraAgentAutomationProducts")]
+    [DataRow("GetCameraAgentAutomationGraphUsage")]
+    [DataRow(Preview)]
+    public async Task AutomationReadsReturnSanitizedUnavailableWhenTheGraphStoreFails(string endpoint)
+    {
+        const string privatePath = "/secret/automation/graph.db";
+        var graphs = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
+        graphs.Setup(store => store.GetRegistryAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Microsoft.Data.Sqlite.SqliteException(privatePath, 10));
+        var automation = Mock.Of<ILocalAutomationStore>();
+        using var harness = await CameraAgentSettingsHarness.CreateAsync(automations: automation,
+            sourceCatalogue: accessor => new NightlyProductSourceCatalogue(
+                graphs.Object, accessor, Mock.Of<ICaptureProcessingPipelineFactory>())).ConfigureAwait(false);
+        using var app = CreateApp(harness, automation);
+
+        var response = endpoint == Preview
+            ? await InvokeAsync(app, endpoint, Credential.ReadKey, group: CameraAgentSettingsCatalogue.NightlyProductsGroup,
+                json: """{"expectedVersion":"previous","values":{"nightlyProducts.sourceNodeId":"NightlyPreview"}}""").ConfigureAwait(false)
+            : await InvokeAsync(app, endpoint, Credential.ReadKey).ConfigureAwait(false);
+
+        Assert.AreEqual(StatusCodes.Status503ServiceUnavailable, response.Status);
+        using var problem = JsonDocument.Parse(response.Body);
+        Assert.AreEqual(endpoint == Preview ? "The settings preview could not be completed." : "Local automation state is unavailable.",
+            problem.RootElement.GetProperty("title").GetString());
+        Assert.DoesNotContain(privatePath, response.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("SqliteException", response.Body, StringComparison.Ordinal);
+    }
+
     private enum Credential
     {
         None,
@@ -211,12 +245,69 @@ public sealed class CameraAgentSettingsEndpointsTests
         return document.RootElement.GetProperty(property).GetArrayLength();
     }
 
-    private static WebApplication CreateApp(CameraAgentSettingsHarness harness)
+    [TestMethod]
+    public async Task AutomationSettingsPreviewUsesTheVersionedSettingsContractWithoutWriting()
+    {
+        using var harness = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        var app = CreateApp(harness);
+        await using var appDispose = app.ConfigureAwait(false);
+        const string endpointName = "PreviewCameraAgentAutomationSettings";
+        Assert.AreEqual(CameraAgentAuthorizationPolicyNames.OperationsReadV1,
+            FindEndpoint(app, endpointName).Metadata.GetMetadata<IAuthorizeData>()?.Policy);
+        var group = await harness.GroupAsync("transientDetection").ConfigureAwait(false);
+        var request = JsonSerializer.Serialize(new
+        {
+            expectedVersion = group.Version,
+            values = new Dictionary<string, string>
+            {
+                ["transientDetection.mode"] = "Edge"
+            }
+        });
+        var response = await InvokeAsync(app, endpointName, Credential.ReadKey, "transientDetection", request).ConfigureAwait(false);
+        Assert.AreEqual(StatusCodes.Status200OK, response.Status);
+        using var document = JsonDocument.Parse(response.Body);
+        Assert.AreEqual("transientDetection", document.RootElement.GetProperty("group").GetProperty("group").GetString());
+        Assert.AreEqual(JsonValueKind.Null, document.RootElement.GetProperty("problem").ValueKind);
+        Assert.AreEqual(string.Empty, harness.ReadSettingsFile());
+    }
+
+    [TestMethod]
+    public async Task HostModulePutReturnsEffectiveAndPendingValuesAndRefusesStaleWrites()
+    {
+        using var harness = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
+        using var app = CreateApp(harness);
+        const string group = "processingGraphs";
+        var state = await harness.GroupAsync(group).ConfigureAwait(false);
+        var body = JsonSerializer.Serialize(new
+        {
+            expectedVersion = state.Version,
+            values = new Dictionary<string, int> { ["processingGraphs.replayMaximumConcurrency"] = 2 }
+        });
+        var saved = await InvokeAsync(app, Put, Credential.Session, group, body, antiforgeryValid: true).ConfigureAwait(false);
+        Assert.AreEqual(StatusCodes.Status200OK, saved.Status, saved.Body);
+        using var result = JsonDocument.Parse(saved.Body);
+        Assert.AreEqual("PendingRestart", result.RootElement.GetProperty("status").GetString());
+        var field = result.RootElement.GetProperty("group").GetProperty("settings").EnumerateArray()
+            .Single(item => item.GetProperty("key").GetString() == "processingGraphs.replayMaximumConcurrency");
+        Assert.AreEqual(1, field.GetProperty("value").GetInt32());
+        Assert.AreEqual(2, field.GetProperty("pendingValue").GetInt32());
+        var stale = await InvokeAsync(app, Put, Credential.ReadWriteKey, group, body).ConfigureAwait(false);
+        Assert.AreEqual(StatusCodes.Status409Conflict, stale.Status);
+    }
+
+    private static WebApplication CreateApp(CameraAgentSettingsHarness harness, ILocalAutomationStore? automation = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddSingleton(harness.Service);
+        if (automation is not null)
+        {
+            builder.Services.AddSingleton(automation);
+            builder.Services.AddSingleton(harness.Products!);
+        }
         var app = builder.Build();
         app.MapCameraAgentSettingsEndpoints();
+        if (automation is not null)
+            app.MapCameraAgentAutomationOperationsEndpoints();
         return app;
     }
 
@@ -240,7 +331,7 @@ public sealed class CameraAgentSettingsEndpointsTests
             RequestServices = app.Services,
             User = Principal(credential)
         };
-        context.Request.Method = json is null ? HttpMethods.Get : HttpMethods.Put;
+        context.Request.Method = json is null ? HttpMethods.Get : name == Preview ? HttpMethods.Post : HttpMethods.Put;
         if (group is not null)
         {
             context.Request.RouteValues["group"] = group;

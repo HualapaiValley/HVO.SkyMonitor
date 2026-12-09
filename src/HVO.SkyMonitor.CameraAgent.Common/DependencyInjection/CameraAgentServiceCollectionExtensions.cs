@@ -57,7 +57,8 @@ public static class CameraAgentServiceCollectionExtensions
 
     public static IServiceCollection AddCameraAgentInfrastructure(
         this IServiceCollection services,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        Func<IConfigurationProvider, bool>? isOperatorSettings = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -66,7 +67,7 @@ public static class CameraAgentServiceCollectionExtensions
         services.TryAddSingleton(TimeProvider.System);
         services.AddOptions<CameraAgentHostOptions>()
             .Bind(configuration.GetSection("CameraAgent"))
-            .Configure(options => options.SpaceWeather.BindProducts(configuration))
+            .Configure(options => options.SpaceWeather.BindProducts(configuration, isOperatorSettings))
             .ValidateDataAnnotations()
             .Validate(options => options.ProcessingGraphs.ReplayProfile != ReplayExecutionProfile.LocalRunner,
                 "The Silo storage layout requires in-process replay.")
@@ -381,6 +382,7 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<CameraAgentArtifactService>().BeginRetainedHistoryRead));
         services.AddSingleton<CaptureProcessingPersistence>();
         services.AddExposureMeasurement();
+        services.AddSingleton<NightlyProductSourceCatalogue>();
         services.AddSingleton<SqliteNightlyProductStore>();
         services.AddSingleton<INightlyProductCatalog>(static provider =>
             provider.GetRequiredService<SqliteNightlyProductStore>());

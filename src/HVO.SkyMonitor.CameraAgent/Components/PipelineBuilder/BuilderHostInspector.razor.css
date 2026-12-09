@@ -1,0 +1,14 @@
+.host-field {
+    display: grid;
+    gap: .25rem;
+    margin-block: .75rem;
+}
+
+.host-field fieldset {
+    margin: 0;
+    padding: .5rem;
+}
+
+.host-choice {
+    display: block;
+}

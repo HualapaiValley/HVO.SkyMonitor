@@ -27,6 +27,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 
     private CameraAgentSiloCapacity? _capacity;
 
+    private (bool UnderPressure, int Eligible, string[] SkipReasons, string Status)? _lastEvaluation;
+
     internal CameraAgentSiloCapacity? Capacity => Volatile.Read(ref _capacity);
 
     internal string Status => Volatile.Read(ref _status);
@@ -210,30 +212,59 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         }
     }
 
-    internal ValueTask<string> RunAsync(CancellationToken cancellationToken, bool reclaimSatelliteWork = true)
+    internal async ValueTask<string> RunAsync(CancellationToken cancellationToken, bool reclaimSatelliteWork = true)
     {
-        var (headroom, statePressureCapacity, admissionHeld) = storage.DiskBudget.ReadCapacity();
-        Volatile.Write(ref _capacity, headroom);
-        if (headroom is not null) SiloOperationsTelemetry.RecordHeadroom(headroom.AvailableBytes);
-        var capacity = statePressureCapacity ??
-            (headroom is { } observed ? new StorageCapacity(observed.TotalBytes, observed.AvailableBytes) : default);
-        var root = options.Value.RawIngressRoot;
-        // Keep the capture-admission snapshot under the root resolved by local operations.
-        services.GetRequiredService<StoragePressureState>().Set(new(
-            root, capacity, admissionHeld, EffectiveRetentionDays: 0,
-            clock.GetUtcNow(), headroom is null ? "silo-capacity-unavailable" : null));
-        if (!storage.BindingVerified) return ValueTask.FromResult("awaiting-storage");
+        var evaluated = false;
+        try
+        {
+            var (headroom, statePressureCapacity, admissionHeld) = storage.DiskBudget.ReadCapacity();
+            Volatile.Write(ref _capacity, headroom);
+            if (headroom is not null) SiloOperationsTelemetry.RecordHeadroom(headroom.AvailableBytes);
+            var capacity = statePressureCapacity ??
+                (headroom is { } observed ? new StorageCapacity(observed.TotalBytes, observed.AvailableBytes) : default);
+            var root = options.Value.RawIngressRoot;
+            // Keep the capture-admission snapshot under the root resolved by local operations.
+            services.GetRequiredService<StoragePressureState>().Set(new(
+                root, capacity, admissionHeld, EffectiveRetentionDays: 0,
+                clock.GetUtcNow(), headroom is null ? "silo-capacity-unavailable" : null));
+            if (!storage.BindingVerified) return "awaiting-storage";
 
-        var controls = services.GetService<CameraAgentControlStore>();
-        return storage.Retention.SweepAsync(raw.SiloAdmissionsReady && controls?.AdmissionHeld != true,
-            ReadHoldsAsync, archive, cancellationToken,
-            cleanExpiredCache: token => storage.CleanExpiredRestoreCacheAsync(maintenance.TryEnterIfInitialized, token),
-            canIssue: () => controls?.AdmissionHeld != true,
-            lifecycle: RawIngressLifecycleLock.ForRoot(root),
-            enterMaintenance: maintenance.TryEnterIfInitialized,
-            reclaimAuxiliary: reclaimSatelliteWork ? token => ReclaimSatelliteWorkAsync(root, controls, token) : null,
-            storageLifecycle: StorageLifecycleLock.ForRoot(root),
-            readNoDetection: ReadDetectionExpiryEvidenceAsync);
+            var controls = services.GetService<CameraAgentControlStore>();
+            return await storage.Retention.SweepAsync(raw.SiloAdmissionsReady && controls?.AdmissionHeld != true,
+                ReadHoldsAsync, archive, cancellationToken,
+                cleanExpiredCache: token => storage.CleanExpiredRestoreCacheAsync(maintenance.TryEnterIfInitialized, token),
+                canIssue: () => controls?.AdmissionHeld != true,
+                lifecycle: RawIngressLifecycleLock.ForRoot(root),
+                enterMaintenance: maintenance.TryEnterIfInitialized,
+                reclaimAuxiliary: reclaimSatelliteWork ? token => ReclaimSatelliteWorkAsync(root, controls, token) : null,
+                storageLifecycle: StorageLifecycleLock.ForRoot(root),
+                readNoDetection: ReadDetectionExpiryEvidenceAsync, reportEvaluation: OnEvaluation).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!evaluated) _lastEvaluation = null;
+        }
+
+        void OnEvaluation(SiloRetentionSweepDiagnostics diagnostics)
+        {
+            evaluated = true;
+            LogEvaluation(diagnostics);
+        }
+    }
+
+    private void LogEvaluation(SiloRetentionSweepDiagnostics diagnostics)
+    {
+        if (!logger.IsEnabled(LogLevel.Information)) return;
+        if (_lastEvaluation is { } previous && previous.UnderPressure == diagnostics.UnderPressure &&
+            previous.Eligible == diagnostics.Eligible && previous.Status == diagnostics.Status &&
+            previous.SkipReasons.Length == diagnostics.Skipped.Count && previous.SkipReasons.All(diagnostics.Skipped.ContainsKey))
+            return;
+
+        var summary = diagnostics.Skipped.Count == 0 ? "none" : string.Join(", ",
+            diagnostics.Skipped.OrderBy(static entry => entry.Key, StringComparer.Ordinal)
+                .Select(static entry => FormattableString.Invariant($"{entry.Key}={entry.Value}")));
+        _lastEvaluation = (diagnostics.UnderPressure, diagnostics.Eligible, diagnostics.Skipped.Keys.ToArray(), diagnostics.Status);
+        ReportEvaluation(logger, diagnostics.Status, diagnostics.AsOfUtc, diagnostics.UnderPressure, diagnostics.Eligible, summary);
     }
 
     private async ValueTask<SiloDetectionExpiryEvidence> ReadDetectionExpiryEvidenceAsync(IReadOnlyCollection<string> captureIds,
@@ -357,4 +388,9 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 
     [LoggerMessage(7400, LogLevel.Warning, "CameraAgent Silo retention is blocked because the catalog diverged from the journal")]
     private static partial void ReportCatalogDivergence(ILogger logger);
+
+    [LoggerMessage(7401, LogLevel.Information,
+        "CameraAgent Silo retention evaluation {Status} at {AsOfUtc:O} (underPressure={UnderPressure}, eligibleVersions={EligibleVersions}, skippedVersionsByReason={SkippedVersionsByReason})")]
+    private static partial void ReportEvaluation(ILogger logger, string status, DateTimeOffset asOfUtc, bool underPressure,
+        int eligibleVersions, string skippedVersionsByReason);
 }

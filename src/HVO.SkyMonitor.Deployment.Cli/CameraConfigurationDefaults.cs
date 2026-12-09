@@ -1,4 +1,5 @@
 using System.Globalization;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment;
 
@@ -16,7 +17,7 @@ internal sealed record CameraConfigurationGeneration(
     Func<InstallRequest, Guid, GeneratedConfiguration> Generate)
 {
     /// <summary>The generation's stable name, which the image label declares.</summary>
-    public string Id => CameraConfigurationDefaults.IdPrefix + Number.ToString(CultureInfo.InvariantCulture);
+    public string Id => CameraConfigurationDefaultsVersion.GetId(Number);
 }
 
 /// <summary>
@@ -35,7 +36,7 @@ internal sealed record CameraConfigurationGeneration(
 internal static class CameraConfigurationDefaults
 {
     /// <summary>What every generation's <see cref="CameraConfigurationGeneration.Id"/> starts with.</summary>
-    public const string IdPrefix = "installer-defaults-";
+    public const string IdPrefix = CameraConfigurationDefaultsVersion.IdPrefix;
 
     /// <summary>
     /// The CameraAgent image label that declares the newest configuration-default generation the image runs, such as
@@ -62,7 +63,12 @@ internal static class CameraConfigurationDefaults
         new(3, "presentation: replaces the scene and environment layers with Scene Style and Frame Facts", true,
             static (request, identity) => CameraConfiguration.Generate(request, identity, 3)),
         new(4, "processing graph: optional inputs can be disabled independently", true,
-            static (request, identity) => CameraConfiguration.Generate(request, identity, 4))
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 4)),
+        // Preview and durable publication already exist in the supported base images.
+        new(5, "pipeline: 13 → 14 steps (adds NightlyPreview)", false,
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 5)),
+        new(6, "presentation: Frame Facts and cloud layers follow the combined preview dimensions", true,
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 6))
     ];
 
     private static readonly AsyncLocal<IReadOnlyList<CameraConfigurationGeneration>?> Substitute = new();

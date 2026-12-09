@@ -22,13 +22,26 @@ names the store that keeps it, and a group is the unit of one write.
 | `virtualSky` | `virtualSky.rendererCandidateCap` | legacy configuration readout | read-only |
 | `schedule` | `schedule.activeRevision` | capture schedule revisions | at the next capture boundary |
 | `currentSky` | `currentSky.minimumRefreshSeconds` | operator settings file (`CameraAgent:CurrentSky:MinimumRefreshSeconds`) | at once |
-| `orbitalElements` | `orbitalElements.enabled` | operator settings file (`CameraAgent:OrbitalElements:Enabled`) | at the next CameraAgent start |
+| `orbitalElements` | `enabled`, `requestTimeoutSeconds`, `maximumRetainedSnapshots`, `minimumRetentionHours`, `staleAfterHours` | operator settings file (`CameraAgent:OrbitalElements`) | at the next CameraAgent start |
 | `satellitePlanning` | `satellitePlanning.enabled` | operator settings file (`CameraAgent:SatellitePlanning:Enabled`) | at once |
 | `timeDataRefresh` | `timeDataRefresh.enabled` | operator settings file (`CameraAgent:SatellitePlanning:TimeDataRefreshEnabled`) | at once |
-| `spaceWeather` | `spaceWeather.enabled` | operator settings file (`CameraAgent:SpaceWeather:Enabled`) | at the next CameraAgent start |
+| `spaceWeather` | `enabled`, `products` | operator settings file (`CameraAgent:SpaceWeather`) | at the next CameraAgent start |
+| `transientDetection` | `mode`, `required`, `candidateTimeoutMinutes`, `maximumAttempts`, `starMaximumMagnitude`, `starMaximumResults`, `starSupportRadiusSourcePixels`, `causalSatelliteAssociationEnabled` | operator settings file (`CameraAgent:TransientDetection`) | at the next CameraAgent start |
+| `environmentalAcquisition` | `enabled`, `maximumConcurrency`, `queueCapacity`, `sourceTimeoutMilliseconds` | operator settings file (`CameraAgent:EnvironmentalAcquisition`) | at the next CameraAgent start |
+| `artifactRead` | `measuredTransientTrailsEnabled` | operator settings file (`CameraAgent:ArtifactRead`) | at the next CameraAgent start |
+| `processingGraphs` | `replayMaximumConcurrency`, `replayDeadlineSeconds`, `liveDeadlineSeconds` | operator settings file (`CameraAgent:ProcessingGraphs`) | at the next CameraAgent start |
 
-The four `enabled` settings use the `Enum` type. Their wire values are the
-strings `"false"` (Off, the default) and `"true"` (On).
+Use fully qualified keys in writes, such as `processingGraphs.replayDeadlineSeconds`.
+Switches use the `Enum` wire strings `"false"` and `"true"`. The catalogue supplies current bounds and defaults.
+`spaceWeather.products` takes a nonempty JSON array of distinct approved product names. A saved list replaces
+lower-priority entries. A higher-priority setting for the list or any of its entries makes the field read-only.
+While the meteor lane is running in `Edge` mode, pause capture and drain active meteor work before staging
+`mode: Off` or changing `required` or `candidateTimeoutMinutes`. Restart CameraAgent to apply the staged
+meteor policy before resuming capture, or revert the staged changes to their running values. Idle frame history
+is preserved when the lane stays in `Edge` mode.
+
+The builder's host inspectors and its shared scene settings editor use these endpoints. Host and scene values
+apply across graph revisions. Meteor mode has its GUI control in Automations, linked from the builder.
 
 Every setting carries `key`, `group`, `title`, `description`, `type` (`Integer`, `Number`, `String`, `Enum`, `StringList`),
 `nullable`, `minimum`/`maximum` (numbers), `maximumLength` (text), `allowedValues` (enum value, label and
@@ -92,7 +105,8 @@ request.
 
 ## Scene content
 
-The editor is **Pipeline → Scene settings** at `/operations/pipeline/scene-settings`.
+The shared editor is available in the builder's Projected scene and Scene layer
+inspectors and at **Pipeline → Scene settings** (`/operations/pipeline/scene-settings`).
 Write it with `PUT /api/v1/operations/settings/sceneContent`. Use the group
 version from a read. A write resolves one profile and records it atomically in
 the operator settings file. The configuration provider loads it as one

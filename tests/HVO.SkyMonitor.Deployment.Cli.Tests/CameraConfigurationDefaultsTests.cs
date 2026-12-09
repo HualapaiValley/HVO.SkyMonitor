@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Deployment;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
@@ -37,7 +38,9 @@ public sealed class CameraConfigurationDefaultsTests
         ("installer-defaults-1", "0912c3133d740f00f91232d8fbed24a280b5e345f525268d560e00d36997dabd"),
         ("installer-defaults-2", "4b668bf691defcf0a5ce57f9e68adb9851d82110dae42e2e3b9812b9acd661a1"),
         ("installer-defaults-3", "eb284750a4ba6368eaef87bf8e2dfdb5f71aa25ba776cb1d2b3a9b519f601f2e"),
-        ("installer-defaults-4", "c2ffaf2cfce3046430ccfb9c3f8b82cd34fab37d4442722b0046bf8f84aa6b92")
+        ("installer-defaults-4", "c2ffaf2cfce3046430ccfb9c3f8b82cd34fab37d4442722b0046bf8f84aa6b92"),
+        ("installer-defaults-5", "44115df51195122d87b18d42c8476c4a8a5782f071fede25df96c46175d12262"),
+        ("installer-defaults-6", "8cf08536cf7a5dafc81df8db8f9057a6672be55da02b9cddd9f1192071563886")
     ];
 
     /// <summary>The canonical identity of the newest frozen filesystem generation.</summary>
@@ -51,6 +54,13 @@ public sealed class CameraConfigurationDefaultsTests
     private static readonly Guid ApplicationIdentity = Guid.Parse("65c0dd43-6490-4f10-b972-0f68c79e45a8");
 
     private static readonly string?[] Lighting = [null, "LegacyScalarSolar", "SolarDriven", "ControlledNight"];
+
+    [TestMethod]
+    public void LatestDefaultsVersion_MatchesTheNewestShippedGeneration()
+    {
+        Assert.AreEqual(CameraConfigurationDefaultsVersion.LatestGeneration, CameraConfigurationDefaults.Shipped[^1].Number);
+        Assert.AreEqual(CameraConfigurationDefaultsVersion.LatestId, CameraConfigurationDefaults.Current.Id);
+    }
 
     [TestMethod]
     public void TheFrozenDefaultConfigurationHash_IsTheNewestRegistryEntry()
@@ -131,7 +141,7 @@ public sealed class CameraConfigurationDefaultsTests
     public void TheDependencyPolicyGeneration_ChangesOnlyThePolicyAndRequiresImageSupport()
     {
         var presentation = CameraConfigurationDefaults.Shipped[2];
-        var current = CameraConfigurationDefaults.Current;
+        var current = CameraConfigurationDefaults.Shipped[3];
         var historical = JsonNode.Parse(presentation.Generate(FrozenRequest, FixtureIdentity).Json)!;
         var configuration = JsonNode.Parse(current.Generate(FrozenRequest, FixtureIdentity).Json)!;
 
@@ -142,6 +152,22 @@ public sealed class CameraConfigurationDefaultsTests
         Assert.AreEqual("reject-enabled-hard-dependent-v1", configuration["pipeline"]!["dependencyPolicy"]!.GetValue<string>());
         historical["pipeline"]!["dependencyPolicy"] = "reject-enabled-hard-dependent-v1";
         Assert.IsTrue(JsonNode.DeepEquals(historical, configuration));
+    }
+
+    [TestMethod]
+    public void TheNightlyPreviewGenerationAddsAStillSourceWithoutChangingThePresentationPreview()
+    {
+        var request = FrozenRequest with { StorageLayout = CameraAgentStorageLayout.Silo };
+        var previous = JsonNode.Parse(CameraConfigurationDefaults.Shipped[3].Generate(request, FixtureIdentity).Json)!;
+        var current = JsonNode.Parse(CameraConfigurationDefaults.Shipped[4].Generate(request, FixtureIdentity).Json)!;
+        var steps = current["pipeline"]!["steps"]!.AsArray();
+        var preview = steps.Single(node => node?["id"]?.GetValue<string>() == "NightlyPreview")!;
+        Assert.AreEqual("Preview", preview["type"]!.GetValue<string>());
+        Assert.AreEqual("durable-local", preview["publication"]!["persistence"]!.GetValue<string>());
+        Assert.AreEqual("$raw", preview["dependsOn"]!.AsArray().Single()!.GetValue<string>());
+        Assert.IsNotNull(preview["options"]!["fixedTransfer"]);
+        Assert.IsTrue(steps.Remove(preview));
+        Assert.IsTrue(JsonNode.DeepEquals(previous, current));
     }
 
     /// <summary>A generation that describes a pipeline change describes the one its output makes.</summary>
@@ -283,6 +309,8 @@ public sealed class CameraConfigurationDefaultsTests
     }
 
     [TestMethod]
+    [DataRow("installer-defaults-6", 6)]
+    [DataRow("installer-defaults-5", 5)]
     [DataRow("installer-defaults-4", 4)]
     [DataRow("installer-defaults-3", 3)]
     [DataRow("installer-defaults-2", 2)]
@@ -319,8 +347,11 @@ public sealed class CameraConfigurationDefaultsTests
             CameraConfigurationDefaults.Describe([shipped[1], later]));
         CollectionAssert.AreEqual(shipped.Skip(1).ToArray(), CameraConfigurationDefaults.AdoptedAfter(shipped[0]).ToArray());
         CollectionAssert.AreEqual(shipped.Skip(2).ToArray(), CameraConfigurationDefaults.AdoptedAfter(shipped[1]).ToArray());
-        CollectionAssert.AreEqual(new[] { shipped[3] }, CameraConfigurationDefaults.AdoptedAfter(shipped[2]).ToArray());
-        Assert.IsEmpty(CameraConfigurationDefaults.AdoptedAfter(shipped[3]));
+        CollectionAssert.AreEqual(shipped.Skip(3).ToArray(), CameraConfigurationDefaults.AdoptedAfter(shipped[2]).ToArray());
+        CollectionAssert.AreEqual(shipped.Skip(4).ToArray(), CameraConfigurationDefaults.AdoptedAfter(shipped[3]).ToArray());
+        CollectionAssert.AreEqual(new[] { shipped[5] }, CameraConfigurationDefaults.AdoptedAfter(shipped[4]).ToArray());
+        Assert.AreEqual(6, CameraConfigurationDefaults.RequiredImageGeneration(CameraConfigurationDefaults.AdoptedAfter(shipped[4])));
+        Assert.IsEmpty(CameraConfigurationDefaults.AdoptedAfter(shipped[5]));
     }
 
     /// <summary>

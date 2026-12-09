@@ -1144,6 +1144,9 @@ internal sealed partial class RawCaptureIngress :
     public ValueTask<IReadOnlyList<CaptureLaneBacklog>> ReadBacklogsAsync(CancellationToken cancellationToken)
         => _laneStore.ReadBacklogsAsync(cancellationToken);
 
+    internal Task<bool> HasActiveMeteorDrainWorkAsync(CancellationToken cancellationToken)
+        => _journal.HasActiveMeteorDrainWorkAsync(cancellationToken);
+
     private static string FailureReason(Exception exception) => exception switch
     {
         RawIngressConflictException => "conflict",

@@ -3,6 +3,9 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
@@ -67,6 +70,9 @@ internal sealed partial class CameraAgentSettingsService(
     ILogger<CameraAgentSettingsService> logger,
     OperatorSettingsFile? settingsFile = null,
     Microsoft.Extensions.Options.IOptions<CameraAgentHostOptions>? hostOptions = null,
+    NightlyProductSourceCatalogue? nightlySources = null,
+    ILocalAutomationStore? automationStore = null,
+    CaptureAdmissionCoordinator? captureAdmission = null,
     SceneContentSettings? sceneContent = null,
     HVO.SkyMonitor.Astronomy.ICelestialCatalog? celestialCatalog = null,
     HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.IProcessingGraphOperations? graphs = null)
@@ -178,8 +184,12 @@ internal sealed partial class CameraAgentSettingsService(
         {
             result = found.Name switch
             {
-                CameraAgentSettingsCatalogue.OrbitalElementsGroup or CameraAgentSettingsCatalogue.SatellitePlanningGroup
-                    or CameraAgentSettingsCatalogue.SpaceWeatherGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
+                CameraAgentSettingsCatalogue.TimeLapsesGroup or CameraAgentSettingsCatalogue.NightlyProductsGroup
+                    or CameraAgentSettingsCatalogue.TransientDetectionGroup
+                    => await WriteAutomationSettingsAsync(found, values, current, actor, cancellationToken).ConfigureAwait(false),
+                _ when CameraAgentSettingsCatalogue.IsHostModuleGroup(found.Name)
+                    => await WriteHostSettingsAsync(found, values, current, actor, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SatellitePlanningGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
                     => await WriteFeatureAsync(found, values, current.Version, actor, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SceneContentGroup => await WriteSceneContentAsync(found, current, values, actor,
                     cancellationToken).ConfigureAwait(false),
@@ -268,8 +278,11 @@ internal sealed partial class CameraAgentSettingsService(
         {
             return group.Name switch
             {
-                CameraAgentSettingsCatalogue.OrbitalElementsGroup or CameraAgentSettingsCatalogue.SatellitePlanningGroup
-                    or CameraAgentSettingsCatalogue.SpaceWeatherGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
+                CameraAgentSettingsCatalogue.TimeLapsesGroup or CameraAgentSettingsCatalogue.NightlyProductsGroup
+                    => await ReadAutomationSettingsAsync(group, cancellationToken).ConfigureAwait(false),
+                _ when CameraAgentSettingsCatalogue.IsHostModuleGroup(group.Name)
+                    => await ReadHostSettingsAsync(group, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SatellitePlanningGroup or CameraAgentSettingsCatalogue.TimeDataRefreshGroup
                     => await ReadFeatureAsync(group, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SceneContentGroup => await ReadSceneContentAsync(group, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SkyMapGroup or CameraAgentSettingsCatalogue.VirtualSkyGroup when sceneContent is not null

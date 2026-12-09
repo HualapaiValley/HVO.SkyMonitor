@@ -94,6 +94,13 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             signedImage = await CheckReleaseCandidateAsync(manifest, docker, signedImage, cancellationToken).ConfigureAwait(false);
         }
+        if (kind == LifecycleOperationKind.Upgrade && resumed?.MutationStarted != true && manifest.Silo is not null)
+        {
+            var container = await docker.InspectContainerAsync(compose.ContainerName, cancellationToken).ConfigureAwait(false);
+            var diskPressure = container.ImageId == manifest.Image.ImageId &&
+                await docker.HasApplicationDiskPressureAsync(container, cancellationToken).ConfigureAwait(false);
+            EnsureSiloUpgradeStorage(paths, manifest.Silo, request.ImageArchive, diskPressure);
+        }
         if (imageChange && resumed is null)
         {
             EnsureUpgradeStorage(paths, request.ImageArchive, snapshotRequired: true);

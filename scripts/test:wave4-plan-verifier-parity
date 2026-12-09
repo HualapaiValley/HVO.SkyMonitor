@@ -99,6 +99,13 @@ def bundle_cases(workspace):
     populated["platforms"]["linux/amd64"]["capturesPerCamera"]["monoLocal"] = 30240.0
     source = json.dumps(live)
     yield "live multi-track pass", bundle_path(workspace, "live", source, artifacts), None
+    for number in (3, 4):
+        selected = deepcopy(live)
+        selected["release"]["tag"] = f"v0.10.0-beta.{number}"
+        yield f"live beta {number}", bundle_path(workspace, f"beta-{number}", json.dumps(selected), artifacts), None
+    invalid = deepcopy(live)
+    invalid["release"]["tag"] = "v0.10.0-beta.04"
+    yield "invalid live tag", bundle_path(workspace, "invalid-tag", json.dumps(invalid), artifacts), "release.*tag"
 
     # Write the original JSON tokens so Python float rounding cannot erase the test inputs.
     for field, original, replacement in (

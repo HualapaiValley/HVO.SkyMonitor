@@ -239,6 +239,416 @@ public sealed partial class SiloArchiveWorkTests
     }
 
     [TestMethod]
+    public async Task JournalReplicaArrivingAt255SecondsUnblocksTheContiguousPrefix()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var first = await source.State.ReadCommittedSegmentAsync(new(1, 1), token).ConfigureAwait(false);
+        Assert.IsNotNull(first);
+        var next = await source.ArchiveJournal.AppendAsync(
+            [new SiloPinRecord("later-pin", "group", "capture-1", "r1", true, "test")], "later-pin", token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        var firstKey = SiloObjectNamespace.SegmentKey(first.Position);
+        var nextKey = SiloObjectNamespace.SegmentKey(next.Position);
+        fixture.Put(firstKey, "wrong-version", store.Read(firstKey, first.VersionId));
+        fixture.Replicate(store, next);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+
+        var gets = await RunThroughRepeatedMissesAsync(worker, silo.Clock, fixture, firstKey, token).ConfigureAwait(false);
+        Assert.AreEqual("archive-journal-version-pending", worker.Status.Reason);
+        Assert.AreEqual(0L, worker.Status.BacklogCount);
+        Assert.AreEqual(0, fixture.Gets(nextKey));
+        var index = new SiloArchiveIndex(source.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
+        Assert.AreEqual(default, (await index.ReadPrefixAsync(token).ConfigureAwait(false)).Position);
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(1)); // +255 s: replication finally delivers the exact version.
+        fixture.Replicate(store, first);
+        silo.Clock.Advance(TimeSpan.FromSeconds(14));
+        Assert.AreEqual("blocked", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        Assert.AreEqual(gets, fixture.Gets(firstKey));
+        Assert.AreEqual(0, fixture.Gets(nextKey));
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.AreEqual("reachable", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        Assert.AreEqual(gets + 1, fixture.Gets(firstKey));
+        Assert.AreEqual(1, fixture.Gets(nextKey));
+        Assert.AreEqual((next.Position, next.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task CheckpointReplicaArrivingAt255SecondsUnblocksTheContiguousPrefix()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var genesis = await source.State.ReadCommittedSegmentAsync(new(1, 1), token).ConfigureAwait(false);
+        Assert.IsNotNull(genesis);
+        var key = SiloObjectNamespace.CheckpointKey(genesis.Position);
+        var bytes = SiloArchiveFixture.Payload;
+        var locator = store.Locator(key, store.Plant(key, bytes));
+        var anchor = new SiloAnchorRecord(locator, bytes.LongLength, SiloHash.Sha256(bytes), genesis.Position, genesis.Sha256);
+        var anchored = await source.ArchiveJournal.AppendAsync([anchor], "checkpoint-fixture", token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+
+        var gets = await RunThroughRepeatedMissesAsync(worker, silo.Clock, fixture, key, token).ConfigureAwait(false);
+        Assert.AreEqual("archive-checkpoint-not-verified", worker.Status.Reason);
+        var index = new SiloArchiveIndex(source.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
+        Assert.AreEqual((genesis.Position, genesis.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(1));
+        fixture.Replicate(store, locator);
+        silo.Clock.Advance(TimeSpan.FromSeconds(14));
+        Assert.AreEqual("blocked", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        Assert.AreEqual(gets, fixture.Gets(key));
+        silo.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.AreEqual("reachable", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        Assert.AreEqual(gets + 1, fixture.Gets(key));
+        Assert.AreEqual((anchored.Position, anchored.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    [DataRow("manifest", DisplayName = "Missing exact manifest")]
+    [DataRow("member", DisplayName = "Missing exact required member")]
+    [DataRow("retention", DisplayName = "Missing exact retention metadata")]
+    public async Task PublicationReplicaArrivingAt255SecondsUnblocksReceiptWithFreshWork(string missingPart)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        var first = await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, 1), token).ConfigureAwait(false);
+        var missing = missingPart == "member" ? first.Members.First(member => member.Required).Locator : first.Manifest.Locator;
+        var missingRetention = missingPart == "retention";
+        if (missingRetention)
+            fixture.MissingRetentionKey = missing.Key;
+        else
+        {
+            fixture.Delete(missing);
+            fixture.Put(missing.Key, "wrong-version", store.Read(missing.Key, missing.VersionId));
+        }
+        store.AfterLanding = key =>
+        {
+            var version = store.Current(key)!;
+            fixture.Put(key, version, store.Read(key, version));
+        };
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+
+        var gets = await RunThroughRepeatedMissesAsync(worker, silo.Clock, fixture, missing.Key, token).ConfigureAwait(false);
+        Assert.AreEqual(1L, worker.Status.BacklogCount);
+        Assert.IsNull(worker.Status.VerifiedCutoff);
+        var deferred = await worker.FindAsync(first.GroupId, first.RevisionId, token).ConfigureAwait(false);
+        Assert.IsNotNull(deferred);
+        Assert.AreEqual(missingRetention ? "archive-retention-version-pending" : "archive-exact-version-pending", deferred.Reason);
+        Assert.IsNull(deferred.Receipt);
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(1)); // +255 s: the replica and new work arrive together.
+        fixture.Replicate(store, missing);
+        fixture.MissingRetentionKey = null;
+        var fresh = await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, 2), token).ConfigureAwait(false);
+        var blocked = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual("blocked", blocked.State);
+        Assert.AreEqual(1L, blocked.BacklogCount);
+        Assert.AreEqual(fresh.GroupId, blocked.LatestVerifiedReceipt?.GroupId);
+        Assert.IsNull(blocked.VerifiedCutoff);
+        Assert.AreEqual(gets, fixture.Gets(missing.Key));
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(14));
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(gets, fixture.Gets(missing.Key));
+        silo.Clock.Advance(TimeSpan.FromSeconds(1));
+        var settled = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual("reachable", settled.State);
+        Assert.AreEqual(0L, settled.BacklogCount);
+        Assert.AreEqual(gets + 1, fixture.Gets(missing.Key));
+        Assert.IsNotNull((await worker.FindAsync(first.GroupId, first.RevisionId, token).ConfigureAwait(false))?.Receipt);
+        Assert.AreEqual(fresh.GroupId, settled.VerifiedCutoff?.GroupId);
+    }
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "Expired optional copy invalidates the old receipt")]
+    [DataRow(false, DisplayName = "Old receipt supports the cutoff while an optional copy is added")]
+    public async Task ReplacementReceiptReplicaArrivingAt255SecondsRefreshesTheCutoff(bool expireCopy)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        var draft = SiloDrafts.Capture(silo.Payloads, 1, rawRequired: false);
+        var publication = await PublishInstalledAsync(source, store, fixture, draft, token, replicateMembers: expireCopy).ConfigureAwait(false);
+        if (!expireCopy)
+            fixture.Replicate(store, publication.Members.Single(member => member.Required).Locator);
+        var optional = publication.Members.Single(member => !member.Required).Locator;
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        silo.Clock.Advance(TimeSpan.FromSeconds(2));
+        var original = (await worker.RunCycleAsync(token).ConfigureAwait(false)).VerifiedCutoff;
+        Assert.IsNotNull(original);
+
+        silo.Clock.Advance(TimeSpan.FromDays(1));
+        var refreshStarted = silo.Clock.GetUtcNow();
+        if (expireCopy)
+        {
+            fixture.WriteExpiry(optional, refreshStarted);
+            fixture.Delete(optional);
+        }
+        else
+            fixture.Replicate(store, optional);
+
+        await RunThroughRepeatedMissesAsync(worker, silo.Clock, fixture, publication.Manifest.Locator.Key, token).ConfigureAwait(false);
+        var waiting = await worker.FindAsync(publication.GroupId, publication.RevisionId, token).ConfigureAwait(false);
+        Assert.IsNotNull(waiting);
+        Assert.AreEqual(expireCopy ? "pending" : "reachable", waiting.State);
+        Assert.AreEqual(expireCopy ? "archive-receipt-refresh-pending" : null, waiting.Reason);
+        Assert.AreEqual(expireCopy ? 1L : 0L, worker.Status.BacklogCount);
+        Assert.AreEqual(expireCopy ? null : original.ReceiptSha256, worker.Status.VerifiedCutoff?.ReceiptSha256);
+        var head = await source.State.ReadHeadAsync(token).ConfigureAwait(false);
+        var replacement = await source.State.ReadCommittedSegmentAsync(new(head.Generation, head.Sequence), token).ConfigureAwait(false);
+        Assert.IsNotNull(replacement);
+        Assert.AreNotEqual(original.ReceiptSha256, replacement.Sha256);
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(1)); // +255 s: release the replacement journal to replication.
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        silo.Clock.Advance(TimeSpan.FromSeconds(15));
+        await worker.RunCycleAsync(token).ConfigureAwait(false); // +270 s: the prefix catches up after the receipt attempt.
+        var index = new SiloArchiveIndex(source.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
+        Assert.AreEqual((replacement.Position, replacement.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(16));
+        var settled = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(TimeSpan.FromSeconds(286), silo.Clock.GetUtcNow() - refreshStarted);
+        Assert.AreEqual("reachable", settled.State);
+        Assert.AreEqual(0L, settled.BacklogCount);
+        Assert.AreEqual(replacement.Sha256, settled.VerifiedCutoff?.ReceiptSha256);
+    }
+
+    private static async Task<int> RunThroughRepeatedMissesAsync(SiloArchiveWorker worker, SiloTestClock clock,
+        SiloArchiveFixture fixture, string key, CancellationToken token)
+    {
+        // This visits every old exponential deadline and every new 16-second deadline through +254 s.
+        var startedAt = clock.GetUtcNow();
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        foreach (var delay in new[] { 2, 4, 8 })
+        {
+            clock.Advance(TimeSpan.FromSeconds(delay));
+            await worker.RunCycleAsync(token).ConfigureAwait(false);
+        }
+        for (var elapsed = 30; elapsed < 254; elapsed += 16)
+        {
+            clock.Advance(TimeSpan.FromSeconds(16));
+            await worker.RunCycleAsync(token).ConfigureAwait(false);
+        }
+        var previousGets = fixture.Gets(key);
+        clock.Advance(TimeSpan.FromSeconds(16));
+        Assert.AreEqual(startedAt.AddSeconds(254), clock.GetUtcNow());
+        Assert.AreEqual("blocked", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        Assert.AreEqual(previousGets + 1, fixture.Gets(key));
+        return fixture.Gets(key);
+    }
+
+    [TestMethod]
+    public async Task HostedWorkerLeavesDisconnectedPrefixDueAtTheNextPoll()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var clock = new SignalingTimeProvider(SiloHarness.Start);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), clock, silo.Payloads);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        // Leave one fresh receipt due after a productive batch so the prefix outage must suppress an immediate retry.
+        for (var capture = 1; capture <= 5; capture++)
+            await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, capture), token).ConfigureAwait(false);
+        store.AfterLanding = landed =>
+        {
+            var version = store.Current(landed)!;
+            fixture.Put(landed, version, store.Read(landed, version));
+        };
+        var key = SiloObjectNamespace.SegmentKey(new(1, 1));
+        fixture.DisconnectKey = key;
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, clock, NullLogger<SiloArchiveWorker>.Instance);
+
+        await worker.StartAsync(token).ConfigureAwait(false);
+        try
+        {
+            Assert.AreEqual(TimeSpan.FromSeconds(4), await clock.WaitForTimerAsync().ConfigureAwait(false));
+            Assert.AreEqual("blocked", worker.Status.State);
+            Assert.AreEqual("archive-unreachable", worker.Status.Reason);
+            Assert.AreEqual(1L, worker.Status.BacklogCount);
+            Assert.IsNull(worker.Status.VerifiedCutoff);
+            Assert.AreEqual(1, fixture.Gets(SiloArchiveStore.MarkerKey));
+            Assert.IsGreaterThan(0, fixture.Gets(key));
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+
+        // The hosted loop yielded to its timer, and a manual cycle at the same fake time can retry the segment.
+        fixture.DisconnectKey = null;
+        var recovered = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual("reachable", recovered.State);
+        Assert.AreEqual(0L, recovered.BacklogCount);
+        Assert.AreEqual(SiloDrafts.CaptureGroup(5), recovered.VerifiedCutoff?.GroupId);
+        var index = new SiloArchiveIndex(source.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
+        var head = await source.State.ReadHeadAsync(token).ConfigureAwait(false);
+        Assert.AreEqual((head.Position, head.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    [DataRow(false, DisplayName = "Archive server fault resumes after reconnect")]
+    [DataRow(true, DisplayName = "Integrity failure keeps its backoff across reconnect")]
+    public async Task HostedWorkerPreservesFaultBackoffAndResumesUnavailableWorkOnReconnect(bool corrupt)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var clock = new SignalingTimeProvider(SiloHarness.Start);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), clock, silo.Payloads);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        var publication = await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, 1), token).ConfigureAwait(false);
+        var head = await source.State.ReadHeadAsync(token).ConfigureAwait(false);
+        var segment = await source.State.ReadCommittedSegmentAsync(new(head.Generation, head.Sequence), token).ConfigureAwait(false);
+        Assert.IsNotNull(segment);
+        var key = SiloObjectNamespace.SegmentKey(segment.Position);
+        if (corrupt)
+            fixture.Put(key, segment.VersionId, "corrupt journal"u8.ToArray());
+        else
+            fixture.UnavailableKey = key;
+        store.AfterLanding = landed =>
+        {
+            var version = store.Current(landed)!;
+            fixture.Put(landed, version, store.Read(landed, version));
+        };
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, clock, NullLogger<SiloArchiveWorker>.Instance);
+
+        var faultState = corrupt ? "failed" : "blocked";
+        var gets = 0;
+        foreach (var delay in new[] { 2, 4, 8, 16, 32, 64, 128, 256 })
+        {
+            Assert.AreEqual(faultState, (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+            gets += 2; // The publication and the next prefix segment both depend on this exact journal version.
+            Assert.AreEqual(gets, fixture.Gets(key));
+            var publicationState = await worker.FindAsync(publication.GroupId, publication.RevisionId, token).ConfigureAwait(false);
+            Assert.IsNotNull(publicationState);
+            Assert.AreEqual(faultState, publicationState.State);
+            Assert.IsNull(publicationState.Receipt);
+            clock.Advance(TimeSpan.FromSeconds(delay == 256 ? 1 : delay - 1));
+            Assert.AreEqual(faultState, (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+            Assert.AreEqual(gets, fixture.Gets(key));
+            if (delay == 256) break;
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        // Both paths backed off at +254 s. Make the exact journal version readable during a profile outage.
+        Assert.AreEqual(SiloHarness.Start.AddSeconds(255), clock.GetUtcNow());
+        fixture.Replicate(store, segment);
+        fixture.UnavailableKey = SiloArchiveStore.MarkerKey;
+        await worker.StartAsync(token).ConfigureAwait(false);
+        try
+        {
+            var firstPoll = await clock.WaitForTimerAsync().ConfigureAwait(false);
+            Assert.AreEqual(TimeSpan.FromSeconds(4), firstPoll);
+            Assert.AreEqual("archive-unreachable", worker.Status.Reason);
+            Assert.AreEqual(gets, fixture.Gets(key));
+
+            clock.Advance(firstPoll);
+            var reconnectPoll = await clock.WaitForTimerAsync().ConfigureAwait(false);
+            Assert.AreEqual(TimeSpan.FromSeconds(8), reconnectPoll);
+            Assert.AreEqual("archive-unreachable", worker.Status.Reason);
+            Assert.AreEqual(gets, fixture.Gets(key));
+
+            fixture.UnavailableKey = null;
+            clock.Advance(reconnectPoll);
+            await clock.WaitForTimerAsync().ConfigureAwait(false);
+            Assert.AreEqual(SiloHarness.Start.AddSeconds(267), clock.GetUtcNow());
+            Assert.AreEqual(corrupt ? "failed" : "reachable", worker.Status.State);
+            // Publication verification, receipt readback and prefix advancement each read the segment.
+            Assert.AreEqual(corrupt ? gets : gets + 3, fixture.Gets(key));
+            Assert.AreEqual(corrupt ? null : publication.GroupId, worker.Status.VerifiedCutoff?.GroupId);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
+    [DataRow("blocked", "archive-exact-version-pending", false)]
+    [DataRow("pending", "archive-receipt-refresh-pending", false)]
+    [DataRow("reachable", null, false)]
+    [DataRow("reachable", null, true)]
+    public async Task OpeningOldWorkIndexClampsReplicaRetriesAndPreservesSettledRechecks(string state, string? reason, bool settled)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        var publication = await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, 1), token).ConfigureAwait(false);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using (var initialWorker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance))
+        {
+            await initialWorker.RunCycleAsync(token).ConfigureAwait(false);
+            await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+            silo.Clock.Advance(TimeSpan.FromSeconds(2));
+            Assert.AreEqual("reachable", (await initialWorker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        }
+
+        var index = new SiloArchiveIndex(source.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
+        var now = silo.Clock.GetUtcNow();
+        var work = (await index.ReadDueAsync(now.AddDays(1), 4, token).ConfigureAwait(false)).Single();
+        Assert.IsNotNull(work.Receipt);
+        await index.CompleteAttemptAsync(work, state, reason, settled ? now.AddDays(1) : now.AddSeconds(256), null, now, settled, token)
+            .ConfigureAwait(false);
+
+        var reads = fixture.Gets(publication.Manifest.Locator.Key);
+        using var restarted = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        var status = await restarted.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(state, status.State);
+        Assert.AreEqual(reads, fixture.Gets(publication.Manifest.Locator.Key));
+        var deadline = settled ? now.AddDays(1) : now.AddSeconds(16);
+        Assert.HasCount(0, await index.ReadDueAsync(deadline.AddTicks(-1), 4, token).ConfigureAwait(false));
+        var due = (await index.ReadDueAsync(deadline, 4, token).ConfigureAwait(false)).Single();
+        Assert.AreEqual(work.Publication, due.Publication);
+        Assert.AreEqual(settled ? 0 : 1, due.Attempts);
+        Assert.AreEqual(work.Receipt, due.Receipt);
+    }
+
+    [TestMethod]
     public async Task SegmentCountSpansGenerationsAndExcludesThePrefix()
     {
         var token = TestContext.CancellationToken;

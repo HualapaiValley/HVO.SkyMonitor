@@ -76,13 +76,14 @@ internal sealed class SiloRetention(
         Func<SiloExactLocator, bool>? verifiedStoreExit = null, Func<bool>? canIssue = null,
         SemaphoreSlim? lifecycle = null, Func<IDisposable?>? enterMaintenance = null,
         Func<CancellationToken, ValueTask>? reclaimAuxiliary = null, StorageLifecycleLock? storageLifecycle = null,
-        SiloNoDetectionReader? readNoDetection = null)
+        SiloNoDetectionReader? readNoDetection = null, Action<SiloRetentionSweepDiagnostics>? reportEvaluation = null)
     {
         await publisher.RetentionSweepGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             return await SweepLocalAsync(canStartDelete, readHolds, archive, select, cleanExpiredCache,
-                verifiedStoreExit, canIssue, lifecycle, enterMaintenance, reclaimAuxiliary, storageLifecycle, readNoDetection, cancellationToken)
+                verifiedStoreExit, canIssue, lifecycle, enterMaintenance, reclaimAuxiliary, storageLifecycle, readNoDetection,
+                reportEvaluation, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -96,7 +97,8 @@ internal sealed class SiloRetention(
         Func<SiloExactLocator, bool>? select, Func<CancellationToken, ValueTask>? cleanExpiredCache,
         Func<SiloExactLocator, bool>? verifiedStoreExit, Func<bool>? canIssue, SemaphoreSlim? lifecycle,
         Func<IDisposable?>? enterMaintenance, Func<CancellationToken, ValueTask>? reclaimAuxiliary,
-        StorageLifecycleLock? storageLifecycle, SiloNoDetectionReader? readNoDetection, CancellationToken cancellationToken)
+        StorageLifecycleLock? storageLifecycle, SiloNoDetectionReader? readNoDetection,
+        Action<SiloRetentionSweepDiagnostics>? reportEvaluation, CancellationToken cancellationToken)
     {
         if (SiloRetentionState.Read(root).Attempt is { } outstanding)
             return await ReconcileAsync(outstanding, verifiedStoreExit, cancellationToken).ConfigureAwait(false);
@@ -131,7 +133,8 @@ internal sealed class SiloRetention(
         }
 
         if (budget.ObserveReclamation() is not { } physical) return "capacity-unavailable";
-        var (status, candidates) = await publisher.WithPublicationLockAsync<(string, IReadOnlyList<SiloRetentionCandidate>)>(async () =>
+        var (status, candidates, asOfUtc, underPressure) = await publisher.WithPublicationLockAsync<
+            (string, IReadOnlyList<SiloRetentionCandidate>, DateTimeOffset, bool)>(async () =>
         {
             var saved = SiloRetentionState.Read(root);
             var reclaim = SiloReclaimLedger.Observe(saved.ReclaimLedger, physical, clock.GetUtcNow());
@@ -141,47 +144,98 @@ internal sealed class SiloRetention(
                 await saved.WriteAsync(root, cancellationToken).ConfigureAwait(false);
             }
             if (!SiloReclaimLedger.CanDelete(reclaim, physical, budget.ReclaimCaptureHourBytes, 0, clock.GetUtcNow()))
-                return ("awaiting-physical-reclamation", []);
+                return ("awaiting-physical-reclamation", [], default, false);
 
             var policy = await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
-            if (policy.ExpiryHeld) return ("expiry-held", []);
+            if (policy.ExpiryHeld) return ("expiry-held", [], default, false);
             if (!(await index.ReadAuthorityAsync(cancellationToken).ConfigureAwait(false)).CompleteThroughPrefixEnd)
-                return ("catalog-authority-incomplete", []);
-            return ("no-eligible-versions", await PlanAsync(policy, saved, clock.GetUtcNow(),
-                budget.AdmissionRelease is not null, snapshot, readNoDetection, cancellationToken).ConfigureAwait(false));
+                return ("catalog-authority-incomplete", [], default, false);
+            var now = clock.GetUtcNow();
+            var pressure = budget.AdmissionRelease is not null;
+            var plan = await PlanAsync(policy, saved, now, pressure, snapshot, readNoDetection, cancellationToken).ConfigureAwait(false);
+            return ("no-eligible-versions", plan, now, pressure);
         }, cancellationToken).ConfigureAwait(false);
+        if (status != "no-eligible-versions") return status;
+
+        var skipped = reportEvaluation is null ? null : new Dictionary<string, int>(StringComparer.Ordinal);
+        var eligible = 0;
+        if (skipped is not null)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (candidate.SkipReason is { } reason)
+                    CountSkip(reason);
+                else
+                    eligible++;
+            }
+        }
 
         foreach (var candidate in candidates)
         {
-            if (candidate.Decision is not (Expire or Evict or Abandoned) || select?.Invoke(candidate.Locator) == false)
+            if (candidate.Decision is not (Expire or Evict or Abandoned)) continue;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (select?.Invoke(candidate.Locator) == false)
+            {
+                CountFenceSkip("selection-filter");
                 continue;
+            }
             var before = budget.ObserveReclamation();
-            if (before is null) return "capacity-unavailable";
+            if (before is null)
+            {
+                CountFenceSkip("capacity-unavailable");
+                return Report("capacity-unavailable");
+            }
             var allocation = budget.ReadExactAllocationBytes(candidate.Locator);
             var pending = SiloRetentionState.Read(root);
             if (!SiloReclaimLedger.CanDelete(pending.Reclaim, before.Value, budget.ReclaimCaptureHourBytes, allocation, clock.GetUtcNow()))
             {
                 status = "awaiting-physical-reclamation";
+                CountFenceSkip(status);
                 continue;
             }
-            var attempt = await PrepareAsync(candidate, before.Value, allocation,
+            var (attempt, preparationSkip) = await PrepareAsync(candidate, before.Value, allocation,
                 pending.SurvivorReleases.Count < MaximumPendingSurvivors ? archive : null, cancellationToken).ConfigureAwait(false);
-            if (attempt is null) continue;
-            var fenced = await TryFenceAsync(candidate, attempt, readHolds, canIssue, lifecycle, enterMaintenance,
+            if (attempt is null)
+            {
+                CountFenceSkip(preparationSkip!);
+                continue;
+            }
+            var (fenced, fenceSkip) = await TryFenceAsync(candidate, attempt, readHolds, canIssue, lifecycle, enterMaintenance,
                 storageLifecycle, readNoDetection, cancellationToken)
                 .ConfigureAwait(false);
             if (fenced is null)
             {
+                CountFenceSkip(fenceSkip!);
                 if (attempt.Survivors.Count > 0)
                     await ReleaseUnfencedSurvivorsAsync(attempt, cancellationToken).ConfigureAwait(false);
                 continue;
             }
-            return await IssueAsync(fenced, archive, canIssue, enterMaintenance, cancellationToken).ConfigureAwait(false);
+            var (result, issueSkip) = await IssueAsync(fenced, archive, canIssue, enterMaintenance, cancellationToken).ConfigureAwait(false);
+            if (issueSkip is not null) CountFenceSkip(issueSkip);
+            return Report(result);
         }
-        return status;
+        return Report(status);
+
+        void CountSkip(string reason)
+        {
+            if (skipped is not null) skipped[reason] = skipped.GetValueOrDefault(reason) + 1;
+        }
+
+        void CountFenceSkip(string reason)
+        {
+            if (skipped is not null) CountSkip("fence:" + reason);
+        }
+
+        string Report(string result)
+        {
+            if (skipped is not null)
+                reportEvaluation!(new(asOfUtc, underPressure, eligible, skipped, result));
+            return result;
+        }
     }
 
-    private async ValueTask<SiloRetentionAttempt?> TryFenceAsync(SiloRetentionCandidate planned, SiloRetentionAttempt attempt,
+    private async ValueTask<(SiloRetentionAttempt? Attempt, string? SkipReason)> TryFenceAsync(
+        SiloRetentionCandidate planned, SiloRetentionAttempt attempt,
         Func<CancellationToken, ValueTask<IReadOnlyList<SiloRetentionHold>>> readHolds, Func<bool>? canIssue,
         SemaphoreSlim? lifecycle, Func<IDisposable?>? enterMaintenance, StorageLifecycleLock? storageLifecycle,
         SiloNoDetectionReader? readNoDetection, CancellationToken cancellationToken)
@@ -195,29 +249,35 @@ internal sealed class SiloRetention(
             if (storageLifecycle is not null)
             {
                 storageEntered = await storageLifecycle.WaitAsync(0, cancellationToken).ConfigureAwait(false);
-                if (!storageEntered) return null;
+                if (!storageEntered) return (null, "storage-lifecycle-busy");
             }
-            return await publisher.TryWithPublicationLockAsync<SiloRetentionAttempt>(async () =>
+            var skipReason = "publication-busy";
+            var fencedAttempt = await publisher.TryWithPublicationLockAsync<SiloRetentionAttempt>(async () =>
             {
                 using var maintenance = enterMaintenance?.Invoke();
+                skipReason = "maintenance-held";
                 if ((enterMaintenance is not null && maintenance is null) || canIssue?.Invoke() == false) return null;
 
                 // No object-store requests here. The latest hold snapshot and the durable fence share the lifecycle lock.
                 var saved = SiloRetentionState.Read(root);
                 var policy = await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
+                skipReason = "expiry-held";
                 if (policy.ExpiryHeld) return null;
                 var holds = await readHolds(cancellationToken).ConfigureAwait(false);
                 var fresh = (await PlanAsync(policy, saved, clock.GetUtcNow(), budget.AdmissionRelease is not null, holds,
                     readNoDetection, cancellationToken, planned.Locator).ConfigureAwait(false)).SingleOrDefault();
+                skipReason = fresh?.SkipReason ?? "candidate-changed";
                 if (fresh is null || !SameDecision(planned, fresh)) return null;
                 var (cutoff, sha) = await index.ReadCursorAsync(cancellationToken).ConfigureAwait(false);
                 var writer = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
+                skipReason = "catalog-changed";
                 if (writer.Position != cutoff || writer.Sha256 != sha ||
                     await state.ReadPendingAsync(cancellationToken).ConfigureAwait(false) is not null) return null;
                 var fenced = attempt with { Intents = attempt.Intents.Select(intent => intent with { HoldEvaluationCutoff = cutoff }).ToArray() };
                 await (saved with { Attempt = fenced }).WriteAsync(root, cancellationToken).ConfigureAwait(false);
                 return fenced;
             }, cancellationToken).ConfigureAwait(false);
+            return fencedAttempt is null ? (null, skipReason) : (fencedAttempt, null);
         }
         finally
         {
@@ -289,7 +349,7 @@ internal sealed class SiloRetention(
         }
         foreach (var (locator, references) in physical)
         {
-            var decision = "within-policy";
+            cancellationToken.ThrowIfCancellationRequested();
             var rules = references.Select(reference =>
             {
                 var (variant, profile) = policy.FindCaptureRule(reference);
@@ -311,28 +371,35 @@ internal sealed class SiloRetention(
             }).ToArray();
             var allowRoleExpiry = rules.All(static entry => entry.Rule?.AllowLastCopyExpiry == true);
             var captureRuleApplies = rules.Any(static entry => entry.Profile is not null);
-            if (!authority.CompleteThroughPrefixEnd || references.Count is 0 or > MaximumSharedRoles ||
-                rules.Any(static entry => entry.TimeLapseHeld) ||
-                references.Any(static reference => reference.Role is null || reference.PublishedUtc is null) || staged.Contains(locator.Key) ||
-                leased.Contains(locator) || saved.Attempt?.Target == locator ||
-                (captureRuleApplies && references.Any(reference => reference.Copies.Any(leased.Contains))) ||
-                references.Any(reference => holdsByArtifact[reference.Identity.Id].Any(hold => hold.Matches(reference.Identity, now) &&
-                    (hold.Kind != SiloHoldKind.SatelliteArchiveReference || archiveHistoryUnknown ||
-                        archiveReferences?.Contains(hold.ArtifactId) == true))))
-                decision = "held-reference";
-            else if (rules.All(entry => IsDue(entry.Rule, entry.PublishedUtc, now, pressure)))
-            {
-                if (allowRoleExpiry && captureRuleApplies)
-                    decision = Expire;
-                else if (references.All(static reference => reference.Copies.Count > 1))
-                    decision = Evict;
-                else if (allowRoleExpiry)
-                    decision = Expire;
-                else
-                    decision = "last-copy-policy-or-survivor-required";
-            }
+            string? holdReason;
+            if (!authority.CompleteThroughPrefixEnd)
+                holdReason = "catalog-authority-incomplete";
+            else if (references.Count is 0 or > MaximumSharedRoles)
+                holdReason = "reference-count";
+            else if (rules.Any(static entry => entry.TimeLapseHeld))
+                holdReason = "time-lapse-hold";
+            else if (references.Any(static reference => reference.Role is null || reference.PublishedUtc is null))
+                holdReason = "missing-role-or-publication-time";
+            else if (staged.Contains(locator.Key))
+                holdReason = "staged-publication";
+            else if (leased.Contains(locator) || (captureRuleApplies && references.Any(reference => reference.Copies.Any(leased.Contains))))
+                holdReason = "read-lease";
+            else if (saved.Attempt?.Target == locator)
+                holdReason = "delete-in-progress";
+            else
+                holdReason = FindLogicalHoldReason(references, holdsByArtifact, now, archiveHistoryUnknown, archiveReferences);
+            var ageReason = holdReason is null
+                ? rules.Select(entry => DueBlocker(entry.Rule, entry.PublishedUtc!.Value, now, pressure))
+                    .FirstOrDefault(static reason => reason is not null)
+                : null;
+            var decision = holdReason is not null ? "held-reference" :
+                ageReason is not null ? "within-policy" :
+                allowRoleExpiry && captureRuleApplies ? Expire :
+                references.All(static reference => reference.Copies.Count > 1) ? Evict :
+                allowRoleExpiry ? Expire : "last-copy-policy-or-survivor-required";
             result.Add(new(locator, references, decision, allowRoleExpiry)
             {
+                SkipReason = holdReason ?? ageReason ?? (decision == "last-copy-policy-or-survivor-required" ? "last-copy" : null),
                 CaptureProfiles = captureRuleApplies ? rules.Select(static entry => entry.Profile).ToArray() : null,
                 DetectionAccelerated = rules.Any(static entry => entry.Accelerated)
                     ? rules.Select(static entry => entry.Accelerated).ToArray() : null
@@ -369,9 +436,37 @@ internal sealed class SiloRetention(
     private static int RetentionOrder(string key) => key.StartsWith("p/full/", StringComparison.Ordinal) ? 0 :
         key.StartsWith("p/display/", StringComparison.Ordinal) ? 1 : 2;
 
-    private static bool IsDue(SiloRoleRetention? policy, DateTimeOffset? publishedUtc, DateTimeOffset now, bool pressure) =>
-        policy is not null && publishedUtc is { } published && published <= now && (pressure && policy.ExpireUnderPressure ||
-            policy.MaximumAge is { } age && now - published >= age);
+    private static string? FindLogicalHoldReason(IReadOnlyList<SiloRetentionReference> references,
+        ILookup<string, SiloRetentionHold> holdsByArtifact, DateTimeOffset now, bool archiveHistoryUnknown,
+        IReadOnlySet<string>? archiveReferences)
+    {
+        foreach (var reference in references)
+        {
+            foreach (var hold in holdsByArtifact[reference.Identity.Id])
+            {
+                if (!hold.Matches(reference.Identity, now) || (hold.Kind == SiloHoldKind.SatelliteArchiveReference &&
+                    !archiveHistoryUnknown && archiveReferences?.Contains(hold.ArtifactId) != true))
+                    continue;
+                return hold.Kind switch
+                {
+                    SiloHoldKind.ManualPin => "pin",
+                    SiloHoldKind.Recovery or SiloHoldKind.ViewManifest => "metadata-hold",
+                    _ => "runtime-hold"
+                };
+            }
+        }
+        return null;
+    }
+
+    private static string? DueBlocker(SiloRoleRetention? policy, DateTimeOffset published, DateTimeOffset now, bool pressure)
+    {
+        if (policy is null) return "role-without-rule";
+        if (published > now) return "future-publication";
+        if ((pressure && policy.ExpireUnderPressure) || (policy.MaximumAge is { } age && now - published >= age))
+            return null;
+        if (policy.MaximumAge.HasValue) return "younger-than-maximum-age";
+        return policy.ExpireUnderPressure ? "pressure-not-active" : "no-expiry-trigger";
+    }
 
     private static bool CanShorten(SiloCaptureVariantRetention rule, DateTimeOffset? publishedUtc, DateTimeOffset now) =>
         rule.MaximumAgeWithoutDetection is { } shorter && publishedUtc is { } published &&
@@ -434,12 +529,12 @@ internal sealed class SiloRetention(
         }
     }
 
-    private async ValueTask<SiloRetentionAttempt?> PrepareAsync(SiloRetentionCandidate candidate, SiloPhysicalHeadroom physical,
+    private async ValueTask<(SiloRetentionAttempt? Attempt, string? SkipReason)> PrepareAsync(
+        SiloRetentionCandidate candidate, SiloPhysicalHeadroom physical,
         long? measured, ISiloRetentionArchive? archive, CancellationToken cancellationToken)
     {
-        if (candidate.Decision is not (Expire or Evict or Abandoned)) return null;
         using var open = await local.OpenVersionAsync(candidate.Locator.Key, candidate.Locator.VersionId, cancellationToken).ConfigureAwait(false);
-        if (open.Status != SiloOpenStatus.Found) return null;
+        if (open.Status != SiloOpenStatus.Found) return (null, "local-version-unavailable");
         var allocation = measured is { } allocated
             ? new SiloPhysicalAllocation(SiloHash.Sha256(SiloJson.Serialize(candidate.Locator)), allocated) : null;
 
@@ -459,7 +554,7 @@ internal sealed class SiloRetention(
             else if (candidate.AuthorizesRoleExpiry)
                 roleExpiry = true;
             else
-                return null;
+                return (null, "survivor-unavailable");
         }
 
         for (var index = 0; index < candidate.References.Count; index++)
@@ -483,19 +578,18 @@ internal sealed class SiloRetention(
                 SiloRetentionPolicy.PolicyId, targets, reason, roleExpiry, null));
         }
         var length = candidate.OrphanLength ?? candidate.References.Max(static reference => reference.Identity.Length);
-        return new(id, candidate.Locator, intents, reservations, physical, Allocation: allocation,
-            ReclaimUpperBoundBytes: allocation is null ? SiloReclaimLedger.EstimateUpperBound(length) : null);
+        return (new(id, candidate.Locator, intents, reservations, physical, Allocation: allocation,
+            ReclaimUpperBoundBytes: allocation is null ? SiloReclaimLedger.EstimateUpperBound(length) : null), null);
     }
 
-    private async ValueTask<string> IssueAsync(SiloRetentionAttempt attempt, ISiloRetentionArchive? archive,
-        Func<bool>? canIssue, Func<IDisposable?>? enterMaintenance, CancellationToken cancellationToken)
+    private async ValueTask<(string Status, string? SkipReason)> IssueAsync(SiloRetentionAttempt attempt,
+        ISiloRetentionArchive? archive, Func<bool>? canIssue, Func<IDisposable?>? enterMaintenance, CancellationToken cancellationToken)
     {
         await AppendIntentsAsync(attempt, cancellationToken).ConfigureAwait(false);
         foreach (var survivor in attempt.Survivors)
         {
             if (archive is null || !await archive.ConfirmProtectedAsync(survivor.Identity, survivor.Survivor, cancellationToken).ConfigureAwait(false))
-                return await RecordOutcomeAsync(attempt, SiloExpiryOutcome.NotDeleted, "survivor-protection-unavailable",
-                    cancellationToken).ConfigureAwait(false);
+                return await SkipAsync("survivor-protection-unavailable").ConfigureAwait(false);
         }
 
         var issued = await publisher.WithPublicationLockAsync(async () =>
@@ -510,7 +604,7 @@ internal sealed class SiloRetention(
             return true;
         }, cancellationToken).ConfigureAwait(false);
         if (!issued)
-            return await RecordOutcomeAsync(attempt, SiloExpiryOutcome.NotDeleted, "maintenance-held", cancellationToken).ConfigureAwait(false);
+            return await SkipAsync("maintenance-held").ConfigureAwait(false);
 
         // A pause can close the dispatch gate during journal I/O.
         // An accepted request is covered by the durable issued fence until exact absence is proven.
@@ -521,12 +615,15 @@ internal sealed class SiloRetention(
                 request = ((ISiloVersionRemoval)local).DeleteVersionAsync(attempt.Target, cancellationToken).AsTask();
         }
         if (request is null)
-            return await RecordOutcomeAsync(attempt, SiloExpiryOutcome.NotDeleted, "maintenance-held", cancellationToken).ConfigureAwait(false);
+            return await SkipAsync("maintenance-held").ConfigureAwait(false);
 
         var accepted = await request.ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterRetentionDelete);
-        return await ObserveAttemptAsync(attempt, accepted ? null : SiloExpiryOutcome.Refused,
-            SiloExpiryOutcome.Deleted, cancellationToken).ConfigureAwait(false);
+        return (await ObserveAttemptAsync(attempt, accepted ? null : SiloExpiryOutcome.Refused,
+            SiloExpiryOutcome.Deleted, cancellationToken).ConfigureAwait(false), null);
+
+        async ValueTask<(string Status, string SkipReason)> SkipAsync(string reason) =>
+            (await RecordOutcomeAsync(attempt, SiloExpiryOutcome.NotDeleted, reason, cancellationToken).ConfigureAwait(false), reason);
     }
 
     private async ValueTask<string> ReconcileAsync(SiloRetentionAttempt attempt,

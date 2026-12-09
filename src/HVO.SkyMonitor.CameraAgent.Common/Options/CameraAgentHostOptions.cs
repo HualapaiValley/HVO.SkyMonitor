@@ -589,6 +589,12 @@ public sealed class NightlyProductOptions : IValidatableObject
     [StringLength(64, MinimumLength = 64)]
     public string? SourceRecipeIdentitySha256 { get; init; }
 
+    [StringLength(128)]
+    public string? SourceOutputVariant { get; init; }
+
+    [StringLength(128)]
+    public string? SourceGraphRevisionId { get; init; }
+
     /// <summary>The configured rig fingerprint whose geometry and captures this preset owns.</summary>
     [StringLength(64, MinimumLength = 64)]
     public string? RigProfileSha256 { get; init; }

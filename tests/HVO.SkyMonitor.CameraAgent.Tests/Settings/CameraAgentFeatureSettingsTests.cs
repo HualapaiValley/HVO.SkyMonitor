@@ -19,18 +19,18 @@ public sealed class CameraAgentFeatureSettingsTests
         var property = "\"" + CameraAgentSettingsCatalogue.Find(group + ".enabled")!.ConfigurationKey!.Split(':')[^1] + "\": ";
         using var harness = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
         var before = await harness.GroupAsync(group).ConfigureAwait(false);
-        Assert.AreEqual("false", before.Settings.Single().Value!.Value.GetString());
+        Assert.AreEqual("false", before.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).Value!.Value.GetString());
         var result = await harness.WriteAsync(group, before.Version,
             new Dictionary<string, object?> { [group + ".enabled"] = "true" }).ConfigureAwait(false);
         Assert.AreEqual(restart ? CameraAgentSettingsWriteOutcome.PendingRestart : CameraAgentSettingsWriteOutcome.Applied, result.Outcome);
-        Assert.AreEqual(restart ? "false" : "true", result.Group!.Settings.Single().Value!.Value.GetString());
-        Assert.AreEqual(restart ? "true" : null, result.Group.Settings.Single().PendingValue?.GetString());
+        Assert.AreEqual(restart ? "false" : "true", result.Group!.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).Value!.Value.GetString());
+        Assert.AreEqual(restart ? "true" : null, result.Group.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).PendingValue?.GetString());
         StringAssert.Contains(harness.ReadSettingsFile(), property + "true", StringComparison.Ordinal);
         Assert.IsTrue(bool.Parse(harness.Configuration[CameraAgentSettingsCatalogue.Find(group + ".enabled")!.ConfigurationKey!]!));
         var off = await harness.WriteAsync(group, result.Group.Version,
             new Dictionary<string, object?> { [group + ".enabled"] = "false" }).ConfigureAwait(false);
-        Assert.AreEqual("false", off.Group!.Settings.Single().Value!.Value.GetString());
-        Assert.IsNull(off.Group.Settings.Single().PendingValue);
+        Assert.AreEqual("false", off.Group!.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).Value!.Value.GetString());
+        Assert.IsNull(off.Group.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).PendingValue);
         StringAssert.Contains(harness.ReadSettingsFile(), property + "false", StringComparison.Ordinal);
     }
 
@@ -42,8 +42,8 @@ public sealed class CameraAgentFeatureSettingsTests
         var result = await harness.WriteAsync(group.Group, group.Version,
             new Dictionary<string, object?> { ["orbitalElements.enabled"] = "false" }).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, result.Outcome);
-        Assert.AreEqual("true", result.Group!.Settings.Single().Value!.Value.GetString());
-        Assert.AreEqual("false", result.Group.Settings.Single().PendingValue!.Value.GetString());
+        Assert.AreEqual("true", result.Group!.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).Value!.Value.GetString());
+        Assert.AreEqual("false", result.Group.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).PendingValue!.Value.GetString());
     }
 
     [TestMethod]
@@ -53,9 +53,9 @@ public sealed class CameraAgentFeatureSettingsTests
         using var harness = await CameraAgentSettingsHarness.CreateAsync(
             orbitalInitiallyEnabled: false, spaceWeatherInitiallyEnabled: true).ConfigureAwait(false);
         var orbital = await harness.GroupAsync("orbitalElements").ConfigureAwait(false);
-        Assert.AreEqual("false", orbital.Settings.Single().Value!.Value.GetString());
+        Assert.AreEqual("false", orbital.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).Value!.Value.GetString());
         var group = await harness.GroupAsync("spaceWeather").ConfigureAwait(false);
-        var before = group.Settings.Single();
+        var before = group.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal));
         Assert.AreEqual("true", before.Value!.Value.GetString());
         Assert.AreEqual("false", before.PendingValue!.Value.GetString(), "The settings file still says off, so the running value is pending a restart.");
 
@@ -63,9 +63,9 @@ public sealed class CameraAgentFeatureSettingsTests
             new Dictionary<string, object?> { ["spaceWeather.enabled"] = "false" }).ConfigureAwait(false);
 
         Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, result.Outcome);
-        Assert.AreEqual("true", result.Group!.Settings.Single().Value!.Value.GetString());
-        Assert.AreEqual("false", result.Group.Settings.Single().PendingValue!.Value.GetString());
-        Assert.AreEqual("false", (await harness.GroupAsync("orbitalElements").ConfigureAwait(false)).Settings.Single().Value!.Value.GetString());
+        Assert.AreEqual("true", result.Group!.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).Value!.Value.GetString());
+        Assert.AreEqual("false", result.Group.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).PendingValue!.Value.GetString());
+        Assert.AreEqual("false", (await harness.GroupAsync("orbitalElements").ConfigureAwait(false)).Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal)).Value!.Value.GetString());
     }
 
     [TestMethod]
@@ -96,7 +96,7 @@ public sealed class CameraAgentFeatureSettingsTests
                 else configuration.AddKeyPerFile(root, optional: false);
             }, orbitalInitiallyEnabled: true, spaceWeatherInitiallyEnabled: true).ConfigureAwait(false);
             var before = await harness.GroupAsync(group).ConfigureAwait(false);
-            var setting = before.Settings.Single();
+            var setting = before.Settings.Single(setting => setting.Key.EndsWith(".enabled", StringComparison.Ordinal));
             Assert.AreEqual(provider, setting.Source.ToString());
             Assert.AreEqual("true", setting.Value!.Value.GetString());
             Assert.IsFalse(setting.CanWrite);

@@ -135,6 +135,37 @@ internal sealed class TransientLanePressure
         await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    // The startup policy transaction has already verified that all remaining history is idle.
+    internal static async ValueTask RetireDrainedHistoryAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        using var read = connection.CreateCommand();
+        read.Transaction = transaction;
+        if (await ForSchemaAsync(read, cancellationToken).ConfigureAwait(false) != WithHistory)
+            return;
+
+        read.CommandText = "SELECT raw_capture_row_id FROM transient_worker_frames WHERE state = 'history';";
+        var rows = new List<long>();
+        using (var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                rows.Add(reader.GetInt64(0));
+        }
+        if (rows.Count == 0)
+            return;
+
+        var executionPinClause = await GetExecutionPinHoldClauseAsync(connection, transaction, cancellationToken)
+            .ConfigureAwait(false);
+        foreach (var row in rows)
+        {
+            await RetireHistoryFrameAsync(connection, transaction, row, now.ToUnixTimeMilliseconds(),
+                executionPinClause, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     internal static async ValueTask<IdleHistoryRetirementResult> RetireIdleOversizedHistoryAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,

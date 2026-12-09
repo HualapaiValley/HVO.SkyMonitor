@@ -1,0 +1,131 @@
+@using HVO.SkyMonitor.CameraAgent.Settings
+
+@if (_groups.Count > 0 || _message is not null)
+{
+    <section class="ops-panel automation-product-settings" aria-labelledby="automation-products-heading">
+        <header class="ops-panel-heading">
+            <div><h3 id="automation-products-heading">Product presets and meteor lane</h3></div>
+        </header>
+        @if (_message is not null)
+        {
+            <p role="@(_error ? "alert" : "status")">@_message</p>
+        }
+        @foreach (var editor in _groups)
+        {
+            <details @key="editor.Definition.Name" id="@editor.Definition.Name">
+                <summary>@editor.Definition.Title <span class="state-chip @EditorStatusCss(editor)">@EditorStatus(editor)</span></summary>
+                <p>@editor.Definition.Description</p>
+                @if (editor.Definition.Name == CameraAgentSettingsCatalogue.TransientDetectionGroup)
+                {
+                    @if (_products?.MeteorDrainBlock is { } blocked)
+                    {
+                        <p role="status"><strong>Turning the meteor lane off is blocked.</strong> @blocked <a href="/operations/control">Open Control</a> · <a href="/operations/transients">Open Transient Operations</a></p>
+                    }
+                    @if (HasPending(editor) && _products?.MeteorDrainBlock is null)
+                    {
+                        <p>Restart to apply the staged mode. If you paused capture to drain the lane, resume it from Control after restart.</p>
+                    }
+                }
+                @if (editor.Definition.Name == CameraAgentSettingsCatalogue.NightlyProductsGroup && _products?.StillSourceProblem is { } problem)
+                {
+                    <p role="status">@problem</p>
+                }
+                @if (editor.State.ReadOnlyReason is { } readOnly)
+                {
+                    <p>@readOnly</p>
+                }
+                <div class="preset-fields">
+                    @foreach (var field in editor.Fields)
+                    {
+                        var state = editor.State.Settings.Single(setting => setting.Key == field.Key);
+                        var options = state.AllowedValues ?? field.AllowedValues;
+                        var draft = editor.Values.GetValueOrDefault(field.Key);
+                        var fieldId = "automation-preset-" + field.Key;
+                        var disabled = !CanMutate || !state.CanWrite || _busy;
+                        <label class="ops-field" for="@fieldId" @key="field.Key">
+                            @field.Title
+                            @if (options is not null)
+                            {
+                                <select id="@fieldId" value="@draft" disabled="@disabled" @onchange="eventArgs => Change(editor, field.Key, eventArgs.Value)">
+                                    @if (field.Nullable)
+                                    {
+                                        <option value="">Select a published preview</option>
+                                    }
+                                    @if (draft is not null && options.All(option => option.Value != draft))
+                                    {
+                                        <option value="@draft">@draft (recorded)</option>
+                                    }
+                                    @foreach (var option in options)
+                                    {
+                                        <option value="@option.Value">@option.Label</option>
+                                    }
+                                </select>
+                            }
+                            else
+                            {
+                                <input id="@fieldId" type="number" value="@draft" min="@field.Minimum" max="@field.Maximum" disabled="@disabled" @onchange="eventArgs => Change(editor, field.Key, eventArgs.Value)" />
+                            }
+                            <small>Effective @Display(state.Value)@if (state.PendingValue is { } pending) { <span> · Pending @Display(pending)</span> }</small>
+                            @if (state.Problem is { } fieldProblem)
+                            {
+                                <small>@fieldProblem</small>
+                            }
+                            @if (state.ReadOnlyReason is { } readOnlyField && readOnlyField != editor.State.ReadOnlyReason)
+                            {
+                                <small>@readOnlyField</small>
+                            }
+                        </label>
+                    }
+                </div>
+                @if (editor.Definition.Name == CameraAgentSettingsCatalogue.NightlyProductsGroup && SelectedSource(editor) is { } source)
+                {
+                    <dl class="ops-facts preset-provenance">
+                        <div><dt>Active graph revision</dt><dd>@source.GraphRevisionId</dd></div>
+                        <div><dt>Published variant</dt><dd>@source.OutputVariant</dd></div>
+                        <div><dt>Source recipe SHA-256</dt><dd>@source.RecipeIdentitySha256</dd></div>
+                        <div><dt>Rig profile SHA-256</dt><dd>@source.RigProfileSha256</dd></div>
+                    </dl>
+                    @if (CanMutate && editor.State.Settings.Single(setting => setting.Key == CameraAgentSettingsCatalogue.StillSourceKey).CanWrite)
+                    {
+                        <button type="button" class="button secondary small" disabled="@_busy" @onclick="() => Change(editor, CameraAgentSettingsCatalogue.StillSourceKey, source.NodeId)">Select this source and its provenance</button>
+                    }
+                }
+                @if (CanMutate && editor.State.CanWrite)
+                {
+                    <button type="button" class="button secondary" disabled="@(editor.Changed.Count == 0 || _busy)" @onclick="() => ReviewAsync(editor)">Review preset change</button>
+                }
+                @if (_review is { } review && ReferenceEquals(editor, review.Editor))
+                {
+                    <div class="preset-review" role="status">
+                        <strong>Review @editor.Definition.Title</strong>
+                        <p>The changes take effect after a CameraAgent restart.</p>
+                        @if (review.Preview.StillSource is { } reviewedSource)
+                        {
+                            <p>@reviewedSource.NodeId / @reviewedSource.OutputVariant from graph @reviewedSource.GraphRevisionId</p>
+                            <dl class="ops-facts preset-provenance">
+                                <div><dt>Source recipe SHA-256</dt><dd>@reviewedSource.RecipeIdentitySha256</dd></div>
+                                <div><dt>Rig profile SHA-256</dt><dd>@reviewedSource.RigProfileSha256</dd></div>
+                            </dl>
+                        }
+                        @if (review.Preview.AffectedDefinitions.Count > 0)
+                        {
+                            <p>Rebind these definitions after restart to use the new preset. Frozen video jobs and retained occurrences keep their recorded provenance.</p>
+                            <ul>
+                                @foreach (var item in review.Preview.AffectedDefinitions)
+                                {
+                                    <li><a href="@item.Href">@item.Name</a> · @item.Product · @(item.Enabled ? "Enabled" : "Disabled")</li>
+                                }
+                            </ul>
+                        }
+                        <button type="button" class="button primary" disabled="@_busy" @onclick="SaveAsync">Save for restart</button>
+                        <button type="button" class="button secondary" disabled="@_busy" @onclick="() => _review = null">Cancel review</button>
+                    </div>
+                }
+            </details>
+        }
+        @if (_groups.Any(HasPending))
+        {
+            <p><a href="/operations/control">Open Control to restart CameraAgent</a></p>
+        }
+    </section>
+}

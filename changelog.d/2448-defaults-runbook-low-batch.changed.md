@@ -1,0 +1,1 @@
+- The release runbook now explains how to locate the generated source file and line behind a CameraAgent ReadyToRun reproducibility failure. (#2448)

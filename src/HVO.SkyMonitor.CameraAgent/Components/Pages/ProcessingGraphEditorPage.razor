@@ -3,6 +3,7 @@
 @using System.Globalization
 @using HVO.SkyMonitor.CameraAgent.Authorization
 @using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing
+@using HVO.SkyMonitor.CameraAgent.Components.Operations
 @using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder
 @using HVO.SkyMonitor.CameraAgent.Services
 @using HVO.SkyMonitor.Processing
@@ -73,7 +74,7 @@ else
                                     draggable="@(!module.IsHost && module.Slot != BuilderSlot.Spine && !BuilderModuleCatalog.IsSystem(module.Alias) ? "true" : "false")"
                                     @ondragstart="() => StartDrag(module)" @ondragend="EndDrag" @onclick="() => ChooseModule(module)">
                                 <strong>@module.Title</strong>
-                                <small>@module.Alias · @(module.Scheduled ? "Schedule" : BuilderModuleCatalog.SlotName(module.Slot))</small>
+                                <small>@module.Alias · @(module.Scheduled ? "Automations" : BuilderModuleCatalog.SlotName(module.Slot))</small>
                                 @if (count > 0) { <span class="palette-count">×@count</span> }
                             </button>
                         }
@@ -92,6 +93,10 @@ else
                     <button type="button" aria-label="Zoom out" @onclick="() => ZoomAsync(-1)">−</button>
                     <button type="button" aria-label="Zoom in" @onclick="() => ZoomAsync(1)">+</button>
                     <button type="button" @onclick="() => ZoomAsync(0)">Fit</button>
+                    @if (_automationUsage.GraphRevisionId is { } activeId && _automationUsage.Usages.Count > 0)
+                    {
+                        <a class="active-usage" href="@($"/operations/pipeline/graphs/{Uri.EscapeDataString(activeId)}")">Used by · active graph</a>
+                    }
                 </div>
                 <div class="canvas-viewport" @ref="_viewport" tabindex="0" aria-label="Scrollable pipeline graph">
                     <div class="canvas-scale">
@@ -148,7 +153,7 @@ else
                             </svg>
                             @foreach (var node in draft.Nodes)
                             {
-                                var pins = _pins.Where(pin => string.Equals(pin.NodeId, node.Id, StringComparison.OrdinalIgnoreCase)).ToArray();
+                                var pins = UsagesFor(node).ToArray();
                                 <article class="canvas-node @(node.Locked ? "locked" : null) @(node == _selected ? "selected" : null) @(!node.Row.Enabled ? "off" : null)"
                                          data-node-id="@node.Id" data-node-alias="@node.Module.Alias" style="@canvasLayout.NodeStyle(node)" @key="node"
                                          draggable="@(!node.Locked && !_busy ? "true" : "false")" @ondragstart="() => StartDrag(node)" @ondragend="EndDrag"
@@ -187,10 +192,13 @@ else
                                     }
                                     @if (pins.Length > 0)
                                     {
-                                        <div class="node-pins">
+                                        <div class="node-pins" aria-label="Automation usage on the active graph">
                                             @foreach (var pin in pins)
                                             {
-                                                <a class="product-pin" href="/operations/schedule">Used by @PinLabel(pin.Product)</a>
+                                                var label = $"Used by {pin.Name} ({pin.Product}, {(pin.Enabled ? "enabled" : "disabled")}) on the active graph";
+                                                <a class="product-pin @(!pin.Enabled ? "disabled-pin" : null)" href="@pin.Href" title="@label" aria-label="@label">
+                                                    Used by @pin.Product@(!pin.Enabled ? " · off" : null)
+                                                </a>
                                             }
                                         </div>
                                     }
@@ -199,6 +207,27 @@ else
                         </div>
                     </div>
                 </div>
+                @{
+                    var brokenSources = _automationUsage.StillSources.Select(binding => (Binding: binding, Problem: StillSourceProblem(draft, binding)))
+                        .Where(static item => item.Problem is not null).ToArray();
+                }
+                @if (brokenSources.Length > 0)
+                {
+                    <div class="automation-breaks" role="status" aria-label="Scheduled automation warnings">
+                        <strong>Scheduled source warnings</strong>
+                        @foreach (var (binding, problem) in brokenSources)
+                        {
+                            <p>Draft node <strong>@binding.Usage.NodeId</strong> @problem for
+                                <a href="@binding.Usage.Href">@binding.Usage.Name (@binding.Usage.Product)</a>
+                                @if (binding.PendingRestart) { <span> · preset pending restart</span> }
+                            </p>
+                        }
+                    </div>
+                }
+                @if (_automationUsageUnavailable)
+                {
+                    <div class="automation-breaks" role="status">Scheduled usage is unavailable. <a href="/operations/automations">Open Automations</a></div>
+                }
                 <footer class="validation-bar @((problems.Count > 0 || _isError) ? "invalid" : null)">
                     <div role="@((problems.Count > 0 || _isError) ? "alert" : "status")">
                         <strong>@(problems.Count > 0 || _conflicts.Count > 0 ? "Graph needs attention" : _plan is not null ? "Graph is valid" : "Draft graph")</strong>
@@ -248,17 +277,33 @@ else
                         @foreach (var layer in draft.Nodes.Where(static node => node.Slot == BuilderSlot.Presentation))
                         {
                             <button type="button" class="inspector-node-link" @onclick="() => SelectFromCanvas(layer)">@layer.Id</button>
+                            @foreach (var input in layer.Row.DependsOn.Where(id => draft.Find(id)?.Slot == BuilderSlot.Presentation))
+                            {
+                                <p class="node-id">Prior layer · @input</p>
+                            }
                         }
                     }
                     else if ((_selected?.Module.IsHost == true ? _selected.Module : _scheduledModule) is { } host)
                     {
-                        <BuilderHostInspector Alias="@host.Alias" />
+                        <BuilderHostInspector Alias="@host.Alias" @key="host.Alias" />
                     }
                     else if (_selected is { } node)
                     {
                         <p class="inspector-kind">@BuilderModuleCatalog.SlotName(node.Slot)</p>
                         <h2>@(node.Row.OptionsDescriptor?.Title ?? node.Module.Title)</h2>
                         <p class="node-id">@node.Id @if (node.Locked) { <span class="builder-state">Locked</span> }</p>
+                        @if (UsagesFor(node).ToArray() is { Length: > 0 } activeUsages)
+                        {
+                            <details class="inspector-section">
+                                <summary>Used by · active graph</summary>
+                                <ul>
+                                    @foreach (var usage in activeUsages)
+                                    {
+                                        <li><a href="@usage.Href">@usage.Name</a> · @usage.Product · @(usage.Enabled ? "Enabled" : "Disabled")</li>
+                                    }
+                                </ul>
+                            </details>
+                        }
                         @if (BuilderOverlayPreview.Supports(node.Module.Alias))
                         {
                             <figure class="overlay-preview">
@@ -281,6 +326,13 @@ else
                         }
                         else if (node.Row.OptionsForm is { } form)
                         {
+                            @if (form.Descriptor.StepAlias is "ProjectedScene" or SceneStylePresentation.StepAlias)
+                            {
+                                <details class="inspector-section" open @key="node">
+                                    <summary>Star-field depth and constellation set</summary>
+                                    <SceneSettingsEditor Embedded="true" Disabled="@_busy" />
+                                </details>
+                            }
                             <fieldset disabled="@_busy" class="inspector-options" id="@(form.Descriptor.StepAlias == FrameFactsPresentation.StepAlias || ProcessingNodeSectionRegistry.IsSceneAlias(form.Descriptor.StepAlias) ? null : ProcessingNodeSectionRegistry.SectionForAlias(form.Descriptor.StepAlias))" aria-label="@form.Descriptor.Title">
                                 <BuilderOptionsInspector Form="form" IdPrefix="@("node-options-" + draft.StepIndex(node))"
                                                          SelectedSection="@_openSection" Changed="Changed" @key="node"

@@ -70,7 +70,7 @@ jobs:
             ./scripts/release:check-cameraagent-publish "$evidence/trial-$trial" --rid "$rid" --created "$CREATED" \
               --manifest "$evidence/trial-$trial.files.json" --report "$evidence/trial-$trial.r2r.json"
           done
-          diff -u "$evidence/trial-1.files.json" "$evidence/trial-2.files.json"
+          ./scripts/release:check-cameraagent-publish --compare "$evidence/trial-1" "$evidence/trial-2"
       - name: Retain both publish trials and hash records
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -15,6 +15,9 @@ import stat
 import sys
 from uuid import UUID
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wave4_release import check_release_artifact, check_release_claims
 
 _EVIDENCE_DIR = Path(__file__).resolve().parents[2] / "docs" / "silo-qualification"
 DEFAULT_SCHEMA = _EVIDENCE_DIR / "wave4-silo-qualification-evidence.schema.json"
@@ -481,6 +484,7 @@ def _verify_results(bundle):
         references.add(bundle["release"]["verificationEvidence"])
     for name, track in tracks.items():
         results = track.get("results", {})
+        check_release_claims(results, bundle["release"], f"{name} results")
         references.update(results.get("evidence", ()))
         if track["verdict"] != "pass":
             continue
@@ -580,7 +584,7 @@ def _inventory(root_fd, root_info, live):
     yield from walk(root_fd, Path("."), root_info)
 
 
-def _verify_artifacts(root_fd, root_info, name, manifest_info, entries, references, live):
+def _verify_artifacts(root_fd, root_info, name, manifest_info, entries, references, live, release):
     expected = {}
     for entry in entries:
         relative = entry["path"]
@@ -599,7 +603,12 @@ def _verify_artifacts(root_fd, root_info, name, manifest_info, entries, referenc
             _require(relative in expected, f"unlisted file: {relative!r}")
             with _open_bundle_file(directory_fd, filename, info, relative) as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
-            _require(digest == expected.pop(relative), f"SHA-256 mismatch: {relative!r}")
+                _require(digest == expected.pop(relative), f"SHA-256 mismatch: {relative!r}")
+                if live and relative in references:
+                    check_release_artifact(
+                        source, release, relative, lambda stream: _load_json(stream, relative, BundleError),
+                        decision2=relative == release.get("verificationEvidence"),
+                    )
     _require(name in initial, f"manifest filename is not canonical inside the bundle: {name!r}")
     _require(not expected, f"missing files: {sorted(expected)!r}")
 
@@ -640,7 +649,12 @@ def verify_bundle(
                 references = _verify_results(bundle)
                 mode = bundle["executionMode"]
                 entries = bundle["artifacts"]
-                _verify_artifacts(root_fd, root_info, manifest.name, info, entries, references, mode == "live")
+                _verify_artifacts(root_fd, root_info, manifest.name, info, entries, references, mode == "live",
+                                  bundle["release"])
+            except BundleError:
+                raise
+            except ValueError as error:
+                raise BundleError(str(error)) from error
             except (KeyError, AttributeError, TypeError) as error:
                 raise ConfigurationError(f"schema {schema} did not enforce the Wave 4 evidence structure: {error}") from error
             _unchanged(_stamp(manifest.parent.lstat()) == _stamp(root_info), ".")

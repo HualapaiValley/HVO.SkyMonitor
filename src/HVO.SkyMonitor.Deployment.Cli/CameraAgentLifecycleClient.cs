@@ -45,10 +45,16 @@ internal sealed record LifecycleBudgets(TimeSpan ReadTimeout, TimeSpan DrainDead
 
 internal sealed class CameraAgentLifecycleClient(
     Uri baseAddress,
-    HttpMessageHandler? handler = null,
-    LifecycleBudgets? budgets = null) : ICameraAgentLifecycleClient
+    HttpMessageHandler? handler,
+    LifecycleBudgets? budgets,
+    TimeProvider timeProvider) : ICameraAgentLifecycleClient
 {
     private readonly LifecycleBudgets _budgets = budgets ?? LifecycleBudgets.Default;
+
+    public CameraAgentLifecycleClient(Uri baseAddress, HttpMessageHandler? handler = null, LifecycleBudgets? budgets = null)
+        : this(baseAddress, handler, budgets, TimeProvider.System)
+    {
+    }
 
     // Lifecycle commands target a durable capture-control state rather than a
     // capture-control version: the operation journal is the transactional
@@ -67,12 +73,12 @@ internal sealed class CameraAgentLifecycleClient(
         using var client = CreateClient(verificationToken);
         // The CameraAgent holds a pause until in-flight captures drain, so the
         // command and the boundary poll share one drain budget.
-        var deadline = DateTimeOffset.UtcNow + _budgets.DrainDeadline;
+        var deadline = timeProvider.GetUtcNow() + _budgets.DrainDeadline;
         await PostCommandAsync(client, "pause", operationId, deadline, cancellationToken, expectedVersion: expectedVersion).ConfigureAwait(false);
         // An acknowledged pause is itself evidence that the CameraAgent drained,
         // so the confirming poll keeps at least one read budget even when the
         // command consumed the shared drain budget.
-        var floor = DateTimeOffset.UtcNow + _budgets.ReadTimeout;
+        var floor = timeProvider.GetUtcNow() + _budgets.ReadTimeout;
         return await WaitForDrainedBoundaryAsync(client, deadline > floor ? deadline : floor, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -81,7 +87,7 @@ internal sealed class CameraAgentLifecycleClient(
         string verificationToken, CancellationToken cancellationToken)
     {
         using var client = CreateClient(verificationToken);
-        var deadline = DateTimeOffset.UtcNow + _budgets.DrainDeadline;
+        var deadline = timeProvider.GetUtcNow() + _budgets.DrainDeadline;
         await PostCommandAsync(client, "pause", operationId, deadline, cancellationToken,
             expectedVersion: expectedVersion, commandIdentity: operationId).ConfigureAwait(false);
         return await WaitForDrainedBoundaryAsync(client, deadline, cancellationToken, requireEmpty: true).ConfigureAwait(false);
@@ -93,7 +99,7 @@ internal sealed class CameraAgentLifecycleClient(
     public async Task<LifecycleContinuity> ConfirmDrainedAsync(string verificationToken, CancellationToken cancellationToken)
     {
         using var client = CreateClient(verificationToken);
-        return await WaitForDrainedBoundaryAsync(client, DateTimeOffset.UtcNow + _budgets.DrainDeadline, cancellationToken)
+        return await WaitForDrainedBoundaryAsync(client, timeProvider.GetUtcNow() + _budgets.DrainDeadline, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -107,7 +113,7 @@ internal sealed class CameraAgentLifecycleClient(
             client,
             "resume",
             operationId,
-            DateTimeOffset.UtcNow + _budgets.DrainDeadline,
+            timeProvider.GetUtcNow() + _budgets.DrainDeadline,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -128,7 +134,7 @@ internal sealed class CameraAgentLifecycleClient(
         Guid operationId, Guid commandId, long expectedVersion, string verificationToken, CancellationToken cancellationToken)
     {
         using var client = CreateClient(verificationToken);
-        return (await PostCommandAsync(client, "resume", operationId, DateTimeOffset.UtcNow + _budgets.DrainDeadline,
+        return (await PostCommandAsync(client, "resume", operationId, timeProvider.GetUtcNow() + _budgets.DrainDeadline,
             cancellationToken, commandId, expectedVersion).ConfigureAwait(false))!;
     }
 
@@ -157,7 +163,7 @@ internal sealed class CameraAgentLifecycleClient(
         {
             while (true)
             {
-                var remaining = deadline - DateTimeOffset.UtcNow;
+                var remaining = deadline - timeProvider.GetUtcNow();
                 if (remaining <= TimeSpan.Zero)
                 {
                     throw new BudgetExceededException();
@@ -196,7 +202,7 @@ internal sealed class CameraAgentLifecycleClient(
                 var retryDelay = RetryDelay(response, deadline);
                 if (retryDelay > TimeSpan.Zero)
                 {
-                    await Task.Delay(WholeMilliseconds(retryDelay), cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(WholeMilliseconds(retryDelay), timeProvider, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -223,9 +229,9 @@ internal sealed class CameraAgentLifecycleClient(
         var delay = response.Headers.RetryAfter?.Delta;
         if (!delay.HasValue && response.Headers.RetryAfter?.Date is { } retryAt)
         {
-            delay = retryAt - DateTimeOffset.UtcNow;
+            delay = retryAt - timeProvider.GetUtcNow();
         }
-        var remaining = deadline - DateTimeOffset.UtcNow;
+        var remaining = deadline - timeProvider.GetUtcNow();
         var selected = delay ?? _budgets.DrainPollInterval;
         if (selected <= TimeSpan.Zero || remaining <= TimeSpan.Zero)
         {
@@ -249,7 +255,7 @@ internal sealed class CameraAgentLifecycleClient(
         string? lastReadFailure = null;
         while (true)
         {
-            var remaining = deadline - DateTimeOffset.UtcNow;
+            var remaining = deadline - timeProvider.GetUtcNow();
             if (remaining <= TimeSpan.Zero)
             {
                 throw new InstallerException(DeadlineMessage(lastState, lastReadFailure));
@@ -300,10 +306,10 @@ internal sealed class CameraAgentLifecycleClient(
                     return state;
                 }
             }
-            remaining = deadline - DateTimeOffset.UtcNow;
+            remaining = deadline - timeProvider.GetUtcNow();
             if (remaining > TimeSpan.Zero)
             {
-                await Task.Delay(WholeMilliseconds(remaining < _budgets.DrainPollInterval ? remaining : _budgets.DrainPollInterval), cancellationToken)
+                await Task.Delay(WholeMilliseconds(remaining < _budgets.DrainPollInterval ? remaining : _budgets.DrainPollInterval), timeProvider, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -338,16 +344,16 @@ internal sealed class CameraAgentLifecycleClient(
     private static TimeSpan WholeMilliseconds(TimeSpan value)
         => TimeSpan.FromMilliseconds(Math.Ceiling(value.TotalMilliseconds));
 
-    private static async Task<T> WithBudgetAsync<T>(
+    private async Task<T> WithBudgetAsync<T>(
         TimeSpan budget,
         Func<CancellationToken, Task<T>> work,
         CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(budget > TimeSpan.Zero ? WholeMilliseconds(budget) : TimeSpan.Zero);
+        using var timeout = new CancellationTokenSource(budget > TimeSpan.Zero ? WholeMilliseconds(budget) : TimeSpan.Zero, timeProvider);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         try
         {
-            return await work(timeout.Token).ConfigureAwait(false);
+            return await work(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -379,7 +385,7 @@ internal sealed class CameraAgentLifecycleClient(
     // 408, 429) is transient; any other rejection, and a payload this client
     // cannot parse, cannot become success by waiting. An exhausted read budget
     // propagates so the boundary loop can weigh it against the deadline.
-    private static async Task<LifecycleContinuity> ReadStateAsync(HttpClient client, TimeSpan budget, CancellationToken cancellationToken)
+    private async Task<LifecycleContinuity> ReadStateAsync(HttpClient client, TimeSpan budget, CancellationToken cancellationToken)
     {
         try
         {
