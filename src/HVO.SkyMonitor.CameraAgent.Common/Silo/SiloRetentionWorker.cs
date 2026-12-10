@@ -130,7 +130,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             item.Decision, item.References.Select(static reference => reference.Role).OfType<string>().Distinct(StringComparer.Ordinal).ToArray(),
             item.References.Count > 0 ? item.References[0].Identity.Length : item.OrphanLength ?? 0)
         {
-            CaptureProfiles = item.CaptureProfiles?.OfType<string>().Distinct(StringComparer.Ordinal).ToArray()
+            CaptureProfiles = item.CaptureProfiles?.OfType<string>().Distinct(StringComparer.Ordinal).ToArray(),
+            SkipReason = item.SkipReason
         }).ToArray();
     }
 

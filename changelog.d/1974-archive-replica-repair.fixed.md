@@ -1,0 +1,1 @@
+- CameraAgent prompts Silo to retry missing exact replicas after an archive reconnect and reports why retention preview skips a version. (#1974)

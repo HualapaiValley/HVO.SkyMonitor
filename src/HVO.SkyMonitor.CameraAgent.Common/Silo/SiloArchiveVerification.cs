@@ -279,6 +279,7 @@ internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProv
         if (proof.Status == SiloProbeStatus.Damaged)
             throw new SiloArchiveException("failed", "archive-version-digest-mismatch");
         await RequireNotExpiredAsync(proof.Locator, cancellationToken).ConfigureAwait(false);
+        await archive.RequestReplicaRepairAsync(proof.Locator, cancellationToken).ConfigureAwait(false);
         throw new SiloArchiveException("pending", "archive-exact-version-pending");
     }
 

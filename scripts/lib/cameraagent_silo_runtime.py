@@ -301,12 +301,13 @@ def retry(action, seconds, message, *, process=None, interval=0.2):
 class S3:
     STARTUP_CODES = {"SlowDown", "ServiceUnavailable", "XMinioServerNotInitialized"}
 
-    def __init__(self, host, port, bucket, access, secret):
+    def __init__(self, host, port, bucket, access, secret, *, tls_context=None):
         self.host = host
         self.port = port
         self.bucket = bucket
         self.access = access
         self.secret = secret
+        self.tls_context = tls_context
 
     def open(self, method, key, *, version=None, body=b"", content_type=None, query=None, timeout=10):
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -322,7 +323,8 @@ class S3:
             query["versioning"] = ""
         query = urlencode(sorted(query.items()), quote_via=quote)
         method = "PUT" if method == "VERSION" else method
-        headers = {"host": f"{self.host}:{self.port}", "x-amz-content-sha256": payload_hash, "x-amz-date": stamp}
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        headers = {"host": f"{host}:{self.port}", "x-amz-content-sha256": payload_hash, "x-amz-date": stamp}
         if content_type is not None:
             headers["content-type"] = content_type
         headers = dict(sorted(headers.items()))
@@ -335,7 +337,10 @@ class S3:
             signing_key = hmac.digest(signing_key, part.encode(), "sha256")
         signature = hmac.digest(signing_key, message.encode(), "sha256").hex()
         headers["authorization"] = f"AWS4-HMAC-SHA256 Credential={self.access}/{scope}, SignedHeaders={signed}, Signature={signature}"
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        if self.tls_context is None:
+            connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        else:
+            connection = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.tls_context)
         try:
             connection.request(method, path + ("?" + query if query else ""), body=body, headers=headers)
             return connection, connection.getresponse()
@@ -423,7 +428,7 @@ class S3:
                     hasher.update(block)
                     if document:
                         content.extend(block)
-            except TimeoutError as error:
+            except (TimeoutError, ConnectionResetError, http.client.IncompleteRead) as error:
                 raise S3StartupError(f"{detail} ({type(error).__name__})") from None
             require(hasher.hexdigest() == locator["sha256"] and size == locator.get("length", size),
                     f"{detail}: unequal SHA-256 or length")
