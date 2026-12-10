@@ -80,6 +80,7 @@ internal static class CameraAgentLifecycleEndpoints
         if (downloaded.Content is { } content)
         {
             context.Response.Headers["X-HVO-Content-Sha256"] = downloaded.Sha256;
+            context.Response.Headers["X-HVO-Object-Version-Id"] = downloaded.VersionId;
             return Results.Stream(content, "application/octet-stream");
         }
         var status = downloaded.State switch

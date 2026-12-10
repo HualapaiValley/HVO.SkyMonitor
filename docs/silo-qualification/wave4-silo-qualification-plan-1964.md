@@ -188,10 +188,11 @@ Witness CameraAgent cold startup with the configured archive unreachable, local
 capture and exact-byte local playback, and the degraded archive indication.
 After reconnect, verify archive receipts, exact dependency closure and zero
 remaining backlog while capture continues. The qualifier’s `--same-route-tcp`
-option runs `iperf3 --reverse --time 15 --json` against the archive profile’s
-endpoint host within the qualification window. Retain the qualifier’s TCP
-evidence. Archive credentials, control directories and topology stay in private
-storage.
+option runs `iperf3 --reverse --time 15 --json` from CameraAgent's network
+namespace against the archive profile's endpoint address within the
+qualification window. Run the server on the archive endpoint with the same
+network path as HTTPS. Retain the qualifier’s TCP evidence. Archive
+credentials, control directories and topology stay in private storage.
 [Archive setup and flags](../runbooks/cameraagent-silo-runtime.md#provision-one-way-replication)
 · [Campaign control](../../scripts/lib/cameraagent_silo_qualification.py)
 

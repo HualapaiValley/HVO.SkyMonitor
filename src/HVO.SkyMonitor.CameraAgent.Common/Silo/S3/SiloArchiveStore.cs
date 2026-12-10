@@ -30,6 +30,12 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     internal SiloArchiveMarker Marker { get; } = marker;
 
+    private static readonly TimeSpan ReadProfileLifetime = TimeSpan.FromSeconds(30);
+    private readonly SemaphoreSlim _readProfileGate = new(1, 1);
+    private long? _readProfileVerifiedAt;
+    private long _readProfileGeneration;
+    private long _verifiedReadProfileGeneration;
+
     internal Func<SiloExactLocator, CancellationToken, ValueTask>? RepairMissingVersionAsync { get; set; }
 
     internal SiloS3ObjectStore Objects { get; } = new(client,
@@ -52,20 +58,36 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
     internal static SiloArchiveStore Create(IConfigurationSection section, TimeProvider clock) =>
         Create(section, ReadMarker(section), clock);
 
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000", Justification = "The returned store owns the S3 client.")]
-    internal static SiloArchiveStore Create(IConfigurationSection section, SiloArchiveMarker marker, TimeProvider clock)
+    internal static SiloArchiveStore Create(IConfigurationSection section, SiloArchiveMarker marker, TimeProvider clock) =>
+        Create(ReadConnection(section, marker), clock);
+
+    internal sealed record Connection(SiloArchiveMarker Marker, Uri Endpoint, string AccessKey, string SecretKey, string Authority)
     {
-        if (!Uri.TryCreate(Required(section, "Endpoint"), UriKind.Absolute, out var endpoint) || endpoint.Scheme != Uri.UriSchemeHttps)
+        public override string ToString() => nameof(Connection);
+    }
+
+    internal static Connection ReadConnection(IConfigurationSection section, SiloArchiveMarker marker)
+    {
+        if (!Uri.TryCreate(Required(section, "Endpoint"), UriKind.Absolute, out var endpoint) ||
+            endpoint.Scheme != Uri.UriSchemeHttps || endpoint.AbsolutePath != "/" || endpoint.UserInfo.Length != 0 ||
+            endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0)
             throw new ArgumentException("The archive endpoint must be an HTTPS service origin.");
         var accessKey = Required(section, "AccessKey");
         var secretKey = Required(section, "SecretKey");
         if (!AccessKeyPattern().IsMatch(accessKey) || !SecretPattern().IsMatch(secretKey))
             throw new ArgumentException("The archive reader credentials have an invalid format.");
 
-        var transport = new SiloArchiveTransport(Required(section, "AuthorityPem"));
+        return new(marker, endpoint, accessKey, secretKey, Required(section, "AuthorityPem"));
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000", Justification = "The returned store owns the S3 client.")]
+    internal static SiloArchiveStore Create(Connection connection, TimeProvider clock)
+    {
+        var transport = new SiloArchiveTransport(connection.Authority);
         try
         {
-            return new(SiloS3ObjectStore.CreateClient(endpoint, accessKey, secretKey, transport), marker, clock, transport);
+            return new(SiloS3ObjectStore.CreateClient(connection.Endpoint, connection.AccessKey, connection.SecretKey, transport),
+                connection.Marker, clock, transport);
         }
         catch
         {
@@ -89,6 +111,29 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
     internal static SiloArchiveException TlsFailure() => new("failed", "archive-tls-failed");
 
     private static SiloArchiveException Unreachable() => new("blocked", UnreachableReason);
+
+    internal void InvalidateReadProfile() => Interlocked.Increment(ref _readProfileGeneration);
+
+    internal async ValueTask VerifyReadProfileAsync(CancellationToken cancellationToken)
+    {
+        await _readProfileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var generation = Volatile.Read(ref _readProfileGeneration);
+            if (_verifiedReadProfileGeneration == generation && _readProfileVerifiedAt is { } verifiedAt &&
+                clock.GetElapsedTime(verifiedAt) < ReadProfileLifetime)
+                return;
+
+            _readProfileVerifiedAt = null;
+            await VerifyAsync(cancellationToken).ConfigureAwait(false);
+            _verifiedReadProfileGeneration = generation;
+            _readProfileVerifiedAt = clock.GetTimestamp();
+        }
+        finally
+        {
+            _readProfileGate.Release();
+        }
+    }
 
     internal async ValueTask VerifyAsync(CancellationToken cancellationToken)
     {
@@ -334,6 +379,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     public void Dispose()
     {
+        _readProfileGate.Dispose();
         client.Dispose();
         transport.Dispose();
     }

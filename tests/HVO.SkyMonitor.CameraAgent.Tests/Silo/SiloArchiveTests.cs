@@ -2,6 +2,7 @@ using Amazon.S3;
 using Amazon.S3.Model;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
@@ -12,6 +13,44 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 public sealed class SiloArchiveTests
 {
     public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    public async Task RestoreReadersShareOneProfileCheckUntilInvalidationExpiryOrReconfiguration()
+    {
+        var token = TestContext.CancellationToken;
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        var clock = new FakeTimeProvider(SiloHarness.Start);
+        var checks = 0;
+        fixture.BeforeProfileCheckAsync = _ =>
+        {
+            Interlocked.Increment(ref checks);
+            return Task.CompletedTask;
+        };
+        using var pool = new SiloArchiveReadPool(clock);
+        var connection = SiloArchiveStore.ReadConnection(fixture.Settings, fixture.Marker);
+        using var first = pool.Rent(connection);
+        using var second = pool.Rent(connection);
+        Assert.AreSame(first.Store, second.Store);
+        await Task.WhenAll(first.Store.VerifyReadProfileAsync(token).AsTask(),
+            second.Store.VerifyReadProfileAsync(token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(1, checks);
+
+        first.Store.InvalidateReadProfile();
+        fixture.UnavailableKey = SiloArchiveStore.MarkerKey;
+        await Assert.ThrowsExactlyAsync<SiloArchiveException>(() => second.Store.VerifyReadProfileAsync(token).AsTask()).ConfigureAwait(false);
+        fixture.UnavailableKey = null;
+        await first.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(3, checks);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await second.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        using var replacement = pool.Rent(connection with { AccessKey = "ReplacementReader" });
+        Assert.AreNotSame(first.Store, replacement.Store);
+        await replacement.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        await first.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(5, checks);
+    }
 
     [TestMethod]
     [DataRow("Endpoint", "http://127.0.0.1")]

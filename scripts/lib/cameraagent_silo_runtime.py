@@ -299,7 +299,8 @@ def retry(action, seconds, message, *, process=None, interval=0.2):
 
 
 class S3:
-    STARTUP_CODES = {"SlowDown", "ServiceUnavailable", "XMinioServerNotInitialized"}
+    STARTUP_CODES = {"SlowDown", "ServiceUnavailable", "XMinioServerNotInitialized", "XMinioIAMNotInitialized"}
+    INITIALIZING_CODES = {"XMinioServerNotInitialized", "XMinioIAMNotInitialized"}
 
     def __init__(self, host, port, bucket, access, secret, *, tls_context=None):
         self.host = host
@@ -354,9 +355,7 @@ class S3:
             try:
                 initializing = False
                 if response.status == 503 and delay is not None:
-                    error = response.read(8192)
-                    initializing = (b"<Code>XMinioServerNotInitialized</Code>" in error or
-                                    response.getheader("x-minio-error-code") == "XMinioServerNotInitialized")
+                    initializing = self.error_code(response) in self.INITIALIZING_CODES
                 if not initializing:
                     require(response.status in (200, 201, 204), f"Silo {method} returned HTTP {response.status}")
                     payload = response.read(limit + 1)
@@ -388,6 +387,30 @@ class S3:
                 if time.monotonic() >= recovery_deadline:
                     raise
 
+    def bucket_ready(self, timeout):
+        connection, response = self.open("GET", "", query={"versioning": ""}, timeout=timeout)
+        try:
+            if response.status == 200:
+                payload = response.read(4097)
+                require(len(payload) <= 4096, "Silo bucket versioning readiness exceeded its response bound")
+                try:
+                    versioning = ET.fromstring(payload)
+                except ET.ParseError:
+                    raise QualificationError("Silo bucket versioning readiness returned invalid XML") from None
+                require(versioning.findtext("{*}Status") == "Enabled", "Silo bucket versioning is not enabled")
+                return True
+            code = self.error_code(response)
+            if self.is_starting(response.status, code):
+                return False
+            raise QualificationError(f"Silo bucket readiness returned HTTP {response.status} s3Code={code!r}")
+        finally:
+            connection.close()
+
+    @classmethod
+    def is_starting(cls, status, code):
+        return (status == 503 and code is None or
+                status in (429, 500, 503) and code in cls.STARTUP_CODES)
+
     @staticmethod
     def error_code(response):
         """Read a bounded S3 error body, falling back to the response headers."""
@@ -414,8 +437,7 @@ class S3:
                 response.getheader("x-minio-error-code") or response.getheader("x-amz-error-code"))
             detail = f"{witness} HTTP={status} s3Code={code!r} returnedVersionId={returned!r}"
             if status != 200 or returned != version:
-                if (status == 503 and code is None or
-                        status in (429, 500, 503) and code in self.STARTUP_CODES):
+                if self.is_starting(status, code):
                     raise S3StartupError(detail)
                 raise QualificationError(detail)
             hasher = hashlib.sha256()

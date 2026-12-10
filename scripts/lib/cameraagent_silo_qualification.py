@@ -2,6 +2,7 @@
 
 import argparse
 import collections
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 import contextlib
 import datetime as dt
 from email.utils import parsedate_to_datetime
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from urllib.parse import urlencode, urlsplit
@@ -60,6 +62,7 @@ FIXTURE_CAMERA_FILE = "state/raw/qualification-camera.json"
 WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
 ARCHIVE_CATCH_UP_SECONDS = 300
 ARCHIVE_STATUS_SAMPLE_SECONDS = 10
+ARCHIVE_RESTORE_READERS = 8
 # Match the shipped appsettings and installer pipeline defaults, checked by the qualification tests.
 FIXTURE_MAXIMUM_WINDOW_INPUTS = 32
 FIXTURE_ROLLING_WINDOW_SIZE = 5
@@ -304,26 +307,36 @@ class Agent:
             with contextlib.suppress(OSError):
                 client.close()
 
-    def archive_exact(self, receipt, member):
-        client = http.client.HTTPConnection("localhost", self.port, timeout=30)
+    def archive_exact(self, client, receipt, member, deadline):
+        def update_timeout():
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "archive window exceeded its deadline")
+            client.timeout = min(30, remaining)
+            if client.sock is not None:
+                client.sock.settimeout(client.timeout)
+
+        update_timeout()
         request = {"receipt": receipt, "artifactId": member["artifactId"], "artifactRevision": member["revision"]}
-        try:
-            client.request("POST", LIFECYCLE + "/silo/archive/read", encode(request),
-                           {"X-HVO-Installation-Token": self.token, "Content-Type": "application/json"})
-            response = client.getresponse()
+        client.request("POST", LIFECYCLE + "/silo/archive/read", encode(request),
+                       {"X-HVO-Installation-Token": self.token, "Content-Type": "application/json"})
+        with client.getresponse() as response:
             require(response.status == 200 and response.getheader("X-HVO-Content-Sha256") == member["sha256"],
                     "archive read did not return the expected exact digest")
+            require(response.getheader("X-HVO-Object-Version-Id") == member["versionId"],
+                    "archive read did not return the expected exact version")
             sha = hashlib.sha256()
             length = 0
-            while block := response.read(1024 * 1024):
+            while True:
+                update_timeout()
+                block = response.read1(1024 * 1024)
+                if not block:
+                    break
                 length += len(block)
                 require(length <= member["length"], "archive response exceeded its committed length")
                 sha.update(block)
             require(length == member["length"] and sha.hexdigest() == member["sha256"],
                     "archive payload checksum or length differed")
             return length
-        finally:
-            client.close()
 
     def ready(self, *, deadline=None):
         def _call(route):
@@ -819,7 +832,7 @@ def silo_outage(agent, docker, container, witness, evidence):
     spooled = spooled_admission(agent, boundary, "Silo outage", stop_started_ms)
     docker.run("container", "start", container)
     recovery_deadline = time.monotonic() + 45
-    wait_store(agent.s3.host, agent.s3.port, deadline=recovery_deadline)
+    wait_store(agent.s3.host, agent.s3.port, deadline=recovery_deadline, s3=agent.s3)
     elapsed = round(time.monotonic() - fault_started, 3)
     verify_publication(agent.s3, witness, recovery_deadline=recovery_deadline)
     gap = verify_capture_continuity(agent, boundary, cursor, "Silo outage", admitted=spooled)
@@ -1211,9 +1224,9 @@ class Archive:
         return json.loads(content)
 
     @staticmethod
-    def receipt(agent, row):
+    def receipt(agent, row, *, deadline=None):
         query = urlencode({"groupId": row["groupId"], "revisionId": row["revisionId"]})
-        status, content = agent.api(LIFECYCLE + "/silo/archive/publication?" + query)
+        status, content = agent.api(LIFECYCLE + "/silo/archive/publication?" + query, deadline=deadline)
         if status in (404, 503):
             return None
         require(status == 200, "archive receipt lookup was refused")
@@ -1225,48 +1238,101 @@ class Archive:
             SELECT MAX(exposure_started_unix_ms) AS at FROM raw_captures WHERE state = 'committed'
             """)[0]["at"] + 1
         rates, lag, windows = {}, [], {}
-        archive_bytes = None
+        archive_bytes = 0
+        end = latest
+        seen_versions = set()
         for window, hours in WINDOWS:
-            start_ms = unix_ms()
             start = time.monotonic()
+            deadline = start + max_seconds
             preceding = latest - hours * 3600_000
-            headers = read_sql(agent.admissions, """
-                SELECT replace(capture_id, '-', '') AS groupId, exposure_started_unix_ms AS started
-                FROM raw_captures WHERE state='committed' AND exposure_started_unix_ms >= ? AND exposure_started_unix_ms < ?
+            captures = read_sql(agent.admissions, """
+                SELECT replace(capture_id, '-', '') AS groupId FROM raw_captures
+                WHERE state = 'committed' AND exposure_started_unix_ms >= ? AND exposure_started_unix_ms < ?
                 ORDER BY exposure_started_unix_ms
-                """, (preceding, latest))
-            require(headers, "archive window did not select any captures")
-            total = 0
-            for header in headers:
-                require(time.monotonic() - start < max_seconds, "archive window exceeded its deadline")
-                header["revisionId"] = "raw-1"
-                receipt = retry(lambda: self.receipt(agent, header), 30, "archive exact window lacked a verified receipt")
-                member = read_sql(agent.catalog, """
-                    SELECT artifact_id AS artifactId, artifact_revision AS revision, sha256, length
-                    FROM publication_members WHERE group_id=? AND revision_id='raw-1' AND role='raw'
-                    """, (header["groupId"],))
-                require(len(member) == 1, "archive raw window did not resolve one exact member")
-                transferred = agent.archive_exact(receipt, member[0])
-                resources.sample("archive-restore", force=total == 0)
-                total += transferred
-                if window == "week" and receipt.get("verifiedUtc"):
-                    visible = read_sql(agent.publisher, """
-                        SELECT updated_unix_ms AS at FROM staged_groups
-                        WHERE group_id=? AND revision_id='raw-1' AND state='visible'
-                        """, (header["groupId"],))
-                    require(len(visible) == 1, "archive receipt does not name a locally settled group")
-                    lag.append(max(0, dt.datetime.fromisoformat(receipt["verifiedUtc"]).timestamp() - visible[0]["at"] / 1000))
+                """, (preceding, end))
+            end = preceding
+            require(captures, f"archive {window} window did not select a distinct capture corpus")
+            group_ids = encode([row["groupId"] for row in captures])
+            def exact_members():
+                members = read_sql(agent.catalog, """
+                    SELECT group_id AS groupId, revision_id AS revisionId, artifact_id AS artifactId,
+                           artifact_revision AS revision, sha256, length, key, version_id AS versionId
+                    FROM publication_members WHERE revision_id = 'raw-1' AND role = 'raw'
+                      AND group_id IN (SELECT value FROM json_each(?))
+                    """, (group_ids,))
+                by_group = {member["groupId"]: member for member in members}
+                require(len(members) == len(by_group), "archive raw window resolved multiple members for one capture")
+                return by_group if len(by_group) == len(captures) else None
+
+            # A committed spool admission can precede visibility in the publication catalog.
+            by_group = retry(exact_members, min(30, deadline - time.monotonic()),
+                             "archive raw window did not resolve one exact member per committed capture")
+            distinct = []
+            for row in captures:
+                member = by_group[row["groupId"]]
+                identity = (member["key"], member["versionId"])
+                if identity not in seen_versions:
+                    seen_versions.add(identity)
+                    distinct.append(member)
+            require(distinct, f"archive {window} window did not select any distinct payload versions")
+
+            resources.sample("archive-restore", force=True)
+            threads = min(ARCHIVE_RESTORE_READERS, len(distinct))
+            cancelled = threading.Event()
+            start_ms = unix_ms()
+            with ThreadPoolExecutor(max_workers=threads) as pool:
+                transfers = [pool.submit(self.restore_archive_lane, agent, distinct[lane::threads], deadline, cancelled)
+                             for lane in range(threads)]
+                try:
+                    pending = set(transfers)
+                    while pending:
+                        done, pending = wait(pending, timeout=5, return_when=FIRST_EXCEPTION)
+                        for transfer in done:
+                            transfer.result()
+                        if pending:
+                            resources.sample("archive-restore")
+                finally:
+                    cancelled.set()
+                completed = [row for transfer in transfers for row in transfer.result()]
             elapsed = time.monotonic() - start
-            windows[window] = capture_metrics(agent, CADENCE, start_ms, unix_ms(), include_edges=True)
+            stop_ms = unix_ms()
+            resources.sample("archive-restore", force=True)
+            total = sum(size for _, size, _ in completed)
+            windows[window] = capture_metrics(agent, CADENCE, start_ms, stop_ms, include_edges=True)
             rate = round(total * 8e-6 / elapsed, 3)
             rates[f"restore{window.title()}Mbps"] = rate
             evidence.write({"kind": "restore", "source": "archive", "window": window, "verifiedBytes": total,
+                            "verifiedVersions": len(completed), "captureCount": len(captures),
                             "seconds": round(elapsed, 3), "mbps": rate, "capture": windows[window]})
-            archive_bytes = total
+            visible = {row["groupId"]: row["at"] for row in read_sql(agent.publisher, """
+                SELECT group_id AS groupId, updated_unix_ms AS at FROM staged_groups
+                WHERE revision_id = 'raw-1' AND state = 'visible' AND group_id IN (SELECT value FROM json_each(?))
+                """, (group_ids,))}
+            for group_id, _, verified in completed:
+                require(group_id in visible and verified, "archive receipt does not name a locally settled group")
+                lag.append(max(0, dt.datetime.fromisoformat(verified).timestamp() - visible[group_id] / 1000))
+            archive_bytes += total
         rates["archiveReceiptP99Seconds"] = percentile(lag, .99)
         rates["archiveWeekVerifiedBytes"] = archive_bytes
         rates["archiveRestoreWindows"] = windows
         return rates
+
+    def restore_archive_lane(self, agent, members, deadline, cancelled):
+        completed = []
+        try:
+            with contextlib.closing(http.client.HTTPConnection(agent.host, agent.port, timeout=30)) as client:
+                for member in members:
+                    if cancelled.is_set():
+                        break
+                    lookup_deadline = min(deadline, time.monotonic() + 30)
+                    receipt = retry(lambda: self.receipt(agent, member, deadline=lookup_deadline),
+                                    lookup_deadline - time.monotonic(), "archive exact window lacked a verified receipt")
+                    size = agent.archive_exact(client, receipt, member, deadline)
+                    completed.append((member["groupId"], size, receipt.get("verifiedUtc")))
+        except Exception:
+            cancelled.set()
+            raise
+        return completed
 
     def cold_boot(self, agent, docker, app, evidence, first, resources, cadence):
         receipt = retry(lambda: self.receipt(agent, first), 300, "archive did not verify the first exact publication")
@@ -3375,14 +3441,34 @@ def release_installer(root, arch):
     return root / "release" / ("hvo-sky-install-linux-x64" if arch == "amd64" else "hvo-sky-install-linux-arm64")
 
 
-def compare_restore_route(profile, runner, evidence):
+def compare_restore_route(profile, runner, evidence, docker, app):
     host = urlsplit(profile["endpoint"]).hostname
-    data = json.loads(runner.run(["iperf3", "--client", host, "--reverse", "--time", "15", "--json"], seconds=30))
+    identity = docker.inspect("container", app)
+    pid = identity["State"]["Pid"]
+    require(docker.owns("container", identity) and type(pid) is int and pid > 0,
+            "same-route TCP requires the running disposable CameraAgent")
+    addresses = {ipaddress.ip_address(row.split()[0]) for row in
+                 docker.run("exec", app, "getent", "ahosts", host).splitlines() if row.strip()}
+    require(len(addresses) == 1, "same-route TCP needs one unambiguous archive IP as resolved by CameraAgent")
+    address = str(addresses.pop())
+    iperf = shutil.which("iperf3")
+    require(iperf, "same-route TCP requires iperf3 on the qualification host")
+    namespace = ["nsenter", "--target", str(pid), "--net"]
+    if os.geteuid() != 0:
+        namespace = ["sudo", "-n", *namespace, "--setuid", str(os.getuid()), "--setgid", str(os.getgid())]
+    data = json.loads(runner.run([*namespace, "--", iperf, "--client", address, "--reverse", "--time", "15",
+                                  "--json"], seconds=30))
+    connections = data["start"]["connected"]
+    require(data["start"]["test_start"]["reverse"] == 1 and connections and
+            all(ipaddress.ip_address(stream["remote_host"]) == ipaddress.ip_address(address) for stream in connections),
+            "same-route TCP did not measure a download from the archive address")
     bits = data["end"]["sum_received"]["bits_per_second"]
     require(type(bits) in (int, float) and 0 < bits < 10**12, "same-route TCP did not report a measured download")
     result = round(bits / 1e6, 3)
     require(result > 0, "same-route TCP measurement rounded to zero Mbps")
-    evidence.write({"kind": "measurement", "check": "same-route-tcp", "mbps": result})
+    evidence.write({"kind": "measurement", "check": "same-route-tcp", "mbps": result,
+                    "clientNamespace": "cameraagent", "archiveAddress": address,
+                    "clientAddresses": sorted({stream["local_host"] for stream in connections})})
     return result
 
 
@@ -3533,7 +3619,7 @@ def replace_silo(agent, docker, container, root, state, arch, witness, evidence,
     restarted, new_id, _, _ = installed_agent(root, docker, arch, state)
     require(new_id != container, "Silo replacement did not create a different container")
     recovery_deadline = time.monotonic() + 45
-    wait_store(restarted.s3.host, restarted.s3.port, deadline=recovery_deadline)
+    wait_store(restarted.s3.host, restarted.s3.port, deadline=recovery_deadline, s3=restarted.s3)
     verify_publication(restarted.s3, witness, recovery_deadline=recovery_deadline)
     outage = time.monotonic() - started
     gap = verify_capture_continuity(restarted, boundary, cursor, "Silo replacement", admitted=spooled)
@@ -3545,7 +3631,7 @@ def replace_silo(agent, docker, container, root, state, arch, witness, evidence,
     return restarted, new_id, metrics
 
 
-def wait_store(host, port, *, deadline=None):
+def wait_store(host, port, *, deadline=None, s3=None):
     if deadline is None:
         deadline = time.monotonic() + 45
 
@@ -3560,6 +3646,13 @@ def wait_store(host, port, *, deadline=None):
         finally:
             client.close()
     retry(ready, deadline - time.monotonic(), "stock Silo did not reach readiness")
+    # A restarting process can pass /health/ready before IAM is ready for the installed writer.
+    if s3 is not None:
+        def authenticated_ready():
+            remaining = deadline - time.monotonic()
+            return remaining > 0 and s3.bucket_ready(min(2, remaining))
+
+        retry(authenticated_ready, deadline - time.monotonic(), "stock Silo did not reach authenticated bucket readiness")
 
 
 def wait_healthy(docker, container, seconds=120, message="installed CameraAgent did not become healthy"):
@@ -3730,6 +3823,8 @@ def pressure_mount(runner, root):
 
 
 def pressure_eligible_allocations(agent, source, policy, deadline, evidence, *, blocked_after=None):
+    warmup_started_utc = utc()
+    warmup_started = time.monotonic()
     admission_cutoff, publication_cutoff = blocked_after if blocked_after is not None else (0, None)
     last_preview = None
     aged_count = fresh_count = None
@@ -3779,6 +3874,7 @@ def pressure_eligible_allocations(agent, source, policy, deadline, evidence, *, 
     try:
         candidates, fresh = retry(preview, deadline - time.monotonic(), message, interval=2)
     except (QualificationError, sqlite3.Error, ValueError) as error:
+        warmup_elapsed = round(time.monotonic() - warmup_started, 3)
         preview_error = None
         try:
             if read_preview() is None:
@@ -3789,6 +3885,8 @@ def pressure_eligible_allocations(agent, source, policy, deadline, evidence, *, 
                         "error": str(error), "postFaultBoundary": blocked_after, "agedCaptures": aged_count,
                         "freshExactLastCopies": fresh_count, "protectedCaptures": PRESSURE_PROTECTION_CAPTURES,
                         "warmupBudgetSeconds": PRESSURE_WARMUP_SECONDS,
+                        "warmupStartedUtc": warmup_started_utc,
+                        "seconds": warmup_elapsed,
                         "previewError": preview_error, "preview": last_preview,
                         "holdSources": dict(collections.Counter(row["skipReason"] for row in last_preview or []
                                                                if row.get("skipReason")))})
@@ -3848,13 +3946,16 @@ def verify_pressure_availability(agent, pinned, last_copies):
     for role, expected in ((pinned, "transfer-ready"), (expired[0], "policy-expired")):
         for purpose in ("All", "Display"):
             status, content = startup_post(agent, LIFECYCLE + "/silo/restore/plan", {
-                "selection": {"captureId": str(uuid.UUID(role["captureId"])), "roles": ["raw"], "purpose": purpose}})
+                "selection": {"artifactId": str(uuid.UUID(role["artifactId"])), "revisionId": role["revision"],
+                              "roles": ["raw"], "purpose": purpose}})
             require(status == 200, "pressure restore or display plan was refused")
-            objects = [item for item in json.loads(content)["objects"] if any(
+            plan = json.loads(content)
+            objects = [item for item in plan["objects"] if any(
                 entry["role"] == "raw" and entry["id"] == role["artifactId"] and entry["revision"] == role["revision"]
                 for entry in item["inputs"])]
             require(len(objects) == 1 and objects[0]["state"] == expected,
-                    "pressure restore or display plan disagreed with the exact raw role")
+                    f"pressure {purpose} plan for the exact raw role expected {expected}; "
+                    f"selection={plan.get('selectionState')}, matching states={[item['state'] for item in objects]}")
     return expired[0]["captureId"]
 
 
@@ -3862,17 +3963,21 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
     trial = args.pressure
     source = deployment_paths(root, state["instance"]) / "silo"
     role = read_sql(agent.catalog, """
-        SELECT artifact_id AS artifactId, artifact_revision AS revision FROM publication_members
+        SELECT artifact_id AS artifactId, artifact_revision AS revision, key FROM publication_members
         WHERE group_id = ? AND revision_id = ? AND role = 'raw' LIMIT 1
         """, (witness["groupId"], witness["revisionId"]))
     require(len(role) == 1, "pressure fixture did not publish an exact raw role")
     base = LIFECYCLE + "/silo/retention"
-    proof = {"pinId": "qualification-pressure-pin", "kind": "member", **role[0],
+    proof = {"pinId": "qualification-pressure-pin", "kind": "member",
+             "artifactId": role[0]["artifactId"], "revision": role[0]["revision"],
              "active": True, "reason": "qualification exact dependency witness"}
     status, _ = agent.api(base + "/pin", method="PUT", payload=proof)
     require(status == 204, "disposable exact dependency pin was refused")
-    policy = {"expiryHeld": False, "roles": [{"role": "raw", "maximumAge": None,
-               "expireUnderPressure": True, "allowLastCopyExpiry": True}]}
+    # The disposable centered fixture can publish the unchanged raw payload as Calibrated.
+    policy = {"expiryHeld": False, "roles": [
+        {"role": role_name, "maximumAge": None, "expireUnderPressure": True, "allowLastCopyExpiry": True}
+        for role_name in ("raw", "Calibrated")
+    ]}
     blocked_after = None
     if archive:
         action = "fill-archive" if trial == "full" else "disconnect-archive"
@@ -3885,13 +3990,16 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
     warmup_start = unix_ms()
     deadline = min(docker.command.deadline, time.monotonic() + PRESSURE_WARMUP_SECONDS)
     eligible, last_copies = pressure_eligible_allocations(agent, source, policy, deadline, evidence, blocked_after=blocked_after)
+    require(role[0]["key"] not in eligible, "the pinned exact raw was eligible for pressure reclamation")
     if archive:
         require(archive.status(agent)["state"] == "blocked", "archive fault did not hold through pressure warmup")
     warmup_end = unix_ms()
     warmup = capture_metrics(agent, CADENCE, warmup_start, warmup_end, include_edges=True)
     evidence.write({"kind": "check", "check": "pressure-eligibility", "result": "pass", "trial": trial,
+                    "warmupStartedUtc": dt.datetime.fromtimestamp(warmup_start / 1000, dt.timezone.utc).isoformat(),
                     "seconds": (warmup_end - warmup_start) / 1000, "eligibleVersions": len(eligible),
-                    "eligibleLastCopies": len(last_copies), "postFaultBoundary": blocked_after, **warmup})
+                    "eligibleLastCopies": len(last_copies), "eligibleExactLastCopies": last_copies,
+                    "postFaultBoundary": blocked_after, **warmup})
     total, _, free = shutil.disk_usage(source)
     target = max(10 * 2**30, (total + 19) // 20) - 128 * 2**20
     amount = free - target
@@ -3902,12 +4010,26 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
     require(status == 204, "disposable pressure policy was refused")
     filler = root / "pressure-allocation"
     before = allocated_bytes(source)
+    allocated_at = time.monotonic()
     try:
+        require(source.stat().st_dev == root.stat().st_dev, "pressure filler and primary Silo must share the dedicated filesystem")
+        reserve_deadline = min(docker.command.deadline, allocated_at + 600)
+        allocated = 0
+        remaining = amount
         with filler.open("xb") as output:
-            os.posix_fallocate(output.fileno(), 0, amount)
-            os.fsync(output.fileno())
-        require(shutil.disk_usage(source).free <= target, "dedicated pressure allocation did not reduce free space")
-        allocated_at = time.monotonic()
+            # Live publication and cleanup can change available blocks during the first allocation.
+            while remaining > 0:
+                require(time.monotonic() < reserve_deadline, "dedicated pressure allocation did not reach its target before the deadline")
+                require(allocated + remaining <= args.max_fill_mib * 2**20,
+                        "dedicated pressure allocation exceeds its explicit maximum")
+                os.posix_fallocate(output.fileno(), allocated, remaining)
+                os.fsync(output.fileno())
+                allocated += remaining
+                free_after = shutil.disk_usage(source).free
+                remaining = free_after - target
+        evidence.write({"kind": "check", "check": "pressure-fill", "result": "pass", "trial": trial,
+                        "freeBytesBefore": free, "freeBytesAfter": free_after, "targetFreeBytes": target,
+                        "allocatedFillerBytes": allocated, "seconds": round(time.monotonic() - allocated_at, 3)})
         for child in (app, container):
             require(docker.owns("container", docker.inspect("container", child)), "pressure resource ownership changed")
         docker.run("container", "restart", app, container, seconds=90)
@@ -3917,6 +4039,11 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
         reclaimed, eligible_bytes = pressure_reclamation(source, agent.s3.bucket, eligible, allocated_at)
         after = allocated_bytes(source)
         fraction = reclaimed / eligible_bytes
+        evidence.write({"kind": "measurement", "check": "pressure-reclamation", "trial": trial,
+                        "eligibleAllocatedBytes": eligible_bytes, "eligibleReclaimedBytes": reclaimed,
+                        "reclaimedFractionWithin600Seconds": fraction,
+                        "seconds": round(time.monotonic() - allocated_at, 3)})
+        verify_publication(agent.s3, witness)
         expired = verify_pressure_availability(agent, {"captureId": witness["groupId"], **role[0]}, last_copies)
         result = "pass" if fraction >= .95 else "below-reclamation-budget"
         evidence.write({"kind": "check", "check": "pressure-" + trial, "result": result,
@@ -4853,6 +4980,9 @@ def main(argv):
                 compare_compression(docker, root, arch, invocation, agent, first, evidence, metrics)
                 scenarios["compression-comparison"] = "pass"
                 if archive and not args.pressure:
+                    if args.same_route_tcp:
+                        metrics["sameRouteTcpMbps"] = compare_restore_route(archive.profile, runner, evidence, docker, application)
+                        scenarios["same-route-tcp"] = "pass"
                     rates, window = measure_capture_window(agent, 20, resources, "archive-restore",
                                                            lambda: archive.exact_windows(agent, evidence, resources))
                     metrics.update(rates, archiveRestoreWindow=window)
@@ -4863,10 +4993,8 @@ def main(argv):
                     scenarios.pop("clean-local", None)
                     scenarios.update({"clean-archive": "pass", "degraded-cold-boot": "pass"})
                     if args.same_route_tcp:
-                        metrics["sameRouteTcpMbps"] = compare_restore_route(archive.profile, runner, evidence)
                         metrics["restoreToTcpFraction"] = min(
                             metrics[f"restore{window}Mbps"] for window in ("Hour", "Day", "Week")) / metrics["sameRouteTcpMbps"]
-                        scenarios["same-route-tcp"] = "pass"
                 metrics.update(resources.metrics())
                 metrics.update(switchover(agent, docker, application, evidence, first))
                 scenarios["switchover"] = "pass"

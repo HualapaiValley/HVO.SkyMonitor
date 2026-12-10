@@ -255,7 +255,15 @@ the app. Use the same values as the verified archive binding and the dedicated r
 | `AccessKey`, `SecretKey` | The scoped archive reader |
 | `ReplicationEnabled` | `true` after successful rule readback, `false` for archive-only reads |
 | `ReadScratchRoot` | Optional absolute writable physical directory for checked downloads. Defaults to CameraAgent's raw state directory. |
-| `MaximumReadBytes` | Optional per-download limit. Defaults to 512 MiB and can be set up to 5 GiB. |
+| `MaximumReadBytes` | Optional limit on a single checked download and on total scratch space reserved by concurrent checked downloads. Defaults to 512 MiB and can be set up to 5 GiB. |
+
+CameraAgent can serve up to eight checked archive downloads concurrently. Each
+response is verified against the receipt's exact version, SHA-256, and length
+before the payload is sent, and exposes the version in `X-HVO-Object-Version-Id`.
+The archive connection and its successful bucket profile check are shared
+across requests. CameraAgent refreshes the check after 30 seconds, when the
+archive configuration changes, or after a read failure indicating loss of
+trust in the profile.
 
 CameraAgent publishes and opens local captures independently of the archive. The verifier reads the archived
 publication journal entry, manifest, payloads and dependencies by exact version, computes lengths and SHA-256
@@ -1565,8 +1573,11 @@ enables archive verification and resumes the installed runtime. When signaled
 by `disconnect-request` and `reconnect-request`, apply the fault or restore
 connectivity in the disposable archive environment, then create the owner-only
 `disconnected` and `reconnected` files. The qualifier checks live archive state,
-local admissions and exact restore. The optional TCP measurement uses
-`iperf3` in reverse mode against the archive's host during capture.
+local admissions and exact restore. The optional TCP measurement runs the
+host's `iperf3` in reverse mode from the disposable CameraAgent container's
+network namespace. Install `iperf3` and allow `nsenter --net` on the host.
+Serve TCP port 5201 at the same uniquely resolved archive address and ensure
+its traffic traverses the same route as the archive HTTPS traffic.
 The qualifier retains periodic status and journal positions, state or error
 transitions, and the final observation in `events.jsonl`, including on a
 300-second catch-up timeout. Before teardown, it summarizes unsettled receipts by state and reason and probes
@@ -1575,8 +1586,12 @@ status and source HEAD replication status when the probe can reach both stores. 
 destination observation first because the source HEAD can requeue replication. Local hour, day, and week restore records count
 all verified objects and distinguish bytes fetched from Silo from bytes
 reverified in the restore cache. The transfer rate uses only newly fetched
-bytes. The archive windows read and hash exact versions directly for each
-window.
+bytes. The archive windows read and hash exact versions from disjoint age bands
+within the frozen hour, day, and week ranges. Use enough distinct data in every
+band for real transfer to overlap capture and publication at the 20-second
+cadence. The reported rate includes receipt resolution, downloading and
+verification, and credits each exact payload version once across the archive
+windows.
 
 Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
 have initial installer headroom and room for the test allocations. The default fixture holds
