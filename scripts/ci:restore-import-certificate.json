@@ -245,34 +245,34 @@
       "payloadSha256": "b353389e68df1990a4581e84261a6bd7ff3b981e53a59d1baf8f06cabf417fab",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.cryptography.internal/10.0.15": {
-      "archiveSha256": "a2fd85b0b2a5bd3e61980c5db965357e41656b7f0d17bc4801ccde61eb795e75",
-      "payloadSha256": "97f6296a2ceeb8c9f7afad917842d85f21c048d601bb84b862e3e3ed02332770",
+    "microsoft.aspnetcore.cryptography.internal/10.0.16": {
+      "archiveSha256": "5ac6bbf01beaa2c60c15d87270f0f38dfc8ba7d2c863d563ba24274d2f777a88",
+      "payloadSha256": "3664c4ba1b3989ad68974ccff3e5f12f56cd1d69eaa70802587c2f0a736bd866",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.cryptography.keyderivation/10.0.15": {
-      "archiveSha256": "f5204e02391a42a60038d18b199e77df8d29d4c2bcf9af672ecb48ae93ca711a",
-      "payloadSha256": "1ebbb4510c8ac6b6f5d9715aac09f41c0b8526941e3f2b5a334294ca925d71c3",
+    "microsoft.aspnetcore.cryptography.keyderivation/10.0.16": {
+      "archiveSha256": "6bfabcc581374a85861c8484e0541a5c3043521532102cb50d6ea8924b7f6c5a",
+      "payloadSha256": "395c10b5d655138704437a31b47bb2f27d0326e6f5b8290fab7ec2b4dbf1a368",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.dataprotection.abstractions/10.0.15": {
-      "archiveSha256": "7309a9c1bd7e3e02503ad85ef25ed285dd788f4305bd4a3b41dc15524b886487",
-      "payloadSha256": "642f11239bc34df9ba2107f2931780ee701c027a3659f13b803e8b1af6d4b23a",
+    "microsoft.aspnetcore.dataprotection.abstractions/10.0.16": {
+      "archiveSha256": "e25d6eb16996721ecc2e04af208694b034f204d7f378567ef22fc0addaee31e7",
+      "payloadSha256": "4711dfe76fa35cb2142a2cba9f7acd7507efdba2a89804ca65fed3e3d1228cbc",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.dataprotection/10.0.15": {
-      "archiveSha256": "de759018d71e8c59e6476dd88b0554d5772339fa48ef410318091a5b2641d980",
-      "payloadSha256": "395fa8d19c051a058629c803c756a460e246ba7579753b12dd21b32d247b5ab7",
+    "microsoft.aspnetcore.dataprotection/10.0.16": {
+      "archiveSha256": "8321dfca5105fd6d57d30a9db3b23abb974681c70676672ca985f4f8b2d95d69",
+      "payloadSha256": "7f123a43b62ff074ed1fa99e027654981f9be14476409c14e153f1766c230135",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.diagnostics.entityframeworkcore/10.0.15": {
-      "archiveSha256": "76030209e1adacf0ce5bc6b788e785534b427cfe41d3d91021cc24f9281941ec",
-      "payloadSha256": "d2933bdfe9f38d25c0a24e9414b2e4ee669e54d3d06914ec8871d29fceaee9e2",
+    "microsoft.aspnetcore.diagnostics.entityframeworkcore/10.0.16": {
+      "archiveSha256": "08529779fd9214bc58ab52ca21c7dd1af40a09527e7d9b4fe9fe678b811e46e5",
+      "payloadSha256": "1547b41bbfdd7338b3b23d7dfb0f1270fc4cf9bf9efa54af7cff25ec97497a86",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.identity.entityframeworkcore/10.0.15": {
-      "archiveSha256": "ad25e7156867f24c6eed78b146bd8a5ec26bb0495134f43de1cf493f5828897a",
-      "payloadSha256": "f02887dfd81b30a74391f628821b6e390e2ef7e1b8e5180160c5e9a41664e41f",
+    "microsoft.aspnetcore.identity.entityframeworkcore/10.0.16": {
+      "archiveSha256": "bc87f2731ea362d251e8be7aa699920c8381f337213d8cec1a1f87c5dc235ad1",
+      "payloadSha256": "0568563805ba59cc494f25552e748af2d89591417b0b50ce2a8ca65ce3b058ec",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.aspnetcore.metadata/10.0.10": {
@@ -280,19 +280,19 @@
       "payloadSha256": "703cdebce1b37f586917ea7b6e39219ffc27d47c89d0deff1e54f193d950bea1",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.mvc.testing/10.0.15": {
-      "archiveSha256": "deeeefc95a138e63538cf2536440d6c2a0bb4c2214458b8b865af288e74486ee",
-      "payloadSha256": "12bf766d27426731dc48963935950352bc37ebc9cc6f3f5e0a9045997d446c8c",
+    "microsoft.aspnetcore.mvc.testing/10.0.16": {
+      "archiveSha256": "5fadec5fafd974351675e28bc41974f15cad70ee0e69a9f5d0839488d3ce14cd",
+      "payloadSha256": "02c0cfd62ace0eb632ce440de996fa47a574eae6799d7f355511fe59f6358488",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.openapi/10.0.15": {
-      "archiveSha256": "021c0bc50f3e877cf8ffd5d3bba0666950584406f69190d8735e43169c21fce9",
-      "payloadSha256": "03b8799bf07dc321eb344158c4b1494c150ee189a80071c2caae23b36f8ef0bd",
+    "microsoft.aspnetcore.openapi/10.0.16": {
+      "archiveSha256": "e5be315869c0094365d8d453ddf8c2e275d23c91ea6e2817ea0898111ae9a2bf",
+      "payloadSha256": "3b4898a11396fd782554b5a16a4bf4ffb948254a392479674c7d0c0c63efece9",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.aspnetcore.testhost/10.0.15": {
-      "archiveSha256": "d48c3d92162c49613a5a19cebb9144fd9a33ee8fa816aa6b10cb0e7f467c0209",
-      "payloadSha256": "b1c07db869cad36377cc3ae6f5a623e6df26dbafb485c717fb6263d9af296d1d",
+    "microsoft.aspnetcore.testhost/10.0.16": {
+      "archiveSha256": "c77a862c7264469b982eca53b0b83cfac307c8ab15af1d2ed9d0054b7dd83f01",
+      "payloadSha256": "ac17fb55635b382a8548039ed9c2f583d7ab0718f916cca40c6adfd076e35b0b",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.bcl.asyncinterfaces/6.0.0": {
@@ -340,14 +340,14 @@
       "payloadSha256": "322e884f15daeee83a84fef86bc78ffb0e54a6fc72a92915ab620de31f6617c6",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.data.sqlite.core/10.0.15": {
-      "archiveSha256": "56479098121b7d0feb2fed11bec4746b9ae4ae1410601ecb4a954c0b89f937c3",
-      "payloadSha256": "5a2c1324fffa1a995684e9e17d42233f786e8ab2e08ba58ce5d79af6ecffd7d1",
+    "microsoft.data.sqlite.core/10.0.16": {
+      "archiveSha256": "d410ade3638a44449cd90ee01dd1db5c07f1cf1b0545ad8011682f7fe16e1d26",
+      "payloadSha256": "3b2defe9cb79e35d756563b7736929d55633ed08ddcab07b31458ebfc40d5c84",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.data.sqlite/10.0.15": {
-      "archiveSha256": "10ddeafedfdffa276f26867a400bdd9290a12a667551431ddb1aa9cc9669a79b",
-      "payloadSha256": "c8240eed08167d819dedc970a9e16c8c7f91fe93828cc4439e7f0e5bb969016a",
+    "microsoft.data.sqlite/10.0.16": {
+      "archiveSha256": "cb7b3e2f93f4835d03e3dbc49d43072115a831fa743a69b4ef09cce83ba51a89",
+      "payloadSha256": "1321cdb3309bfdde3175723a9aa8c71c2857ba78bcd3995a30085d7e36c6b54f",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.diasymreader/2.2.10": {
@@ -355,64 +355,64 @@
       "payloadSha256": "fac28b820b0f5d26861a681d569c4bdd1f50ebff09491c469ce36bed6199a614",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.entityframeworkcore.abstractions/10.0.15": {
-      "archiveSha256": "69c0298bec2a031223696630ef224464d5872130023f229bf57e75e7d4224284",
-      "payloadSha256": "452f3bb910ba4f8a3ef6f127056fbfab223f2652525ae2197dc019ad3c6056f9",
+    "microsoft.entityframeworkcore.abstractions/10.0.16": {
+      "archiveSha256": "1e8380464af5e3047db9a2ef0ccf8561df8b8c2763f1b105db7c70388117c420",
+      "payloadSha256": "143466e4eab04cd624366fda13bb604c5c2ad5265aa01e257446406c83e14b88",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.entityframeworkcore.analyzers/10.0.15": {
-      "archiveSha256": "c07517561e90686407304ec881407a6a838354deb9ca44d879b528803abdea47",
-      "payloadSha256": "84db0db3b8f533ead8704f93d577c8f0fe6fad9bba03a22214a24aa9be56d5e4",
+    "microsoft.entityframeworkcore.analyzers/10.0.16": {
+      "archiveSha256": "0141634da8ac1980f0d516b8c813f80201a3da81b870bfe6002e0c18fbcca6fb",
+      "payloadSha256": "b17adf9679bb2c79678add6c41a133900bf02e60c4bf58d937103e144cf374fe",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.entityframeworkcore.design/10.0.15": {
-      "archiveSha256": "cfad7d43c9ee099f8e519013686762286b2249d4543cfcaf524cc744e807d950",
-      "payloadSha256": "45c6f2bbe4d5d7e8d8fa3e78f869f05d125bf0694fd4c283436521dba214d860",
+    "microsoft.entityframeworkcore.design/10.0.16": {
+      "archiveSha256": "ea4d9363812e28a218b1b5e0e67a4651d76f525c2f28e8b4a98e676f839a5e56",
+      "payloadSha256": "dae78467e4c41c1701b6f0a02f215d65eeaa8092d3ff9235cc67d150e279f3bd",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.entityframeworkcore.relational/10.0.15": {
-      "archiveSha256": "04f267c9fa04ffc95769abdfdc963c0dea061a9d47e87d84a8a96f1f0301e421",
-      "payloadSha256": "da2cd47f41bb62b0161b0a2aadae8aaac6a097c82d323726e0fcbe59f358f1da",
+    "microsoft.entityframeworkcore.relational/10.0.16": {
+      "archiveSha256": "caef2d7ea17e2850d1c17135da026179ed96f8c6d6c40a33e097f35ad5959bec",
+      "payloadSha256": "a3be2fa512325b0d7150aea4fac06fb1039f7072b31c62ec270b38cbcba6ceaa",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.entityframeworkcore.sqlite.core/10.0.15": {
-      "archiveSha256": "ec72f8b1882abb8017c73c33e99bc97c58eaba36a0b01c33ae125c2abf5c4146",
-      "payloadSha256": "1e78150e57b181917f51540ebfc52692ee174fe54bc6fb91a5c9d69b3f3ded21",
+    "microsoft.entityframeworkcore.sqlite.core/10.0.16": {
+      "archiveSha256": "b265174fe14b5e35cb3cd3522147f80c48813cfe689b111774b1b68d533515bd",
+      "payloadSha256": "1ac30ac932af92c3deb0fe728e2668ae75be0ca21a2f9846b8aca0c7dc29e487",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.entityframeworkcore.sqlite/10.0.15": {
-      "archiveSha256": "c6fa9bf7c4136e2f59cded71edaa8f23428ecf3703c3fee5387587b5b01cf73e",
-      "payloadSha256": "8ac724ba182ea14122c6f9d270b7d268fad584b013b866b9fa63506158fc63f9",
+    "microsoft.entityframeworkcore.sqlite/10.0.16": {
+      "archiveSha256": "9fb679b6c70d3f5f98156b622fd757ec7313be0461b05d1692fd73eb5d7324c3",
+      "payloadSha256": "e1f385a83a059376bf537478eb246109708df4590c60c87bbfa57eb1878908a3",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.entityframeworkcore/10.0.15": {
-      "archiveSha256": "b8290df4495eca015bcfed8a5c8fe0518df0484ceceac4c1e8a83962811ef8ae",
-      "payloadSha256": "f4a36c613956c8dca7b474fbbc9f32e5ff7fff0c57b7d38e9057339cda21a457",
+    "microsoft.entityframeworkcore/10.0.16": {
+      "archiveSha256": "a224d64675e2b7ed7cf5a195247f8476ec4acfc414b0bc0b7d5161095acb7884",
+      "payloadSha256": "1829f0385546bbc55b4ab3a710aed1e21951726194c87e958c35bde396149732",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.caching.abstractions/10.0.15": {
-      "archiveSha256": "a843461329321bb78fe3982fd8023685e47e07ba23f38baf7673823e4be69b16",
-      "payloadSha256": "0cf930e0d4863ac3b79fa61d3b178622b9757350565aff23ba9e63ba7b0025bb",
+    "microsoft.extensions.caching.abstractions/10.0.16": {
+      "archiveSha256": "a48ac2afbedd896886f30e680db53901c2aad38d730ba2f9f0ad7380e79eb43e",
+      "payloadSha256": "4d178871df2054ef1bde57133263bb01e21d624d16f497d98bb93c6443931958",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.caching.memory/10.0.15": {
-      "archiveSha256": "b03eec1816cc64de60ff508b6fa7c31bb5d9d9e039dc92bdb0eda576d02331dd",
-      "payloadSha256": "5977049b22a41f3f7dc57417ff2ee1541787b6cd641e08a02c471d4db4156590",
+    "microsoft.extensions.caching.memory/10.0.16": {
+      "archiveSha256": "2868568a04c1623cfc634ce32f7b0213ea5b333beae8b4cfa5363b8eded5e323",
+      "payloadSha256": "3a0e9d61fb394c5e344e62864c85836d011575c541bf7ccdd584add183ce35a3",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration.abstractions/10.0.15": {
-      "archiveSha256": "eb8d40876cac71fcd213e526eab19bc4f2ae46ae6b75523b3776e7b3873a46ae",
-      "payloadSha256": "e536fe0896ceb3b06dfef7a03e58ba710c956ffba48e8c636537719af525a354",
+    "microsoft.extensions.configuration.abstractions/10.0.16": {
+      "archiveSha256": "5ffe86c373eda2bb35c8f73397359058f638200f6f874dc082d35dcacaa98b5d",
+      "payloadSha256": "c75d061820323146ef2366e88a6624b725bf26931202951f104816a0f27885ee",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration.binder/10.0.15": {
-      "archiveSha256": "f4001763cf3582f95134614189d769a5571e41e918d3793787364482cfe15d5e",
-      "payloadSha256": "a31b69e2c8679e8ae62a0a5d3621a500c6135ab0368b9eaf19350cbc30937692",
+    "microsoft.extensions.configuration.binder/10.0.16": {
+      "archiveSha256": "b430b89ca1c845e225b5090a8a51a91dc97ff48f50a5b6965c247fe9e6ec063f",
+      "payloadSha256": "e940911413be15e3dc6309f3de43c4397275d414a8cc4c003eab42290ca2175a",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration.commandline/10.0.15": {
-      "archiveSha256": "b2cef653019aa5bcfcc5984f93cc6bd3e0324f71f1726a8cbbf88f84e939c685",
-      "payloadSha256": "5c70c57d5486bb8deaad5a8ba38ff07f960d6b5be82b15c0abf86316dc766823",
+    "microsoft.extensions.configuration.commandline/10.0.16": {
+      "archiveSha256": "6c65b67f61f76feb3b4154df2df51d9adf84c50548508f17dd867643edfe5455",
+      "payloadSha256": "472a478de188e804b8fbcf26136378319c0b0d5eaa237d67e2cf25a738d8292e",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.extensions.configuration.environmentvariables/10.0.0": {
@@ -420,39 +420,39 @@
       "payloadSha256": "29884c3d448fde744cab8dc0aa06698259450330c0f7784c35b31be39b1b8e05",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration.environmentvariables/10.0.15": {
-      "archiveSha256": "d2636fc1c1f4826b87c93df3a8aeb657fdb186fcdc3a7fe2f7d8b10b5a90910d",
-      "payloadSha256": "700a0378069add056e43f19b03e7cb886d2d83e79e9832ac4220bd89b0154921",
+    "microsoft.extensions.configuration.environmentvariables/10.0.16": {
+      "archiveSha256": "08ee507706781fed32bb75086cc3ada78bf863035ac496fcb4d697a59bcbce65",
+      "payloadSha256": "6cfa9559b5e3712be27afab8d694810905166ee996d446e474d71096f64551a4",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration.fileextensions/10.0.15": {
-      "archiveSha256": "c9f653a8c44d31198c76a3a0f56fcfc4a94e0e1af436178aaa93d4f3bd6b5dc4",
-      "payloadSha256": "8e6246be9bc95ead6429288838ca5a7676c0ab6dfcdedc8358bb8f772c22a55f",
+    "microsoft.extensions.configuration.fileextensions/10.0.16": {
+      "archiveSha256": "32828cc14b31bdb576a8a10aeca5e1f3121b3c53798317c76c9e75e398139229",
+      "payloadSha256": "f6990dacba89c1e837b3acf5efe1e3d7ee2840bef3c95be76030741fb52720ec",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration.json/10.0.15": {
-      "archiveSha256": "0373e245bb59a8c0035c55ff86f0be20d5519dbb501e6ad0a2e2d66b39a9c63f",
-      "payloadSha256": "89df16e251eb9a110409c1002d1d632e70728ffd8e6b5a7ae4c2607cafdbc9de",
+    "microsoft.extensions.configuration.json/10.0.16": {
+      "archiveSha256": "e29d2fa8cff310f3fb19a780d73c63053d92b468ff9d71fabf7876fc6a6d593b",
+      "payloadSha256": "5a57e2850987a5add10d3982c7d5212101a9ec7d6140b455835e34e0ddc10a8e",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration.usersecrets/10.0.15": {
-      "archiveSha256": "29b53cc556fe06f6759a2269c4b7eb2c8b5e08e364cc0f626b5afbc9f40df5cf",
-      "payloadSha256": "a01f0f934ba4bbbf3891e8ae15dc0f0057941e3946b4a32681cb0b7e2b829149",
+    "microsoft.extensions.configuration.usersecrets/10.0.16": {
+      "archiveSha256": "35c9bba6357a7eabad959f67c6755b16f3e4b35662b52e1edba4ca4eff8fc8f0",
+      "payloadSha256": "f133bae785851e4a8215bad0a7905640a3329785e4d4052d9d4869f61fc50fc5",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.configuration/10.0.15": {
-      "archiveSha256": "3365940185bc65eb2ad4266f046a1e059290f57b4507fa0b54442acc26b49136",
-      "payloadSha256": "2ce80503efcc7e1f71e7f6f9e3e98cddfc024397469a2ea8d8938de87d4f1f5e",
+    "microsoft.extensions.configuration/10.0.16": {
+      "archiveSha256": "353fa15cecc5e0156fc017335194a747df4d30f2123b270ba8209b2f5f06be41",
+      "payloadSha256": "8efd39920849a71e08a6d7c797ebb572e85b3b3f083e2060bca28024ef20bebe",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.dependencyinjection.abstractions/10.0.15": {
-      "archiveSha256": "0192135c4c8cf40f6287c64e482e0d0c0e5ee2893ae1624e79f91c034e7b06e2",
-      "payloadSha256": "c7a49ac5bcd42cd84cf7b14674b34798879fa0277bb408962e870ba2134e0c9d",
+    "microsoft.extensions.dependencyinjection.abstractions/10.0.16": {
+      "archiveSha256": "21dad509c3aadc685fbc2582c0025cd47b8e8aac3e22298c427b6a88e8713b9a",
+      "payloadSha256": "f6cff4fd11f5114ea28e2934db48a2ffe436636904f33a4e8151a4739450a764",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.dependencyinjection/10.0.15": {
-      "archiveSha256": "dab1222fd1f7854869ed0c7302f85456c333370115223ab8224b2f5d2bfb6218",
-      "payloadSha256": "6c9ce29a46d1a28cf2c60c999a43d721508ceef83bf9b2cd7d233197a0fdbd91",
+    "microsoft.extensions.dependencyinjection/10.0.16": {
+      "archiveSha256": "68bb743999b51a8133e3471ddd26b6f362147b07f523114a37eff5e7b34898f7",
+      "payloadSha256": "a46c51c92a7d06ae25172695d97cb4e71f65f09cbc3d3022fe27a43123172caa",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.extensions.dependencymodel/10.0.0": {
@@ -465,74 +465,74 @@
       "payloadSha256": "10b72eb7d9b2b5e3160e3d51e590d9ccbe8e71160eadf4e5de012bab111f53f2",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.dependencymodel/10.0.15": {
-      "archiveSha256": "2df05d82ee2eee2a5caa6af1ad4c63e6e71722fd2b342ea698879e71fe318051",
-      "payloadSha256": "adfed6c0e7eaf30628f51c8cf220fba23a49b1bb22c978d8679e2e52229e5fc0",
+    "microsoft.extensions.dependencymodel/10.0.16": {
+      "archiveSha256": "76acecb2560f3c423253dcdfc76e0e885bcbd58d59ba482387ec2ecc866a9693",
+      "payloadSha256": "9449176e45a058bc88da16ebe7031419c0623ced000a4e7f3e427e40c7ee9e78",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.diagnostics.abstractions/10.0.15": {
-      "archiveSha256": "bf35481917de91c6d2197d7e9be4a531bed08e3bdc5a2c1803d1030f9b5eb60e",
-      "payloadSha256": "550547dce8306ccf43b256cc45b7843a55ec00d6aa6e9b2ead6a810251c67908",
+    "microsoft.extensions.diagnostics.abstractions/10.0.16": {
+      "archiveSha256": "eb65ca09d8f1cd6d7b5454517a07a599d6a85d640dd41e1633de6447f9bcc142",
+      "payloadSha256": "1b082daedbe2b3a9ca2f39171f29042dfc93e097ae86eb9dd839e4b40608a43f",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.diagnostics.healthchecks.abstractions/10.0.15": {
-      "archiveSha256": "323d00959b36240431a564a63b19cdda7221335ad2c8723dcb00366576859fb4",
-      "payloadSha256": "96ae482d4e19ad7028a0b53d3286858ac56e69e8d788b54487203feac8a4b0c6",
+    "microsoft.extensions.diagnostics.healthchecks.abstractions/10.0.16": {
+      "archiveSha256": "1c9945d1157c4a5171f10ac51c738e586d1a461dad1e39b4952c944f90fe7c6c",
+      "payloadSha256": "aa34f53722a72f458766b0260bf114a36d5b05e1ee3a140acc4f4417f1e5fd89",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.diagnostics.healthchecks.entityframeworkcore/10.0.15": {
-      "archiveSha256": "6796e95f97137d633f7ac4ba2dc0902da3d0976aaef190cfd6e1d3a7e7e719ea",
-      "payloadSha256": "04d72048bd27cfe5ad7825d31005eb418144c45c79c4fd26a104c5d66b800f11",
+    "microsoft.extensions.diagnostics.healthchecks.entityframeworkcore/10.0.16": {
+      "archiveSha256": "39b913024e9ed8c6084a6cf56534d37712fa3a962412dca9822a94d8b10e3923",
+      "payloadSha256": "f7ffe7f8fc9dff310348051b49a86226b8752a3322e859bafbc52290fca098c5",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.diagnostics.healthchecks/10.0.15": {
-      "archiveSha256": "482eda7fc2409395dd0d4ac47744f5b48db4dc36df7e5bf091aec7eb2eb0257c",
-      "payloadSha256": "de84a033338302488958f94313bba286d9a29635b258b07cf197dd13091ab1b0",
+    "microsoft.extensions.diagnostics.healthchecks/10.0.16": {
+      "archiveSha256": "68e06d0937687405d93fbd0b24b4934a0c63f8a3e3134653eb8b468c772cbec0",
+      "payloadSha256": "eebcbfa6df016aaa27bc30cc491b68310a157da74bcdb559605e0ea550eaad75",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.diagnostics/10.0.15": {
-      "archiveSha256": "4ce4ef67c031c02f49212803aa70e797874167b862092511ee91005457799b11",
-      "payloadSha256": "9778f15e8db97210fd8c360783427ccc92cb2fff5fd21f790d0551ceabefc504",
+    "microsoft.extensions.diagnostics/10.0.16": {
+      "archiveSha256": "699619bfbbc8929538ae2d2ba5f5c63dd476300dc3ea49fcafa45f1871ab8a2f",
+      "payloadSha256": "21fbff9137349483f86871b0799b5149a8faa892e2451c383b39722218295f83",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.fileproviders.abstractions/10.0.15": {
-      "archiveSha256": "5697b966ab76775ffe8a98885f1b38deb4d4601a67de422d37885ab441b98c1a",
-      "payloadSha256": "3030bfa25fddd9175e232ea0eaac531f226aad2ca14a2675f19e9cbdbf209f42",
+    "microsoft.extensions.fileproviders.abstractions/10.0.16": {
+      "archiveSha256": "06f6a2cecf2632b4b84a25401e8eda1afd3dcba00715b0e8b0f4360ba5ecaa71",
+      "payloadSha256": "385b327b7a994dd6e56147c785084e6b47f5e0d61d59d1a52448945ea136ad55",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.fileproviders.physical/10.0.15": {
-      "archiveSha256": "c09c4f11cd677e9845c5f3448389f31f88b4cccab02c74c5f5443b85ecc44441",
-      "payloadSha256": "537759b73e918d4c3b165f8f2531fd5e76a30456cee1c47e98b029ca1fb505cd",
+    "microsoft.extensions.fileproviders.physical/10.0.16": {
+      "archiveSha256": "ab8a1abfcebebf9567ea434eb386a107df31484675fad535112edff02256d8b3",
+      "payloadSha256": "81068ec5f967aa315eb362c39084a7a04a07ed9a50ba12794aa9427c07135875",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.filesystemglobbing/10.0.15": {
-      "archiveSha256": "75d9e90c20cec8bcc1f30e538a54178334392937199e35a830c9854b076dcfe3",
-      "payloadSha256": "2c3462daaa1e796fcc2b52b0400cbe27b5c092671e3cbace22fe325dfb38076c",
+    "microsoft.extensions.filesystemglobbing/10.0.16": {
+      "archiveSha256": "bca766df46d7b6954a5ef73c5aa4f9b6d5d54b5a858d544c047710953ef6f2e1",
+      "payloadSha256": "e7f40f17fb5848a5b470ea1ca1780e2f85db6b628084b28119b17e493ff642e1",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.hosting.abstractions/10.0.15": {
-      "archiveSha256": "54d576ac515ade26b4866f6d35fe8fe916765fe2f6fd6e607cb247b865b565bc",
-      "payloadSha256": "9a4a35119e94eb4e56e5334f299a4ac8c0e2b1dc066f8e63df9e568b386eee43",
+    "microsoft.extensions.hosting.abstractions/10.0.16": {
+      "archiveSha256": "f83d6101903d74690cbca026e10826076c13f657623d5e3eb679b8b6dbfbdbef",
+      "payloadSha256": "8331c241986be1140bb196467a5ab4e75ae53f5e29a415acf9d6aff0d760fc10",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.hosting/10.0.15": {
-      "archiveSha256": "66ac14c505e612f376a2fe5fcfec992588b6a4c1ce82c64a427fe24aa447502c",
-      "payloadSha256": "a8e882e0212fd911f1cc39270e475734b2cc97d8bef6c580e2da4a31cfd6fb31",
+    "microsoft.extensions.hosting/10.0.16": {
+      "archiveSha256": "864603f46812689f84d565ffd8972c5e09b04a73424d9cc3ad3aae604097242b",
+      "payloadSha256": "1be430aad8334d885a9ff4be59b400c985eb7d9701cb0a693e61f7e5819d3e5a",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.http/10.0.15": {
-      "archiveSha256": "8b78e883c3dfacd3350a048f87c192485bff2ea6528105ff5650773eb326aab6",
-      "payloadSha256": "b97cd58a00fc1ecee5bf7b5afc1307fd397980cccbb6d8072da102b246428e73",
+    "microsoft.extensions.http/10.0.16": {
+      "archiveSha256": "f0df55f1c0b631056128c166076d876e0695ece339cbc2d68cac5a46fdd49a92",
+      "payloadSha256": "3b8dc89c2f0b3e601af4fb0c3280ca0a3980e7669c3a173ba474729fab5a853c",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.identity.core/10.0.15": {
-      "archiveSha256": "dd6b52ea658cd85fb3925c64fb2a32fce3070fef0cd29c599d1ee9036548b95b",
-      "payloadSha256": "421d2213bc438b18eda2abda08720260d5c137000776380eb293e4c3ca38d90b",
+    "microsoft.extensions.identity.core/10.0.16": {
+      "archiveSha256": "351d786237e19faa5d8d2511ad5b403e9f190b0f820a58d16a86bb06c69b1567",
+      "payloadSha256": "8cc84cd7cb7a8aca1dda8e846e7daf2e056dfd00878901c33e52cfdc549a9be3",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.identity.stores/10.0.15": {
-      "archiveSha256": "63ebe2ad1190a0896acfd05e1d030a7499a45dcb053a59faf087eba208c7fc2c",
-      "payloadSha256": "7ab5266f57e44d0cc84dfe6bda0f31e1536c0812ed67e95039e88644c152e209",
+    "microsoft.extensions.identity.stores/10.0.16": {
+      "archiveSha256": "824647290e9bba268611bc02e71292e0a8ece68db41b8b9f7b35e4adda2ddba3",
+      "payloadSha256": "3cd1bdb29c3be027d8b1a59aa33e7c512d33c1c50414e4f6a7b876a39c2da99c",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.extensions.localization.abstractions/10.0.10": {
@@ -540,9 +540,9 @@
       "payloadSha256": "cfebce7affbf2d537021df83c738ba1aa9182f843867625dcfd532f64128b5d2",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.logging.abstractions/10.0.15": {
-      "archiveSha256": "e4f897f294eaf318276f6e5d16fbd5b9fc5465d9b088007416beef94062f098b",
-      "payloadSha256": "528518b97979982d29253a7e66d2b5b5732bb49a663794beb90ad9b980415777",
+    "microsoft.extensions.logging.abstractions/10.0.16": {
+      "archiveSha256": "9723ec98158c42bdaded0c849fd3549e8aad48333ec001c46b0d133f8b06f4e4",
+      "payloadSha256": "627281614c5e6f92db144e34e5c616cd77260ab8eb7c59e34299d19c4ad43bce",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.extensions.logging.configuration/10.0.0": {
@@ -550,54 +550,54 @@
       "payloadSha256": "3a6b68776802ea65bc153768e5d67aa6758819584ce30fc90e415f9c345231ff",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.logging.configuration/10.0.15": {
-      "archiveSha256": "5813c37166f42c161b2b416fd4b191c4e6e76bf242e5060c5b700571489d215d",
-      "payloadSha256": "04827a30a0e6b33fcab07d6efcd74a1e36d11e0ab9f2375470974cb46d853090",
+    "microsoft.extensions.logging.configuration/10.0.16": {
+      "archiveSha256": "5ef48182cfc4d7296fdbc37ea8fa0a3af063bf5a763364e9e446238b100a77a4",
+      "payloadSha256": "70b2d43be4ca6a7d83257795b63f7c239b014914f73b893925a07babf5a282e6",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.logging.console/10.0.15": {
-      "archiveSha256": "5a4b4ca73038615b084750b999a69bcbb6aef9a1b59ae1ae45f25ccf69916593",
-      "payloadSha256": "f6379ddd02ede4deac03e1bbd6de32134f31ce42efc8803890e109f080db60a6",
+    "microsoft.extensions.logging.console/10.0.16": {
+      "archiveSha256": "8865079f024389f95982883a94d1e3141e973c6d8ae8ec233ef9889fd8df936d",
+      "payloadSha256": "9c0190d68d9dd339020aaba5c538967f203e9c527b4bae0284c3e7b8cb9fbc0a",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.logging.debug/10.0.15": {
-      "archiveSha256": "d09d6ebbedef3effab64689bf3cc34fa81ae82781da614508d7d7914e2b43e92",
-      "payloadSha256": "746af49b38bae97ff665b19f56cc487fb45767b48c477fc5779e0b4ea210b82a",
+    "microsoft.extensions.logging.debug/10.0.16": {
+      "archiveSha256": "e9603330f3400a14ca8fac7914a3f532786e6c34f254b4a50f9be425a2afdd95",
+      "payloadSha256": "e86e648fc9c498eb06f7d877bd997ace700b01f8be5d2105d55ff75e2f1ed3a8",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.logging.eventlog/10.0.15": {
-      "archiveSha256": "c6f96141dd16d9981974f46fbe9e54f7c035d422d8a59ee2ef693a5abe685ee2",
-      "payloadSha256": "9f70f79309bd65ae45be36747cc7ced70af4a9b1d191ec4eb370153de88b310a",
+    "microsoft.extensions.logging.eventlog/10.0.16": {
+      "archiveSha256": "6f13a7ebbad7aa02ec59867341f8ea00b378ee9f9598e309ef3ea198d90039d0",
+      "payloadSha256": "b89d64471417251f3087fc0e4f0cdfc65c1219d26d0ea4fdd7026423e1630c55",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.logging.eventsource/10.0.15": {
-      "archiveSha256": "96146654e87f31e0f236ef562aee3e075952dbe4fc86c3100101e62906dcd777",
-      "payloadSha256": "044254111de276ed8fea32383d6a8d5898076d63dbad2a54c6a8a9c1d1cfa9f9",
+    "microsoft.extensions.logging.eventsource/10.0.16": {
+      "archiveSha256": "f87e5d534ac510688c47e7f637b69253b50506551f8f68ffe106973617eb1ccd",
+      "payloadSha256": "e6c672c1292d0aef6b6db36d61e392933aafd44dbf88dc783c2890534a74cd6e",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.logging/10.0.15": {
-      "archiveSha256": "35248b4aa3017ab98ec3bc7ef63ab4029c7ea208fd5833dc7d6ec01b78f07f04",
-      "payloadSha256": "0d4c9ae4214092c28436c22ff4ed78758e3a55ad548835387983e0f2d88965c2",
+    "microsoft.extensions.logging/10.0.16": {
+      "archiveSha256": "4cb643f4088572091563fb31a78ef8a3160812dbee03db234a1cedb29f81994e",
+      "payloadSha256": "18ce9c59593234b3788db6c50f097ee0ae3f23be568a01ff7ccfb095dfd76487",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.options.configurationextensions/10.0.15": {
-      "archiveSha256": "11998aedce6a72a896f2ddb3222f173458572aae1e7fee143a867b93aab92ff0",
-      "payloadSha256": "d5a2bf6ca8067f3dbeac6e6b7892e23431dc6cc72508b26e8b2932184930e3dc",
+    "microsoft.extensions.options.configurationextensions/10.0.16": {
+      "archiveSha256": "179ce08e0e1749cce6c206c5220e6672a15c44f13ff83ce880a16b7eb885a080",
+      "payloadSha256": "9b42958e9081ee2ff0a7ec1d01b74f1035883ddb6e5ab66828f8f76cc1eb3d88",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.options.dataannotations/10.0.15": {
-      "archiveSha256": "b542815da8ca8ddabeed5db898dccc6549559d873ee51c21cf3dd360bc4d5073",
-      "payloadSha256": "c318f54938de8979e779f7d246ed019433b6fe2d7c712f588e794b99d58d9f56",
+    "microsoft.extensions.options.dataannotations/10.0.16": {
+      "archiveSha256": "e1d44ca6b1743a50c7d67314fa5c149cf909da3bd23e5765970283c0e377c9ed",
+      "payloadSha256": "5d02f435310479c402c6d241b18f115a892d3ce5ee2785c592a0eb249e1ae0a7",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.options/10.0.15": {
-      "archiveSha256": "f0987e03909500400b6e916daefec5b1efe934a26ec6bf5f060a918d56b4fa63",
-      "payloadSha256": "9bd86cc1ba9bf130063f5b1640936e69ed1eefb019133ff3b86cacdc9173708a",
+    "microsoft.extensions.options/10.0.16": {
+      "archiveSha256": "4f90d08579dc7791da395cfa5943823d4f8f8e031150250e0ed5a2a8d1998680",
+      "payloadSha256": "99e51b29256455dd93991b9db1e68c2235467e508de0bf71378f9df9d07c0ccc",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.primitives/10.0.15": {
-      "archiveSha256": "5be133916801ba62ce03dde9367b7a88e0bebf99f844b598fd22b4f6f360f6c5",
-      "payloadSha256": "0cb3c5cee8e852525e90d47413f31ce0a9aac1fa195fdfd8576ccb2b67b27405",
+    "microsoft.extensions.primitives/10.0.16": {
+      "archiveSha256": "940c23bf8d7b27a99bbcb2b2dd07de4f93914e24cfa0494c8bfb921350913ff4",
+      "payloadSha256": "72ef848c692e02e83fcf0fd8a0364169479107aefa66637dc1eb0e2c433cf41d",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.extensions.timeprovider.testing/10.11.1": {
@@ -605,9 +605,9 @@
       "payloadSha256": "773f135e84dbc5a42fd5efbfb39e26886483850cfb381a94a16de9a201eac407",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "microsoft.extensions.validation/10.0.10": {
-      "archiveSha256": "e5ad58fc2055eb5c0c15d51e1f2dba0b3f8906b9cca52651b0324e67a9a869f3",
-      "payloadSha256": "bf55ccdac476592704ee8e0beb781b3647cd94db8036c522ea5aba02c4c70262",
+    "microsoft.extensions.validation/10.0.16": {
+      "archiveSha256": "b9b730c27cb41be2eb9a1a3d2e1d2315edd594d2600c3d12a63f170dac30cd25",
+      "payloadSha256": "22d7668eb9977fb95862ffeb6ba5177af525249249048e0ad16ded930635dab8",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "microsoft.jsinterop.webassembly/10.0.10": {
@@ -900,14 +900,14 @@
       "payloadSha256": "d5048a41aaced401a61296056e96b65c52036e5cfba6fbd057225ff105c7db07",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "sqlitepclraw.bundle_e_sqlite3/2.1.13": {
-      "archiveSha256": "89a216f8059d09cabcb45ab75ac2f180b733323c27d41cf9a981dc5f5b5c6c0f",
-      "payloadSha256": "05742ab3be08742e342a2802c4bb2f79475c9f73520290a86f15495dae62dce9",
+    "sqlitepclraw.bundle_e_sqlite3/2.1.14": {
+      "archiveSha256": "68b2e8062a383bdce8a0bccac87d19493d2797fd5f8d2745b464644bbc076a3b",
+      "payloadSha256": "a10c3dc64e57c97ad081ccdc8749c436b48033c262aad45c326911849c4518e5",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "sqlitepclraw.core/2.1.13": {
-      "archiveSha256": "d93d5f7ab3f864c47722a2d90048c31a1aac743e153d87b9f4a07589ee2f9daf",
-      "payloadSha256": "5b8dd69c60053ff8b769ff579e93a80ae10bd6ab5e60f12535c1eaf670384671",
+    "sqlitepclraw.core/2.1.14": {
+      "archiveSha256": "699d899a12951f8a790cff8cfd03bc4bb4ca5b8b069f8fa3ca1e8d6a5c19360b",
+      "payloadSha256": "201ec4451e752c3f3417d70dce747654cbe6e52a005a6eaf91184d6e6c646a55",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "sqlitepclraw.lib.e_sqlite3/3.53.3": {
@@ -915,9 +915,9 @@
       "payloadSha256": "2441f373acd6e1aab78d8e38789035866c8704c474e5aa82fd331913a2df44af",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "sqlitepclraw.provider.e_sqlite3/2.1.13": {
-      "archiveSha256": "513ef2ba5d01c14d1e8032d9d2ca2c8985df7ec7d351f0e40917476114ac1f9c",
-      "payloadSha256": "799c1aee034b61731c14a5b46d16a1832eef58bd43656f08105acad6d06d1a42",
+    "sqlitepclraw.provider.e_sqlite3/2.1.14": {
+      "archiveSha256": "d870df546696a372330d592e462fa48d81dccd21ba38277495112905f2147869",
+      "payloadSha256": "725161c221e2d06e37d66e51c6cce2c9552a50cff44744d3dab0487da3b00a69",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "ssh.net/2026.0.0": {
@@ -970,9 +970,9 @@
       "payloadSha256": "a104a38a586e5d77ac197e644d9a07a8127a4ce1de3139d8d7223eec9c1b33bf",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "system.diagnostics.eventlog/10.0.15": {
-      "archiveSha256": "86650a4e4e9369c523ca5670fef6ba76b4a7f25cc9afe8291fce50e4a22a0651",
-      "payloadSha256": "15ee6beb6860976db79873ca9f05e2e62569424090fc07fc0a3b72dc67cb89d9",
+    "system.diagnostics.eventlog/10.0.16": {
+      "archiveSha256": "31ef7d4222a92bac17588bc7fac47f9db30d307f826aae17e5b04ee9bf266a68",
+      "payloadSha256": "9bdce3573469aa7b8c0ef158d13a70e1d2c6e9dbdc29fc79bcebd63c93ad1752",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "system.diagnostics.eventlog/6.0.0": {
@@ -985,14 +985,14 @@
       "payloadSha256": "33053e3a33524c112240b0f47d501eee9c242c9ae48eec056bf701e8501e318c",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "system.security.cryptography.pkcs/10.0.15": {
-      "archiveSha256": "72d349612da39d21ee2ee45dfbcf45c7d80908ccfabd5b64da5ba61c71b46a60",
-      "payloadSha256": "d288a45354160dd858f38489039c1e97e3e25d41e0bc1ddebc4d9e1c8d953b43",
+    "system.security.cryptography.pkcs/10.0.16": {
+      "archiveSha256": "15845e58c1766648db963dd130b023026887e5baa214bc7bdf51d28e32f39305",
+      "payloadSha256": "bbee4fd6dcbb5b0a3f538cd954e7fd608a6abe141802113bec8364206e0a3bce",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "system.security.cryptography.xml/10.0.15": {
-      "archiveSha256": "fd82e0ee2de53b8a683f45838d4b654381a183c1610e6087bbf24bcfa5d6ec7e",
-      "payloadSha256": "4bdc32e8a72ecfda3ee26ceb0d9ea1567158bccca8a1e0651359ade5606a1590",
+    "system.security.cryptography.xml/10.0.16": {
+      "archiveSha256": "23a8d057efaa81452b2364aa209d7207c73f3686e403d7358f1f094d1ed1df79",
+      "payloadSha256": "2459c3b4bbeaed20e8b83bbeb7968921f53fa1f3561cf6adad7a8fbb0662d826",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "terminal.gui/2.5.0": {
@@ -1038,7 +1038,7 @@
   },
   "projects": {
     "scripts/coverage/HVO.SkyMonitor.CoverageGate.csproj": {
-      "graphSha256": "53c116929d2d4311dd12c972629ab8f72f1ee6fce3736012637a8d6a92194221",
+      "graphSha256": "97860b25663cdd33ff1895ddefcd7969685da469355ecaba8f49fc619792a716",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1052,7 +1052,7 @@
       }
     },
     "src/HVO.SkyMonitor.AgentCore/HVO.SkyMonitor.AgentCore.csproj": {
-      "graphSha256": "b4faffa36c67f51cda14cd821c5dc36d2ee8a6e0f62e4b1c0f4308834b1fff09",
+      "graphSha256": "36b2d6ca1c099ab17199540c1290b1049da36e309b3f71dff026943f0f0d28d1",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1066,7 +1066,7 @@
       }
     },
     "src/HVO.SkyMonitor.Astronomy/HVO.SkyMonitor.Astronomy.csproj": {
-      "graphSha256": "0b498633fac66a21ba953866288eb482ae7206352590fe1006b4035317fbf40c",
+      "graphSha256": "fae8718ceb641289c6efba8b1bcdfca2d7b8d7e931942e4d666cb576c88d61b5",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1080,7 +1080,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Cli/HVO.SkyMonitor.CameraAgent.Cli.csproj": {
-      "graphSha256": "c9d103a7018c0b588ba9d6acab8959e4429cf4915d98e36d85592c1ce6bc9eda",
+      "graphSha256": "a5ed48c9249781fbe4ea8c185e87461fe711694fd01d8cf3d3b72744ccf8a552",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"
@@ -1092,15 +1092,15 @@
       ],
       "targets": {
         "imports": [
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets"
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets"
         ],
-        "sha256": "5a5c2509cc117f1125c94afbc8f676687894774f41557496f4af50d97347dfdb"
+        "sha256": "f6a45cc2c46267524047971de414eadde530742b26873a4ee67005c9c9f2cbd6"
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Common/HVO.SkyMonitor.CameraAgent.Common.csproj": {
-      "graphSha256": "a70fa81bf959fd651d4f305ad0fdbe6c039f9627ec833538deb97af48fcfc2cc",
+      "graphSha256": "8ca1096fd136c2721ac772aa8cd2ee24fac5ff9dc5555d6210bd32c6eb09d489",
       "props": {
         "imports": [],
         "sha256": "cbd883281d1b6f28b66c77180af450851c75f511c2384ff8a44ecd64eb7a8dbf"
@@ -1111,15 +1111,15 @@
       "targets": {
         "imports": [
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
         ],
-        "sha256": "a723147e90045d237df5ebc942886796fb1bdd035fd4dd534838874bfd1e147e"
+        "sha256": "efad1488445347d029ff17e5c1ad95789d4ab75b8f49ed8b49461adb4a688565"
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Modules.Zwo/HVO.SkyMonitor.CameraAgent.Modules.Zwo.csproj": {
-      "graphSha256": "1c7bdbec95db9b69e13baa48bb7c795dc70c77c8861adc02b61ac474cb484f24",
+      "graphSha256": "a4a77178f6f4d81a9b11ee389eba06e077666a12b7c4fbc73458f4048c710f16",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1133,7 +1133,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Replay/HVO.SkyMonitor.CameraAgent.Replay.csproj": {
-      "graphSha256": "7309045c93bcb06c15f65a64595ef3eaedf4b1f028576ecbdd1cae21e25ecdfb",
+      "graphSha256": "504e529245e2682dc099149bb95372dc7abb4c19f0bc6dfbd945b62b5d020e0c",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1147,7 +1147,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj": {
-      "graphSha256": "f3292aad18c98c577a521322889870cc09ac51af501b37f690dd4235e419ef20",
+      "graphSha256": "2016db408cdfacddd16c83dd31fb518bff0526db996e3d123e1e1f5948eb3c84",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1161,15 +1161,15 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj": {
-      "graphSha256": "166a73cbd160fee0350808f0950f54b58a3afa9e1ec714dbcc1a5f6420428a04",
+      "graphSha256": "a7111ca140052d454e57053f63410e4754ad6529f76334c4b1d3bc1a6d2c40fe",
       "props": {
         "imports": [
-          "microsoft.entityframeworkcore/10.0.15/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props",
+          "microsoft.entityframeworkcore/10.0.16/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props",
           "microsoft.codeanalysis.analyzers/3.11.0/buildTransitive/Microsoft.CodeAnalysis.Analyzers.props",
-          "microsoft.entityframeworkcore.design/10.0.15/build/net10.0/Microsoft.EntityFrameworkCore.Design.props",
+          "microsoft.entityframeworkcore.design/10.0.16/build/net10.0/Microsoft.EntityFrameworkCore.Design.props",
           "microsoft.aspnetcore.app.internal.assets/10.0.13/build/Microsoft.AspNetCore.App.Internal.Assets.props"
         ],
-        "sha256": "db00492d9d098cc7eff9e4e774a8ae41bd019f4eb8b05196935e7ab0d747fcd8"
+        "sha256": "b6886b8b0c54f23092dfa639022eab00f7f5f4b97209285bbdc5dc28d64e9eec"
       },
       "sources": [
         "https://api.nuget.org/v3/index.json"
@@ -1180,16 +1180,16 @@
           "serilog/4.3.1/buildTransitive/Serilog.targets",
           "mono.texttemplating/3.0.0/buildTransitive/Mono.TextTemplating.targets",
           "microsoft.codeanalysis.analyzers/3.11.0/buildTransitive/Microsoft.CodeAnalysis.Analyzers.targets",
-          "microsoft.aspnetcore.openapi/10.0.15/build/Microsoft.AspNetCore.OpenApi.targets",
+          "microsoft.aspnetcore.openapi/10.0.16/build/Microsoft.AspNetCore.OpenApi.targets",
           "microsoft.aspnetcore.app.internal.assets/10.0.13/buildTransitive/Microsoft.AspNetCore.App.Internal.Assets.targets",
           "asp.versioning.abstractions/10.2.1/buildTransitive/Asp.Versioning.Abstractions.targets",
           "asp.versioning.http/10.2.1/buildTransitive/Asp.Versioning.Http.targets"
         ],
-        "sha256": "aea15ac2f1150d92be36c98be36f2173eccb7ca6b2040713f9537e1898413362"
+        "sha256": "d71a041aa36dd7f0f60eb44198c6382e3e869c520b58dd4c624dc862bfa2eda2"
       }
     },
     "src/HVO.SkyMonitor.Catalog.Sqlite/HVO.SkyMonitor.Catalog.Sqlite.csproj": {
-      "graphSha256": "fb8f5cca1f15c9b55f6525a22c5b685a82c716f613208138f1b8d248d7cef1ff",
+      "graphSha256": "7cf20a5beb3e0c860d6ef349b43d26a098a94c57565b177351d0e0e5146f7de5",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1200,14 +1200,14 @@
       "targets": {
         "imports": [
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
         ],
-        "sha256": "ff29d309aa49af00bf8c65a137bec8c270d8d738aabcd783f1601e6bcf4e3993"
+        "sha256": "c2db38447ec0a09e2ec9e68df4664170c87269e77dd4ab9e2896019dd352fc12"
       }
     },
     "src/HVO.SkyMonitor.Common/HVO.SkyMonitor.Common.csproj": {
-      "graphSha256": "adb330173f4a554577d210b1907981771271f66081d6a88345a1bef79b095ab0",
+      "graphSha256": "2a68d972956bd93c9ee9e34e3ab2dca40986714259f2944efafbfd7bfba9a089",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1223,7 +1223,7 @@
       }
     },
     "src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj": {
-      "graphSha256": "ef4f16c9c41231d7e6b19bb05d8da3f2e4724047abe3db1099059eec57502e5e",
+      "graphSha256": "1048205635cf02055469f5404dd099ecdbaf25a19e5d13f7fd0c93b9a169acd1",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"
@@ -1235,16 +1235,16 @@
       ],
       "targets": {
         "imports": [
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets"
         ],
-        "sha256": "3ee03cad12ffc5a319ca591e94dd905cfef8354c4375bfe684580159650e579f"
+        "sha256": "867aca2fd94b6f92ca6e1149fd656e9035f91d9e28dc795a01b3d253d8395457"
       }
     },
     "src/HVO.SkyMonitor.Deployment.Contracts/HVO.SkyMonitor.Deployment.Contracts.csproj": {
-      "graphSha256": "70e00127a180e85ed8b68ecfe35dbf08f243f2193e420c381d1e315c24c668e3",
+      "graphSha256": "54dd5c2e150e713a47f723bf173f956b9412aa1fab42f8e515b486088ac685b9",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1258,7 +1258,7 @@
       }
     },
     "src/HVO.SkyMonitor.Imaging/HVO.SkyMonitor.Imaging.csproj": {
-      "graphSha256": "b5ad9db3b3e50ba79ca3e12682dc27072d7d99421fc946806bfcf739a0a08ad7",
+      "graphSha256": "7348eedd702d2ece4224826d379e71f4a6e850c1196f848f0826c2ab44bd2c62",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1272,7 +1272,7 @@
       }
     },
     "src/HVO.SkyMonitor.LocalFiles/HVO.SkyMonitor.LocalFiles.csproj": {
-      "graphSha256": "fffcad8f7342090668b34fe18b2bc8aa74fddd970b8e6653cc263ff2dc059ea2",
+      "graphSha256": "bc43cdf5adf80cf76a58c9a30e54240a9b16c36507ecebe11a886f21b8a08662",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1286,7 +1286,7 @@
       }
     },
     "src/HVO.SkyMonitor.Processing/HVO.SkyMonitor.Processing.csproj": {
-      "graphSha256": "e1073c974d07e82db7d513b5ea3fb0e87e573c7db00308b9be6cadc5f40acd85",
+      "graphSha256": "402504889d67e4bbeb22814fac482bcbe84bfc2742dd45cd60cdbd19ae602054",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1300,7 +1300,7 @@
       }
     },
     "src/HVO.SkyMonitor.TerminalUi/HVO.SkyMonitor.TerminalUi.csproj": {
-      "graphSha256": "96aecf13427b82b3f73b4e7c23407218e754c26d8a382774468fb7ea79d0c691",
+      "graphSha256": "d82efab7948fd91a76f4c0a5306628e7ee79e8e38f10fdce879a71c48634afbc",
       "props": {
         "imports": [
           "onigwrap/1.0.11/buildTransitive/netstandard1.0/Onigwrap.props"
@@ -1313,15 +1313,15 @@
       "targets": {
         "imports": [
           "onigwrap/1.0.11/buildTransitive/netstandard1.0/Onigwrap.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets"
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets"
         ],
-        "sha256": "3915287f84b64bbf5d2c12cd43596b15bdb9f5183e1ae991ee76c560cc0c87b1"
+        "sha256": "c4ee43b0cc80c09f40f25c3a6ab39e4593565d1abe8e956e95efd74693a2e00a"
       }
     },
     "src/HVO.SkyMonitor.TestSupport/HVO.SkyMonitor.TestSupport.csproj": {
-      "graphSha256": "57ae83def0a8b88276bf07960fcfc3ce4a6bc6e818a9f174b758296f3d1ca2f0",
+      "graphSha256": "bf8a2ca98eac5e02aef7e8f9f7425137bacdc47e172feeed3e5807cae961571e",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1335,7 +1335,7 @@
       }
     },
     "src/HVO.SkyMonitor.Video.FFmpeg/HVO.SkyMonitor.Video.FFmpeg.csproj": {
-      "graphSha256": "5f2ed8e4c398a4e56c5d1a99df88bfaed86c460c06a5f7b7106d092130735296",
+      "graphSha256": "bb5665987e1982a8fdce7459da6b79bb5851d03b8dbe126039654614f3ff5ad1",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1349,7 +1349,7 @@
       }
     },
     "tests/HVO.SkyMonitor.AgentCore.Tests/HVO.SkyMonitor.AgentCore.Tests.csproj": {
-      "graphSha256": "fb529d6a77bfa7731379b6cbc1b7490131cbdc63b133b1707ce23d93852d24b5",
+      "graphSha256": "376d530f539be0a6bdfd853420ff4aa9e6e79bfd7cddd601504df2af9ac701da",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1385,7 +1385,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Architecture.Tests/HVO.SkyMonitor.Architecture.Tests.csproj": {
-      "graphSha256": "c85309464d33225654b79b3bf57bace7bc6e9078639b903f2d8272b72550715c",
+      "graphSha256": "7bf49f4fca28bc2ecd4b875c21f231947604e83390ed60924a743d43a8575081",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1421,7 +1421,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Astronomy.Tests/HVO.SkyMonitor.Astronomy.Tests.csproj": {
-      "graphSha256": "3b104900dc74656e64ec3c06c3e67f8a333aea1b477f4ecc0cbe67cbb825147c",
+      "graphSha256": "99c594640c060f440c33b6d4c70d091135f4fa6fc5b55409cfe0b6359c1d52fb",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1457,7 +1457,7 @@
       }
     },
     "tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj": {
-      "graphSha256": "ead57487700f117cf49583254ea0e786a3ea2ed403df5d5ef25f72887c54d7f4",
+      "graphSha256": "e6973ee1b64fe69509ff5f68cf2a93bf510f1493558934dd4e91ee04e566559d",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1470,10 +1470,10 @@
           "microsoft.testing.extensions.codecoverage/18.12.0/buildTransitive/net8.0/Microsoft.Testing.Extensions.CodeCoverage.props",
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.props",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.props",
-          "microsoft.extensions.configuration.usersecrets/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.props",
-          "microsoft.entityframeworkcore/10.0.15/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props"
+          "microsoft.extensions.configuration.usersecrets/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.props",
+          "microsoft.entityframeworkcore/10.0.16/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props"
         ],
-        "sha256": "27e7dd2eebfe725bf43c6e7568fd41137d96277aa58ea6270c83553dad988a80"
+        "sha256": "efe0f71debb25112c0c6ee412eff6653d9fd28940edb19b1442b5369ca2e7a49"
       },
       "sources": [
         "https://api.nuget.org/v3/index.json"
@@ -1482,9 +1482,9 @@
         "imports": [
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets",
           "serilog/4.3.1/buildTransitive/Serilog.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.targets",
           "mstest.testframework/4.5.3/buildTransitive/net9.0/MSTest.TestFramework.targets",
           "microsoft.testing.platform/2.5.3/buildTransitive/net9.0/Microsoft.Testing.Platform.targets",
@@ -1495,17 +1495,17 @@
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.targets",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.targets",
           "microsoft.playwright/1.65.1/buildTransitive/Microsoft.Playwright.targets",
-          "microsoft.extensions.configuration.usersecrets/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.targets",
-          "microsoft.aspnetcore.mvc.testing/10.0.15/buildTransitive/net10.0/Microsoft.AspNetCore.Mvc.Testing.targets",
+          "microsoft.extensions.configuration.usersecrets/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.targets",
+          "microsoft.aspnetcore.mvc.testing/10.0.16/buildTransitive/net10.0/Microsoft.AspNetCore.Mvc.Testing.targets",
           "asp.versioning.abstractions/10.2.1/buildTransitive/Asp.Versioning.Abstractions.targets",
           "asp.versioning.http/10.2.1/buildTransitive/Asp.Versioning.Http.targets",
           "coverlet.collector/10.1.0/build/net10.0/coverlet.collector.targets"
         ],
-        "sha256": "9636ec194a7a505cf1b16f27d7b25b8b3bcf87a3da5fef3caae5f3cac40242c3"
+        "sha256": "81136bf24677291bead0cc3c1b2a488128b52398ead22c4e24be1ce50458571d"
       }
     },
     "tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj": {
-      "graphSha256": "4cbfbd31ec77b050b560577ccc71c69739abb6957559788de2ee487ebb590605",
+      "graphSha256": "122ca2a7099cdfbf41f225dad1c16401cb9db03ce55aecc4654ade61be128541",
       "props": {
         "imports": [
           "onigwrap/1.0.11/buildTransitive/netstandard1.0/Onigwrap.props",
@@ -1519,10 +1519,10 @@
           "microsoft.testing.extensions.codecoverage/18.12.0/buildTransitive/net8.0/Microsoft.Testing.Extensions.CodeCoverage.props",
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.props",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.props",
-          "microsoft.extensions.configuration.usersecrets/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.props",
-          "microsoft.entityframeworkcore/10.0.15/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props"
+          "microsoft.extensions.configuration.usersecrets/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.props",
+          "microsoft.entityframeworkcore/10.0.16/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props"
         ],
-        "sha256": "28df7c4c8309464ce25231c3267f47b817a064f0d0f1eb5d3e6a7ede466c524e"
+        "sha256": "59be060b506fc0ff6f05663c7022148451c06c801e63deda5cb463fd406aeb37"
       },
       "sources": [
         "https://api.nuget.org/v3/index.json"
@@ -1530,9 +1530,9 @@
       "targets": {
         "imports": [
           "onigwrap/1.0.11/buildTransitive/netstandard1.0/Onigwrap.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets",
           "serilog/4.3.1/buildTransitive/Serilog.targets",
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.targets",
@@ -1544,17 +1544,17 @@
           "microsoft.testing.extensions.codecoverage/18.12.0/buildTransitive/net8.0/Microsoft.Testing.Extensions.CodeCoverage.targets",
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.targets",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.targets",
-          "microsoft.extensions.configuration.usersecrets/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.targets",
-          "microsoft.aspnetcore.mvc.testing/10.0.15/buildTransitive/net10.0/Microsoft.AspNetCore.Mvc.Testing.targets",
+          "microsoft.extensions.configuration.usersecrets/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Configuration.UserSecrets.targets",
+          "microsoft.aspnetcore.mvc.testing/10.0.16/buildTransitive/net10.0/Microsoft.AspNetCore.Mvc.Testing.targets",
           "asp.versioning.abstractions/10.2.1/buildTransitive/Asp.Versioning.Abstractions.targets",
           "asp.versioning.http/10.2.1/buildTransitive/Asp.Versioning.Http.targets",
           "coverlet.collector/10.1.0/build/net10.0/coverlet.collector.targets"
         ],
-        "sha256": "b701a658b2cefc2ee881dacb28d71a68303006801fb5529c68b9750270f5af49"
+        "sha256": "6dcc8684b8d248bc9c63b2281eb02b8acf121f070a58f52e99b58637aadf43b6"
       }
     },
     "tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj": {
-      "graphSha256": "4b9f598195a638c439629a896d53a0a0b6d0a257202e411e48727b52b1619f9d",
+      "graphSha256": "94e033d63f22953ced4a36b412f223c9f2bafdf3190f4c93341ef8baa2e5c0ea",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1567,19 +1567,19 @@
           "microsoft.testing.extensions.codecoverage/18.12.0/buildTransitive/net8.0/Microsoft.Testing.Extensions.CodeCoverage.props",
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.props",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.props",
-          "microsoft.entityframeworkcore/10.0.15/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props",
+          "microsoft.entityframeworkcore/10.0.16/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props",
           "microsoft.aspnetcore.components.webassembly.authentication/10.0.10/buildTransitive/Microsoft.AspNetCore.Components.WebAssembly.Authentication.props"
         ],
-        "sha256": "c653eb1cdee257679ccdcd95de37f61c6f3b7aca3273f253d132f853c2dd71d1"
+        "sha256": "185697e6a6d8a97636fd60470361fd82b009cf2d8f3c149470f6019f523f3a9e"
       },
       "sources": [
         "https://api.nuget.org/v3/index.json"
       ],
       "targets": {
         "imports": [
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets",
           "serilog/4.3.1/buildTransitive/Serilog.targets",
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.targets",
@@ -1596,11 +1596,11 @@
           "asp.versioning.http/10.2.1/buildTransitive/Asp.Versioning.Http.targets",
           "coverlet.collector/10.1.0/build/net10.0/coverlet.collector.targets"
         ],
-        "sha256": "6b42b256b5de19e619dd30165a1648c0c65a26d7683d5c7e6ecad063062817fd"
+        "sha256": "e04cddf5528221069fcc5fde19a1437214480ac8f611a68b9c070d70d73ca5f2"
       }
     },
     "tests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests.csproj": {
-      "graphSha256": "2a8be3ba30c0b75a12148cbab9a2ccd8bafa1821a662ebc9d3bc48d7ceacbd30",
+      "graphSha256": "2e665c5265ceb7ba1f963e7391aac45c4b30eeb0484faaf0ea24f0250733f67a",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1631,15 +1631,15 @@
           "microsoft.testing.extensions.codecoverage/18.12.0/buildTransitive/net8.0/Microsoft.Testing.Extensions.CodeCoverage.targets",
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.targets",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
           "coverlet.collector/10.1.0/build/net10.0/coverlet.collector.targets"
         ],
-        "sha256": "33a3547bde818109c0910423b231fe3b05a3f6c96be27b6d868baa45b765e415"
+        "sha256": "6bf54427f2c24e41ce03f47cc6e1f3876c1b2394c56064b5873ef8eb59cb3c79"
       }
     },
     "tests/HVO.SkyMonitor.Catalog.Sqlite.Tests/HVO.SkyMonitor.Catalog.Sqlite.Tests.csproj": {
-      "graphSha256": "65efb1ff903643829c84b20053b4517eac9f2b31ae32cf77d0f59a024e7282b1",
+      "graphSha256": "7fce2bb81077b63a87accc20a10625ec3bca819fd9ea176925283a176dd7bccc",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1670,15 +1670,15 @@
           "microsoft.testing.extensions.codecoverage/18.12.0/buildTransitive/net8.0/Microsoft.Testing.Extensions.CodeCoverage.targets",
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.targets",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
           "coverlet.collector/10.1.0/build/net10.0/coverlet.collector.targets"
         ],
-        "sha256": "33a3547bde818109c0910423b231fe3b05a3f6c96be27b6d868baa45b765e415"
+        "sha256": "6bf54427f2c24e41ce03f47cc6e1f3876c1b2394c56064b5873ef8eb59cb3c79"
       }
     },
     "tests/HVO.SkyMonitor.Common.Tests/HVO.SkyMonitor.Common.Tests.csproj": {
-      "graphSha256": "c5c261753ba6e5f101bf1c4624c0b12b9a6cd9f9b68369865738a6b7f79a8f8b",
+      "graphSha256": "c09df9017c471821c2de734d708fc1d089560ed7e491abb23658d99ba619d5a8",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1715,7 +1715,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Deployment.Cli.Tests/HVO.SkyMonitor.Deployment.Cli.Tests.csproj": {
-      "graphSha256": "97eaf32a3a149ab74b73ec12727ecfb1c87eb4e272dfb7d4325c050f74bf65a5",
+      "graphSha256": "b5b6484f41b23c3f12ae01c96058b21228b3733685a7fbe509fc4390c70cfe44",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1752,7 +1752,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Deployment.Distribution.Tests/HVO.SkyMonitor.Deployment.Distribution.Tests.csproj": {
-      "graphSha256": "6053eff9dd42b39c24233f7a41ee2396e9cab7fd2c0b97bd7194aec3a17122b8",
+      "graphSha256": "70999402f1ca58089d342aa18407dc86c9778a7522853d1dc4a51b8150ae946c",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1783,15 +1783,15 @@
           "microsoft.testing.extensions.codecoverage/18.12.0/buildTransitive/net8.0/Microsoft.Testing.Extensions.CodeCoverage.targets",
           "microsoft.codecoverage/18.10.2/build/netstandard2.0/Microsoft.CodeCoverage.targets",
           "microsoft.net.test.sdk/18.10.2/build/net8.0/Microsoft.NET.Test.Sdk.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets",
           "coverlet.collector/10.1.0/build/net10.0/coverlet.collector.targets"
         ],
-        "sha256": "33a3547bde818109c0910423b231fe3b05a3f6c96be27b6d868baa45b765e415"
+        "sha256": "6bf54427f2c24e41ce03f47cc6e1f3876c1b2394c56064b5873ef8eb59cb3c79"
       }
     },
     "tests/HVO.SkyMonitor.Imaging.Tests/HVO.SkyMonitor.Imaging.Tests.csproj": {
-      "graphSha256": "2c8cf1aeb7961984e3f58ff24254f7ec857670678f19052c14973790709cd3b8",
+      "graphSha256": "342d6b4c6975213ed34987b52c1795760b3fe080cf2d60f3f44f1ac0367eed35",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1827,7 +1827,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Processing.Tests/HVO.SkyMonitor.Processing.Tests.csproj": {
-      "graphSha256": "448c170ca37ffd81f9cd8d46ca31eeb1337a91bb15662790a09b56e5213eccbe",
+      "graphSha256": "ca5c534295f1b6250d60b4a8784b73df4f6504b4f85563547494d0a52611ea78",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1863,7 +1863,7 @@
       }
     },
     "tests/HVO.SkyMonitor.TestSupport.Tests/HVO.SkyMonitor.TestSupport.Tests.csproj": {
-      "graphSha256": "4e517901dba67558eab0daab15e07844c411d9de8016d65fdde50c2f893b51b9",
+      "graphSha256": "7025dc2f82452338877cc580faf7edecbc0ce19b106e391e64dcd47470700d3a",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1899,7 +1899,7 @@
       }
     },
     "tools/HVO.SkyMonitor.Deployment.ReleaseTool/HVO.SkyMonitor.Deployment.ReleaseTool.csproj": {
-      "graphSha256": "01956316b71aadd7045de61f91480973637a4e1345ca79742a4144d220cbe9fe",
+      "graphSha256": "0ef6175aec4839447bb70cf2f0ed00de610d8f93f8239c25a6ed2eedd82be124",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1910,14 +1910,14 @@
       "targets": {
         "imports": [
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
         ],
-        "sha256": "ff29d309aa49af00bf8c65a137bec8c270d8d738aabcd783f1601e6bcf4e3993"
+        "sha256": "c2db38447ec0a09e2ec9e68df4664170c87269e77dd4ab9e2896019dd352fc12"
       }
     },
     "tools/HVO.SkyMonitor.VirtualSkyPoc/HVO.SkyMonitor.VirtualSkyPoc.csproj": {
-      "graphSha256": "20a4323f8b341ec73446e764c99708592f1f2dce3231030081ec4750574b519e",
+      "graphSha256": "1c9dc3c2d98732261767bd461e9cdb4b48dfc4c25f684748f25583afb2284ec5",
       "props": {
         "imports": [],
         "sha256": "cbd883281d1b6f28b66c77180af450851c75f511c2384ff8a44ecd64eb7a8dbf"
@@ -1928,11 +1928,11 @@
       "targets": {
         "imports": [
           "sqlitepclraw.lib.e_sqlite3/3.53.3/buildTransitive/net9.0/SQLitePCLRaw.lib.e_sqlite3.targets",
-          "microsoft.extensions.options/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
-          "microsoft.extensions.configuration.binder/10.0.15/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
-          "microsoft.extensions.logging.abstractions/10.0.15/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
+          "microsoft.extensions.options/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Options.targets",
+          "microsoft.extensions.configuration.binder/10.0.16/buildTransitive/netstandard2.0/Microsoft.Extensions.Configuration.Binder.targets",
+          "microsoft.extensions.logging.abstractions/10.0.16/buildTransitive/net8.0/Microsoft.Extensions.Logging.Abstractions.targets"
         ],
-        "sha256": "a723147e90045d237df5ebc942886796fb1bdd035fd4dd534838874bfd1e147e"
+        "sha256": "efad1488445347d029ff17e5c1ad95789d4ab75b8f49ed8b49461adb4a688565"
       }
     }
   },
@@ -1941,6 +1941,6 @@
     "sha256": "4ef9f528ca027157ca455a5b7bd54deddaae38be12827581255c8204d23dd72f",
     "version": "10.0.402"
   },
-  "sourceSha256": "54844a451b9abbc605f221eb0a9e3db4ff585c153549be55b939a5d1f2004a0e",
+  "sourceSha256": "4423daf1c86375fb2a5f87cbe6dafb02f379ca319ef6e8cd876a6d1f30d800a1",
   "version": 1
 }
