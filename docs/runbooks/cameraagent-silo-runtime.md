@@ -1600,7 +1600,8 @@ leave free space above CameraAgent's soft reclamation threshold after install an
 The qualifier reads both thresholds from `/api/internal/deployment/lifecycle/silo/status`
 with the local lifecycle credential. Size the filesystem for the soft threshold plus
 the expected allocated history, processing outputs and State. Supply a filler limit
-large enough to reach 128 MiB below the soft threshold. The actual installed status
+large enough to reach 128 MiB below the hard admission floor in the final drill.
+The first fill targets 128 MiB below the soft threshold. The actual installed status
 must show the filler has entered the band and capture is accepting.
 
 The soft threshold is the hard admission-hold floor plus the 1 GiB recovery margin,
@@ -1630,9 +1631,19 @@ and counts by `skipReason`, including runtime holds and pins. The
 600-second reclamation measurement begins after the dedicated extent is
 allocated and synced. Keep the writer and stock Silo running during this window
 so the stock trash drain provides the physical reclamation. The native report
-counts missed admissions from warmup through a new committed exposure after filler
-removal. Separate failure and restart drills run in the rest of the campaign.
-Focused disk-budget tests exercise hard-hold entry and release at the hysteresis boundary.
+counts missed admissions from warmup through exact pinned reads, `All` and `Display`
+expiry verification, and a new committed exposure after filler removal.
+
+After that measurement, the qualifier holds new expiry so it can compare the
+persisted reclaim ledger across a restart. It tops up the soft band as needed,
+restarts both installed containers, and verifies `/health`, the ledger checkpoint,
+and a fresh exact raw publication. A second filler then brings free space below
+the hard admission floor. The qualifier samples HTTP `503` and Operations
+`disk-pressure` for a full capture interval and checks for zero committed admissions.
+It shrinks the second filler into the hysteresis band to verify that the hold persists
+above the hard floor. Removing the second filler crosses the release floor and
+allows `/health` and a fresh verified capture to recover. The restart and hard hold
+have their own `pressureRestart` and `pressureHardHold` observations in the report.
 
 ```bash
 ./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \

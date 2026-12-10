@@ -668,7 +668,7 @@ public sealed partial class OperationsPage : SiteTimeComponent, IAsyncDisposable
     private static string FormatIso(DateTimeOffset value) =>
         value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
 
-    internal static string FormatBytes(long? bytes)
+    internal static string FormatBytes(decimal? bytes)
     {
         if (bytes is null)
         {

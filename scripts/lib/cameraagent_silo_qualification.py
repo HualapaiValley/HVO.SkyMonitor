@@ -894,7 +894,8 @@ class SiloMemorySamples:
 
     def close(self):
         self.stop.set()
-        self.thread.join()
+        if self.thread.ident is not None:
+            self.thread.join()
         self.ledger.close()
 
     def result(self):
@@ -3926,7 +3927,8 @@ def replacement_restore(runner, docker, root, arch, state, agent, audit, evidenc
 
 def pressure_mount(runner, root):
     mount = runner.run(["findmnt", "--noheadings", "--output", "TARGET", "--target", str(root.parent)]).strip()
-    require(Path(mount) == root.parent and root.parent.stat().st_dev != Path("/").stat().st_dev,
+    require(Path(mount) == root.parent and root.parent.stat().st_dev != Path("/").stat().st_dev and
+            runner.run(["findmnt", "--noheadings", "--output", "FSTYPE", "--target", str(root.parent)]).strip() == "ext4",
             "physical pressure requires a dedicated ext4 mount as the disposable root parent")
 
 
@@ -4097,7 +4099,159 @@ def verify_pressure_availability(agent, pinned, last_copies):
     return [row["captureId"] for row in expired]
 
 
-def pressure_trial(agent, docker, root, state, archive, args, evidence, witness):
+def pressure_health(agent):
+    status, body = agent.api("/health", bounded=5)
+    if status not in (200, 503):
+        return None
+    report = json.loads(body)
+    return {"httpStatus": status, "status": report["status"],
+            **{check["name"]: check["status"] for check in report["checks"]
+               if check["name"] in ("disk-pressure", "silo-storage")}}
+
+
+def healthy_pressure(health):
+    # An unreachable optional archive can degrade the overall report while local storage is ready.
+    return (health and health["httpStatus"] == 200 and health["status"] in ("Healthy", "Degraded") and
+            health.get("disk-pressure") == health.get("silo-storage") == "Healthy")
+
+
+def in_soft_pressure(sample):
+    return (sample["admissionHoldFloorBytes"] < sample["availableBytes"] <= sample["pressureReclamationThresholdBytes"] and
+            sample["pressureReclamationActive"] and sample["captureAdmissionState"] == "accepting")
+
+
+def pressure_restart(agent, docker, app, container, trial, evidence):
+    for child in (app, container):
+        require(docker.owns("container", docker.inspect("container", child)), "pressure resource ownership changed")
+    boundary, cursor = last_committed_admission(agent), raw_publication_cursor(agent)
+    state_path = agent.raw / ".silo/retention-v1.json"
+
+    def checkpoint():
+        saved = json.loads(state_path.read_bytes())
+        if saved.get("attempt") is None and saved.get("lastSettledAttemptId"):
+            return {key: saved.get(key) for key in ("lastSettledAttemptId", "reclaim", "reclaimPending")}
+        return None
+
+    before = retry(checkpoint, 60, "pressure reclaim did not leave a durable settled attempt before restart")
+    capacity = pressure_capacity(agent)
+    require(in_soft_pressure(capacity), "installed restart did not start within the accepting soft pressure band")
+    started = unix_ms()
+    docker.run("container", "restart", app, container, seconds=90)
+    retry(agent.ready, 120, "CameraAgent did not recover readiness after restart under pressure")
+
+    def ready():
+        sample = pressure_capacity(agent)
+        health = pressure_health(agent)
+        return (sample, health) if in_soft_pressure(sample) and healthy_pressure(health) else None
+
+    after, health = retry(ready, 120, "CameraAgent did not recover healthy admissions in the soft pressure band")
+    ready_at = unix_ms()
+    admitted = retry(lambda: next((row for row in admissions(agent.admissions, boundary["cursor"], committed_only=True)
+                                   if row["startedMs"] >= started), None), 120,
+                     "no fresh exposure committed after restart under pressure")
+    verify_capture_continuity(agent, boundary, cursor, "restart under pressure", admitted=admitted)
+    require(checkpoint() == before, "persisted reclaim ledger changed across restart under pressure")
+    result = {"startedUnixMs": started, "readyUnixMs": ready_at, "verifiedUnixMs": unix_ms(),
+              "capacityBefore": capacity, "capacityAfter": after, "health": health,
+              "freshVerifiedCapture": admitted["capture"], "reclaimLedgerPreserved": True,
+              "lastSettledAttemptId": before["lastSettledAttemptId"],
+              "pendingReclaimVersions": len((before["reclaim"] or {}).get("entries", []))}
+    evidence.write({"kind": "check", "check": "pressure-restart", "trial": trial, "result": "pass", **result})
+    return result
+
+
+def pressure_hard_hold(agent, filler, max_fill_bytes, trial, evidence):
+    initial = pressure_capacity(agent)
+    hard = initial["admissionHoldFloorBytes"]
+    amount = initial["availableBytes"] - (hard - PRESSURE_FILL_SLACK_BYTES)
+    require(in_soft_pressure(initial) and 0 < amount <= max_fill_bytes,
+            "installed hard hold requires additional filler within the explicit allocation maximum")
+    boundary, cursor = last_committed_admission(agent), raw_publication_cursor(agent)
+    started = unix_ms()
+
+    def observe_hold(*, below_floor):
+        sample = pressure_capacity(agent)
+        available = sample["availableBytes"]
+        hold_floor = sample["admissionHoldFloorBytes"]
+        release_floor = sample["admissionReleaseFloorBytes"]
+        correct_band = available < hold_floor if below_floor else hold_floor < available < release_floor
+        health = pressure_health(agent)
+        require(correct_band and sample["captureAdmissionState"] == "disk-pressure" and health and
+                health["httpStatus"] == 503 and health["status"] == health.get("disk-pressure") == "Unhealthy",
+                "health and Operations did not confirm the installed admission hold at the expected capacity")
+        return {"capacity": sample, "health": health}
+
+    with filler.open("xb") as output:
+        try:
+            os.posix_fallocate(output.fileno(), 0, amount)
+            os.fsync(output.fileno())
+            capped = observe_hold(below_floor=True)
+            held_at = unix_ms()
+            for _ in range(CADENCE):
+                time.sleep(1)
+                observe_hold(below_floor=True)
+
+            # Return blocks above the hard floor while staying below the release floor.
+            sample = pressure_capacity(agent)
+            midpoint = (sample["admissionHoldFloorBytes"] + sample["admissionReleaseFloorBytes"]) // 2
+            remaining = amount - (midpoint - sample["availableBytes"])
+            require(0 < remaining < amount, "installed hard-hold filler cannot reach the hysteresis band")
+            output.truncate(remaining)
+            os.fsync(output.fileno())
+            hysteresis = observe_hold(below_floor=False)
+            release_started = unix_ms()
+            admissions_while_held = read_sql(agent.admissions, """
+                SELECT COUNT(*) AS count FROM raw_captures WHERE state = 'committed'
+                  AND committed_unix_ms >= ? AND committed_unix_ms <= ?
+                """, (held_at, release_started))[0]["count"]
+            require(admissions_while_held == 0, "capture committed an admission during the installed hard hold")
+        finally:
+            filler.unlink()
+    # The extent is released when the unlinked file closes.
+    def recovered():
+        sample = pressure_capacity(agent)
+        health = pressure_health(agent)
+        return (sample, health) if (sample["availableBytes"] >= sample["admissionReleaseFloorBytes"] and
+                                    sample["captureAdmissionState"] == "accepting" and healthy_pressure(health)) else None
+
+    released, health = retry(recovered, 120, "installed admission hold did not release above the hysteresis floor")
+    healthy_at = unix_ms()
+    admitted = retry(lambda: next((row for row in admissions(agent.admissions, boundary["cursor"], committed_only=True)
+                                   if row["startedMs"] >= release_started), None), 120,
+                     "no fresh exposure committed after the installed admission hold released")
+    verify_capture_continuity(agent, boundary, cursor, "installed admission hold release", admitted=admitted)
+    result = {"startedUnixMs": started, "heldUnixMs": held_at, "releaseStartedUnixMs": release_started,
+              "healthyUnixMs": healthy_at, "admissionsWhileHeld": admissions_while_held,
+              "allocatedHardHoldFillerBytes": amount, "capped": capped, "hysteresis": hysteresis,
+              "released": {"capacity": released, "health": health}, "resumedVerifiedCapture": admitted["capture"]}
+    evidence.write({"kind": "check", "check": "pressure-hard-hold", "trial": trial, "result": "pass", **result})
+    return result
+
+
+def pressure_resilience(agent, docker, app, container, root, trial, policy, max_fill_bytes, evidence):
+    route = LIFECYCLE + "/silo/retention/policy"
+    # Freeze new expiry so the existing durable reclaim checkpoint can be compared across restart.
+    status, _ = agent.api(route, method="PUT", payload={**policy, "expiryHeld": True})
+    require(status == 204, "disposable expiry hold before restart was refused")
+    filler = root / "pressure-restart-allocation"
+    try:
+        capacity = pressure_capacity(agent)
+        amount = 0
+        if not in_soft_pressure(capacity):
+            _, amount = pressure_fill_plan(capacity, max_fill_bytes)
+            with filler.open("xb") as output:
+                os.posix_fallocate(output.fileno(), 0, amount)
+                os.fsync(output.fileno())
+        restart = pressure_restart(agent, docker, app, container, trial, evidence)
+        hold = pressure_hard_hold(agent, root / "pressure-hard-hold-allocation", max_fill_bytes - amount, trial, evidence)
+    finally:
+        filler.unlink(missing_ok=True)
+    status, _ = agent.api(route, method="PUT", payload=policy)
+    require(status == 204, "disposable expiry policy could not be restored after pressure resilience")
+    return {"pressureRestart": restart, "pressureHardHold": hold}
+
+
+def pressure_trial(agent, docker, app, container, root, state, archive, args, evidence, witness):
     trial = args.pressure
     source = deployment_paths(root, state["instance"]) / "silo"
     role = read_sql(agent.catalog, """
@@ -4140,7 +4294,8 @@ def pressure_trial(agent, docker, root, state, archive, args, evidence, witness)
                     "postFaultBoundary": blocked_after, **warmup})
     require(source.stat().st_dev == root.stat().st_dev, "pressure filler and primary Silo must share the dedicated filesystem")
     initial = pressure_capacity(agent)
-    target, amount = pressure_fill_plan(initial, args.max_fill_mib * 2**20)
+    max_fill_bytes = args.max_fill_mib * 2**20
+    pressure_fill_plan(initial, max_fill_bytes)
     require(initial["captureAdmissionState"] == "accepting", "capture was not accepting before pressure fill")
     status, _ = agent.api(base + "/policy", method="PUT", payload=policy)
     require(status == 204, "disposable pressure policy was refused")
@@ -4159,6 +4314,9 @@ def pressure_trial(agent, docker, root, state, archive, args, evidence, witness)
         return sample
 
     try:
+        # Policy setup and live cleanup may change free blocks before this allocation.
+        initial = pressure_capacity(agent)
+        target, amount = pressure_fill_plan(initial, max_fill_bytes)
         with filler.open("xb") as output:
             # Allocate once. Refilling would consume reclaimed blocks and obscure physical recovery.
             os.posix_fallocate(output.fileno(), 0, amount)
@@ -4220,11 +4378,13 @@ def pressure_trial(agent, docker, root, state, archive, args, evidence, witness)
                     "siloNetReclaimedBytes": before - after, "eligibleAllocatedBytes": eligible_bytes,
                     "eligibleReclaimedBytes": reclaimed, "reclaimedFractionWithin600Seconds": fraction,
                     "pressureAdmissionWindow": continuity, "pressureAdmissionWindows": {"warmup": warmup, **windows}})
+    resilience = (pressure_resilience(agent, docker, app, container, root, trial, policy, max_fill_bytes, evidence)
+                  if result == "pass" else {})
     return result, {"reclaimedFractionWithin600Seconds": fraction, "pressureAdmissionMisses": misses,
                     "pressureWarmupAdmissionMisses": warmup["admissionMisses"],
                     "pressureCapacityAtFill": filled, "pressurePhysicalReclaimSeconds": reclaim_seconds,
                     "pressureMinimumHeadroomAboveAdmissionHoldBytes": minimum_headroom,
-                    "pressureAdmissionWindow": continuity, "pressureAdmissionWindows": windows}
+                    "pressureAdmissionWindow": continuity, "pressureAdmissionWindows": windows, **resilience}
 
 
 def witness_output(arg, root):
@@ -5165,7 +5325,7 @@ def main(argv):
                 if args.pressure:
                     scenarios.pop("clean-local", None)
                     pressure_result, pressure_metrics = pressure_trial(
-                        agent, docker, root, state, archive, args, evidence, first)
+                        agent, docker, application, container, root, state, archive, args, evidence, first)
                     scenarios["pressure-" + args.pressure] = pressure_result
                     metrics.update(pressure_metrics)
                     metrics["admissionMisses"] += pressure_metrics["pressureAdmissionMisses"]
@@ -5224,13 +5384,13 @@ def main(argv):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         try:
-            if not keep:
-                cleanup_run(docker, root, instance, expected_root_identity=root_identity)
-                evidence.write({"kind": "cleanup", "result": "pass"})
+            if memory:
+                memory.close()
         finally:
             try:
-                if memory:
-                    memory.close()
+                if not keep:
+                    cleanup_run(docker, root, instance, expected_root_identity=root_identity)
+                    evidence.write({"kind": "cleanup", "result": "pass"})
             finally:
                 evidence.close()
 

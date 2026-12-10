@@ -33,11 +33,11 @@ INSTANCE_LABEL = "io.hvo.skymonitor.instance-id"
 PROJECT_LABEL = "com.docker.compose.project"
 SILO_MEMORY_LIMIT = 2**30
 DOCKER_RESOURCES = {"container", "network", "image", "volume", "compose"}
-DOCKER_VERBS = {"create", "exec", "info", "inspect", "kill", "load", "logs", "ls", "ps", "pull",
+DOCKER_VERBS = {"create", "events", "exec", "info", "inspect", "kill", "load", "logs", "ls", "ps", "pull",
                 "restart", "rm", "run", "start", "stop", "up", "version"}
 _SENSITIVE_LINE = re.compile(
     r"(?i)\b(?:[\w-]*(?:password|passwd|secret|token|credential|access[_-]?key|root[_-]?user|authorization)[\w-]*"
-    r"|bearer|basic)\s*(?:[=:]|\s)"
+    r"|bearer|basic)[\"']?\s*(?:[=:]|\s)"
 )
 
 
@@ -170,7 +170,7 @@ def silo_cgroup_memory(item, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup
                 "currentBytes": current, "anonymousBytes": int(stats["anon"]), "fileBytes": int(stats["file"]),
                 "fileDirtyBytes": int(stats["file_dirty"]), "fileWritebackBytes": int(stats["file_writeback"]),
                 "events": events, "containerOomKilled": item["State"]["OOMKilled"]}
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         # A container exit may remove this generation between Docker inspection and sampling.
         return None
 
