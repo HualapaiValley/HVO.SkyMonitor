@@ -249,14 +249,30 @@ def local_catalog(root):
     return catalog
 
 
+def configure_qualification_exposure(config):
+    # The explicit background overrides both scalar and directional solar light.
+    # Keep the real solar regime and advancing sky for schedule/provenance checks.
+    module = config["module"]
+    module["options"] = {**(module.get("options") or {}), "illuminationMode": "SolarDriven",
+                         "renderSolarSystemDisks": False, "backgroundElectronsPerSecond": 2.0}
+    exposure = "00:00:00.250"
+    for profile in config["schedule"]["setpointProfiles"]:
+        profile.update(exposure=exposure, gain=0)
+    pipeline = config["rig"]["pipeline"]
+    pipeline.update(dayExposure=exposure, nightExposure=exposure, dayGain=0, nightGain=0)
+    if (envelope := pipeline.get("envelope")) is not None:
+        for setting in ("dayDefaults", "twilightDefaults", "nightDefaults"):
+            if (defaults := envelope.get(setting)) is not None:
+                defaults.update(exposure=exposure, gain=0)
+
+
 def configure_scene(root, color, cadence):
     config = json.loads((REPO / f"src/{APP}/cameraagent.sample.json").read_text())
-    for profile in config.get("schedule", {}).get("setpointProfiles", []):
-        profile.update(exposure="00:00:00.250", captureInterval=f"00:00:{cadence:02}")
-    pipeline = config["rig"]["pipeline"]
-    pipeline.update(captureInterval=f"00:00:{cadence:02}", dayExposure="00:00:00.250", nightExposure="00:00:00.250")
-    for setting in ("dayDefaults", "nightDefaults"):
-        pipeline["envelope"][setting]["exposure"] = "00:00:00.250"
+    configure_qualification_exposure(config)
+    interval = f"00:00:{cadence:02}"
+    for profile in config["schedule"]["setpointProfiles"]:
+        profile["captureInterval"] = interval
+    config["rig"]["pipeline"]["captureInterval"] = interval
     if color:
         sensor = config["rig"]["sensor"]
         sensor.update(colorMode="Color", pixelFormat="BayerRggb16", responseMode="BayerRaw")
@@ -1241,7 +1257,7 @@ def write_camera_path(setting, path):
     sync_directory(setting.parent)
 
 
-def installed_camera_fixture(config_path, instance_root, docker, app):
+def installed_camera_fixture(config_path, instance_root, docker, app, *, prepare_capture=False):
     path = canonical(config_path)
     require(path.is_file(), "camera fixture must be a regular JSON file")
     config = json.loads(path.read_text())
@@ -1268,6 +1284,8 @@ def installed_camera_fixture(config_path, instance_root, docker, app):
     )
     pixel = config["rig"]["sensor"]["pixelFormat"]
     require(pixel in CAMERA_PIXEL_FORMATS, "release fixture must use mono or Bayer input")
+    if prepare_capture:
+        configure_qualification_exposure(config)
     private(canonical(instance_root / "config/camera-module.json"), directory=False)
     setting = installed_camera_setting(instance_root, INSTALLER_CAMERA_PATH)
     require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed before configure")
@@ -3466,7 +3484,8 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
         if args.phase == "campaign" and arch == "arm64":
             source["installation"]["nvme"] = nvme_backed(root, runner)
     instance_root = root / "p" / "cameraagents" / state["instance"]
-    source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app))
+    source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app,
+                                           prepare_capture=args.phase == "campaign"))
     if archive:
         archive.configure(instance_root)
     started = time.monotonic()
@@ -4202,7 +4221,7 @@ def pressure_hard_hold(agent, filler, max_fill_bytes, trial, evidence):
             release_started = unix_ms()
             admissions_while_held = read_sql(agent.admissions, """
                 SELECT COUNT(*) AS count FROM raw_captures WHERE state = 'committed'
-                  AND committed_unix_ms >= ? AND committed_unix_ms <= ?
+                  AND exposure_started_unix_ms >= ? AND exposure_started_unix_ms <= ?
                 """, (held_at, release_started))[0]["count"]
             require(admissions_while_held == 0, "capture committed an admission during the installed hard hold")
         finally:
@@ -4230,24 +4249,35 @@ def pressure_hard_hold(agent, filler, max_fill_bytes, trial, evidence):
 
 def pressure_resilience(agent, docker, app, container, root, trial, policy, max_fill_bytes, evidence):
     route = LIFECYCLE + "/silo/retention/policy"
-    # Freeze new expiry so the existing durable reclaim checkpoint can be compared across restart.
-    status, _ = agent.api(route, method="PUT", payload={**policy, "expiryHeld": True})
-    require(status == 204, "disposable expiry hold before restart was refused")
     filler = root / "pressure-restart-allocation"
+    failure = None
     try:
-        capacity = pressure_capacity(agent)
-        amount = 0
-        if not in_soft_pressure(capacity):
-            _, amount = pressure_fill_plan(capacity, max_fill_bytes)
-            with filler.open("xb") as output:
-                os.posix_fallocate(output.fileno(), 0, amount)
-                os.fsync(output.fileno())
-        restart = pressure_restart(agent, docker, app, container, trial, evidence)
-        hold = pressure_hard_hold(agent, root / "pressure-hard-hold-allocation", max_fill_bytes - amount, trial, evidence)
+        # Freeze new expiry so the existing durable reclaim checkpoint can be compared across restart.
+        status, _ = agent.api(route, method="PUT", payload={**policy, "expiryHeld": True})
+        require(status == 204, "disposable expiry hold before restart was refused")
+        try:
+            capacity = pressure_capacity(agent)
+            amount = 0
+            if not in_soft_pressure(capacity):
+                _, amount = pressure_fill_plan(capacity, max_fill_bytes)
+                with filler.open("xb") as output:
+                    os.posix_fallocate(output.fileno(), 0, amount)
+                    os.fsync(output.fileno())
+            restart = pressure_restart(agent, docker, app, container, trial, evidence)
+            hold = pressure_hard_hold(agent, root / "pressure-hard-hold-allocation", max_fill_bytes - amount, trial, evidence)
+        finally:
+            filler.unlink(missing_ok=True)
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        filler.unlink(missing_ok=True)
-    status, _ = agent.api(route, method="PUT", payload=policy)
-    require(status == 204, "disposable expiry policy could not be restored after pressure resilience")
+        try:
+            status, _ = agent.api(route, method="PUT", payload=policy)
+            require(status == 204, "disposable expiry policy could not be restored after pressure resilience")
+        except Exception:
+            if failure is None:
+                raise
+            print("Disposable expiry policy could not be restored after the failed pressure drill.", file=sys.stderr)
     return {"pressureRestart": restart, "pressureHardHold": hold}
 
 
@@ -4608,7 +4638,8 @@ def arguments(argv):
     parser.add_argument("--pre-beta-unattested", action="store_true",
                         help="use pinned development release assets without attestations (ineligible for #1975)")
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--camera-config", help="exact centered VirtualSky camera fixture for the installed release")
+    parser.add_argument("--camera-config", help="centered VirtualSky camera fixture for the installed release "
+                        "(campaign normalizes the synthetic lighting and exposure)")
     parser.add_argument("--archive-profile", help="owner-only JSON for a dedicated stock Silo archive campaign")
     parser.add_argument("--same-route-tcp", action="store_true", help="download benchmark from the archive's iperf3 server")
     parser.add_argument("--synthetic-bayer-seeder", help="built Bayer fixture seeder DLL for a bounded archive diagnostic")

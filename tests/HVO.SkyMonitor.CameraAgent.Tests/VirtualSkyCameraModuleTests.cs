@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
@@ -81,6 +83,76 @@ public sealed partial class VirtualSkyCameraModuleTests
         Assert.IsTrue(disks[0].Direction.AltitudeDegrees > 0,
             "Controlled night background must retain the actual daytime solar geometry.");
         StringAssert.Contains(preview.Metadata.Extra["renderAlgorithm"], SolarDiskRenderPlan.AlgorithmVersion, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow(CameraPixelFormat.Mono16, 0, -90, -18)]
+    [DataRow(CameraPixelFormat.Mono16, 5, -18, 0)]
+    [DataRow(CameraPixelFormat.Mono16, 12, 0, 90)]
+    [DataRow(CameraPixelFormat.Mono16, 18, -18, 0)]
+    [DataRow(CameraPixelFormat.BayerRggb16, 0, -90, -18)]
+    [DataRow(CameraPixelFormat.BayerRggb16, 5, -18, 0)]
+    [DataRow(CameraPixelFormat.BayerRggb16, 12, 0, 90)]
+    [DataRow(CameraPixelFormat.BayerRggb16, 18, -18, 0)]
+    public async Task SiloQualificationLightingProducesDistinctUnclippedRawFrames(
+        CameraPixelFormat format, int hour, int minimumSolarAltitude, int maximumSolarAltitude)
+    {
+        var utc = new DateTimeOffset(2026, 3, 20, hour, 30, 0, TimeSpan.Zero);
+        var config = CreateConfig(format) with
+        {
+            Observatory = new ObservatoryLocation(0, 0, 0, "Etc/UTC"),
+            Module = new CameraModuleDescriptor("VirtualSky", JsonSerializer.SerializeToElement(new
+            {
+                illuminationMode = "SolarDriven",
+                renderSolarSystemDisks = false,
+                backgroundElectronsPerSecond = 2.0,
+                magnitudeZeroElectronsPerSecond = 300,
+                asi174Sensor = new { enabled = format == CameraPixelFormat.Mono16 },
+                asi178Sensor = new { enabled = format == CameraPixelFormat.BayerRggb16 }
+            }))
+        };
+        var token = TestContext.CancellationToken;
+        var module = CreateModule(utc);
+        await using var moduleLifetime = module.ConfigureAwait(false);
+        await module.InitializeAsync(config, token).ConfigureAwait(false);
+        var interval = TimeSpan.FromSeconds(20);
+        var setpoint = new CaptureSetpoint(TimeSpan.FromMilliseconds(250), 0, null, null);
+        var hashes = new HashSet<string>(StringComparer.Ordinal);
+        var maxClipping = 0d;
+        for (var sample = 0; sample < 6; sample++)
+        {
+            var request = new CaptureRequest(utc + sample * interval, interval, CaptureMode.Still, setpoint);
+            var frame = (await module.CaptureAsync(request, token).ConfigureAwait(false)).Frame!;
+            Assert.AreEqual(setpoint.Exposure, frame.Metadata.Exposure);
+            Assert.AreEqual(request.RequestedStartUtc, frame.Metadata.Scene!.VirtualExposure!.CelestialStartUtc);
+            var altitude = double.Parse(frame.Metadata.Extra!["stellarSolarAltitudeDegrees"], CultureInfo.InvariantCulture);
+            Assert.IsTrue(altitude >= minimumSolarAltitude && altitude < maximumSolarAltitude, $"Solar altitude {altitude:F2}°");
+            Assert.IsTrue(hashes.Add(Convert.ToHexString(SHA256.HashData(frame.PixelData.Span))),
+                "The capture duplicated an earlier raw payload.");
+
+            var pixels = MemoryMarshal.Cast<byte, ushort>(frame.PixelData.Span);
+            var white = frame.Layout!.WhiteLevel ?? throw new AssertFailedException("Missing raw white level.");
+            var width = config.Rig.Sensor.WidthPixels;
+            var height = config.Rig.Sensor.HeightPixels;
+            var radius = .98 * Math.Min(width, height) / 2;
+            var clipped = 0;
+            var aperturePixels = 0;
+            for (var y = 0; y < height; y++)
+            {
+                for (var x = 0; x < width; x++)
+                {
+                    var dx = x + .5 - width / 2d;
+                    var dy = y + .5 - height / 2d;
+                    if (dx * dx + dy * dy > radius * radius) continue;
+                    aperturePixels++;
+                    if (pixels[y * width + x] >= white) clipped++;
+                }
+            }
+            maxClipping = Math.Max(maxClipping, (double)clipped / aperturePixels);
+        }
+
+        TestContext.WriteLine($"{format} {utc:HH:mm} UTC: {hashes.Count}/6 distinct raw hashes, max clipping {maxClipping:P4}");
+        Assert.IsLessThan(.05, maxClipping);
     }
 
     [TestMethod]

@@ -62,6 +62,57 @@ public sealed class SiloArchiveTests
     }
 
     [TestMethod]
+    public async Task InvalidatingInFlightProfileRequiresFreshVerificationBeforeAnyReaderSucceeds()
+    {
+        var token = TestContext.CancellationToken;
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        using var store = SiloArchiveStore.Create(fixture.Settings, new FakeTimeProvider(SiloHarness.Start));
+        var oldCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishOldCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var freshCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishFreshCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        fixture.BeforeProfileCheckAsync = requestToken => Interlocked.Increment(ref checks) switch
+        {
+            1 => SignalAndWaitAsync(oldCheckStarted, finishOldCheck, requestToken),
+            2 => SignalAndWaitAsync(freshCheckStarted, finishFreshCheck, requestToken),
+            _ => Task.CompletedTask
+        };
+
+        var first = store.VerifyReadProfileAsync(token).AsTask();
+        try
+        {
+            await oldCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            var joinedOldCheck = store.VerifyReadProfileAsync(token).AsTask();
+            store.InvalidateReadProfile();
+            finishOldCheck.SetResult();
+
+            // Only the original readers can launch the fresh check, after the stale success.
+            await freshCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            var joinedFreshCheck = store.VerifyReadProfileAsync(token).AsTask();
+            Assert.IsFalse(first.IsCompleted);
+            Assert.IsFalse(joinedOldCheck.IsCompleted);
+            Assert.IsFalse(joinedFreshCheck.IsCompleted);
+            finishFreshCheck.SetResult();
+            await Task.WhenAll(first, joinedOldCheck, joinedFreshCheck).WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            await store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(2, checks);
+        }
+        finally
+        {
+            finishOldCheck.TrySetResult();
+            finishFreshCheck.TrySetResult();
+        }
+
+        static Task SignalAndWaitAsync(TaskCompletionSource entered, TaskCompletionSource resume, CancellationToken cancellationToken)
+        {
+            entered.SetResult();
+            return resume.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    [TestMethod]
     public async Task ConcurrentRestoreReadersShareOneUnreachableCheckAndRecoverImmediately()
     {
         var token = TestContext.CancellationToken;

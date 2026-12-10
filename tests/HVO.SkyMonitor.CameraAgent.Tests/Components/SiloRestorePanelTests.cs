@@ -99,6 +99,45 @@ public sealed class SiloRestorePanelTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void StoragePanelShowsExactThresholdBytesInTooltips(bool hasStateThreshold)
+    {
+        using var context = new BunitContext();
+        var capacity = new CameraAgentSiloCapacity(64 << 20, 32 << 20, 1024, 32 << 20, 1024, 0, 0, 0, 0, 0, 0, 0)
+        {
+            PressureReclamationThresholdBytes = 7169,
+            AdmissionHoldFloorBytes = 2051,
+            AdmissionReleaseFloorBytes = 4098,
+            StateAdmissionHoldFloorBytes = hasStateThreshold ? 3076 : null
+        };
+        var operations = new Mock<ICameraAgentSiloOperations>();
+        operations.Setup(service => service.ReadStatus()).Returns(new CameraAgentSiloOperationsStatus(
+            "local-only", "silo-ready", true, "accepting", capacity, 0, 0, 1024, 32, 0, 1024,
+            "idle", null, new("disabled", null), []));
+        ConfigureSiloUi(context, operations: operations.Object);
+
+        var panel = context.Render<SiloStorageStatus>();
+
+        panel.WaitForAssertion(() =>
+        {
+            var rows = panel.FindAll(".silo-capacity > div")
+                .ToDictionary(row => row.QuerySelector("dt")!.TextContent, StringComparer.Ordinal);
+            var pressure = rows["Pressure reclamation"].QuerySelector("span")!;
+            var floors = rows["Admission hold / release floors"].QuerySelectorAll("span");
+            var stateFloor = rows["State admission hold floor"].QuerySelector("dd")!;
+            Assert.AreEqual("7.0 KiB", pressure.TextContent);
+            Assert.AreEqual("7,169 B", pressure.GetAttribute("title"));
+            Assert.AreEqual("2.0 KiB", floors[0].TextContent);
+            Assert.AreEqual("2,051 B", floors[0].GetAttribute("title"));
+            Assert.AreEqual("4.0 KiB", floors[1].TextContent);
+            Assert.AreEqual("4,098 B", floors[1].GetAttribute("title"));
+            Assert.AreEqual(hasStateThreshold ? "3.0 KiB" : "Unavailable", stateFloor.TextContent);
+            Assert.AreEqual(hasStateThreshold ? "3,076 B" : null, stateFloor.GetAttribute("title"));
+        });
+    }
+
+    [TestMethod]
     public void StoragePanelShowsActiveCaptureProfileAndRefreshesProjection()
     {
         using var context = new BunitContext();
