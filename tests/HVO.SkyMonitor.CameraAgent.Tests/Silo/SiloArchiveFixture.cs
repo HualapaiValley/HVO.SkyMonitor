@@ -47,6 +47,7 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
     internal string? StallKey { get; set; }
     internal string? WrongVersionHeaderKey { get; set; }
     internal Func<CancellationToken, Task>? BeforeProfileCheckAsync { get; set; }
+    internal Action<CancellationToken>? ObserveProfileConnection { get; set; }
     internal TaskCompletionSource Stalled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int LegalHoldWrites => Volatile.Read(ref _legalHoldWrites);
 
@@ -161,6 +162,7 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
                     await response.WriteAsync("<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>").ConfigureAwait(false);
                     return;
                 case "object-lock":
+                    ObserveProfileConnection?.Invoke(context.Features.GetRequiredFeature<IConnectionLifetimeFeature>().ConnectionClosed);
                     if (BeforeProfileCheckAsync is { } beforeProfileCheck)
                         await beforeProfileCheck(context.RequestAborted).ConfigureAwait(false);
                     await response.WriteAsync("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>").ConfigureAwait(false);

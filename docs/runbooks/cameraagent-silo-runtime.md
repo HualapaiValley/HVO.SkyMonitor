@@ -1575,7 +1575,9 @@ connectivity in the disposable archive environment, then create the owner-only
 `disconnected` and `reconnected` files. The qualifier checks live archive state,
 local admissions and exact restore. The optional TCP measurement runs the
 host's `iperf3` in reverse mode from the disposable CameraAgent container's
-network namespace. Install `iperf3` and allow `nsenter --net` on the host.
+network namespace. On the disposable qualification host, install `iperf3` and
+run the qualifier as root or scope `nsenter --net` privileges to the qualification
+account on that host.
 Serve TCP port 5201 at the same uniquely resolved archive address and ensure
 its traffic traverses the same route as the archive HTTPS traffic.
 The qualifier retains periodic status and journal positions, state or error
