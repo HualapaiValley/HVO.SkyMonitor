@@ -19,6 +19,57 @@ public sealed class SiloS3ObjectStoreTests
     private static readonly byte[] Json = """{"generation":1}"""u8.ToArray();
 
     [TestMethod]
+    public async Task ResponseBodyReusesReadDeadlineAndDetachesPreviousCaller()
+    {
+        using var source = new ObservedBody();
+        using var stream = new SiloS3ResponseStream(new GetObjectResponse { ResponseStream = source }, Descriptor, TimeSpan.FromSeconds(10));
+        using var firstCaller = new CancellationTokenSource();
+        using var secondCaller = new CancellationTokenSource();
+        var buffer = new byte[1];
+        Assert.AreEqual(1, await stream.ReadAsync(buffer.AsMemory(), firstCaller.Token).ConfigureAwait(false));
+        var deadlineToken = source.Token;
+        source.Stall = true;
+        var pending = stream.ReadAsync(buffer.AsMemory(), secondCaller.Token).AsTask();
+        Assert.AreEqual(deadlineToken, source.Token);
+        await firstCaller.CancelAsync().ConfigureAwait(false);
+        Assert.IsFalse(source.Token.IsCancellationRequested);
+
+        await secondCaller.CancelAsync().ConfigureAwait(false);
+        var canceled = await Assert.ThrowsAsync<OperationCanceledException>(() => pending).ConfigureAwait(false);
+        Assert.AreEqual(secondCaller.Token, canceled.CancellationToken);
+        source.Stall = false;
+        Assert.AreEqual(1, await stream.ReadAsync(buffer.AsMemory()).ConfigureAwait(false));
+        Assert.AreNotEqual(deadlineToken, source.Token);
+    }
+
+    [TestMethod]
+    public async Task StalledResponseBodyMapsDeadlineToArchiveUnreachable()
+    {
+        using var source = new ObservedBody { Stall = true };
+        using var stream = new SiloS3ResponseStream(new GetObjectResponse { ResponseStream = source },
+            Descriptor with { StoreClass = SiloStoreClass.Archive }, TimeSpan.FromMilliseconds(50));
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var error = await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(async () =>
+            await stream.ReadAsync(new byte[1].AsMemory(), guard.Token).ConfigureAwait(false)).ConfigureAwait(false);
+        Assert.AreEqual(SiloArchiveStore.UnreachableReason, error.Reason);
+        Assert.IsFalse(guard.IsCancellationRequested);
+    }
+
+    private sealed class ObservedBody() : MemoryStream(Payload)
+    {
+        public CancellationToken Token { get; private set; }
+        public bool Stall { get; set; }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Token = cancellationToken;
+            if (Stall)
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            return await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
     [DataRow(nameof(SiloRetentionClass.Full), null, "application/octet-stream")]
     [DataRow(nameof(SiloRetentionClass.Full), "unknown", "application/octet-stream")]
     [DataRow(nameof(SiloRetentionClass.Full), "application/fits", "application/octet-stream")]

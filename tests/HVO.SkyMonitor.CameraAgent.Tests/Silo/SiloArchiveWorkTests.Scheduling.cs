@@ -6,11 +6,31 @@ using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using HVO.SkyMonitor.CameraAgent.Tests.Orbital;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 
 public sealed partial class SiloArchiveWorkTests
 {
+    [TestMethod]
+    public async Task BackgroundPacingIsBoundedAndCancelableDuringSaturatedRestores()
+    {
+        var clock = new FakeTimeProvider();
+        var token = TestContext.CancellationToken;
+        var saturated = SiloArchiveWorker.RestoreReadLimit - 1;
+        Assert.IsTrue(SiloArchiveWorker.PaceArchiveVerificationAsync(saturated - 1, clock, token).IsCompletedSuccessfully);
+        var wait = SiloArchiveWorker.PaceArchiveVerificationAsync(saturated, clock, token);
+        clock.Advance(TimeSpan.FromMilliseconds(99));
+        Assert.IsFalse(wait.IsCompleted);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        await wait.ConfigureAwait(false);
+
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(token);
+        wait = SiloArchiveWorker.PaceArchiveVerificationAsync(saturated, clock, stopping.Token);
+        await stopping.CancelAsync().ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => wait).ConfigureAwait(false);
+    }
+
     [TestMethod]
     [DoNotParallelize]
     [Timeout(150_000, CooperativeCancellation = true)]

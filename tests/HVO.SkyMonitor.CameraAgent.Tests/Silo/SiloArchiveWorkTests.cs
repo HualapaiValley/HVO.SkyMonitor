@@ -152,6 +152,49 @@ public sealed partial class SiloArchiveWorkTests
         await closedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
     }
 
+    [TestMethod]
+    public async Task BackgroundBatchesReuseTransportRecheckProfileAndRotateChangedCredentials()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        var observed = new System.Collections.Concurrent.ConcurrentQueue<CancellationToken>();
+        fixture.ObserveProfileConnection = observed.Enqueue;
+
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(observed.TryDequeue(out var first));
+        Assert.IsTrue(observed.TryDequeue(out var second));
+        Assert.AreEqual(first, second);
+        Assert.IsFalse(first.IsCancellationRequested);
+
+        fixture.Settings["SecretKey"] = "NewFixtureSecret";
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(observed.TryDequeue(out var replacement));
+        Assert.AreNotEqual(first, replacement);
+        await WaitForCloseAsync(first).ConfigureAwait(false);
+
+        fixture.Settings["ReplicationEnabled"] = "false";
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        await WaitForCloseAsync(replacement).ConfigureAwait(false);
+        Assert.IsEmpty(observed);
+
+        async Task WaitForCloseAsync(CancellationToken connection)
+        {
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = connection.Register(() => closed.TrySetResult());
+            await closed.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        }
+    }
+
     private static async Task<(CameraAgentSiloArchiveRead Request, SiloPublishedMember Member)> PrepareArchiveReadAsync(
         SiloHarness silo, SiloInstalledStorage source, SiloTestStore store, SiloArchiveFixture fixture, SiloArchiveWorker worker,
         CancellationToken token)

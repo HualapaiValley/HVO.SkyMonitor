@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -209,7 +210,8 @@ internal sealed record SiloProbe(SiloProbeStatus Status, SiloExactLocator Locato
 
 internal static class SiloVerifier
 {
-    private const int ReadBufferSize = 81920;
+    private const int ReadBufferSize = 128 * 1024;
+    internal const int ScratchWriteSize = 256 * 1024;
     private const int MaximumPreallocatedCaptureBytes = 64 * 1024 * 1024;
 
     /// <summary>
@@ -269,42 +271,88 @@ internal static class SiloVerifier
                 ? GC.AllocateUninitializedArray<byte>((int)expectedLength) : null;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var captured = captureMismatch || (captureBytes && bytes is null) ? new MemoryStream() : null;
-            var buffer = new byte[bytes is null ? ReadSize(maximumBytes, ReadBufferSize) : 1];
-            long length = 0;
-            while (true)
+            var capacity = bytes is null ? ReadSize(maximumBytes, destination is null ? ReadBufferSize : ScratchWriteSize) : 1;
+            var buffer = ArrayPool<byte>.Shared.Rent(capacity);
+            byte[]? spare = null;
+            ValueTask pendingWrite = default;
+            try
             {
-                var target = bytes is not null && length < bytes.Length
-                    ? bytes.AsMemory((int)length, (int)Math.Min(bytes.Length - length, ReadBufferSize))
-                    : buffer.AsMemory(0, ReadSize(maximumBytes - length, buffer.Length));
-                int read;
+                long length = 0;
+                var staged = 0;
+                while (true)
+                {
+                    var target = bytes is not null && length < bytes.Length
+                        ? bytes.AsMemory((int)length, (int)Math.Min(bytes.Length - length, ReadBufferSize))
+                        : buffer.AsMemory(staged, ReadSize(maximumBytes - length, capacity - staged));
+                    int read;
+                    try
+                    {
+                        read = await opened.Content.ReadAsync(target, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (IOException exception) when (exception is not SiloStoreUnavailableException)
+                    {
+                        return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "read-error");
+                    }
+                    if (read > maximumBytes - length)
+                        return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "length-exceeds-identity");
+
+                    length += read;
+                    if (bytes is not null)
+                        hash.AppendData(target.Span[..read]);
+                    else
+                        staged += read;
+                    // S3 can return short reads at TLS record boundaries. Hash and write full staging chunks.
+                    if (staged == capacity || (read == 0 && staged > 0))
+                    {
+                        var chunk = buffer.AsMemory(0, staged);
+                        hash.AppendData(chunk.Span);
+                        if (destination is not null)
+                        {
+                            var previous = pendingWrite;
+                            pendingWrite = default;
+                            await previous.ConfigureAwait(false);
+                            if (read > 0)
+                            {
+                                // Keep at most one scratch write in flight while filling the other chunk from S3.
+                                spare ??= ArrayPool<byte>.Shared.Rent(capacity);
+                                pendingWrite = destination.WriteAsync(chunk, cancellationToken);
+                                (buffer, spare) = (spare, buffer);
+                            }
+                            else
+                            {
+                                await destination.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+                            }
+                        }
+                        else if (captured is not null)
+                            await captured.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+                        staged = 0;
+                    }
+                    if (read == 0) break;
+                }
+                var finalWrite = pendingWrite;
+                pendingWrite = default;
+                await finalWrite.ConfigureAwait(false);
+                var mismatch = length != expectedLength ? "length-mismatch" :
+                    string.Equals(Convert.ToHexStringLower(hash.GetHashAndReset()), expectedSha256, StringComparison.Ordinal)
+                        ? null : "sha256-mismatch";
+                return new(mismatch is null ? SiloProbeStatus.Verified : SiloProbeStatus.Damaged,
+                    locator, clock.GetUtcNow(), mismatch ?? SiloFormats.ExactGetSha256)
+                {
+                    Bytes = (mismatch is null ? captureBytes : captureMismatch) ? bytes ?? captured?.ToArray() : null
+                };
+            }
+            finally
+            {
                 try
                 {
-                    read = await opened.Content.ReadAsync(target, cancellationToken).ConfigureAwait(false);
+                    await pendingWrite.ConfigureAwait(false);
                 }
-                catch (IOException exception) when (exception is not SiloStoreUnavailableException)
+                finally
                 {
-                    return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "read-error");
-                }
-                if (read == 0) break;
-                if (read > maximumBytes - length)
-                {
-                    return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "length-exceeds-identity");
-                }
-                length += read;
-                hash.AppendData(target.Span[..read]);
-                if ((destination ?? captured) is { } output)
-                {
-                    await output.WriteAsync(target[..read], cancellationToken).ConfigureAwait(false);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    if (spare is not null) ArrayPool<byte>.Shared.Return(spare);
                 }
             }
-            var mismatch = length != expectedLength ? "length-mismatch" :
-                string.Equals(Convert.ToHexStringLower(hash.GetHashAndReset()), expectedSha256, StringComparison.Ordinal)
-                    ? null : "sha256-mismatch";
-            return new(mismatch is null ? SiloProbeStatus.Verified : SiloProbeStatus.Damaged,
-                locator, clock.GetUtcNow(), mismatch ?? SiloFormats.ExactGetSha256)
-            {
-                Bytes = (mismatch is null ? captureBytes : captureMismatch) ? bytes ?? captured?.ToArray() : null
-            };
         }
         catch (SiloStoreUnavailableException exception)
         {
@@ -345,18 +393,24 @@ internal static class SiloVerifier
             return null;
         }
         using var buffer = new MemoryStream();
-        var chunk = new byte[ReadSize(maximumBytes, ReadBufferSize)];
-        int read;
-        while ((read = await opened.Content.ReadAsync(chunk.AsMemory(0, ReadSize(maximumBytes - buffer.Length, chunk.Length)),
-            cancellationToken).ConfigureAwait(false)) > 0)
+        var capacity = ReadSize(maximumBytes, ReadBufferSize);
+        var chunk = ArrayPool<byte>.Shared.Rent(capacity);
+        try
         {
-            if (read > maximumBytes - buffer.Length)
+            int read;
+            while ((read = await opened.Content.ReadAsync(chunk.AsMemory(0, ReadSize(maximumBytes - buffer.Length, capacity)),
+                cancellationToken).ConfigureAwait(false)) > 0)
             {
-                throw new SiloInvalidObjectException(locator.Key, "the metadata object exceeds its bound");
+                if (read > maximumBytes - buffer.Length)
+                    throw new SiloInvalidObjectException(locator.Key, "the metadata object exceeds its bound");
+                await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
             }
-            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            return buffer.ToArray();
         }
-        return buffer.ToArray();
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
     }
 
     internal static void ValidateMetadataReadLimit(long maximumBytes, string parameterName)

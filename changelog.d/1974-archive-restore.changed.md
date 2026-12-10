@@ -1,0 +1,1 @@
+- Archive restores use less CPU and fewer scratch writes while continuing to verify the exact version before sending it. (#1974)

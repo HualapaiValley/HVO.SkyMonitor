@@ -25,8 +25,10 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private const int MaxReplicaRetrySeconds = 16;
     private static readonly TimeSpan AttemptLimit = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan ReadLimit = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan RestoreContentionDelay = TimeSpan.FromMilliseconds(100);
     private readonly SiloArchiveReplicaRepair _replicaRepair = new(clock);
     private readonly SiloArchiveReadPool _archiveReads = new(clock);
+    private readonly SiloArchiveReadPool _archiveVerification = new(clock);
     private int _downloadsInProgress;
     private long _archiveScratchBytes;
     private PrefixRetry? _prefixRetry;
@@ -44,6 +46,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     {
         base.Dispose();
         _archiveReads.Dispose();
+        _archiveVerification.Dispose();
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) => RunLoopAsync(stoppingToken);
@@ -94,6 +97,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         {
             var settings = Settings;
             enabled = settings.GetValue("ReplicationEnabled", false);
+            if (!enabled) _archiveVerification.Reset();
             if (!enabled && !HasArchiveConfiguration(settings))
             {
                 Volatile.Write(ref _index, null);
@@ -120,7 +124,10 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 return (Publish(new("disabled", null, storeId, bucket, VerifiedCutoff: disabled?.Cutoff, LatestVerifiedReceipt: disabled?.Latest)), false);
             }
             if (!bound || source is null)
+            {
+                _archiveVerification.Reset();
                 throw new SiloArchiveException("blocked", "archive-source-binding-mismatch");
+            }
 
             var bindingVerified = source.BindingVerified;
             index = await TryOpenIndexAsync(source, marker, create: bindingVerified, stoppingToken).ConfigureAwait(false);
@@ -128,7 +135,8 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 throw new SiloArchiveException("pending", "archive-local-publication-index-pending");
 
             ArgumentNullException.ThrowIfNull(index);
-            using var archive = SiloArchiveStore.Create(settings, marker, clock);
+            using var archiveLease = _archiveVerification.Rent(SiloArchiveStore.ReadConnection(settings, marker));
+            var archive = archiveLease.Store;
             string? verifiedSha;
             (verifiedPrefix, verifiedSha) = await index.ReadPrefixAsync(stoppingToken).ConfigureAwait(false);
             writerHead = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position;
@@ -139,15 +147,17 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             await index.DiscoverAsync(source.Index, DiscoverLimit, stoppingToken).ConfigureAwait(false);
             await VerifyArchiveAsync(archive, index, stoppingToken).ConfigureAwait(false);
             var repairHeadsBeforeBatch = _replicaRepair.SuccessfulHeads;
-            if (source.SourceVersionMetadata is { } metadata)
-                archive.RepairMissingVersionAsync = (replica, token) => _replicaRepair.TriggerAsync(metadata, replica, token);
+            archive.RepairMissingVersionAsync = source.SourceVersionMetadata is { } metadata
+                ? (replica, token) => _replicaRepair.TriggerAsync(metadata, replica, token) : null;
             var verification = new SiloArchiveVerification(archive, clock);
             var due = await index.ReadDueAsync(clock.GetUtcNow(), VerifyLimit, stoppingToken).ConfigureAwait(false);
             var receiptProgress = false;
-            foreach (var work in due)
+            for (var attempt = 0; attempt < due.Count; attempt++)
             {
+                if (attempt > 0)
+                    await PaceArchiveVerificationAsync(Volatile.Read(ref _downloadsInProgress), clock, stoppingToken).ConfigureAwait(false);
                 if (source.Retention.ReadUnsettledTarget() is not null) break;
-                receiptProgress |= await VerifyAttemptAsync(source, archive, verification, index, work, stoppingToken).ConfigureAwait(false);
+                receiptProgress |= await VerifyAttemptAsync(source, archive, verification, index, due[attempt], stoppingToken).ConfigureAwait(false);
             }
 
             var (position, head, prefix) = await AdvancePrefixAsync(source, archive, index, verifiedPrefix, verifiedSha, stoppingToken)
@@ -175,6 +185,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidOperationException &&
             !stoppingToken.IsCancellationRequested)
         {
+            _archiveVerification.Reset();
             (state, reason) = ("failed", "archive-configuration-or-evidence-invalid");
         }
         catch (Exception) when (!stoppingToken.IsCancellationRequested)
@@ -207,6 +218,10 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             backlog?.Oldest is { } oldest ? Math.Max(0, (long)(now - oldest).TotalSeconds) : null,
             backlog?.Cutoff, backlog?.Latest)), continuePromptly);
     }
+
+    // A batch starts immediately and adds at most three short waits even if all download slots stay busy.
+    internal static Task PaceArchiveVerificationAsync(int downloads, TimeProvider clock, CancellationToken cancellationToken) =>
+        downloads >= RestoreReadLimit - 1 ? Task.Delay(RestoreContentionDelay, clock, cancellationToken) : Task.CompletedTask;
 
     private async ValueTask VerifyArchiveAsync(SiloArchiveStore archive, SiloArchiveIndex index, CancellationToken cancellationToken)
     {
@@ -677,12 +692,13 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                     Access = FileAccess.ReadWrite,
                     Mode = FileMode.CreateNew,
                     Share = FileShare.Delete,
-                    BufferSize = 64 * 1024,
-                    Options = FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose,
+                    BufferSize = 1,
+                    Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose,
                     UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
                 });
             File.Delete(scratch.Name);
             await verification.CopyAsync(selected, scratch, deadline.Token).ConfigureAwait(false);
+            SiloArchiveScratchAdvice.PrepareForRead(scratch.SafeFileHandle);
             scratch.Position = 0;
             var result = new CameraAgentSiloArchiveContent("reachable", scratch, selected.Identity.Sha256)
             {
