@@ -132,6 +132,50 @@ public sealed class SiloBoundedReadTests
         CollectionAssert.AreEqual(payload, scratch.ToArray());
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ExactCopyDrainsFailedScratchWriteAndPreservesReadFailure(bool damagedRead)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var token = timeout.Token;
+        const int chunkSize = SiloVerifier.ScratchWriteSize;
+        var store = new SiloTestStore("local-silo", "instance-bucket");
+        var payload = new byte[chunkSize + 1];
+        var version = store.Plant(Key, payload);
+        var readFailure = damagedRead
+            ? (Exception)new IOException("Remote stream ended with a read error.")
+            : new InvalidOperationException("Remote stream rejected the read.");
+        var readFailed = false;
+        store.ReadContentOverride = _ => new ShortReads(payload, position =>
+        {
+            if (position <= chunkSize) return;
+            readFailed = true;
+            throw readFailure;
+        });
+        var pendingWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var scratch = new CountingScratch { BeforeWrite = cancellation => pendingWrite.Task.WaitAsync(cancellation) };
+
+        var copy = SiloVerifier.CopyVerifiedAsync(store, store.Locator(Key, version), payload.Length, SiloHash.Sha256(payload),
+            TimeProvider.System, scratch, token).AsTask();
+        Assert.IsTrue(readFailed);
+        CollectionAssert.AreEqual(new[] { chunkSize }, scratch.Writes);
+        Assert.IsFalse(copy.IsCompleted);
+        pendingWrite.SetException(new IOException("Scratch write failed."));
+
+        if (damagedRead)
+        {
+            var result = await copy.WaitAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(SiloProbeStatus.Damaged, result.Status);
+            Assert.AreEqual("read-error", result.Detail);
+        }
+        else
+        {
+            var observed = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => copy.WaitAsync(token)).ConfigureAwait(false);
+            Assert.AreSame(readFailure, observed);
+        }
+    }
+
     private sealed class ShortReads(byte[] bytes, Action<long>? observe = null) : MemoryStream(bytes)
     {
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)

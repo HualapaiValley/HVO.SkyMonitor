@@ -144,7 +144,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
                 {
                     _readProfileVerifiedAt = null;
                     // Publish the shared task before the owner starts any S3 work.
-                    ownedCheck = new();
+                    ownedCheck = new(TaskCreationOptions.RunContinuationsAsynchronously);
                     check = _readProfileCheck = ownedCheck.Task.Unwrap();
                 }
             }
