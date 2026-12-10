@@ -15,6 +15,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Endpoints;
 
@@ -127,6 +128,7 @@ public sealed partial class CameraAgentLifecycleEndpointsTests
             using var response = await client.PostAsJsonAsync(ArchiveReadRoute, read, token).ConfigureAwait(false);
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             Assert.IsTrue(response.Headers.CacheControl?.NoStore);
+            Assert.AreEqual(member.Length, response.Content.Headers.ContentLength);
             Assert.AreEqual(member.Sha256, response.Headers.GetValues("X-HVO-Content-Sha256").Single());
             Assert.AreEqual(member.Locator.VersionId, response.Headers.GetValues("X-HVO-Object-Version-Id").Single());
             CollectionAssert.AreEqual(silo.Local.Read(member.Locator.Key, member.Locator.VersionId),
@@ -202,5 +204,60 @@ public sealed partial class CameraAgentLifecycleEndpointsTests
         builder.Services.AddSingleton<ICameraAgentSiloArchive>(services =>
             new SiloArchiveWorker(builder.Configuration, services, TimeProvider.System, NullLogger<SiloArchiveWorker>.Instance));
         return builder;
+    }
+
+    [TestMethod]
+    public async Task ArchiveResponseHoldsItsSlotUntilAnInProgressDownloadIsAborted()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        var builder = ArchiveHostBuilder();
+        var slotReleased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var body = new StalledArchiveBody();
+        using var verified = new CameraAgentSiloArchiveContent("reachable", body);
+        verified.HoldDownloadSlot(() => slotReleased.TrySetResult());
+        var archive = new Mock<ICameraAgentSiloArchive>(MockBehavior.Strict);
+        archive.Setup(service => service.ReadAsync(It.IsAny<CameraAgentSiloArchiveRead>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(verified);
+        builder.Services.AddSingleton(archive.Object);
+        var host = builder.Build();
+        await using var hostLease = host.ConfigureAwait(false);
+        host.MapCameraAgentLifecycleEndpoints();
+        await host.StartAsync(token).ConfigureAwait(false);
+        using var handler = new SocketsHttpHandler { MaxResponseDrainSize = 0 };
+        using var client = new HttpClient(handler) { BaseAddress = new(host.Urls.Single()) };
+        client.DefaultRequestHeaders.Add("X-HVO-Installation-Token", ArchiveToken);
+        using var request = new HttpRequestMessage(HttpMethod.Post, ArchiveReadRoute)
+        {
+            Content = JsonContent.Create(new CameraAgentSiloArchiveRead(new("store", "bucket", "group", "1",
+                1, 2, 0, 1, 3, "receipt-version", new string('a', 64)), "artifact", "1"))
+        };
+
+        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
+        {
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(512 * 1024L, response.Content.Headers.ContentLength);
+            await body.Stalled.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            Assert.IsFalse(slotReleased.Task.IsCompleted);
+        }
+
+        await slotReleased.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        Assert.IsFalse(body.CanRead);
+    }
+
+    private sealed class StalledArchiveBody() : MemoryStream(new byte[512 * 1024])
+    {
+        public TaskCompletionSource Stalled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Assert.IsLessThanOrEqualTo(256 * 1024, buffer.Length);
+            if (Position > 0)
+            {
+                Stalled.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            }
+            return await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
     }
 }
