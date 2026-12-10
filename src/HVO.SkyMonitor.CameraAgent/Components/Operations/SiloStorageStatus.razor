@@ -77,9 +77,12 @@
                 {
                     <div><dt>Silo filesystem headroom</dt><dd>@Bytes(capacity.AvailableBytes) free of @Bytes(capacity.TotalBytes)</dd></div>
                     <div><dt>Installer reserve</dt><dd>@Bytes(capacity.InstallerReserveBytes)</dd></div>
+                    <div><dt>Pressure reclamation</dt><dd>@(capacity.PressureReclamationActive ? "Active" : "Inactive") · @ThresholdBytes(capacity.PressureReclamationThresholdBytes) threshold</dd></div>
+                    <div><dt>Admission hold / release floors</dt><dd>@ThresholdBytes(capacity.AdmissionHoldFloorBytes) / @ThresholdBytes(capacity.AdmissionReleaseFloorBytes)</dd></div>
                     @if (capacity.StateAvailableBytes is { } stateAvailable)
                     {
                         <div><dt>State filesystem headroom</dt><dd>@Bytes(stateAvailable) free · @Bytes(capacity.StateInstallerReserveBytes) reserved</dd></div>
+                        <div><dt>State admission hold floor</dt><dd>@ThresholdBytes(capacity.StateAdmissionHoldFloorBytes)</dd></div>
                     }
                     <div><dt>Catalog / cleanup reserves</dt><dd>@Bytes(capacity.CatalogReserveBytes) / @Bytes(capacity.CleanupReserveBytes)</dd></div>
                     <div><dt>Capture reserve during restores</dt><dd>@Bytes(capacity.RestoreCaptureReserveBytes)</dd></div>

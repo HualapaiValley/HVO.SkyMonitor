@@ -498,7 +498,7 @@ maintaining display history.
 | Optional setting | Effect |
 | --- | --- |
 | `CameraAgent:Silo:DataRoot` | Set this to the Silo data directory as seen by CameraAgent. A read-only mount is sufficient. On Linux, CameraAgent can then measure allocated blocks in `.minio.sys/tmp/.trash` as well as filesystem headroom. When omitted, CameraAgent uses the State filesystem's headroom and has no trash sample. Use that default when State and Silo share a filesystem. |
-| `CameraAgent:Silo:ReclaimCaptureHourBytes` | Set this positive byte count from the allocation budget for one hour of capture at the installed cadence. It defaults to half of `MaximumStagedBytes`. The pending measured-allocation limit is the smaller of this setting and 5% of Silo filesystem capacity. |
+| `CameraAgent:Silo:ReclaimCaptureHourBytes` | Set this positive byte count from the worst-case physical allocation for one hour of capture at the installed cadence, including derived products. It defaults to half of `MaximumStagedBytes`. It sets the capture-rate allowance in the early pressure band. The pending measured-allocation limit is the smaller of this setting and 5% of Silo filesystem capacity. |
 
 After a resize or data-root change, CameraAgent starts measuring from the new
 baseline. A jump in free space or a smaller trash count at that point earns no
@@ -1596,15 +1596,28 @@ verification, and credits each exact payload version once across the archive
 windows.
 
 Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
-have initial installer headroom and room for the test allocations. The default fixture holds
+leave free space above CameraAgent's soft reclamation threshold after install and warmup.
+The qualifier reads both thresholds from `/api/internal/deployment/lifecycle/silo/status`
+with the local lifecycle credential. Size the filesystem for the soft threshold plus
+the expected allocated history, processing outputs and State. Supply a filler limit
+large enough to reach 128 MiB below the soft threshold. The actual installed status
+must show the filler has entered the band and capture is accepting.
+
+The soft threshold is the hard admission-hold floor plus the 1 GiB recovery margin,
+room for both staging queues at their byte limit, and 615 seconds of the configured
+capture allocation rate. The 615 seconds cover a 15-second sweep and a 600-second
+physical reclaim budget. The status panel shows the live free bytes, both floors,
+and whether pressure reclamation is active. The hard floor still includes the
+installer reserve, catalog and cleanup allowances, and current reservations.
+Admission still waits for the existing recovery margin after a hard hold.
+
+The default fixture holds
 the newest 100 committed raws directly and up to 128 available outputs per processing node
 with `MaximumWindowInputs` set to 32. `CombinedPreview` uses `RollingCombination` with a
 five-capture window, so the oldest protected preview can hold four earlier raw inputs.
 The resulting raw protection depth is 132 captures (128 + 5 − 1). At a 20-second cadence,
 plan space for up to 149 more captures and their processing products during the 2,980-second
-warmup, in addition to initial history and the free-space reserve. Free space must still
-exceed the fill target when filler allocation begins. Supply the maximum
-permitted filler allocation in MiB. For archive-enabled trials supply
+warmup, in addition to initial history and the free-space reserve. For archive-enabled trials supply
 a fresh archive profile each time. On the qualifier's request file, apply the
 archive-only disconnect or cap, then write the corresponding owner-only
 `disconnect-archive-observed` or `fill-archive-observed` control file.
@@ -1615,7 +1628,11 @@ last copy from after the fault. The archive-disabled trial also waits for an eli
 age out of processing protection. On failure, `events.jsonl` retains the final raw-version preview
 and counts by `skipReason`, including runtime holds and pins. The
 600-second reclamation measurement begins after the dedicated extent is
-allocated and synced.
+allocated and synced. Keep the writer and stock Silo running during this window
+so the stock trash drain provides the physical reclamation. The native report
+counts missed admissions from warmup through a new committed exposure after filler
+removal. Separate failure and restart drills run in the rest of the campaign.
+Focused disk-budget tests exercise hard-hold entry and release at the hysteresis boundary.
 
 ```bash
 ./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
@@ -1632,6 +1649,21 @@ allocated and synced.
   --pressure full --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/full" --output "$EVIDENCE_PARENT/full"
 ```
+
+For a bounded Bayer archive diagnostic on an installed development commit, build
+[the synthetic seeder](../../scripts/silo-qualification-seed.cs)
+with `dotnet build scripts/silo-qualification-seed.cs -c Release -o "$SEED_BUILD"`.
+Pass the absolute path to `HVO.SkyMonitor.CameraAgent.SiloQualificationSeed.dll`
+via `--synthetic-bayer-seeder`. Use a
+Bayer RGGB16 fixture, dedicated archive profile, at least 12 GiB for the generated
+payloads on both stores in addition to runtime headroom, and the same tooling and
+installed artifact commit. The qualifier seeds 384 distinct 32 MiB captures through
+durable ingress and publication with at least two seconds between write starts.
+Their historical timestamps keep the 20-second fixture cadence. The source Silo
+keeps the shipped 1 GiB limit. The campaign records cgroup v2 memory, file cache,
+and OOM counters in `source-silo-memory.jsonl` starting as the installer creates
+the container. Docker OOM events remain in the evidence when a restart replaces
+the cgroup between samples. This bounded diagnostic produces a smoke report.
 
 The `--replacement-restore` drill uses the seal, stage, retire, and activate
 operations from the installer verified with `SHA256SUMS` and GitHub provenance

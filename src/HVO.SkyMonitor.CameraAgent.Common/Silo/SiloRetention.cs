@@ -151,7 +151,7 @@ internal sealed class SiloRetention(
             if (!(await index.ReadAuthorityAsync(cancellationToken).ConfigureAwait(false)).CompleteThroughPrefixEnd)
                 return ("catalog-authority-incomplete", [], default, false);
             var now = clock.GetUtcNow();
-            var pressure = budget.AdmissionRelease is not null;
+            var pressure = budget.IsReclamationPressureActive();
             var plan = await PlanAsync(policy, saved, now, pressure, snapshot, readNoDetection, cancellationToken).ConfigureAwait(false);
             return ("no-eligible-versions", plan, now, pressure);
         }, cancellationToken).ConfigureAwait(false);
@@ -264,7 +264,7 @@ internal sealed class SiloRetention(
                 skipReason = "expiry-held";
                 if (policy.ExpiryHeld) return null;
                 var holds = await readHolds(cancellationToken).ConfigureAwait(false);
-                var fresh = (await PlanAsync(policy, saved, clock.GetUtcNow(), budget.AdmissionRelease is not null, holds,
+                var fresh = (await PlanAsync(policy, saved, clock.GetUtcNow(), budget.IsReclamationPressureActive(), holds,
                     readNoDetection, cancellationToken, planned.Locator).ConfigureAwait(false)).SingleOrDefault();
                 skipReason = fresh?.SkipReason ?? "candidate-changed";
                 if (fresh is null || !SameDecision(planned, fresh)) return null;

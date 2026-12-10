@@ -543,6 +543,9 @@ public sealed partial class SiloStockStoreTests
         var ingress = services.GetRequiredService<RawCaptureIngress>();
         var config = await services.GetRequiredService<ICameraAgentConfigurationLoader>().LoadAsync(token).ConfigureAwait(false);
         var timestamp = DateTimeOffset.UtcNow.Subtract(template.Controls.EffectiveExposure).AddSeconds(-5);
+        // A fast health transition can reach this drill before the deployment is five seconds old.
+        if (config.DeploymentLocation is { } location && timestamp < location.EffectiveFromUtc)
+            timestamp = location.EffectiveFromUtc;
         var firstSubmission = MakeRawSubmission(template, timestamp);
         var first = await ingress.AcceptAsync(config, firstSubmission, token).ConfigureAwait(false);
         Assert.IsNotNull(first);

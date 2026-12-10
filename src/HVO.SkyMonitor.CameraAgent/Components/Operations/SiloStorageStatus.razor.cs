@@ -46,6 +46,9 @@ public sealed partial class SiloStorageStatus : SiteTimeComponent, IDisposable
 
     private static string Bytes(long? bytes) => bytes is { } known ? OperationsPage.FormatBytes(known) : "Unavailable";
 
+    private static string ThresholdBytes(decimal? bytes) =>
+        bytes is { } known ? known.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) + " B" : "Unavailable";
+
     private static string ProfileLabel(string profile) => profile switch
     {
         "local-with-archive" => "Local Silo with replication",
