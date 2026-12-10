@@ -62,7 +62,8 @@ FIXTURE_CAMERA_FILE = "state/raw/qualification-camera.json"
 WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
 ARCHIVE_CATCH_UP_SECONDS = 300
 ARCHIVE_STATUS_SAMPLE_SECONDS = 10
-ARCHIVE_RESTORE_READERS = 8
+# Leave one slot available under CameraAgent's eight-read limit.
+ARCHIVE_RESTORE_READERS = 7
 # Match the shipped appsettings and installer pipeline defaults, checked by the qualification tests.
 FIXTURE_MAXIMUM_WINDOW_INPUTS = 32
 FIXTURE_ROLLING_WINDOW_SIZE = 5

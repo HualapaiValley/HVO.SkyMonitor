@@ -31,10 +31,10 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
     internal SiloArchiveMarker Marker { get; } = marker;
 
     private static readonly TimeSpan ReadProfileLifetime = TimeSpan.FromSeconds(30);
-    private readonly SemaphoreSlim _readProfileGate = new(1, 1);
+    private readonly object _readProfileGate = new();
+    private Task? _readProfileCheck;
     private long? _readProfileVerifiedAt;
     private long _readProfileGeneration;
-    private long _verifiedReadProfileGeneration;
 
     internal Func<SiloExactLocator, CancellationToken, ValueTask>? RepairMissingVersionAsync { get; set; }
 
@@ -112,26 +112,75 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     private static SiloArchiveException Unreachable() => new("blocked", UnreachableReason);
 
-    internal void InvalidateReadProfile() => Interlocked.Increment(ref _readProfileGeneration);
+    internal void InvalidateReadProfile()
+    {
+        lock (_readProfileGate)
+        {
+            _readProfileGeneration++;
+            _readProfileCheck = null;
+            _readProfileVerifiedAt = null;
+        }
+    }
 
     internal async ValueTask VerifyReadProfileAsync(CancellationToken cancellationToken)
     {
-        await _readProfileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        while (true)
         {
-            var generation = Volatile.Read(ref _readProfileGeneration);
-            if (_verifiedReadProfileGeneration == generation && _readProfileVerifiedAt is { } verifiedAt &&
-                clock.GetElapsedTime(verifiedAt) < ReadProfileLifetime)
-                return;
+            cancellationToken.ThrowIfCancellationRequested();
+            Task check;
+            long generation;
+            var ownsCheck = false;
+            lock (_readProfileGate)
+            {
+                generation = _readProfileGeneration;
+                if (_readProfileVerifiedAt is { } verifiedAt && clock.GetElapsedTime(verifiedAt) < ReadProfileLifetime)
+                    return;
 
-            _readProfileVerifiedAt = null;
-            await VerifyAsync(cancellationToken).ConfigureAwait(false);
-            _verifiedReadProfileGeneration = generation;
-            _readProfileVerifiedAt = clock.GetTimestamp();
+                if (_readProfileCheck is { IsCompleted: false } inFlight)
+                {
+                    check = inFlight;
+                }
+                else
+                {
+                    _readProfileVerifiedAt = null;
+                    check = _readProfileCheck = CheckReadProfileAsync(generation, cancellationToken);
+                    ownsCheck = true;
+                }
+            }
+
+            // The initiating reader holds its store lease until the check ends. Other readers can leave independently.
+            if (ownsCheck)
+            {
+                await check.ConfigureAwait(false);
+            }
+            else
+            {
+                try
+                {
+                    await check.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (check.IsCanceled && !cancellationToken.IsCancellationRequested)
+                {
+                    // The initiating reader canceled. A remaining reader can start another check.
+                    continue;
+                }
+            }
+
+            lock (_readProfileGate)
+            {
+                if (generation == _readProfileGeneration)
+                    return;
+            }
         }
-        finally
+    }
+
+    private async Task CheckReadProfileAsync(long generation, CancellationToken cancellationToken)
+    {
+        await VerifyAsync(cancellationToken).ConfigureAwait(false);
+        lock (_readProfileGate)
         {
-            _readProfileGate.Release();
+            if (generation == _readProfileGeneration)
+                _readProfileVerifiedAt = clock.GetTimestamp();
         }
     }
 
@@ -379,7 +428,6 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     public void Dispose()
     {
-        _readProfileGate.Dispose();
         client.Dispose();
         transport.Dispose();
     }
@@ -408,21 +456,7 @@ internal sealed class SiloArchiveTransport : HttpClientFactory, IDisposable
             };
             chain.CustomTrustStore.AddRange(_authority);
             chain.ApplicationPolicy.Add(new Oid(ServerAuth));
-            _client = new HttpClient(new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseProxy = false,
-                UseCookies = false,
-                ConnectTimeout = TimeSpan.FromSeconds(5),
-                SslOptions = new SslClientAuthenticationOptions
-                {
-                    CertificateChainPolicy = chain,
-                    RemoteCertificateValidationCallback = static (_, certificate, _, errors) =>
-                        errors == SslPolicyErrors.None && certificate is X509Certificate2 leaf &&
-                        leaf.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(extension =>
-                            extension.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == ServerAuth))
-                }
-            });
+            _client = new HttpClient(CreateHandler(chain));
         }
         catch (CryptographicException exception)
         {
@@ -430,6 +464,23 @@ internal sealed class SiloArchiveTransport : HttpClientFactory, IDisposable
             throw new ArgumentException("The archive authority could not be parsed.", nameof(pem), exception);
         }
     }
+
+    internal static SocketsHttpHandler CreateHandler(X509ChainPolicy chain) => new()
+    {
+        AllowAutoRedirect = false,
+        UseProxy = false,
+        UseCookies = false,
+        ConnectTimeout = TimeSpan.FromSeconds(5),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        SslOptions = new SslClientAuthenticationOptions
+        {
+            CertificateChainPolicy = chain,
+            RemoteCertificateValidationCallback = static (_, certificate, _, errors) =>
+                errors == SslPolicyErrors.None && certificate is X509Certificate2 leaf &&
+                leaf.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(extension =>
+                    extension.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == ServerAuth))
+        }
+    };
 
     public override HttpClient CreateHttpClient(IClientConfig clientConfig) => _client;
     public override bool UseSDKHttpClientCaching(IClientConfig clientConfig) => false;

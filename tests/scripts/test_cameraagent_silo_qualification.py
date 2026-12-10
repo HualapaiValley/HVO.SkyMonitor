@@ -686,6 +686,25 @@ class StartupTests(unittest.TestCase):
                     self.assertEqual(.2, now)
                     self.assertEqual(2, request.call_count)
 
+    def test_store_fails_fast_on_permanent_authenticated_readiness_errors(self):
+        client = Mock()
+        client.getresponse.return_value.status = 200
+        store = S3("localhost", 9000, "fixture", "example", "secret")
+        for status, code in ((403, "AccessDenied"), (503, "UnknownServiceError")):
+            payload = f"<Error><Code>{code}</Code></Error>".encode()
+            connection, refusal = self.exact_read(status, version=None, payload=payload)
+            with self.subTest(status=status, code=code), \
+                    patch.object(store, "open", return_value=(connection, refusal)) as request, \
+                    patch.object(qualification.http.client, "HTTPConnection", return_value=client), \
+                    patch.object(qualification.time, "sleep") as sleep, \
+                    self.assertRaisesRegex(QualificationError, f"HTTP {status} s3Code='{code}'"):
+                qualification.wait_store("localhost", 9000, s3=store)
+            request.assert_called_once()
+            self.assertEqual(("GET", ""), request.call_args.args)
+            self.assertEqual({"versioning": ""}, request.call_args.kwargs["query"])
+            sleep.assert_not_called()
+            connection.close.assert_called_once()
+
     def test_agent_waits_for_local_silo_health_even_when_first_boot_is_queryable(self):
         with tempfile.TemporaryDirectory() as parent:
             agent = qualification.Agent(Path(parent), 1, "token", Mock())
@@ -3633,8 +3652,9 @@ class RestoreTests(unittest.TestCase):
         latest = 7 * 24 * 3600_000
         ranges = []
         results = []
+        extra_hour_members = [(f"hour-{index}", f"payload-{index}", "v1") for index in range(7)]
         members = {
-            "hour": [("a", "first", "v1"), ("b", "shared", "v2")],
+            "hour": [("a", "first", "v1"), ("b", "shared", "v2"), *extra_hour_members],
             "day": [("c", "shared", "v2"), ("d", "middle", "v3")],
             "week": [("e", "last", "v4")],
         }
@@ -3662,21 +3682,22 @@ class RestoreTests(unittest.TestCase):
             return {"admissionsObserved": 0 if end == 1040 else 1, "publicationsObserved": 1}
 
         with patch.object(archive, "restore_archive_lane", side_effect=transfer), \
+                patch.object(qualification, "ThreadPoolExecutor", wraps=qualification.ThreadPoolExecutor) as executor, \
                 patch.multiple(qualification, read_sql=sql, capture_metrics=overlap,
                                retry=lambda action, *_args: action(),
                                unix_ms=Mock(side_effect=(1010, 1020, 1030, 1040, 1050, 1060))), \
                 patch.object(qualification.time, "monotonic", side_effect=(now, now + 1, now + 20) * 3):
             rates = archive.exact_windows(agent, ledger, resources)
-        self.assertEqual({ "a", "b", "d", "e" }, set(results))
-        self.assertEqual(4, len(results))
+        self.assertEqual([call(max_workers=7), call(max_workers=1), call(max_workers=1)], executor.call_args_list)
+        self.assertCountEqual(["a", "b", "d", "e", *(group for group, _, _ in extra_hour_members)], results)
         self.assertEqual([(latest - 3600_000, latest), (latest - 24 * 3600_000, latest - 3600_000),
                           (0, latest - 24 * 3600_000)], ranges)
-        self.assertEqual((2000, 1000, 1000), tuple(rates[f"restore{window}Mbps"] for window in ("Hour", "Day", "Week")))
+        self.assertEqual((9000, 1000, 1000), tuple(rates[f"restore{window}Mbps"] for window in ("Hour", "Day", "Week")))
         self.assertEqual((1, 0, 1), tuple(rates["archiveRestoreWindows"][window]["admissionsObserved"]
                                          for window in ("hour", "day", "week")))
         self.assertEqual(5, rates["archiveReceiptP99Seconds"])
-        self.assertEqual(10_000_000_000, rates["archiveWeekVerifiedBytes"])
-        self.assertEqual([2, 1, 1], [entry.args[0]["verifiedVersions"] for entry in ledger.write.call_args_list])
+        self.assertEqual(27_500_000_000, rates["archiveWeekVerifiedBytes"])
+        self.assertEqual([9, 1, 1], [entry.args[0]["verifiedVersions"] for entry in ledger.write.call_args_list])
 
     def test_refuses_batch_with_changed_availability(self):
         agent = Mock()

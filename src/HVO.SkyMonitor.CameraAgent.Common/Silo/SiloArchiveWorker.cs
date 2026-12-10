@@ -99,6 +99,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 Volatile.Write(ref _index, null);
                 _prefixRetry = null;
                 _unreachableArchive = null;
+                _archiveReads.Reset();
                 ResetArchiveGauges();
                 return (Publish(new("disabled", null)), false);
             }
@@ -626,6 +627,8 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         }
         FileStream? scratch = null;
         SiloArchiveReadPool.Lease? lease = null;
+        // A failed profile check is already retryable. Invalidate only for faults after it succeeds.
+        SiloArchiveStore? verifiedArchive = null;
         long scratchBytes = 0;
         var releaseSlot = true;
         try
@@ -648,6 +651,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(ReadLimit);
             await archive.VerifyReadProfileAsync(deadline.Token).ConfigureAwait(false);
+            verifiedArchive = archive;
             var verification = new SiloArchiveVerification(archive, clock);
             var evidence = await verification.ReadReceiptAsync(
                 new(new(receipt.ReceiptGeneration, receipt.ReceiptSequence), receipt.ReceiptSha256, receipt.ReceiptVersionId),
@@ -692,7 +696,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         catch (SiloArchiveException exception)
         {
             if (exception.State is "blocked" or "failed" && exception.Reason != "archive-copy-policy-expired")
-                lease?.Store.InvalidateReadProfile();
+                verifiedArchive?.InvalidateReadProfile();
             cancellationToken.ThrowIfCancellationRequested();
             return new(exception.Reason == "archive-copy-policy-expired" ? "policy-expired" :
                 exception.State == "pending" ? "missing" : exception.State);
@@ -700,7 +704,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception) || exception is UnauthorizedAccessException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            lease?.Store.InvalidateReadProfile();
+            verifiedArchive?.InvalidateReadProfile();
             return new("blocked");
         }
         catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidOperationException or JsonException)
@@ -708,7 +712,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             if (lease is null)
                 _archiveReads.Reset();
             else
-                lease.Store.InvalidateReadProfile();
+                verifiedArchive?.InvalidateReadProfile();
             return new("failed");
         }
         finally

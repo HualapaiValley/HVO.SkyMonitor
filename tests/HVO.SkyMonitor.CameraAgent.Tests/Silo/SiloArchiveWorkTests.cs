@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -19,28 +20,18 @@ public sealed partial class SiloArchiveWorkTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
-    public async Task BoundedArchiveDownloadsHoldTheirSlotsAndRejectDamagedExactBytes()
+    public async Task BoundedArchiveDownloadsHoldTheirSlots()
     {
         var token = TestContext.CancellationToken;
         using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
         var (settings, store) = LocalStore();
         InstallBinding(settings, store);
         using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
-        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
         var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
         await using var fixtureLifetime = fixture.ConfigureAwait(false);
-        fixture.Settings["ReadScratchRoot"] = silo.RootPath;
-        var capture = await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, 1), token).ConfigureAwait(false);
         using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
         using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
-        await worker.RunCycleAsync(token).ConfigureAwait(false);
-        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
-        silo.Clock.Advance(TimeSpan.FromSeconds(2));
-        await worker.RunCycleAsync(token).ConfigureAwait(false);
-        var receipt = (await worker.FindAsync(capture.GroupId, capture.RevisionId, token).ConfigureAwait(false))?.Receipt;
-        Assert.IsNotNull(receipt);
-        var member = capture.Members[0];
-        var request = new CameraAgentSiloArchiveRead(receipt, member.ArtifactId, member.ArtifactRevision);
+        var (request, member) = await PrepareArchiveReadAsync(silo, source, store, fixture, worker, token).ConfigureAwait(false);
         var markerReads = fixture.Gets(SiloArchiveStore.MarkerKey);
         var responses = await Task.WhenAll(Enumerable.Range(0, SiloArchiveWorker.RestoreReadLimit)
             .Select(_ => worker.ReadAsync(request, token).AsTask())).ConfigureAwait(false);
@@ -61,6 +52,55 @@ public sealed partial class SiloArchiveWorkTests
         {
             foreach (var response in responses) response.Dispose();
         }
+    }
+
+    [TestMethod]
+    public async Task ConcurrentArchiveReadIsBlockedByReservedScratchBelowTheReadSlotLimit()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        var (request, member) = await PrepareArchiveReadAsync(silo, source, store, fixture, worker, token).ConfigureAwait(false);
+        fixture.Settings["MaximumReadBytes"] = member.Length.ToString(CultureInfo.InvariantCulture);
+
+        using (var first = await worker.ReadAsync(request, token).ConfigureAwait(false))
+        {
+            Assert.AreEqual("reachable", first.State);
+            Assert.IsNotNull(first.Content);
+            Assert.AreEqual(member.Length, first.Content.Length);
+            var gets = fixture.Gets(member.Locator.Key);
+            using var second = await worker.ReadAsync(request, token).ConfigureAwait(false);
+            Assert.AreEqual("blocked", second.State);
+            Assert.IsNull(second.Content);
+            Assert.AreEqual(gets, fixture.Gets(member.Locator.Key));
+        }
+
+        using var recovered = await worker.ReadAsync(request, token).ConfigureAwait(false);
+        Assert.AreEqual("reachable", recovered.State);
+        Assert.AreEqual(member.Locator.VersionId, recovered.VersionId);
+    }
+
+    [TestMethod]
+    public async Task DamagedArchiveDownloadReleasesItsEntireScratchReservation()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        var (request, member) = await PrepareArchiveReadAsync(silo, source, store, fixture, worker, token).ConfigureAwait(false);
+        fixture.Settings["MaximumReadBytes"] = member.Length.ToString(CultureInfo.InvariantCulture);
+        var markerReads = fixture.Gets(SiloArchiveStore.MarkerKey);
 
         var bytes = store.Read(member.Locator.Key, member.Locator.VersionId);
         var damaged = (byte[])bytes.Clone();
@@ -78,6 +118,55 @@ public sealed partial class SiloArchiveWorkTests
         using var substituted = await worker.ReadAsync(request, token).ConfigureAwait(false);
         Assert.AreEqual("blocked", substituted.State);
         Assert.IsNull(substituted.Content);
+    }
+
+    [TestMethod]
+    public async Task RemovingArchiveConfigurationClosesTheIdlePooledReadConnection()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        var (request, _) = await PrepareArchiveReadAsync(silo, source, store, fixture, worker, token).ConfigureAwait(false);
+
+        var connection = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.ObserveProfileConnection = closed => connection.TrySetResult(closed);
+        using (var first = await worker.ReadAsync(request, token).ConfigureAwait(false))
+            Assert.AreEqual("reachable", first.State);
+        var connectionClosed = await connection.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        var closedSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = connectionClosed.Register(() => closedSignal.TrySetResult());
+
+        fixture.Settings["ReplicationEnabled"] = "false";
+        Assert.AreEqual("disabled", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        Assert.IsFalse(connectionClosed.IsCancellationRequested);
+
+        foreach (var setting in fixture.Settings.GetChildren())
+            setting.Value = null;
+        Assert.AreEqual("disabled", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
+        await closedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+    }
+
+    private static async Task<(CameraAgentSiloArchiveRead Request, SiloPublishedMember Member)> PrepareArchiveReadAsync(
+        SiloHarness silo, SiloInstalledStorage source, SiloTestStore store, SiloArchiveFixture fixture, SiloArchiveWorker worker,
+        CancellationToken token)
+    {
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        fixture.Settings["ReadScratchRoot"] = silo.RootPath;
+        var capture = await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, 1), token).ConfigureAwait(false);
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        silo.Clock.Advance(TimeSpan.FromSeconds(2));
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        var receipt = (await worker.FindAsync(capture.GroupId, capture.RevisionId, token).ConfigureAwait(false))?.Receipt;
+        Assert.IsNotNull(receipt);
+        var member = capture.Members[0];
+        return (new(receipt, member.ArtifactId, member.ArtifactRevision), member);
     }
 
     [TestMethod]
