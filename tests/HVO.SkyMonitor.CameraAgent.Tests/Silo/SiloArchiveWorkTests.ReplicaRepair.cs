@@ -2,6 +2,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 
@@ -115,6 +116,39 @@ public sealed partial class SiloArchiveWorkTests
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
             repair.TriggerAsync(metadata, replica with { VersionId = "another-version" }, cancellation.Token).AsTask())
             .ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task RepairHintsTimeOutAfterOneSecondAndBackOffUntilTheNextWindow()
+    {
+        var token = TestContext.CancellationToken;
+        var clock = new FakeTimeProvider(SiloHarness.Start);
+        var repair = new SiloArchiveReplicaRepair(clock);
+        var replica = new SiloExactLocator("archive", "bucket", "key", "version");
+        var nextReplica = replica with { VersionId = "another-version" };
+        CancellationToken requestToken = default;
+        var metadata = new RepairSourceMetadata(async (version, request) =>
+        {
+            if (version == replica.VersionId)
+            {
+                requestToken = request;
+                await Task.Delay(Timeout.InfiniteTimeSpan, request).ConfigureAwait(false);
+            }
+            return 8;
+        });
+
+        var pending = repair.TriggerAsync(metadata, replica, token);
+        clock.Advance(TimeSpan.FromMilliseconds(999));
+        Assert.IsFalse(requestToken.IsCancellationRequested);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.IsTrue(requestToken.IsCancellationRequested);
+        await pending.ConfigureAwait(false);
+
+        await repair.TriggerAsync(metadata, nextReplica, token).ConfigureAwait(false);
+        Assert.AreEqual(0L, repair.SuccessfulHeads);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await repair.TriggerAsync(metadata, nextReplica, token).ConfigureAwait(false);
+        Assert.AreEqual(1L, repair.SuccessfulHeads);
     }
 
     private sealed class RepairSourceMetadata(Func<string, CancellationToken, ValueTask<long?>> head) : ISiloVersionMetadata

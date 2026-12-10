@@ -389,7 +389,8 @@ class S3:
                     raise
 
     @staticmethod
-    def _error_code(response):
+    def error_code(response):
+        """Read a bounded S3 error body, falling back to the response headers."""
         header = response.getheader("x-minio-error-code") or response.getheader("x-amz-error-code")
         try:
             body = response.read(8192)
@@ -409,7 +410,7 @@ class S3:
         try:
             status = response.status
             returned = response.getheader("x-amz-version-id")
-            code = self._error_code(response) if status != 200 else (
+            code = self.error_code(response) if status != 200 else (
                 response.getheader("x-minio-error-code") or response.getheader("x-amz-error-code"))
             detail = f"{witness} HTTP={status} s3Code={code!r} returnedVersionId={returned!r}"
             if status != 200 or returned != version:
@@ -428,7 +429,7 @@ class S3:
                     hasher.update(block)
                     if document:
                         content.extend(block)
-            except (TimeoutError, ConnectionResetError, http.client.IncompleteRead) as error:
+            except (TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
                 raise S3StartupError(f"{detail} ({type(error).__name__})") from None
             require(hasher.hexdigest() == locator["sha256"] and size == locator.get("length", size),
                     f"{detail}: unequal SHA-256 or length")

@@ -328,8 +328,8 @@ validation. Keep keys out of URLs and logs.
 | --- | --- |
 | `GET /status` | Local readiness, physical capacity and reserves, staging and cache use, archive verification, and bounded alarm codes |
 | `GET /retention?afterPin=<cursor>` | Current policy and one page of active exact-version pins |
-| `POST /retention/preview` | Evaluate the proposed `policy` with `asOfUtc` and `underPressure`, without installing it |
-| `GET /retention/dry-run` | Evaluate the installed policy at the requested time and pressure scenario |
+| `POST /retention/preview` | Evaluate the proposed `policy` with `asOfUtc` and `underPressure`, without installing it. Each candidate includes a nullable `skipReason` |
+| `GET /retention/dry-run` | Evaluate the installed policy at the requested time and pressure scenario. Returns the same candidate fields as preview |
 | `PUT /retention/policy`, `PUT /retention/pin` | Journal a policy or update an exact-version pin |
 | `POST /restore/plan`, `/restore/batch`, `/restore/file` | Plan, verify or read a bounded selection through the same restore contract below |
 
@@ -343,6 +343,15 @@ protected survivor. `expire-role` proposes permanent role expiry.
 do not authorize a deletion. The sweep rechecks holds, authority, protection and
 physical reclaim budget before acting. The dry run can show eligibility while
 the policy's expiry hold is on.
+
+`skipReason` is `null` when the preview has no skip reason for the exact version.
+For `held-reference`, possible values are `catalog-authority-incomplete`,
+`reference-count`, `time-lapse-hold`, `missing-role-or-publication-time`,
+`staged-publication`, `read-lease`, `delete-in-progress`, `pin`, `metadata-hold`,
+and `runtime-hold`. For `within-policy`, the values are `role-without-rule`,
+`future-publication`, `younger-than-maximum-age`, `pressure-not-active`, and
+`no-expiry-trigger`. The `last-copy-policy-or-survivor-required` decision uses
+`last-copy`.
 
 For capacity triage, measure actual allocated growth over representative day,
 twilight and night windows. Divide free bytes above the installer, catalog,
@@ -1571,16 +1580,19 @@ window.
 
 Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
 have initial installer headroom and room for the test allocations. The default fixture holds
-the newest 100 committed raws directly and up to 128 available outputs per processing node,
-including their raw input lineage. At a 20-second cadence, plan space for up to 145 more captures
-and their processing products during the 2,900-second warmup, in addition to initial history and
-the free-space reserve. Free space must still exceed the fill target when filler allocation begins. Supply the maximum
+the newest 100 committed raws directly and up to 128 available outputs per processing node
+with `MaximumWindowInputs` set to 32. `CombinedPreview` uses `RollingCombination` with a
+five-capture window, so the oldest protected preview can hold four earlier raw inputs.
+The resulting raw protection depth is 132 captures (128 + 5 − 1). At a 20-second cadence,
+plan space for up to 149 more captures and their processing products during the 2,980-second
+warmup, in addition to initial history and the free-space reserve. Free space must still
+exceed the fill target when filler allocation begins. Supply the maximum
 permitted filler allocation in MiB. For archive-enabled trials supply
 a fresh archive profile each time. On the qualifier's request file, apply the
 archive-only disconnect or cap, then write the corresponding owner-only
 `disconnect-archive-observed` or `fill-archive-observed` control file.
 Keep that fault active through reclamation and expiry verification. Allow time for a fresh post-fault
-capture and more than 128 captures of history after the fault, with a further five minutes for
+capture and more than 132 captures of history after the fault, with a further five minutes for
 processing and publication to settle. The expiry preview must identify an eligible unpinned exact
 last copy from after the fault. The archive-disabled trial also waits for an eligible last copy to
 age out of processing protection. On failure, `events.jsonl` retains the final raw-version preview

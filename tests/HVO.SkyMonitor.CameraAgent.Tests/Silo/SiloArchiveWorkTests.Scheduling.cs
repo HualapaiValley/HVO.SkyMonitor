@@ -204,6 +204,9 @@ public sealed partial class SiloArchiveWorkTests
         await worker.StartAsync(token).ConfigureAwait(false);
         try
         {
+            if (!corrupt)
+                Assert.AreEqual(TimeSpan.FromSeconds(1), await clock.WaitForTimerAsync().ConfigureAwait(false),
+                    "A missing replica schedules the source HEAD timeout before the worker schedules its next poll.");
             Assert.AreEqual(TimeSpan.FromSeconds(corrupt ? 4 : 2), await clock.WaitForTimerAsync().ConfigureAwait(false));
             Assert.AreEqual(corrupt ? "failed" : "pending", worker.Status.State);
             Assert.AreEqual(corrupt ? "archive-journal-digest-mismatch" : "archive-journal-version-pending", worker.Status.Reason);
