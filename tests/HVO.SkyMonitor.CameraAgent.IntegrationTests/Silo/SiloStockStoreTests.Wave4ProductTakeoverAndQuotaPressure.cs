@@ -420,10 +420,18 @@ public sealed partial class SiloStockStoreTests
             }
             Assert.IsGreaterThanOrEqualTo(targetFree, physical.AvailableBytes);
             Assert.IsNull(budget.AdmissionRelease);
+            Assert.IsTrue(budget.IsReclamationPressureActive());
+            var beforeSoftReclaim = physical.AvailableBytes;
+            Assert.AreEqual("deleted", await retention.SweepAsync(true, NoHolds, worker, token).ConfigureAwait(false));
+            Assert.IsNull(budget.AdmissionRelease);
+            await AssertWave4TakeoverEvictedAsync(storage, worker, captures[2], token).ConfigureAwait(false);
+            await WaitForDrainAsync(beforeSoftReclaim).ConfigureAwait(false);
+            // The last capture has reached the archive, but its unverified raw must remain local.
+            Assert.IsNull((await worker.FindAsync(captures[^1].GroupId, Wave4TakeoverRawRevision, token).ConfigureAwait(false))?.Receipt);
             Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, NoHolds, worker, token).ConfigureAwait(false));
-            foreach (var capture in captures.Skip(2))
+            foreach (var capture in captures.Skip(3))
                 foreach (var item in capture.Objects) await AssertWave4TakeoverBytesAsync(local, item, token).ConfigureAwait(false);
-            await AssertWave4TakeoverHistoryAsync(storage, captures, token, evictedRaw: 2).ConfigureAwait(false);
+            await AssertWave4TakeoverHistoryAsync(storage, captures, token, evictedRaw: 3).ConfigureAwait(false);
 
             certified = await CertifyWave4TakeoverThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
             // Hold the sweep at its real hold-read boundary while the next frame commits through raw ingress.
@@ -441,7 +449,8 @@ public sealed partial class SiloStockStoreTests
                 Assert.AreSame(evaluating.Task, await Task.WhenAny(evaluating.Task, sweep).WaitAsync(token).ConfigureAwait(false));
                 await IngestAsync(5).ConfigureAwait(false);
                 await ObserveAsync().ConfigureAwait(false);
-                Assert.IsNotNull(budget.AdmissionRelease);
+                Assert.IsNull(budget.AdmissionRelease);
+                Assert.IsTrue(budget.IsReclamationPressureActive());
                 Assert.IsTrue(captures[^1].Position > Wave4TakeoverReceiptCommit(certified).Position);
             }
             finally
@@ -453,11 +462,11 @@ public sealed partial class SiloStockStoreTests
             await WaitForDrainAsync(physical.AvailableBytes).ConfigureAwait(false);
             Assert.IsGreaterThanOrEqualTo(targetFree, physical.AvailableBytes);
             Assert.IsNull(budget.AdmissionRelease);
-            await AssertWave4TakeoverEvictedAsync(storage, worker, captures[2], token).ConfigureAwait(false);
-            foreach (var capture in captures.Skip(3))
+            await AssertWave4TakeoverEvictedAsync(storage, worker, captures[3], token).ConfigureAwait(false);
+            foreach (var capture in captures.Skip(4))
                 foreach (var item in capture.Objects) await AssertWave4TakeoverBytesAsync(local, item, token).ConfigureAwait(false);
             await CertifyWave4TakeoverThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
-            await AssertWave4TakeoverHistoryAsync(storage, captures, token, evictedRaw: 3).ConfigureAwait(false);
+            await AssertWave4TakeoverHistoryAsync(storage, captures, token, evictedRaw: 4).ConfigureAwait(false);
             TestContext.WriteLine(FormattableString.Invariant($"Retention free bytes {physical.AvailableBytes}, target {targetFree}."));
         }, deadline.Token).ConfigureAwait(false);
     }

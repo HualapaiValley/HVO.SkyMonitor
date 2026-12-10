@@ -88,18 +88,28 @@ public sealed class StorageRootIdentityTests
             var storage = provider.GetRequiredService<SiloInstalledStorage>();
             await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
             var worker = provider.GetRequiredService<SiloRetentionWorker>();
+            var operations = provider.GetRequiredService<ICameraAgentSiloOperations>();
             var pressure = provider.GetRequiredService<StoragePressureState>();
             var check = new DiskPressureHealthCheck(pressure);
             Assert.AreEqual(HealthStatus.Degraded, (await check.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
 
             await AssertPressureAsync(capacity.Silo, held: false).ConfigureAwait(false);
-            Assert.AreEqual(separateStateMount ? capacity.State.AvailableBytes : (long?)null, worker.Capacity?.StateAvailableBytes);
+            Assert.AreEqual(separateStateMount ? capacity.State.AvailableBytes : (long?)null,
+                operations.ReadStatus().Capacity?.StateAvailableBytes);
+
+            var healthySilo = capacity.Silo;
+            capacity.Silo = new(100 * gib, 14 * gib);
+            Assert.IsTrue(operations.ReadStatus().Capacity?.PressureReclamationActive);
+            Assert.AreEqual(HealthStatus.Healthy, (await check.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
+            capacity.Silo = healthySilo;
 
             if (separateStateMount)
             {
                 capacity.State = new(200 * gib, 10 * gib);
+                Assert.Contains("disk-pressure", operations.ReadStatus().Alarms);
+                Assert.AreEqual(HealthStatus.Unhealthy, (await check.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
                 await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
-                Assert.AreEqual(capacity.Silo.AvailableBytes, worker.Capacity?.AvailableBytes);
+                Assert.AreEqual(capacity.Silo.AvailableBytes, operations.ReadStatus().Capacity?.AvailableBytes);
 
                 capacity.Silo = new(100 * gib, 11 * gib);
                 await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);

@@ -17,6 +17,8 @@ internal interface ISiloDiskBudget
 {
     Task? AdmissionRelease { get; }
 
+    bool IsReclamationPressureActive();
+
     long ReclaimCaptureHourBytes { get; }
 
     SiloPhysicalHeadroom? Observe();
@@ -35,10 +37,17 @@ internal sealed class SiloDiskBudget(
     long catalogReserve,
     long cleanupReserve,
     long recoveryMargin,
-    Func<SiloExactLocator, long?>? measureAllocation = null, long reclaimCaptureHourBytes = long.MaxValue, Func<long?>? measureTrash = null,
+    Func<SiloExactLocator, long?>? measureAllocation = null, long? reclaimCaptureHourBytes = null, Func<long?>? measureTrash = null,
     Func<SiloReclaimRoot?>? measureReclaimRoot = null) : ISiloDiskBudget
 {
     internal const long GiB = 1024L * 1024 * 1024;
+    internal const int RetentionSweepSeconds = 15;
+    private const int PhysicalReclaimBudgetSeconds = 600;
+
+    // Both spools can write while capture continues. Budget their full burst plus the
+    // configured physical capture writes over one sweep and the stock trash-drain window.
+    private readonly decimal _pressureHeadroom = recoveryMargin + 2m * captureReserve +
+        Math.Ceiling((decimal)(reclaimCaptureHourBytes ?? 0) * (RetentionSweepSeconds + PhysicalReclaimBudgetSeconds) / 3600);
     private readonly object _gate = new();
     private long _reserved;
     private long _nextCapture;
@@ -54,15 +63,35 @@ internal sealed class SiloDiskBudget(
         }
     }
 
+    public bool IsReclamationPressureActive()
+    {
+        lock (_gate)
+            return ObserveLocked() is { } sample && IsReclamationPressureActiveLocked(sample);
+    }
+
+    private bool IsReclamationPressureActiveLocked(SiloPhysicalHeadroom sample) =>
+        _release is not null || sample.AvailableBytes <= AdmissionFloor(sample.TotalBytes) + _pressureHeadroom;
+
+    private decimal AdmissionFloor(long totalBytes) =>
+        InstallerReserve(totalBytes) + (decimal)catalogReserve + cleanupReserve + _reserved + _nextCapture;
+
     internal (CameraAgentSiloCapacity? Capacity, StorageCapacity? StatePressureCapacity, bool AdmissionHeld) ReadCapacity()
     {
         lock (_gate)
         {
             if (ObserveLocked(out var siloMargin, out var stateMargin) is not { } sample) return (null, null, true);
+            var floor = AdmissionFloor(sample.TotalBytes);
             var capacity = new CameraAgentSiloCapacity(sample.TotalBytes, sample.AvailableBytes, InstallerReserve(sample.TotalBytes),
                 sample.StateCapacity?.AvailableBytes, sample.StateCapacity is { } state ? InstallerReserve(state.TotalBytes) : null,
                 captureReserve, catalogReserve, cleanupReserve, recoveryMargin, _reserved, _nextCapture,
-                Math.Min(sample.TotalBytes / 20, ReclaimCaptureHourBytes));
+                Math.Min(sample.TotalBytes / 20, ReclaimCaptureHourBytes))
+            {
+                AdmissionHoldFloorBytes = floor,
+                AdmissionReleaseFloorBytes = floor + recoveryMargin,
+                StateAdmissionHoldFloorBytes = sample.StateCapacity is { } separate ? AdmissionFloor(separate.TotalBytes) : null,
+                PressureReclamationThresholdBytes = floor + _pressureHeadroom,
+                PressureReclamationActive = IsReclamationPressureActiveLocked(sample)
+            };
             var admissionHeld = _release is not null;
             // If Silo has recovered and admission is still held, State is blocking it.
             var stateHoldsAdmission = admissionHeld && siloMargin > 0 &&
@@ -116,10 +145,9 @@ internal sealed class SiloDiskBudget(
             return null;
         }
 
-        var committed = (decimal)_reserved + catalogReserve + cleanupReserve + _nextCapture;
-        siloMargin = sample.AvailableBytes - committed - InstallerReserve(sample.TotalBytes);
+        siloMargin = sample.AvailableBytes - AdmissionFloor(sample.TotalBytes);
         stateMargin = sample.StateCapacity is { } state
-            ? state.AvailableBytes - committed - InstallerReserve(state.TotalBytes)
+            ? state.AvailableBytes - AdmissionFloor(state.TotalBytes)
             : decimal.MaxValue;
         if (siloMargin <= 0 || stateMargin <= 0)
             Hold();
@@ -167,7 +195,7 @@ internal sealed class SiloDiskBudget(
 
     public long? ReadExactAllocationBytes(SiloExactLocator locator) => measureAllocation?.Invoke(locator) is > 0 and var bytes ? bytes : null;
 
-    public long ReclaimCaptureHourBytes => reclaimCaptureHourBytes;
+    public long ReclaimCaptureHourBytes => reclaimCaptureHourBytes ?? long.MaxValue;
 
     private void Hold() => _release ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
 

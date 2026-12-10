@@ -31,6 +31,14 @@ CHILDREN = {
 LABEL = "io.hvo.qualification.invocation"
 INSTANCE_LABEL = "io.hvo.skymonitor.instance-id"
 PROJECT_LABEL = "com.docker.compose.project"
+SILO_MEMORY_LIMIT = 2**30
+DOCKER_RESOURCES = {"container", "network", "image", "volume", "compose"}
+DOCKER_VERBS = {"create", "events", "exec", "info", "inspect", "kill", "load", "logs", "ls", "ps", "pull",
+                "restart", "rm", "run", "start", "stop", "up", "version"}
+_SENSITIVE_LINE = re.compile(
+    r"(?i)\b(?:[\w-]*(?:password|passwd|secret|token|credential|access[_-]?key|root[_-]?user|authorization)[\w-]*"
+    r"|bearer|basic)[\"']?\s*(?:[=:]|\s)"
+)
 
 
 class QualificationError(Exception):
@@ -89,6 +97,25 @@ def create_file(path, content):
     sync_directory(path.parent)
 
 
+def docker_failure(args, returncode, stderr):
+    # Keep command names only. Arguments and stdin may contain credentials.
+    prefix = args[1:3] if len(args) > 1 and args[1] in DOCKER_RESOURCES else args[1:2]
+    verb = " ".join(word for word in prefix if word in DOCKER_RESOURCES or word in DOCKER_VERBS)
+    message = f"docker {verb or 'command'} failed (exit {returncode})"
+    # Docker and commands run by `exec` can echo env entries, signed URLs and login diagnostics.
+    lines = []
+    for line in stderr.splitlines():
+        line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+        if _SENSITIVE_LINE.search(line):
+            lines.append("[redacted Docker stderr line]")
+        else:
+            line = re.sub(r"(https?://)[^\s/@]+@([^\s/]+)", r"\1[redacted]@\2", line)
+            line = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[redacted]", line)
+            lines.append("".join(character for character in line if character.isprintable()).strip())
+    detail = "\n".join(lines).strip()
+    return f"{message}: {detail[:4096]}" if detail else message
+
+
 class Commands:
     def __init__(self, seconds):
         self.deadline = time.monotonic() + seconds
@@ -96,12 +123,13 @@ class Commands:
     def run(self, args, *, env=None, data=None, cwd=None, seconds=30, log=None):
         remaining = self.deadline - time.monotonic()
         require(remaining > 0, "command deadline elapsed")
+        docker = Path(args[0]).name == "docker"
         with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                               stdout=subprocess.PIPE if log is None else log,
-                              stderr=subprocess.DEVNULL if log is None else log,
+                              stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
                               text=True, start_new_session=True) as child:
             try:
-                result, _ = child.communicate(data, timeout=min(seconds, remaining))
+                result, stderr = child.communicate(data, timeout=min(seconds, remaining))
             except BaseException:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
@@ -109,8 +137,42 @@ class Commands:
                     pass
                 child.wait()
                 raise
-            require(child.returncode == 0, f"{Path(args[0]).name} command failed (exit {child.returncode})")
+            if child.returncode:
+                raise QualificationError(docker_failure(args, child.returncode, stderr) if docker else
+                                         f"{Path(args[0]).name} command failed (exit {child.returncode})")
             return result
+
+
+def silo_cgroup_memory(item, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    pid = item["State"]["Pid"]
+    if pid <= 0:
+        return None
+    identity = item["Id"]
+    require(ID.fullmatch(identity) is not None, "invalid Silo container ID")
+    try:
+        membership = (proc / str(pid) / "cgroup").read_text().splitlines()
+        paths = [Path(line.removeprefix("0::")) for line in membership if line.startswith("0::/")]
+        require(len(paths) == 1 and paths[0].name in (identity, f"docker-{identity}.scope") and
+                ".." not in paths[0].parts, "Silo process has no matching cgroup v2 membership")
+        path = cgroups / paths[0].relative_to("/")
+        generation = path.stat().st_ino
+        stats = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+        events = {key: int(value) for key, value in
+                  (line.split() for line in (path / "memory.events").read_text().splitlines())}
+        limit = (path / "memory.max").read_text().strip()
+        require(limit == str(SILO_MEMORY_LIMIT) and item["HostConfig"]["Memory"] == SILO_MEMORY_LIMIT,
+                "Silo did not retain the shipped 1 GiB memory limit")
+        current = int((path / "memory.current").read_text())
+        if path.stat().st_ino != generation:
+            return None
+        require({"oom", "oom_kill"} <= events.keys(), "Silo cgroup did not expose OOM event counters")
+        return {"containerId": identity, "cgroupInode": generation, "limitBytes": SILO_MEMORY_LIMIT,
+                "currentBytes": current, "anonymousBytes": int(stats["anon"]), "fileBytes": int(stats["file"]),
+                "fileDirtyBytes": int(stats["file_dirty"]), "fileWritebackBytes": int(stats["file_writeback"]),
+                "events": events, "containerOomKilled": item["State"]["OOMKilled"]}
+    except (FileNotFoundError, ProcessLookupError):
+        # A container exit may remove this generation between Docker inspection and sampling.
+        return None
 
 
 class Docker:
