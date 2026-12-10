@@ -179,7 +179,9 @@ public sealed partial class TransientWorkerRuntimeTests
                 LocalAutomationContract.ComputeRevisionSha256(definition), null, null), window);
             var videos = provider.GetRequiredService<SqliteTimeLapseStore>();
             await videos.EnqueueAsync(occurrence, presetOptions.Freeze(configuration), [], token).ConfigureAwait(false);
-            Assert.AreEqual("held-reference", await DecisionAsync().ConfigureAwait(false));
+            var held = Candidate(await retention.PreviewAsync(new(clock.GetUtcNow(), false, nightPolicy), token).ConfigureAwait(false));
+            Assert.AreEqual("held-reference", held.Decision);
+            Assert.AreEqual("time-lapse-hold", held.SkipReason);
 
             var job = await videos.ClaimAsync(token).ConfigureAwait(false);
             Assert.IsNotNull(job);
@@ -194,7 +196,9 @@ public sealed partial class TransientWorkerRuntimeTests
             Assert.AreEqual(automaticTimeLapses ? "held-reference" : "expire-role", await DecisionAsync().ConfigureAwait(false));
             var future = clock.GetUtcNow().AddDays(11);
             Assert.AreEqual("expire-role", await DecisionAsync(future).ConfigureAwait(false));
-            Assert.AreEqual("expire-role", Decision(await retention.PreviewAsync(new(future, false, nightPolicy), token).ConfigureAwait(false)));
+            var eligible = Candidate(await retention.PreviewAsync(new(future, false, nightPolicy), token).ConfigureAwait(false));
+            Assert.AreEqual("expire-role", eligible.Decision);
+            Assert.IsNull(eligible.SkipReason);
 
             var regularAge = nightPolicy with
             {
@@ -206,10 +210,10 @@ public sealed partial class TransientWorkerRuntimeTests
                 "The automatic lookback cannot extend the regular age.");
 
             async Task<string> DecisionAsync(DateTimeOffset? asOfUtc = null) =>
-                Decision(await retention.DryRunAsync(asOfUtc ?? clock.GetUtcNow(), false, token).ConfigureAwait(false));
+                Candidate(await retention.DryRunAsync(asOfUtc ?? clock.GetUtcNow(), false, token).ConfigureAwait(false)).Decision;
 
-            string Decision(IReadOnlyList<CameraAgentSiloRetentionCandidate> plan) =>
-                plan.Single(item => item.Key == locator.Key && item.Version == locator.VersionId).Decision;
+            CameraAgentSiloRetentionCandidate Candidate(IReadOnlyList<CameraAgentSiloRetentionCandidate> plan) =>
+                plan.Single(item => item.Key == locator.Key && item.Version == locator.VersionId);
         }
         finally { Cleanup(root); }
     }

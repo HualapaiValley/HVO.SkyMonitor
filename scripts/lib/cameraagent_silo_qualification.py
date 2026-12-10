@@ -24,6 +24,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -59,9 +60,13 @@ FIXTURE_CAMERA_FILE = "state/raw/qualification-camera.json"
 WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
 ARCHIVE_CATCH_UP_SECONDS = 300
 ARCHIVE_STATUS_SAMPLE_SECONDS = 10
-# Mirror the processing input protection when planning the workload. Retention preview decides eligibility.
+# Match the default installed fixture's direct raw and per-node output holds. Newer outputs can
+# hold their raw inputs through lineage. Only retention preview decides exact-version eligibility.
 PROTECTED_RAW_CAPTURES = 100
-PRESSURE_WARMUP_SECONDS = (PROTECTED_RAW_CAPTURES + 2) * CADENCE + 300
+PROTECTED_OUTPUTS_PER_NODE = max(100, min(512, 4 * 32))
+PRESSURE_PROTECTION_CAPTURES = max(PROTECTED_RAW_CAPTURES, PROTECTED_OUTPUTS_PER_NODE)
+# Include a fresh post-fault capture, its successor, and time for processing/publication to settle.
+PRESSURE_WARMUP_SECONDS = (PRESSURE_PROTECTION_CAPTURES + 2) * CADENCE + 300
 CHECKPOINT_HEARTBEAT_SECONDS = 1
 # Allow another second for observation, delivery and clock skew.
 MAX_FAULT_SAMPLE_AGE = dt.timedelta(seconds=CHECKPOINT_HEARTBEAT_SECONDS + 1)
@@ -1294,9 +1299,12 @@ class Archive:
         last_status = last_error = last_transition = None
         next_sample = 0
         def record(*, final=False, outcome=None):
+            snapshot = archive_journal_snapshot(agent, self.profile["storeId"])
+            if final and outcome == "fail":
+                snapshot.update(self.catch_up_diagnostics(agent, snapshot.get("verifiedPrefix")))
             evidence.write({"kind": "archive-catch-up-status", "utc": utc(), "status": last_status,
                             "error": last_error, "final": final, "outcome": outcome,
-                            **archive_journal_snapshot(agent, self.profile["storeId"])})
+                            **snapshot})
 
         def observe(transition):
             nonlocal next_sample, last_transition
@@ -1339,6 +1347,73 @@ class Archive:
                         **window})
         return {"archiveCatchUpSecondsUpperBound": upper_bound, "archiveCatchUpSeconds": upper_bound,
                 "archiveBacklogRemaining": final["backlogCount"], "archiveCatchUpWindow": window}
+
+    def catch_up_diagnostics(self, agent, prefix):
+        result = {"blockedReceipts": None, "journalProbe": None}
+        try:
+            result["blockedReceipts"] = read_sql(agent.raw / ".silo" / f"{self.profile['storeId']}.db", """
+                SELECT state, reason, COUNT(*) AS count, SUM(bytes) AS bytes,
+                       MAX(attempts) AS maxAttempts, MIN(next_ticks) AS earliestRetryTicks
+                FROM archive_work WHERE state NOT IN ('reachable', 'policy-expired')
+                GROUP BY state, reason ORDER BY state, reason
+                """)
+        except (QualificationError, OSError, sqlite3.Error) as error:
+            result["blockedReceiptsReadError"] = type(error).__name__
+        if prefix is None:
+            return result
+        try:
+            segments = read_sql(agent.publisher, """
+                SELECT generation, sequence, version_id AS versionId FROM journal_operations
+                WHERE (generation, sequence) > (?, ?) ORDER BY generation, sequence LIMIT 16
+                """, (prefix["generation"], prefix["sequence"]))
+            if segments:
+                result["journalProbe"] = self.probe_catch_up_journal(agent.s3, segments)
+        except (QualificationError, OSError, sqlite3.Error, ValueError) as error:
+            result["journalProbeError"] = type(error).__name__
+        return result
+
+    def probe_catch_up_journal(self, source, segments):
+        endpoint = urlsplit(self.profile["endpoint"])
+        destination = S3(endpoint.hostname, endpoint.port or 443, self.profile["bucket"], *self.reader,
+                         tls_context=ssl.create_default_context(cafile=str(self.ca)))
+        deadline = time.monotonic() + 5
+        first = selected = None
+        for segment in segments:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                selected = first
+                break
+            key = f"j/g{segment['generation']:06d}/{segment['sequence']:012d}.json"
+            selected = {**segment, "key": key, "destinationGet": None}
+            try:
+                connection, response = destination.open("GET", key, version=segment["versionId"], timeout=min(2, remaining))
+                with contextlib.closing(connection):
+                    code = destination._error_code(response) if response.status != 200 else None
+                    selected["destinationGet"] = {"http": response.status, "s3Code": code,
+                                                  "returnedVersionId": response.getheader("x-amz-version-id")}
+                    if response.status != 200 or selected["destinationGet"]["returnedVersionId"] != segment["versionId"]:
+                        break
+            except (OSError, http.client.HTTPException) as error:
+                selected["destinationGetError"] = type(error).__name__
+                break
+            if first is None:
+                first = selected
+        else:
+            selected = first
+
+        if selected is None:
+            return None
+        # The provider can queue replication on HEAD. Take the archive observation first, after the verdict.
+        selected["sourceHead"] = None
+        try:
+            connection, response = source.open("HEAD", selected["key"], version=selected["versionId"], timeout=2)
+            with contextlib.closing(connection):
+                selected["sourceHead"] = {"http": response.status,
+                                          "replicationStatus": response.getheader("x-amz-replication-status"),
+                                          "returnedVersionId": response.getheader("x-amz-version-id")}
+        except (OSError, http.client.HTTPException) as error:
+            selected["sourceHeadError"] = type(error).__name__
+        return selected
 
 
 def archive_journal_snapshot(agent, store_id):
@@ -3651,15 +3726,29 @@ def pressure_mount(runner, root):
             "physical pressure requires a dedicated ext4 mount as the disposable root parent")
 
 
-def pressure_eligible_allocations(agent, source, policy, deadline, *, blocked_after=None):
+def pressure_eligible_allocations(agent, source, policy, deadline, evidence, *, blocked_after=None):
     admission_cutoff, publication_cutoff = blocked_after if blocked_after is not None else (0, None)
+    last_preview = None
+    aged_count = fresh_count = None
+
+    def read_preview():
+        nonlocal last_preview
+        status, content = agent.api(LIFECYCLE + "/silo/retention/preview", method="POST", bounded=5,
+                                    payload={"policy": policy, "asOfUtc": utc(), "underPressure": True})
+        if status == 503:
+            return None
+        require(status == 200, "unable to preview exact raw versions eligible for pressure reclamation")
+        last_preview = [row for row in json.loads(content) if "raw" in row["roles"]]
+        return last_preview
 
     def preview():
+        nonlocal aged_count, fresh_count
         aged = read_sql(agent.admissions, """
             SELECT replace(capture_id, '-', '') AS capture FROM raw_captures
             WHERE state = 'committed' AND raw_capture_row_id > ?
             ORDER BY capture_sequence DESC LIMIT -1 OFFSET ?
-            """, (admission_cutoff, PROTECTED_RAW_CAPTURES))
+            """, (admission_cutoff, PRESSURE_PROTECTION_CAPTURES))
+        aged_count = len(aged)
         if not aged:
             return None
         fresh = None
@@ -3673,13 +3762,10 @@ def pressure_eligible_allocations(agent, source, policy, deadline, *, blocked_af
                            AND l.id = m.artifact_id AND l.revision = m.artifact_revision
                            AND l.eligible = 1 AND l.copy_state <> 'evicted')
                 """, (*publication_cutoff, encode([row["capture"] for row in aged])))}
+            fresh_count = len(fresh)
             if not fresh:
                 return None
-        status, content = startup_post(agent, LIFECYCLE + "/silo/retention/preview",
-                                       {"policy": policy, "asOfUtc": utc(), "underPressure": True})
-        require(status == 200, "unable to preview exact raw versions eligible for pressure reclamation")
-        candidates = [row for row in json.loads(content) if "raw" in row["roles"] and
-                      row["decision"] in ("expire-role", "verify-survivor")]
+        candidates = [row for row in read_preview() or [] if row["decision"] in ("expire-role", "verify-survivor")]
         if any(row["decision"] == "expire-role" and (fresh is None or (row["key"], row["version"]) in fresh)
                for row in candidates):
             return candidates, fresh
@@ -3687,7 +3773,23 @@ def pressure_eligible_allocations(agent, source, policy, deadline, *, blocked_af
 
     message = ("no fresh unpinned exact last-copy raw became eligible after archive became blocked"
                if blocked_after is not None else "no unpinned exact last-copy raw became eligible for pressure reclamation")
-    candidates, fresh = retry(preview, deadline - time.monotonic(), message, interval=2)
+    try:
+        candidates, fresh = retry(preview, deadline - time.monotonic(), message, interval=2)
+    except (QualificationError, sqlite3.Error, ValueError) as error:
+        preview_error = None
+        try:
+            if read_preview() is None:
+                preview_error = "HTTP 503"
+        except (QualificationError, OSError, http.client.HTTPException, ValueError) as preview_failure:
+            preview_error = type(preview_failure).__name__
+        evidence.write({"kind": "check", "check": "pressure-eligibility", "result": "fail", "utc": utc(),
+                        "error": str(error), "postFaultBoundary": blocked_after, "agedCaptures": aged_count,
+                        "freshExactLastCopies": fresh_count, "protectedCaptures": PRESSURE_PROTECTION_CAPTURES,
+                        "warmupBudgetSeconds": PRESSURE_WARMUP_SECONDS,
+                        "previewError": preview_error, "preview": last_preview,
+                        "holdSources": dict(collections.Counter(row["skipReason"] for row in last_preview or []
+                                                               if row.get("skipReason")))})
+        raise
     allocations = {}
     versions = {}
     last_copies = {}
@@ -3779,7 +3881,7 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
         raise QualificationError("this pressure scenario requires a disposable archive profile")
     warmup_start = unix_ms()
     deadline = min(docker.command.deadline, time.monotonic() + PRESSURE_WARMUP_SECONDS)
-    eligible, last_copies = pressure_eligible_allocations(agent, source, policy, deadline, blocked_after=blocked_after)
+    eligible, last_copies = pressure_eligible_allocations(agent, source, policy, deadline, evidence, blocked_after=blocked_after)
     if archive:
         require(archive.status(agent)["state"] == "blocked", "archive fault did not hold through pressure warmup")
     warmup_end = unix_ms()

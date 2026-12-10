@@ -416,11 +416,15 @@ time-lapse inputs and archive fallback for historical artifact reads.
 
 ### Archive verification and receipt reads
 
-The worker uses at most four publication attempts per pass, a 45-second deadline per attempt, and exponential
-retry from two seconds to about four minutes per publication. A verified publication becomes due for a repeat
+The worker uses at most four publication attempts per pass and a 45-second deadline per attempt. Retry starts
+at two seconds and caps at 16 seconds for missing replicas. Other failures can back off to about four minutes.
+A verified publication becomes due for a repeat
 check after one day. Restore reads are serialized and use one bounded scratch file. Use a scratch filesystem with
 headroom for the configured limit. When connectivity, credentials or headroom recover, the worker rechecks the same versions.
-Silo retries asynchronous replication through its scanner. Check archive capacity and the source's replication
+After the archive passes its profile check, an exact-version miss can trigger a bounded HEAD on the local source.
+Stock Silo uses that request to requeue failed replication. The worker still requires an exact archive GET and
+digest match before accepting a copy. Silo also retries asynchronous replication through its default scanner.
+Check archive capacity and the source's replication
 target separately, then use the stock resync command only for an authorized catch-up. Resync can re-transfer
 previously expired versions, so archive disposition remains authoritative for the exact version.
 
@@ -1556,25 +1560,31 @@ local admissions and exact restore. The optional TCP measurement uses
 `iperf3` in reverse mode against the archive's host during capture.
 The qualifier retains periodic status and journal positions, state or error
 transitions, and the final observation in `events.jsonl`, including on a
-300-second catch-up timeout. Local hour, day, and week restore records count
+300-second catch-up timeout. Before teardown, it summarizes unsettled receipts by state and reason and probes
+the journal after the verified prefix. The failure record includes the exact key and version, destination GET
+status and source HEAD replication status when the probe can reach both stores. The qualifier takes the
+destination observation first because the source HEAD can requeue replication. Local hour, day, and week restore records count
 all verified objects and distinguish bytes fetched from Silo from bytes
 reverified in the restore cache. The transfer rate uses only newly fetched
 bytes. The archive windows read and hash exact versions directly for each
 window.
 
 Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
-have initial installer headroom and room for the test allocations. Allow extra
-storage headroom for the warmup of at least 100 captures so free space is still
-above the target when the filler allocation begins. Supply the maximum
+have initial installer headroom and room for the test allocations. The default fixture holds
+the newest 100 committed raws directly and up to 128 available outputs per processing node,
+including their raw input lineage. At a 20-second cadence, plan space for up to 145 more captures
+and their processing products during the 2,900-second warmup, in addition to initial history and
+the free-space reserve. Free space must still exceed the fill target when filler allocation begins. Supply the maximum
 permitted filler allocation in MiB. For archive-enabled trials supply
 a fresh archive profile each time. On the qualifier's request file, apply the
 archive-only disconnect or cap, then write the corresponding owner-only
 `disconnect-archive-observed` or `fill-archive-observed` control file.
-Keep that fault active through reclamation and expiry verification. At the
-20-second cadence, allow about 34 minutes for a post-fault raw to acquire
-100 newer committed raws. The expiry preview must then identify an eligible
-unpinned exact last copy from after the fault. The archive-disabled trial also
-waits for an eligible last copy to age out of processing protection. The
+Keep that fault active through reclamation and expiry verification. Allow time for a fresh post-fault
+capture and more than 128 captures of history after the fault, with a further five minutes for
+processing and publication to settle. The expiry preview must identify an eligible unpinned exact
+last copy from after the fault. The archive-disabled trial also waits for an eligible last copy to
+age out of processing protection. On failure, `events.jsonl` retains the final raw-version preview
+and counts by `skipReason`, including runtime holds and pins. The
 600-second reclamation measurement begins after the dedicated extent is
 allocated and synced.
 

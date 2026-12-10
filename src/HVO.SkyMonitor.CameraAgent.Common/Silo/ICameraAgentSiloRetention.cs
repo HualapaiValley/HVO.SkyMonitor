@@ -24,6 +24,7 @@ public sealed record CameraAgentSiloRetentionCandidate(string Key, string Versio
     IReadOnlyList<string> Roles, long LogicalBytes)
 {
     public IReadOnlyList<string>? CaptureProfiles { get; init; }
+    public string? SkipReason { get; init; }
 }
 
 public sealed record CameraAgentSiloPinStatus(string PinId, string Kind, string ArtifactId, string Revision);

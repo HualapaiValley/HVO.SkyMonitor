@@ -97,6 +97,8 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     internal SiloRetention Retention { get; }
 
+    internal ISiloVersionMetadata? SourceVersionMetadata => _installed.Store as ISiloVersionMetadata;
+
     internal SiloDiskBudget DiskBudget { get; }
 
     internal SiloRestore Restore { get; }

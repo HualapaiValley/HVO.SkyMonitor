@@ -515,19 +515,21 @@ class StartupTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
-    def test_exact_read_body_timeout_is_reported_and_can_retry(self):
+    def test_exact_read_body_interruptions_are_reported_and_can_retry(self):
         store = S3("localhost", 9000, "fixture", "example", "secret")
-        for deadline in (None, 1):
-            with self.subTest(deadline=deadline):
+        failures = (TimeoutError(), ConnectionResetError(), qualification.http.client.IncompleteRead(b"cap", 4))
+        for deadline, failure in ((deadline, failure) for deadline in (None, 1) for failure in failures):
+            name = type(failure).__name__
+            with self.subTest(deadline=deadline, failure=name):
                 connection, response = self.exact_read()
-                response.read.side_effect = [b"cap", TimeoutError()]
+                response.read.side_effect = [b"cap", failure]
                 retry_connection, retry_response = self.exact_read()
                 with patch.object(store, "open", side_effect=[(connection, response),
                                                               (retry_connection, retry_response)]) as request, \
                         patch("cameraagent_silo_runtime.time") as clock:
                     clock.monotonic.return_value = 0
                     if deadline is None:
-                        with self.assertRaisesRegex(S3StartupError, r"HTTP=200 .*returnedVersionId='v1' \(TimeoutError\)"):
+                        with self.assertRaisesRegex(S3StartupError, rf"HTTP=200 .*returnedVersionId='v1' \({name}\)"):
                             store.verify(self.exact_locator())
                         request.assert_called_once()
                         clock.sleep.assert_not_called()
@@ -2410,16 +2412,24 @@ class RecoveryTests(unittest.TestCase):
             raw = Path(parent)
             (raw / ".silo").mkdir()
             archive = qualification.Archive.__new__(qualification.Archive)
-            archive.profile = {"storeId": "archive"}
+            archive.profile = {"storeId": "archive", "endpoint": "https://archive.test", "bucket": "archive-bucket"}
+            archive.reader, archive.ca = ("reader", "secret"), raw / "ca.pem"
             publisher = raw / ".silo/publisher.db"
             with closing(sqlite3.connect(raw / ".silo/archive.db")) as db, db:
                 db.execute("CREATE TABLE silo_meta(key, value)")
                 db.execute("INSERT INTO silo_meta VALUES ('prefixGeneration', '1')")
                 db.execute("CREATE TABLE archive_prefix(row_id, sequence, sha256)")
                 db.execute("INSERT INTO archive_prefix VALUES (1, 42, 'prefix-sha')")
+                db.execute("CREATE TABLE archive_work(state, reason, bytes, attempts, next_ticks)")
+                db.executemany("INSERT INTO archive_work VALUES (?, ?, ?, ?, ?)", [
+                    ("blocked", "archive-exact-version-pending", 100, 7, 200),
+                    ("blocked", "archive-exact-version-pending", 300, 6, 100),
+                    ("reachable", None, 900, 0, 400)])
             with closing(sqlite3.connect(publisher)) as db, db:
                 db.execute("CREATE TABLE journal_head(head_key, generation, sequence, sha256)")
                 db.execute("INSERT INTO journal_head VALUES (1, 1, 44, 'head-sha')")
+                db.execute("CREATE TABLE journal_operations(generation, sequence, version_id)")
+                db.execute("INSERT INTO journal_operations VALUES (1, 43, 'present'), (1, 44, 'missing')")
 
             now = 0
             def advance(seconds):
@@ -2434,13 +2444,24 @@ class RecoveryTests(unittest.TestCase):
                 return {"state": "pending", "reason": "archive-journal-version-pending", "backlogCount": 2}
 
             archive.status = Mock(side_effect=status)
+            source, destination = Mock(), Mock()
+            calls = Mock()
+            calls.attach_mock(source.open, "source")
+            calls.attach_mock(destination.open, "destination")
+            destination.open.side_effect = [(Mock(), Mock(status=200, getheader=Mock(return_value="present"))),
+                                            (Mock(), Mock(status=404, getheader=Mock(return_value=None)))]
+            destination._error_code.return_value = "NoSuchVersion"
+            source.open.return_value = (Mock(), Mock(status=200, getheader=Mock(side_effect={
+                "x-amz-replication-status": "FAILED", "x-amz-version-id": "missing"}.get)))
             events = raw / "events.jsonl"
             ledger = Ledger(events)
             try:
                 with patch.multiple(qualification.time, monotonic=lambda: now, sleep=advance), \
+                        patch.object(qualification, "S3", return_value=destination), \
+                        patch.object(qualification.ssl, "create_default_context"), \
                         patch.object(qualification, "unix_ms", side_effect=lambda: 10000 + int(now * 1000)), \
                         self.assertRaisesRegex(QualificationError, "did not reach verified state"):
-                    archive.finish_catch_up(SimpleNamespace(raw=raw, publisher=publisher), ledger, Mock(), CADENCE, 10000)
+                    archive.finish_catch_up(SimpleNamespace(raw=raw, publisher=publisher, s3=source), ledger, Mock(), CADENCE, 10000)
             finally:
                 ledger.close()
             rows = [json.loads(line) for line in events.read_text().splitlines()]
@@ -2453,11 +2474,22 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(44, rows[-1]["writerHead"]["sequence"])
             self.assertTrue(rows[-1]["final"])
             self.assertEqual("fail", rows[-1]["outcome"])
+            self.assertEqual([{"state": "blocked", "reason": "archive-exact-version-pending", "count": 2,
+                               "bytes": 400, "maxAttempts": 7, "earliestRetryTicks": 100}], rows[-1]["blockedReceipts"])
+            probe = rows[-1]["journalProbe"]
+            self.assertEqual("j/g000001/000000000044.json", probe["key"])
+            self.assertEqual("missing", probe["versionId"])
+            self.assertEqual({"http": 404, "s3Code": "NoSuchVersion", "returnedVersionId": None}, probe["destinationGet"])
+            self.assertEqual({"http": 200, "replicationStatus": "FAILED", "returnedVersionId": "missing"}, probe["sourceHead"])
+            self.assertEqual([call.destination("GET", "j/g000001/000000000043.json", version="present", timeout=2),
+                              call.destination("GET", probe["key"], version="missing", timeout=2),
+                              call.source("HEAD", probe["key"], version="missing", timeout=2)], calls.mock_calls)
 
     def test_archive_catch_up_rejects_late_zero_backlog(self):
         archive = qualification.Archive.__new__(qualification.Archive)
         archive.profile = {"storeId": "archive"}
         archive.status = Mock(return_value={"state": "reachable", "backlogCount": 0})
+        archive.catch_up_diagnostics = Mock(return_value={})
         evidence, metrics = Mock(), Mock()
         with patch.multiple(qualification, unix_ms=Mock(side_effect=[10000, 310001]),
                             archive_journal_snapshot=Mock(return_value={}), capture_metrics=metrics), \
@@ -3066,8 +3098,8 @@ class PressureTests(unittest.TestCase):
                     archive.status.assert_called_once_with(agent)
                     return [{"generation": 2, "sequence": 10, "ordinal": 1}]
                 if "OFFSET" in query:
-                    self.assertEqual((1, 100), params)
-                    return [{"capture": "fresh"}] if now >= 2020 else []
+                    self.assertEqual((1, 128), params)
+                    return [{"capture": "fresh"}] if now >= 2580 else []
                 if "SELECT m.key" in query:
                     self.assertEqual((2, 10, 1, '["fresh"]'), params)
                     return next(snapshots)
@@ -3080,7 +3112,7 @@ class PressureTests(unittest.TestCase):
                 if route.endswith(("/pin", "/policy")):
                     self.assertEqual("PUT", method)
                     if route.endswith("/policy"):
-                        self.assertGreaterEqual(now, 2020)
+                        self.assertGreaterEqual(now, 2580)
                         self.assertEqual(2, archive.status.call_count)
                     return 204, b""
                 if route.endswith("/preview"):
@@ -3097,7 +3129,7 @@ class PressureTests(unittest.TestCase):
 
             def reclaim(_source, _bucket, allocations, started):
                 self.assertEqual({key, fresh_other, older, survivor}, allocations.keys())
-                self.assertGreaterEqual(started, 2020)
+                self.assertGreaterEqual(started, 2580)
                 self.assertEqual(started, now)
                 create_file(source / "unrelated-growth", "bookkeeping grew")
                 return sum(allocations.values()), sum(allocations.values())
@@ -3144,7 +3176,7 @@ class PressureTests(unittest.TestCase):
             with closing(sqlite3.connect(agent.admissions)) as db, db:
                 db.execute("CREATE TABLE raw_captures(raw_capture_row_id, capture_sequence, capture_id, state)")
                 db.executemany("INSERT INTO raw_captures VALUES (?, ?, ?, 'committed')",
-                               [(i, i, str(i)) for i in range(1, 101)])
+                               [(i, i, str(i)) for i in range(1, 129)])
 
             now = 0
             def advance(seconds):
@@ -3152,7 +3184,7 @@ class PressureTests(unittest.TestCase):
                 now += seconds
                 if now in (20, 40):
                     with closing(sqlite3.connect(agent.admissions)) as db, db:
-                        row = 100 + now // 20
+                        row = 128 + now // 20
                         db.execute("INSERT INTO raw_captures VALUES (?, ?, ?, 'committed')", (row, row, str(row)))
 
             previews = []
@@ -3163,12 +3195,32 @@ class PressureTests(unittest.TestCase):
 
             agent.api.side_effect = preview
             with patch.multiple(qualification.time, monotonic=lambda: now, sleep=advance):
-                allocations, last_copies = qualification.pressure_eligible_allocations(agent, root, {}, 50)
+                allocations, last_copies = qualification.pressure_eligible_allocations(agent, root, {}, 50, Mock())
             self.assertEqual(20, previews[0])
             self.assertEqual(40, previews[-1])
             self.assertGreater(allocations[key], 0)
             self.assertEqual({key: version}, last_copies)
             agent.s3.object_versions.assert_called_once_with(key)
+
+    def test_pressure_warmup_failure_records_final_hold_sources_before_any_allocation(self):
+        agent, evidence = Mock(), Mock()
+        held = {"roles": ["raw"], "decision": "held-reference", "skipReason": "runtime-hold",
+                "key": "p/full/aa/" + "a" * 64, "version": "v1"}
+        pinned = {**held, "version": "v2", "skipReason": "pin"}
+        agent.api.return_value = (200, json.dumps([held, pinned]))
+        self.assertEqual(2900, qualification.PRESSURE_WARMUP_SECONDS)
+        with patch.object(qualification, "read_sql", return_value=[]), \
+                patch.multiple(qualification.time, monotonic=Mock(side_effect=[0, 0, 0, 2]), sleep=Mock()), \
+                self.assertRaisesRegex(QualificationError, "no fresh unpinned exact last-copy raw"):
+            qualification.pressure_eligible_allocations(agent, Path("fixture"), {}, 2, evidence, blocked_after=(123, (1, 45, 0)))
+        agent.api.assert_called_once()
+        agent.s3.object_versions.assert_not_called()
+        observation = evidence.write.call_args.args[0]
+        self.assertEqual("fail", observation["result"])
+        self.assertEqual((123, (1, 45, 0)), observation["postFaultBoundary"])
+        self.assertEqual(0, observation["agedCaptures"])
+        self.assertEqual([held, pinned], observation["preview"])
+        self.assertEqual({"runtime-hold": 1, "pin": 1}, observation["holdSources"])
 
     def test_physical_reclamation_waits_until_moved_blocks_leave_trash(self):
         with tempfile.TemporaryDirectory() as parent:

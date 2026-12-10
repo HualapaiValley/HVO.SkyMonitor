@@ -30,6 +30,8 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     internal SiloArchiveMarker Marker { get; } = marker;
 
+    internal Func<SiloExactLocator, CancellationToken, ValueTask>? RepairMissingVersionAsync { get; set; }
+
     internal SiloS3ObjectStore Objects { get; } = new(client,
         new(marker.StoreId, marker.Bucket, SiloStoreClass.Archive, SiloRetrieval.Online, PersistenceQualified: true), RequestTimeout);
 
@@ -162,6 +164,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
         if (bytes is null)
         {
             SiloOperationsTelemetry.RecordExactVersionMiss("journal");
+            await RequestReplicaRepairAsync(SegmentLocator(segment), cancellationToken).ConfigureAwait(false);
             throw new SiloArchiveException("pending", "archive-journal-version-pending");
         }
         if (SiloHash.Sha256(bytes) != segment.Sha256)
@@ -171,6 +174,9 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
             throw new SiloArchiveException("failed", "archive-journal-binding-mismatch");
         return journal;
     }
+
+    internal ValueTask RequestReplicaRepairAsync(SiloExactLocator replica, CancellationToken cancellationToken) =>
+        RepairMissingVersionAsync?.Invoke(replica, cancellationToken) ?? ValueTask.CompletedTask;
 
     internal async ValueTask<SiloProbe> ProbeAsync(SiloObjectIdentity identity, SiloExactLocator locator, bool captureBytes,
         CancellationToken cancellationToken)

@@ -24,6 +24,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private const int MaxReplicaRetrySeconds = 16;
     private static readonly TimeSpan AttemptLimit = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan ReadLimit = TimeSpan.FromMinutes(2);
+    private readonly SiloArchiveReplicaRepair _replicaRepair = new(clock);
     private int _downloadInProgress;
     private PrefixRetry? _prefixRetry;
     private SiloArchiveMarker? _unreachableArchive;
@@ -127,6 +128,9 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             // The local backlog remains observable even when the archive cannot answer the next request.
             await index.DiscoverAsync(source.Index, DiscoverLimit, stoppingToken).ConfigureAwait(false);
             await VerifyArchiveAsync(archive, index, stoppingToken).ConfigureAwait(false);
+            var repairHeadsBeforeBatch = _replicaRepair.SuccessfulHeads;
+            if (source.SourceVersionMetadata is { } metadata)
+                archive.RepairMissingVersionAsync = (replica, token) => _replicaRepair.TriggerAsync(metadata, replica, token);
             var verification = new SiloArchiveVerification(archive, clock);
             var due = await index.ReadDueAsync(clock.GetUtcNow(), VerifyLimit, stoppingToken).ConfigureAwait(false);
             var receiptProgress = false;
@@ -146,9 +150,9 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             else if (morePrefix)
                 (state, reason) = ("pending", "archive-journal-verification-pending");
 
-            // Each path still honors its own retry deadline while the other can advance.
+            // Continue with other due work after a repair hint. The missed version still honors its retry deadline.
             continuePromptly = morePrefix ||
-                (receiptProgress || prefixProgress) &&
+                (receiptProgress || prefixProgress || _replicaRepair.SuccessfulHeads != repairHeadsBeforeBatch) &&
                 prefix?.Reason is not (SiloArchiveStore.UnreachableReason or "archive-journal-unavailable") &&
                 source.Retention.ReadUnsettledTarget() is null &&
                 await index.HasDueAsync(clock.GetUtcNow(), stoppingToken).ConfigureAwait(false);
@@ -530,6 +534,8 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                     var identity = new SiloObjectIdentity(SiloIdentityKind.Manifest, "checkpoint", "1", anchor.CheckpointSha256, anchor.CheckpointLength);
                     var proof = await archive.ProbeAsync(identity, archive.ReplicaOf(anchor.Checkpoint), captureBytes: false, deadline.Token)
                         .ConfigureAwait(false);
+                    if (proof.Status == SiloProbeStatus.Absent)
+                        await archive.RequestReplicaRepairAsync(proof.Locator, deadline.Token).ConfigureAwait(false);
                     if (proof.Status != SiloProbeStatus.Verified)
                         throw new SiloArchiveException(proof.Status switch
                         {
