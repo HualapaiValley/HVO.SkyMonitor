@@ -26,7 +26,7 @@ internal sealed class SiloArchiveReplicaRepair(TimeProvider clock)
 
         // Stock Silo can requeue FAILED/PENDING replication on an exact source HEAD.
         // A successful HEAD is a hint only. The archive GET and its digest still decide verification.
-        using var timeout = new CancellationTokenSource(HeadTimeout);
+        using var timeout = new CancellationTokenSource(HeadTimeout, clock);
         using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         try
         {

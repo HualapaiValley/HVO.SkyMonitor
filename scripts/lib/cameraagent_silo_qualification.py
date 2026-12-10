@@ -60,11 +60,14 @@ FIXTURE_CAMERA_FILE = "state/raw/qualification-camera.json"
 WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
 ARCHIVE_CATCH_UP_SECONDS = 300
 ARCHIVE_STATUS_SAMPLE_SECONDS = 10
-# Match the default installed fixture's direct raw and per-node output holds. Newer outputs can
-# hold their raw inputs through lineage. Only retention preview decides exact-version eligibility.
+# Match the shipped appsettings and installer pipeline defaults, checked by the qualification tests.
+FIXTURE_MAXIMUM_WINDOW_INPUTS = 32
+FIXTURE_ROLLING_WINDOW_SIZE = 5
 PROTECTED_RAW_CAPTURES = 100
-PROTECTED_OUTPUTS_PER_NODE = max(100, min(512, 4 * 32))
-PRESSURE_PROTECTION_CAPTURES = max(PROTECTED_RAW_CAPTURES, PROTECTED_OUTPUTS_PER_NODE)
+PROTECTED_OUTPUTS_PER_NODE = max(100, min(512, 4 * FIXTURE_MAXIMUM_WINDOW_INPUTS))
+# Combined preview lineage keeps the preceding rolling inputs. Retention preview decides exact eligibility.
+PRESSURE_PROTECTION_CAPTURES = max(PROTECTED_RAW_CAPTURES,
+                                   PROTECTED_OUTPUTS_PER_NODE + FIXTURE_ROLLING_WINDOW_SIZE - 1)
 # Include a fresh post-fault capture, its successor, and time for processing/publication to settle.
 PRESSURE_WARMUP_SECONDS = (PRESSURE_PROTECTION_CAPTURES + 2) * CADENCE + 300
 CHECKPOINT_HEARTBEAT_SECONDS = 1
@@ -1388,7 +1391,7 @@ class Archive:
             try:
                 connection, response = destination.open("GET", key, version=segment["versionId"], timeout=min(2, remaining))
                 with contextlib.closing(connection):
-                    code = destination._error_code(response) if response.status != 200 else None
+                    code = destination.error_code(response) if response.status != 200 else None
                     selected["destinationGet"] = {"http": response.status, "s3Code": code,
                                                   "returnedVersionId": response.getheader("x-amz-version-id")}
                     if response.status != 200 or selected["destinationGet"]["returnedVersionId"] != segment["versionId"]:

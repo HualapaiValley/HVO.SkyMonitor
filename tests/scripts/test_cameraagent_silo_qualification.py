@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -465,6 +466,21 @@ class StartupTests(unittest.TestCase):
         return {"bucket": "fixture", "key": "p/witness", "versionId": "v1", "length": 7,
                 "sha256": hashlib.sha256(b"capture").hexdigest()}
 
+    def test_s3_open_uses_https_context_and_a_bracketed_ipv6_host_header(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        store = S3("::1", 443, "fixture", "example", "secret", tls_context=context)
+        with patch.object(qualification.http.client, "HTTPSConnection") as connect, \
+                patch.object(qualification.http.client, "HTTPConnection") as plain_connect:
+            connection, response = store.open("GET", "p/witness", version="v1", timeout=7)
+
+        connect.assert_called_once_with("::1", 443, timeout=7, context=context)
+        plain_connect.assert_not_called()
+        self.assertIs(connect.return_value, connection)
+        self.assertIs(connection.getresponse.return_value, response)
+        connection.request.assert_called_once()
+        self.assertEqual(("GET", "/fixture/p/witness?versionId=v1"), connection.request.call_args.args)
+        self.assertEqual("[::1]:443", connection.request.call_args.kwargs["headers"]["host"])
+
     def test_exact_read_recovery_retries_only_transient_startup_failures(self):
         store = S3("localhost", 9000, "fixture", "example", "secret")
         reads = [self.exact_read(503, version=None, payload=b""),
@@ -517,7 +533,8 @@ class StartupTests(unittest.TestCase):
 
     def test_exact_read_body_interruptions_are_reported_and_can_retry(self):
         store = S3("localhost", 9000, "fixture", "example", "secret")
-        failures = (TimeoutError(), ConnectionResetError(), qualification.http.client.IncompleteRead(b"cap", 4))
+        failures = (TimeoutError(), ConnectionResetError(), ConnectionAbortedError(), BrokenPipeError(),
+                    qualification.http.client.IncompleteRead(b"cap", 4))
         for deadline, failure in ((deadline, failure) for deadline in (None, 1) for failure in failures):
             name = type(failure).__name__
             with self.subTest(deadline=deadline, failure=name):
@@ -2450,7 +2467,7 @@ class RecoveryTests(unittest.TestCase):
             calls.attach_mock(destination.open, "destination")
             destination.open.side_effect = [(Mock(), Mock(status=200, getheader=Mock(return_value="present"))),
                                             (Mock(), Mock(status=404, getheader=Mock(return_value=None)))]
-            destination._error_code.return_value = "NoSuchVersion"
+            destination.error_code.return_value = "NoSuchVersion"
             source.open.return_value = (Mock(), Mock(status=200, getheader=Mock(side_effect={
                 "x-amz-replication-status": "FAILED", "x-amz-version-id": "missing"}.get)))
             events = raw / "events.jsonl"
@@ -2997,6 +3014,19 @@ class CampaignTests(unittest.TestCase):
 
 
 class PressureTests(unittest.TestCase):
+    def test_pressure_warmup_matches_shipped_processing_defaults(self):
+        source = REPO / "src" / "HVO.SkyMonitor.CameraAgent"
+        settings = json.loads((source / "appsettings.json").read_text())
+        maximum_inputs = settings["CameraAgent"]["ProcessingGraphs"]["MaximumWindowInputs"]
+        self.assertEqual(maximum_inputs, qualification.FIXTURE_MAXIMUM_WINDOW_INPUTS)
+
+        pipeline = source / "Components/PipelineBuilder/installer-defaults-6.pipeline.json"
+        steps = {step["id"]: step for step in json.loads(pipeline.read_text())["steps"]}
+        self.assertIn("RollingCombination", steps["CombinedPreview"]["dependsOn"])
+        self.assertEqual(steps["RollingCombination"]["options"]["windowSize"], qualification.FIXTURE_ROLLING_WINDOW_SIZE)
+        self.assertEqual(132, qualification.PRESSURE_PROTECTION_CAPTURES)
+        self.assertEqual(2980, qualification.PRESSURE_WARMUP_SECONDS)
+
     def test_pressure_trial_distinguishes_warmup_headroom_and_allocation_cap(self):
         total = 20 * 2**30
         target = 10 * 2**30 - 128 * 2**20
@@ -3072,6 +3102,7 @@ class PressureTests(unittest.TestCase):
             expired_other = {**expired, "captureId": "e" * 32, "key": fresh_other}
             agent, docker, evidence = Mock(), Mock(), Mock()
             now = 0
+            first_aged_capture = 133 * CADENCE
             docker.command.deadline = 10000
             archive = Mock(control=root)
             archive.status.return_value = {"state": "blocked"}
@@ -3098,8 +3129,8 @@ class PressureTests(unittest.TestCase):
                     archive.status.assert_called_once_with(agent)
                     return [{"generation": 2, "sequence": 10, "ordinal": 1}]
                 if "OFFSET" in query:
-                    self.assertEqual((1, 128), params)
-                    return [{"capture": "fresh"}] if now >= 2580 else []
+                    self.assertEqual((1, 132), params)
+                    return [{"capture": "fresh"}] if now >= first_aged_capture else []
                 if "SELECT m.key" in query:
                     self.assertEqual((2, 10, 1, '["fresh"]'), params)
                     return next(snapshots)
@@ -3112,7 +3143,7 @@ class PressureTests(unittest.TestCase):
                 if route.endswith(("/pin", "/policy")):
                     self.assertEqual("PUT", method)
                     if route.endswith("/policy"):
-                        self.assertGreaterEqual(now, 2580)
+                        self.assertGreaterEqual(now, first_aged_capture)
                         self.assertEqual(2, archive.status.call_count)
                     return 204, b""
                 if route.endswith("/preview"):
@@ -3129,7 +3160,7 @@ class PressureTests(unittest.TestCase):
 
             def reclaim(_source, _bucket, allocations, started):
                 self.assertEqual({key, fresh_other, older, survivor}, allocations.keys())
-                self.assertGreaterEqual(started, 2580)
+                self.assertGreaterEqual(started, first_aged_capture)
                 self.assertEqual(started, now)
                 create_file(source / "unrelated-growth", "bookkeeping grew")
                 return sum(allocations.values()), sum(allocations.values())
@@ -3182,22 +3213,22 @@ class PressureTests(unittest.TestCase):
             def advance(seconds):
                 nonlocal now
                 now += seconds
-                if now in (20, 40):
+                if now % CADENCE == 0:
                     with closing(sqlite3.connect(agent.admissions)) as db, db:
-                        row = 128 + now // 20
+                        row = 128 + now // CADENCE
                         db.execute("INSERT INTO raw_captures VALUES (?, ?, ?, 'committed')", (row, row, str(row)))
 
             previews = []
             def preview(_route, **_options):
                 previews.append(now)
-                decision = "keep" if now < 40 else "expire-role"
+                decision = "held-reference" if now < 6 * CADENCE else "expire-role"
                 return 200, json.dumps([{"roles": ["raw"], "decision": decision, "key": key, "version": version}])
 
             agent.api.side_effect = preview
             with patch.multiple(qualification.time, monotonic=lambda: now, sleep=advance):
-                allocations, last_copies = qualification.pressure_eligible_allocations(agent, root, {}, 50, Mock())
-            self.assertEqual(20, previews[0])
-            self.assertEqual(40, previews[-1])
+                allocations, last_copies = qualification.pressure_eligible_allocations(agent, root, {}, 7 * CADENCE, Mock())
+            self.assertEqual(5 * CADENCE, previews[0])
+            self.assertEqual(6 * CADENCE, previews[-1])
             self.assertGreater(allocations[key], 0)
             self.assertEqual({key: version}, last_copies)
             agent.s3.object_versions.assert_called_once_with(key)
@@ -3208,7 +3239,6 @@ class PressureTests(unittest.TestCase):
                 "key": "p/full/aa/" + "a" * 64, "version": "v1"}
         pinned = {**held, "version": "v2", "skipReason": "pin"}
         agent.api.return_value = (200, json.dumps([held, pinned]))
-        self.assertEqual(2900, qualification.PRESSURE_WARMUP_SECONDS)
         with patch.object(qualification, "read_sql", return_value=[]), \
                 patch.multiple(qualification.time, monotonic=Mock(side_effect=[0, 0, 0, 2]), sleep=Mock()), \
                 self.assertRaisesRegex(QualificationError, "no fresh unpinned exact last-copy raw"):
@@ -3219,6 +3249,8 @@ class PressureTests(unittest.TestCase):
         self.assertEqual("fail", observation["result"])
         self.assertEqual((123, (1, 45, 0)), observation["postFaultBoundary"])
         self.assertEqual(0, observation["agedCaptures"])
+        self.assertEqual(132, observation["protectedCaptures"])
+        self.assertEqual(2980, observation["warmupBudgetSeconds"])
         self.assertEqual([held, pinned], observation["preview"])
         self.assertEqual({"runtime-hold": 1, "pin": 1}, observation["holdSources"])
 
