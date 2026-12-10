@@ -6,7 +6,14 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 public sealed record CameraAgentSiloCapacity(long TotalBytes, long AvailableBytes, long InstallerReserveBytes,
     long? StateAvailableBytes, long? StateInstallerReserveBytes, long RestoreCaptureReserveBytes, long CatalogReserveBytes,
-    long CleanupReserveBytes, long RecoveryMarginBytes, long InFlightReservedBytes, long NextCaptureBytes, long ReclaimLimitBytes);
+    long CleanupReserveBytes, long RecoveryMarginBytes, long InFlightReservedBytes, long NextCaptureBytes, long ReclaimLimitBytes)
+{
+    public decimal AdmissionHoldFloorBytes { get; init; }
+    public decimal AdmissionReleaseFloorBytes { get; init; }
+    public decimal? StateAdmissionHoldFloorBytes { get; init; }
+    public decimal PressureReclamationThresholdBytes { get; init; }
+    public bool PressureReclamationActive { get; init; }
+}
 
 public sealed record CameraAgentSiloReclamation(long? LastObservedTrashBytes, int PendingVersions, long PendingMeasuredBytes,
     bool DeleteUnsettled);
@@ -28,8 +35,7 @@ internal sealed class CameraAgentSiloOperations(SiloInstalledStorage storage, Si
     public CameraAgentSiloOperationsStatus ReadStatus()
     {
         var local = publication.Status;
-        var capacity = retention.Capacity;
-        var diskPressure = storage.DiskBudget.AdmissionRelease is not null;
+        var (capacity, diskPressure) = retention.RefreshCapacity();
         var spoolPressure = raw.SiloPressureRelease is not null;
         var control = admission.Snapshot;
         var rawState = ingress.Snapshot;

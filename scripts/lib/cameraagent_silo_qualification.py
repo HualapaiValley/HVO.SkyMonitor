@@ -43,7 +43,8 @@ from cameraagent_silo_evidence import (CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HA
                                       percentile, publications, read_sql, release_mode_matches, report,
                                       restore_concurrency, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
-                                     check_silo, create_file, digest, encode, private, require, retry, sync_directory)
+                                     check_silo, create_file, digest, encode, private, require, retry, silo_cgroup_memory,
+                                     sync_directory)
 from wave4_release import (
     BASELINE_TAG, DEV_PROVENANCE, add_release_arguments, check_asset_checksums, check_commit_manifest, is_commit,
     read_json_object, release_selector_fields, select_release,
@@ -74,6 +75,14 @@ PRESSURE_PROTECTION_CAPTURES = max(PROTECTED_RAW_CAPTURES,
                                    PROTECTED_OUTPUTS_PER_NODE + FIXTURE_ROLLING_WINDOW_SIZE - 1)
 # Include a fresh post-fault capture, its successor, and time for processing/publication to settle.
 PRESSURE_WARMUP_SECONDS = (PRESSURE_PROTECTION_CAPTURES + 2) * CADENCE + 300
+# Cross the threshold without spending its staged-write and capture-rate allowance.
+PRESSURE_FILL_SLACK_BYTES = 128 * 2**20
+PRESSURE_RECLAIM_SECONDS = 600
+BAYER_SEED_CAPTURES = 384
+BAYER_SEED_PAYLOAD_BYTES = 32 * 2**20
+BAYER_SEED_INTERVAL_SECONDS = 2
+BAYER_SEED_TIMEOUT_SECONDS = 1500
+BAYER_SEED_LIVE_CAPTURES = 18
 CHECKPOINT_HEARTBEAT_SECONDS = 1
 # Allow another second for observation, delivery and clock skew.
 MAX_FAULT_SAMPLE_AGE = dt.timedelta(seconds=CHECKPOINT_HEARTBEAT_SECONDS + 1)
@@ -820,6 +829,105 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, r
     metrics.update(silo_outage(agent, docker, container, last, evidence))
     scenarios["silo-failure"] = "pass"
     return metrics, scenarios, first
+
+
+class SiloMemorySamples:
+    def __init__(self, docker, path):
+        self.docker = docker
+        self.ledger = Ledger(path)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="qualification-silo-memory")
+        self.samples = 0
+        self.peak = 0
+        self.oom = {}
+        self.docker_oom = set()
+        self.error = None
+
+    def start(self):
+        self.since_ns = time.time_ns()
+        self.ledger.write({"kind": "sampling-start", "utc": utc()})
+        self.thread.start()
+
+    def record_oom_events(self):
+        until_ns = time.time_ns()
+        if until_ns <= self.since_ns:
+            return
+        since = f"{self.since_ns // 10**9}.{self.since_ns % 10**9:09d}"
+        until = f"{until_ns // 10**9}.{until_ns % 10**9:09d}"
+        # Docker preserves the event if Silo exits and its cgroup disappears between samples.
+        rows = self.docker.run("events", "--since", since, "--until", until, "--filter", "type=container",
+                               "--filter", "event=oom", "--filter", f"container={self.docker.project}-silo",
+                               "--format", "{{.Actor.ID}} {{.TimeNano}}", seconds=3)
+        for row in rows.splitlines():
+            identity, timestamp = row.split()
+            require(HASH.fullmatch(identity) and timestamp.isascii() and timestamp.isdecimal(), "invalid Silo OOM event")
+            event = (identity, int(timestamp))
+            if event not in self.docker_oom:
+                self.ledger.write({"kind": "docker-oom", "containerId": identity, "unixTimeNs": event[1]})
+                self.docker_oom.add(event)
+        self.since_ns = until_ns
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                identity = self.docker.run("container", "ls", "--all", "--quiet", "--no-trunc",
+                                           "--filter", f"name=^/{self.docker.project}-silo$", seconds=3).strip()
+                if identity:
+                    require(HASH.fullmatch(identity), "invalid installed Silo memory sample identity")
+                    item = self.docker.inspect("container", identity, seconds=3)
+                    require(self.docker.owns("container", item), "Silo memory sample does not belong to the campaign")
+                    if sample := silo_cgroup_memory(item):
+                        self.ledger.write({"kind": "sample", "utc": utc(), **sample})
+                        self.samples += 1
+                        self.peak = max(self.peak, sample["currentBytes"])
+                        generation = identity, sample["cgroupInode"]
+                        self.oom[generation] = max(self.oom.get(generation, 0), sample["events"]["oom"],
+                                                   sample["events"]["oom_kill"], int(sample["containerOomKilled"]))
+                    elif item["State"]["OOMKilled"]:
+                        self.oom[(identity, None)] = 1
+                self.record_oom_events()
+                self.stop.wait(1)
+            self.record_oom_events()
+        except (OSError, ValueError, KeyError, QualificationError, subprocess.SubprocessError) as error:
+            self.error = str(error) if isinstance(error, QualificationError) else type(error).__name__
+            self.ledger.write({"kind": "sampling-error", "utc": utc(), "error": self.error})
+
+    def close(self):
+        self.stop.set()
+        if self.thread.ident is not None:
+            self.thread.join()
+        self.ledger.close()
+
+    def result(self):
+        return {"samples": self.samples, "peakBytes": self.peak,
+                "cgroupGenerationsWithOom": sum(count > 0 for count in self.oom.values()),
+                "dockerOomEvents": len(self.docker_oom), "error": self.error}
+
+
+def seed_bayer_archive(docker, app, agent, seeder, output, evidence):
+    require(docker.owns("container", docker.inspect("container", app)), "Bayer seeder requires the owned disposable writer")
+    seed_log = output / "synthetic-bayer-seed.jsonl"
+    docker.run("container", "stop", app, seconds=60)
+    try:
+        with seed_log.open("x") as log:
+            docker.command.run(["dotnet", str(seeder), str(agent.raw), agent.s3.host, str(BAYER_SEED_INTERVAL_SECONDS)],
+                               seconds=BAYER_SEED_TIMEOUT_SECONDS, log=log)
+    finally:
+        docker.run("container", "start", app, seconds=60)
+    retry(agent.ready, 120, "CameraAgent did not recover after exclusive historical fixture population")
+    generated = [json.loads(row) for row in seed_log.read_text().splitlines()]
+    require(len(generated) == BAYER_SEED_CAPTURES and len({row["capture"] for row in generated}) == BAYER_SEED_CAPTURES and
+            all(row["size"] == BAYER_SEED_PAYLOAD_BYTES for row in generated),
+            "Bayer fixture did not commit every declared seed capture")
+    gaps = [right["writeStartedMs"] - left["writeStartedMs"] for left, right in zip(generated, generated[1:])]
+    require(min(gaps) >= BAYER_SEED_INTERVAL_SECONDS * 1000, "synthetic Bayer writes exceeded their paced rate")
+    last = {"groupId": generated[-1]["capture"], "revisionId": "raw-1"}
+    retry(lambda: Archive.receipt(agent, last), 600, "archive did not verify the last synthetic Bayer capture")
+    retry(lambda: Archive.status(agent)["backlogCount"] == 0, 120, "synthetic Bayer archive history did not settle")
+    evidence.write({"kind": "generated-history", "captures": len(generated), "pixelFormat": "BayerRggb16",
+                    "width": 4096, "height": 4096, "source": "durable raw ingress and publisher",
+                    "bytes": len(generated) * BAYER_SEED_PAYLOAD_BYTES, "fixtureCadenceSeconds": CADENCE,
+                    "minimumObservedWriteIntervalMs": min(gaps), "seederSha256": digest(seeder)})
 
 
 def silo_outage(agent, docker, container, witness, evidence):
@@ -3819,7 +3927,8 @@ def replacement_restore(runner, docker, root, arch, state, agent, audit, evidenc
 
 def pressure_mount(runner, root):
     mount = runner.run(["findmnt", "--noheadings", "--output", "TARGET", "--target", str(root.parent)]).strip()
-    require(Path(mount) == root.parent and root.parent.stat().st_dev != Path("/").stat().st_dev,
+    require(Path(mount) == root.parent and root.parent.stat().st_dev != Path("/").stat().st_dev and
+            runner.run(["findmnt", "--noheadings", "--output", "FSTYPE", "--target", str(root.parent)]).strip() == "ext4",
             "physical pressure requires a dedicated ext4 mount as the disposable root parent")
 
 
@@ -3913,17 +4022,47 @@ def pressure_eligible_allocations(agent, source, policy, deadline, evidence, *, 
     return allocations, last_copies
 
 
-def pressure_reclamation(source, bucket, allocations, started):
+def pressure_capacity(agent):
+    status, content = agent.api(LIFECYCLE + "/silo/status", bounded=5)
+    require(status == 200, f"unable to sample Silo pressure thresholds (HTTP {status})")
+    snapshot = json.loads(content)
+    capacity = snapshot.get("capacity") or {}
+    fields = ("availableBytes", "totalBytes", "admissionHoldFloorBytes", "admissionReleaseFloorBytes",
+              "pressureReclamationThresholdBytes")
+    require(all(type(capacity.get(field)) is int and capacity[field] >= 0 for field in fields) and
+            type(capacity.get("pressureReclamationActive")) is bool,
+            "Silo status did not report the admission and pressure-reclamation thresholds")
+    return {**capacity, "captureAdmissionState": snapshot["captureAdmissionState"]}
+
+
+def pressure_fill_plan(capacity, max_fill_bytes):
+    soft = capacity["pressureReclamationThresholdBytes"]
+    hard = capacity["admissionHoldFloorBytes"]
+    available = capacity["availableBytes"]
+    target = soft - PRESSURE_FILL_SLACK_BYTES
+    require(hard < capacity["admissionReleaseFloorBytes"] < target < soft < capacity["totalBytes"],
+            "dedicated pressure filesystem has no usable soft pressure band")
+    require(available > soft and not capacity["pressureReclamationActive"],
+            "free space is already at or below the soft pressure threshold after warmup. "
+            "Provide additional storage headroom on the dedicated pressure filesystem")
+    amount = available - target
+    require(amount <= max_fill_bytes, "dedicated pressure allocation exceeds its explicit maximum")
+    return target, amount
+
+
+def pressure_reclamation(source, bucket, allocations, started, observe=None):
     eligible = sum(allocations.values())
     trash = source / ".minio.sys/tmp/.trash"
-    deadline = started + 600
+    deadline = started + PRESSURE_RECLAIM_SECONDS
     reclaimed = 0
     while (remaining := deadline - time.monotonic()) > 0:
+        if observe is not None:
+            observe()
         allocated = sum(allocated_bytes(source / bucket / key) for key in allocations)
         trash_bytes = allocated_bytes(trash)
         if time.monotonic() <= deadline and trash_bytes == 0:
-            reclaimed = eligible - allocated
-            if reclaimed / eligible >= .95:
+            reclaimed = max(reclaimed, eligible - allocated)
+            if reclaimed == eligible:
                 break
         time.sleep(min(remaining, 1))
     return reclaimed, eligible
@@ -3944,7 +4083,7 @@ def verify_pressure_availability(agent, pinned, last_copies):
 
     expired = retry(expired_roles, 60, "eligible last-copy expiry did not settle in visible capture history")
 
-    for role, expected in ((pinned, "transfer-ready"), (expired[0], "policy-expired")):
+    for role, expected in [(pinned, "transfer-ready"), *((row, "policy-expired") for row in expired)]:
         for purpose in ("All", "Display"):
             status, content = startup_post(agent, LIFECYCLE + "/silo/restore/plan", {
                 "selection": {"artifactId": str(uuid.UUID(role["artifactId"])), "revisionId": role["revision"],
@@ -3957,7 +4096,159 @@ def verify_pressure_availability(agent, pinned, last_copies):
             require(len(objects) == 1 and objects[0]["state"] == expected,
                     f"pressure {purpose} plan for the exact raw role expected {expected}; "
                     f"selection={plan.get('selectionState')}, matching states={[item['state'] for item in objects]}")
-    return expired[0]["captureId"]
+    return [row["captureId"] for row in expired]
+
+
+def pressure_health(agent):
+    status, body = agent.api("/health", bounded=5)
+    if status not in (200, 503):
+        return None
+    report = json.loads(body)
+    return {"httpStatus": status, "status": report["status"],
+            **{check["name"]: check["status"] for check in report["checks"]
+               if check["name"] in ("disk-pressure", "silo-storage")}}
+
+
+def healthy_pressure(health):
+    # An unreachable optional archive can degrade the overall report while local storage is ready.
+    return (health and health["httpStatus"] == 200 and health["status"] in ("Healthy", "Degraded") and
+            health.get("disk-pressure") == health.get("silo-storage") == "Healthy")
+
+
+def in_soft_pressure(sample):
+    return (sample["admissionHoldFloorBytes"] < sample["availableBytes"] <= sample["pressureReclamationThresholdBytes"] and
+            sample["pressureReclamationActive"] and sample["captureAdmissionState"] == "accepting")
+
+
+def pressure_restart(agent, docker, app, container, trial, evidence):
+    for child in (app, container):
+        require(docker.owns("container", docker.inspect("container", child)), "pressure resource ownership changed")
+    boundary, cursor = last_committed_admission(agent), raw_publication_cursor(agent)
+    state_path = agent.raw / ".silo/retention-v1.json"
+
+    def checkpoint():
+        saved = json.loads(state_path.read_bytes())
+        if saved.get("attempt") is None and saved.get("lastSettledAttemptId"):
+            return {key: saved.get(key) for key in ("lastSettledAttemptId", "reclaim", "reclaimPending")}
+        return None
+
+    before = retry(checkpoint, 60, "pressure reclaim did not leave a durable settled attempt before restart")
+    capacity = pressure_capacity(agent)
+    require(in_soft_pressure(capacity), "installed restart did not start within the accepting soft pressure band")
+    started = unix_ms()
+    docker.run("container", "restart", app, container, seconds=90)
+    retry(agent.ready, 120, "CameraAgent did not recover readiness after restart under pressure")
+
+    def ready():
+        sample = pressure_capacity(agent)
+        health = pressure_health(agent)
+        return (sample, health) if in_soft_pressure(sample) and healthy_pressure(health) else None
+
+    after, health = retry(ready, 120, "CameraAgent did not recover healthy admissions in the soft pressure band")
+    ready_at = unix_ms()
+    admitted = retry(lambda: next((row for row in admissions(agent.admissions, boundary["cursor"], committed_only=True)
+                                   if row["startedMs"] >= started), None), 120,
+                     "no fresh exposure committed after restart under pressure")
+    verify_capture_continuity(agent, boundary, cursor, "restart under pressure", admitted=admitted)
+    require(checkpoint() == before, "persisted reclaim ledger changed across restart under pressure")
+    result = {"startedUnixMs": started, "readyUnixMs": ready_at, "verifiedUnixMs": unix_ms(),
+              "capacityBefore": capacity, "capacityAfter": after, "health": health,
+              "freshVerifiedCapture": admitted["capture"], "reclaimLedgerPreserved": True,
+              "lastSettledAttemptId": before["lastSettledAttemptId"],
+              "pendingReclaimVersions": len((before["reclaim"] or {}).get("entries", []))}
+    evidence.write({"kind": "check", "check": "pressure-restart", "trial": trial, "result": "pass", **result})
+    return result
+
+
+def pressure_hard_hold(agent, filler, max_fill_bytes, trial, evidence):
+    initial = pressure_capacity(agent)
+    hard = initial["admissionHoldFloorBytes"]
+    amount = initial["availableBytes"] - (hard - PRESSURE_FILL_SLACK_BYTES)
+    require(in_soft_pressure(initial) and 0 < amount <= max_fill_bytes,
+            "installed hard hold requires additional filler within the explicit allocation maximum")
+    boundary, cursor = last_committed_admission(agent), raw_publication_cursor(agent)
+    started = unix_ms()
+
+    def observe_hold(*, below_floor):
+        sample = pressure_capacity(agent)
+        available = sample["availableBytes"]
+        hold_floor = sample["admissionHoldFloorBytes"]
+        release_floor = sample["admissionReleaseFloorBytes"]
+        correct_band = available < hold_floor if below_floor else hold_floor < available < release_floor
+        health = pressure_health(agent)
+        require(correct_band and sample["captureAdmissionState"] == "disk-pressure" and health and
+                health["httpStatus"] == 503 and health["status"] == health.get("disk-pressure") == "Unhealthy",
+                "health and Operations did not confirm the installed admission hold at the expected capacity")
+        return {"capacity": sample, "health": health}
+
+    with filler.open("xb") as output:
+        try:
+            os.posix_fallocate(output.fileno(), 0, amount)
+            os.fsync(output.fileno())
+            capped = observe_hold(below_floor=True)
+            held_at = unix_ms()
+            for _ in range(CADENCE):
+                time.sleep(1)
+                observe_hold(below_floor=True)
+
+            # Return blocks above the hard floor while staying below the release floor.
+            sample = pressure_capacity(agent)
+            midpoint = (sample["admissionHoldFloorBytes"] + sample["admissionReleaseFloorBytes"]) // 2
+            remaining = amount - (midpoint - sample["availableBytes"])
+            require(0 < remaining < amount, "installed hard-hold filler cannot reach the hysteresis band")
+            output.truncate(remaining)
+            os.fsync(output.fileno())
+            hysteresis = observe_hold(below_floor=False)
+            release_started = unix_ms()
+            admissions_while_held = read_sql(agent.admissions, """
+                SELECT COUNT(*) AS count FROM raw_captures WHERE state = 'committed'
+                  AND committed_unix_ms >= ? AND committed_unix_ms <= ?
+                """, (held_at, release_started))[0]["count"]
+            require(admissions_while_held == 0, "capture committed an admission during the installed hard hold")
+        finally:
+            filler.unlink()
+    # The extent is released when the unlinked file closes.
+    def recovered():
+        sample = pressure_capacity(agent)
+        health = pressure_health(agent)
+        return (sample, health) if (sample["availableBytes"] >= sample["admissionReleaseFloorBytes"] and
+                                    sample["captureAdmissionState"] == "accepting" and healthy_pressure(health)) else None
+
+    released, health = retry(recovered, 120, "installed admission hold did not release above the hysteresis floor")
+    healthy_at = unix_ms()
+    admitted = retry(lambda: next((row for row in admissions(agent.admissions, boundary["cursor"], committed_only=True)
+                                   if row["startedMs"] >= release_started), None), 120,
+                     "no fresh exposure committed after the installed admission hold released")
+    verify_capture_continuity(agent, boundary, cursor, "installed admission hold release", admitted=admitted)
+    result = {"startedUnixMs": started, "heldUnixMs": held_at, "releaseStartedUnixMs": release_started,
+              "healthyUnixMs": healthy_at, "admissionsWhileHeld": admissions_while_held,
+              "allocatedHardHoldFillerBytes": amount, "capped": capped, "hysteresis": hysteresis,
+              "released": {"capacity": released, "health": health}, "resumedVerifiedCapture": admitted["capture"]}
+    evidence.write({"kind": "check", "check": "pressure-hard-hold", "trial": trial, "result": "pass", **result})
+    return result
+
+
+def pressure_resilience(agent, docker, app, container, root, trial, policy, max_fill_bytes, evidence):
+    route = LIFECYCLE + "/silo/retention/policy"
+    # Freeze new expiry so the existing durable reclaim checkpoint can be compared across restart.
+    status, _ = agent.api(route, method="PUT", payload={**policy, "expiryHeld": True})
+    require(status == 204, "disposable expiry hold before restart was refused")
+    filler = root / "pressure-restart-allocation"
+    try:
+        capacity = pressure_capacity(agent)
+        amount = 0
+        if not in_soft_pressure(capacity):
+            _, amount = pressure_fill_plan(capacity, max_fill_bytes)
+            with filler.open("xb") as output:
+                os.posix_fallocate(output.fileno(), 0, amount)
+                os.fsync(output.fileno())
+        restart = pressure_restart(agent, docker, app, container, trial, evidence)
+        hold = pressure_hard_hold(agent, root / "pressure-hard-hold-allocation", max_fill_bytes - amount, trial, evidence)
+    finally:
+        filler.unlink(missing_ok=True)
+    status, _ = agent.api(route, method="PUT", payload=policy)
+    require(status == 204, "disposable expiry policy could not be restored after pressure resilience")
+    return {"pressureRestart": restart, "pressureHardHold": hold}
 
 
 def pressure_trial(agent, docker, app, container, root, state, archive, args, evidence, witness):
@@ -4001,63 +4292,99 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
                     "seconds": (warmup_end - warmup_start) / 1000, "eligibleVersions": len(eligible),
                     "eligibleLastCopies": len(last_copies), "eligibleExactLastCopies": last_copies,
                     "postFaultBoundary": blocked_after, **warmup})
-    total, _, free = shutil.disk_usage(source)
-    target = max(10 * 2**30, (total + 19) // 20) - 128 * 2**20
-    amount = free - target
-    require(amount > 0, "free space is already at or below the target fill level after warmup. "
-            "Provide additional storage headroom on the dedicated pressure filesystem")
-    require(amount <= args.max_fill_mib * 2**20, "dedicated pressure allocation exceeds its explicit maximum")
+    require(source.stat().st_dev == root.stat().st_dev, "pressure filler and primary Silo must share the dedicated filesystem")
+    initial = pressure_capacity(agent)
+    max_fill_bytes = args.max_fill_mib * 2**20
+    pressure_fill_plan(initial, max_fill_bytes)
+    require(initial["captureAdmissionState"] == "accepting", "capture was not accepting before pressure fill")
     status, _ = agent.api(base + "/policy", method="PUT", payload=policy)
     require(status == 204, "disposable pressure policy was refused")
     filler = root / "pressure-allocation"
     before = allocated_bytes(source)
-    allocated_at = time.monotonic()
+    fill_started = unix_ms()
+    minimum_headroom = None
+    capture_states = set()
+
+    def observe():
+        nonlocal minimum_headroom
+        sample = pressure_capacity(agent)
+        headroom = sample["availableBytes"] - sample["admissionHoldFloorBytes"]
+        minimum_headroom = headroom if minimum_headroom is None else min(minimum_headroom, headroom)
+        capture_states.add(sample["captureAdmissionState"])
+        return sample
+
     try:
-        require(source.stat().st_dev == root.stat().st_dev, "pressure filler and primary Silo must share the dedicated filesystem")
-        reserve_deadline = min(docker.command.deadline, allocated_at + 600)
-        allocated = 0
-        remaining = amount
+        # Policy setup and live cleanup may change free blocks before this allocation.
+        initial = pressure_capacity(agent)
+        target, amount = pressure_fill_plan(initial, max_fill_bytes)
         with filler.open("xb") as output:
-            # Live publication and cleanup can change available blocks during the first allocation.
-            while remaining > 0:
-                require(time.monotonic() < reserve_deadline, "dedicated pressure allocation did not reach its target before the deadline")
-                require(allocated + remaining <= args.max_fill_mib * 2**20,
-                        "dedicated pressure allocation exceeds its explicit maximum")
-                os.posix_fallocate(output.fileno(), allocated, remaining)
-                os.fsync(output.fileno())
-                allocated += remaining
-                free_after = shutil.disk_usage(source).free
-                remaining = free_after - target
+            # Allocate once. Refilling would consume reclaimed blocks and obscure physical recovery.
+            os.posix_fallocate(output.fileno(), 0, amount)
+            os.fsync(output.fileno())
+        allocated_at = time.monotonic()
+        filled = observe()
+        require(filled["availableBytes"] <= filled["pressureReclamationThresholdBytes"] and
+                filled["pressureReclamationActive"] and
+                minimum_headroom > 0 and capture_states == {"accepting"} and
+                filled["availableBytes"] >= filled["pressureReclamationThresholdBytes"] - 2 * PRESSURE_FILL_SLACK_BYTES,
+                "filler did not enter the top of the soft pressure band with capture headroom available")
         evidence.write({"kind": "check", "check": "pressure-fill", "result": "pass", "trial": trial,
-                        "freeBytesBefore": free, "freeBytesAfter": free_after, "targetFreeBytes": target,
-                        "allocatedFillerBytes": allocated, "seconds": round(time.monotonic() - allocated_at, 3)})
-        for child in (app, container):
-            require(docker.owns("container", docker.inspect("container", child)), "pressure resource ownership changed")
-        docker.run("container", "restart", app, container, seconds=90)
-        recovery_deadline = time.monotonic() + 120
-        retry(agent.ready, 120, "CameraAgent did not recover during pressure")
-        verify_publication(agent.s3, witness, recovery_deadline=recovery_deadline)
-        reclaimed, eligible_bytes = pressure_reclamation(source, agent.s3.bucket, eligible, allocated_at)
+                        "freeBytesBefore": initial["availableBytes"], "freeBytesAfter": filled["availableBytes"],
+                        "targetFreeBytes": target, "allocatedFillerBytes": amount, "capacity": filled,
+                        "seconds": (unix_ms() - fill_started) / 1000})
+        reclaimed, eligible_bytes = pressure_reclamation(source, agent.s3.bucket, eligible, allocated_at, observe)
+        reclaimed_at = unix_ms()
+        reclaim_seconds = round(time.monotonic() - allocated_at, 3)
         after = allocated_bytes(source)
         fraction = reclaimed / eligible_bytes
         evidence.write({"kind": "measurement", "check": "pressure-reclamation", "trial": trial,
                         "eligibleAllocatedBytes": eligible_bytes, "eligibleReclaimedBytes": reclaimed,
                         "reclaimedFractionWithin600Seconds": fraction,
-                        "seconds": round(time.monotonic() - allocated_at, 3)})
+                        "seconds": reclaim_seconds})
         verify_publication(agent.s3, witness)
         expired = verify_pressure_availability(agent, {"captureId": witness["groupId"], **role[0]}, last_copies)
-        result = "pass" if fraction >= .95 else "below-reclamation-budget"
-        evidence.write({"kind": "check", "check": "pressure-" + trial, "result": result,
-                        "policyExpiredCapture": expired, "pinnedExactRawVerified": True,
-                        "siloAllocatedBytesBefore": before, "siloAllocatedBytesAfter": after,
-                        "siloNetReclaimedBytes": before - after, "eligibleAllocatedBytes": eligible_bytes,
-                        "eligibleReclaimedBytes": reclaimed, "reclaimedFractionWithin600Seconds": fraction,
-                        "secondsUnderPressure": round(time.monotonic() - allocated_at, 3)})
+        observe()
     finally:
         filler.unlink(missing_ok=True)
-    cursor = read_sql(agent.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"]
-    retry(lambda: admissions(agent.admissions, cursor), 120, "capture did not recover after capacity was restored")
-    return result, {"reclaimedFractionWithin600Seconds": fraction, "pressureWarmupAdmissionMisses": warmup["admissionMisses"]}
+    released_at = unix_ms()
+    def recovered():
+        sample = observe()
+        return not sample["pressureReclamationActive"] and sample["captureAdmissionState"] == "accepting"
+
+    retry(recovered, 120,
+          "Silo did not leave the soft pressure band after the filler was removed")
+    retry(lambda: read_sql(agent.admissions, """
+        SELECT 1 FROM raw_captures WHERE state = 'committed' AND exposure_started_unix_ms >= ? LIMIT 1
+        """, (released_at,)), 120, "no new exposure committed after the pressure filler was removed")
+    recovery_end = unix_ms() + 1
+    continuity = capture_metrics(agent, CADENCE, warmup_start, recovery_end, include_edges=True)
+    windows = {name: capture_metrics(agent, CADENCE, start, end, include_edges=True)
+               for name, start, end in (("fillThroughPhysicalReclaim", fill_started, reclaimed_at),
+                                        ("expiryVerification", reclaimed_at, released_at),
+                                        ("recovery", released_at, recovery_end))}
+    misses = continuity["admissionMisses"]
+    result = "pass"
+    if fraction < .95:
+        result = "below-reclamation-budget"
+    elif misses:
+        result = "outside-admission-budget"
+    elif minimum_headroom <= 0 or capture_states != {"accepting"}:
+        result = "outside-pressure-band"
+    evidence.write({"kind": "check", "check": "pressure-" + trial, "result": result,
+                    "policyExpiredCaptures": expired, "exactPlanPurposesVerified": ["All", "Display"],
+                    "pinnedExactRawVerified": True, "minimumHeadroomAboveAdmissionHoldBytes": minimum_headroom,
+                    "captureAdmissionStates": sorted(capture_states),
+                    "siloAllocatedBytesBefore": before, "siloAllocatedBytesAfter": after,
+                    "siloNetReclaimedBytes": before - after, "eligibleAllocatedBytes": eligible_bytes,
+                    "eligibleReclaimedBytes": reclaimed, "reclaimedFractionWithin600Seconds": fraction,
+                    "pressureAdmissionWindow": continuity, "pressureAdmissionWindows": {"warmup": warmup, **windows}})
+    resilience = (pressure_resilience(agent, docker, app, container, root, trial, policy, max_fill_bytes, evidence)
+                  if result == "pass" else {})
+    return result, {"reclaimedFractionWithin600Seconds": fraction, "pressureAdmissionMisses": misses,
+                    "pressureWarmupAdmissionMisses": warmup["admissionMisses"],
+                    "pressureCapacityAtFill": filled, "pressurePhysicalReclaimSeconds": reclaim_seconds,
+                    "pressureMinimumHeadroomAboveAdmissionHoldBytes": minimum_headroom,
+                    "pressureAdmissionWindow": continuity, "pressureAdmissionWindows": windows, **resilience}
 
 
 def witness_output(arg, root):
@@ -4284,6 +4611,7 @@ def arguments(argv):
     parser.add_argument("--camera-config", help="exact centered VirtualSky camera fixture for the installed release")
     parser.add_argument("--archive-profile", help="owner-only JSON for a dedicated stock Silo archive campaign")
     parser.add_argument("--same-route-tcp", action="store_true", help="download benchmark from the archive's iperf3 server")
+    parser.add_argument("--synthetic-bayer-seeder", help="built Bayer fixture seeder DLL for a bounded archive diagnostic")
     parser.add_argument("--pressure", choices=("disabled", "unreachable", "full"),
                         help="run a bounded pressure trial on a dedicated disposable ext4 filesystem")
     parser.add_argument("--max-fill-mib", type=int, help="maximum number of MiB allocated for the pressure trial")
@@ -4310,6 +4638,8 @@ def arguments(argv):
     require(not args.archive_profile or (args.release_dir and args.phase == "campaign"),
             "archive profile is supported only in an installed release campaign")
     require(not args.same_route_tcp or args.archive_profile, "same-route TCP requires a dedicated archive profile")
+    require(not args.synthetic_bayer_seeder or (args.archive_profile and not args.pressure and is_commit(args.release_tag)),
+            "synthetic Bayer seeding requires a non-pressure archive campaign pinned to a development commit")
     require(bool(args.pressure) == bool(args.max_fill_mib), "pressure requires an explicit maximum allocation")
     require(not args.pressure or
             (not args.smoke and args.phase == "campaign" and args.max_fill_mib > 0 and
@@ -4875,6 +5205,11 @@ def main(argv):
         print(PRE_BETA_NOTICE, file=sys.stderr)
     runner = Commands(args.max_seconds)
     tooling_commit = runner.run(["git", "rev-parse", "HEAD"], cwd=REPO).strip() if args.phase == "campaign" else None
+    seeder = None
+    if args.synthetic_bayer_seeder:
+        seeder = canonical(args.synthetic_bayer_seeder)
+        require(args.release_tag == tooling_commit and seeder.is_file() and seeder.suffix == ".dll",
+                "Bayer seeding requires a built fixture DLL and tooling from the same commit as the installed release")
     fresh = args.phase != "verify"
     root = check_root(args.root, runner, fresh=fresh)
     if args.pressure:
@@ -4924,13 +5259,14 @@ def main(argv):
     output.mkdir()
     evidence = Ledger(output / "events.jsonl", labels=labels)
     keep = args.phase == "verify"
+    memory = None
     try:
         signal.setitimer(signal.ITIMER_REAL, max(0.001, runner.deadline - time.monotonic()))
         source = {"commit": tooling_commit} if args.smoke else {}
         metrics, scenarios = {}, {}
         evidence.write({"kind": "platform", "architecture": arch, "filesystem": "ext4", "mode": args.phase})
         if args.phase == "campaign":
-            reference = full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke else 1), labels=labels)
+            reference = full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke or seeder else 1), labels=labels)
             evidence.write({"kind": "fixture", **reference})
         if args.smoke:
             publish = root / "publish"
@@ -4956,6 +5292,9 @@ def main(argv):
                         scenarios["compression-comparison"] = "smoke-pass"
             metrics["admissionMisses"] = sum(metrics[camera]["admissionMisses"] for camera in ("mono", "color"))
         elif fresh:
+            if seeder:
+                memory = SiloMemorySamples(docker, output / "source-silo-memory.jsonl")
+                memory.start()
             agent, container, started, silo, image, state, application, archive = install_release(
                 args, runner, docker, root, arch, instance, invocation)
             source = state["source"]
@@ -4966,18 +5305,30 @@ def main(argv):
                 source["referenceFixture"] = reference
                 source["toolingCommit"] = tooling_commit
                 resources = ResourceSamples(agent, evidence)
+                count = 8 if args.pressure else 30240
+                if seeder:
+                    require(source["cameraPixelFormat"] == "BayerRggb16", "Bayer seeding requires a Bayer RGGB16 camera fixture")
+                    retry(lambda: memory.samples or memory.error, 30, "no startup cgroup memory sample for the installed Silo")
+                    require(memory.error is None, f"source Silo memory sampling failed: {memory.error}")
+                    count = BAYER_SEED_LIVE_CAPTURES
+                    source["boundedQualification"] = {"targetCommittedCaptures": count, "syntheticBayerCaptures": BAYER_SEED_CAPTURES}
+
+                def after_history(group):
+                    if seeder:
+                        seed_bayer_archive(docker, application, agent, seeder, output, evidence)
+                    return archive.cold_boot(agent, docker, application, evidence, group, resources, CADENCE)
+
                 metrics, scenarios, first = measure_trial(
-                    agent, docker, container, started, evidence, 8 if args.pressure else 30240, 20, resources,
+                    agent, docker, container, started, evidence, count, CADENCE, resources,
                     after_page=lambda: restart_writer(docker, application, agent),
-                    after_history=(lambda group: archive.cold_boot(agent, docker, application, evidence, group, resources, 20))
-                    if archive and not args.pressure else None)
+                    after_history=after_history if archive and not args.pressure else None)
                 if args.pressure:
                     scenarios.pop("clean-local", None)
                     pressure_result, pressure_metrics = pressure_trial(
                         agent, docker, application, container, root, state, archive, args, evidence, first)
                     scenarios["pressure-" + args.pressure] = pressure_result
                     metrics.update(pressure_metrics)
-                    metrics["admissionMisses"] += pressure_metrics["pressureWarmupAdmissionMisses"]
+                    metrics["admissionMisses"] += pressure_metrics["pressureAdmissionMisses"]
                 compare_compression(docker, root, arch, invocation, agent, first, evidence, metrics)
                 scenarios["compression-comparison"] = "pass"
                 if archive and not args.pressure:
@@ -4997,6 +5348,14 @@ def main(argv):
                         metrics["restoreToTcpFraction"] = min(
                             metrics[f"restore{window}Mbps"] for window in ("Hour", "Day", "Week")) / metrics["sameRouteTcpMbps"]
                 metrics.update(resources.metrics())
+                if memory:
+                    memory.close()
+                    metrics["sourceSiloCgroupMemory"] = memory.result()
+                    memory = None
+                    summary = metrics["sourceSiloCgroupMemory"]
+                    evidence.write({"kind": "source-silo-memory", **summary})
+                    require(not summary["error"] and not summary["cgroupGenerationsWithOom"] and not summary["dockerOomEvents"],
+                            "source Silo cgroup sampling failed or recorded an OOM event")
                 metrics.update(switchover(agent, docker, application, evidence, first))
                 scenarios["switchover"] = "pass"
                 semantic_readiness(agent, docker, application, root, state, evidence)
@@ -5016,7 +5375,7 @@ def main(argv):
             metrics = verify(agent, state, args, evidence, started, silo)
             scenarios = {"power-loss": "pass"}
             keep = False
-        report(output, "smoke" if args.smoke else "release", arch, source, metrics, scenarios)
+        report(output, "smoke" if args.smoke or seeder else "release", arch, source, metrics, scenarios)
         return 0
     except BaseException as failure:
         error = str(failure) if isinstance(failure, QualificationError) else type(failure).__name__
@@ -5025,11 +5384,15 @@ def main(argv):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         try:
-            if not keep:
-                cleanup_run(docker, root, instance, expected_root_identity=root_identity)
-                evidence.write({"kind": "cleanup", "result": "pass"})
+            if memory:
+                memory.close()
         finally:
-            evidence.close()
+            try:
+                if not keep:
+                    cleanup_run(docker, root, instance, expected_root_identity=root_identity)
+                    evidence.write({"kind": "cleanup", "result": "pass"})
+            finally:
+                evidence.close()
 
 
 if __name__ == "__main__":

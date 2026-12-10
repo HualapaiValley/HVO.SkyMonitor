@@ -44,7 +44,9 @@ public sealed partial class SiloStorageStatus : SiteTimeComponent, IDisposable
         _lifetime.Dispose();
     }
 
-    private static string Bytes(long? bytes) => bytes is { } known ? OperationsPage.FormatBytes(known) : "Unavailable";
+    private static string Bytes(decimal? bytes) => OperationsPage.FormatBytes(bytes);
+
+    private static string? ExactBytes(decimal? bytes) => bytes is { } known ? FormattableString.Invariant($"{known:N0} B") : null;
 
     private static string ProfileLabel(string profile) => profile switch
     {

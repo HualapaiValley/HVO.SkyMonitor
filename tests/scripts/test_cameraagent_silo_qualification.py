@@ -34,8 +34,8 @@ import cameraagent_silo_qualification as qualification
 from cameraagent_silo_evidence import (BUDGETS, CADENCE, FORMAT, POWER_LOSS_WINDOWS, SCENARIOS, Ledger, WEEK,
                                       Witness, admissions, fixture, report, verify_publication, witness_lines)
 from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
-from cameraagent_silo_runtime import (CHILDREN, Docker, PIN, QualificationError, S3, S3StartupError,
-                                     check_silo, create_file, digest)
+from cameraagent_silo_runtime import (CHILDREN, Commands, Docker, PIN, SILO_MEMORY_LIMIT, QualificationError, S3,
+                                     S3StartupError, check_silo, create_file, digest, silo_cgroup_memory)
 from wave4_release import BASELINE_TAG
 
 BASELINE_VERSION = BASELINE_TAG[1:]
@@ -452,6 +452,170 @@ class ExactReadTests(unittest.TestCase):
         with self.assertRaisesRegex(QualificationError, "invalid exact locator"):
             verify_publication(self.s3, self.row)
         self.s3.verify.assert_not_called()
+
+
+class DockerRuntimeTests(unittest.TestCase):
+    def test_failed_docker_retains_verb_and_error_without_credentials_or_arguments(self):
+        with tempfile.TemporaryDirectory() as parent:
+            docker = Path(parent) / "docker"
+            docker.write_text("""#!/bin/sh
+printf '%s\n' 'Error response from daemon: permission denied opening the mount' \
+    'MINIO_ROOT_PASSWORD=do-not-print' \
+    'Authorization: Bearer hidden-token' \
+    '"SecretKey": "quoted-secret"' \
+    '{"secretKey":"object-secret"}' \
+    'Get "https://user:private@registry.example/image?X-Amz-Signature=private-signature": refused' >&2
+exit 125
+""")
+            docker.chmod(0o700)
+            with self.assertRaisesRegex(QualificationError, "docker container start failed \\(exit 125\\)") as failure:
+                Commands(10).run([str(docker), "container", "start", "argument-secret"])
+        error = str(failure.exception)
+        self.assertIn("permission denied opening the mount", error)
+        self.assertIn("registry.example/image?[redacted]", error)
+        self.assertIn("[redacted Docker stderr line]", error)
+        self.assertEqual(4, error.count("[redacted Docker stderr line]"))
+        for value in ("do-not-print", "hidden-token", "quoted-secret", "object-secret",
+                      "private-signature", "user:private", "argument-secret"):
+            self.assertNotIn(value, error)
+
+    def test_failed_docker_event_query_names_the_verb(self):
+        with tempfile.TemporaryDirectory() as parent:
+            docker = Path(parent) / "docker"
+            docker.write_text("#!/bin/sh\nexit 1\n")
+            docker.chmod(0o700)
+            with self.assertRaisesRegex(QualificationError, r"^docker events failed \(exit 1\)$"):
+                Commands(10).run([str(docker), "events"])
+
+    def test_cgroup_v2_memory_and_oom_counters_require_installer_limit_and_container_identity(self):
+        identity = "a" * 64
+        name = f"docker-{identity}.scope"
+        item = {"Id": identity, "State": {"Pid": 42, "OOMKilled": False}, "HostConfig": {"Memory": SILO_MEMORY_LIMIT}}
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            process = root / "proc/42"
+            process.mkdir(parents=True)
+            (process / "cgroup").write_text(f"0::/system.slice/{name}\n")
+            cgroups = root / "sys"
+            scope = cgroups / "system.slice" / name
+            scope.mkdir(parents=True)
+            (scope / "memory.max").write_text(f"{SILO_MEMORY_LIMIT}\n")
+            (scope / "memory.current").write_text("900000000\n")
+            (scope / "memory.stat").write_text("anon 1000\nfile 800000000\nfile_dirty 42\nfile_writeback 9\n")
+            (scope / "memory.events").write_text("max 317\noom 2\noom_kill 1\n")
+            measured = silo_cgroup_memory(item, proc=process.parent, cgroups=cgroups)
+            with patch.object(Path, "read_text", side_effect=ProcessLookupError(errno.ESRCH, "exited")):
+                self.assertIsNone(silo_cgroup_memory(item, proc=process.parent, cgroups=cgroups))
+            self.assertEqual(900000000, measured["currentBytes"])
+            self.assertEqual(800000000, measured["fileBytes"])
+            self.assertEqual({"max": 317, "oom": 2, "oom_kill": 1}, measured["events"])
+            with self.assertRaisesRegex(QualificationError, "shipped 1 GiB"):
+                silo_cgroup_memory({**item, "HostConfig": {"Memory": 2 * SILO_MEMORY_LIMIT}},
+                                   proc=process.parent, cgroups=cgroups)
+            (process / "cgroup").write_text("0::/system.slice/another-container.scope\n")
+            with self.assertRaisesRegex(QualificationError, "matching cgroup"):
+                silo_cgroup_memory(item, proc=process.parent, cgroups=cgroups)
+
+
+class BayerSeedTests(unittest.TestCase):
+    def test_memory_sampler_can_close_before_thread_start(self):
+        with tempfile.TemporaryDirectory() as parent:
+            monitor = qualification.SiloMemorySamples(Mock(), Path(parent) / "memory.jsonl")
+            monitor.close()
+            self.assertTrue(monitor.stop.is_set())
+
+    def test_oom_events_survive_cgroup_exit_and_are_deduplicated(self):
+        with tempfile.TemporaryDirectory() as parent:
+            docker = Mock(project="disposable")
+            identity = "4" * 64
+            docker.run.return_value = f"{identity} 1250000000\n"
+            ledger = Path(parent) / "memory.jsonl"
+            monitor = qualification.SiloMemorySamples(docker, ledger)
+            monitor.since_ns = 1_000_000_000
+            with patch.object(qualification.time, "time_ns", side_effect=[1_250_000_000, 1_500_000_000]):
+                monitor.record_oom_events()
+                monitor.record_oom_events()
+            monitor.ledger.close()
+            sample = json.loads(ledger.read_text())
+            self.assertEqual({"kind": "docker-oom", "containerId": identity, "unixTimeNs": 1250000000}, sample)
+            self.assertEqual(1, monitor.result()["dockerOomEvents"])
+            self.assertIn("container=disposable-silo", docker.run.call_args.args)
+
+    def test_campaign_starts_cgroup_sampling_before_install_and_fails_on_oom(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            root = base / "run"
+            socket_path = base / "docker.sock"
+            socket_path.touch()
+            binary = base / "seed.dll"
+            binary.touch()
+            memory = Mock(samples=1, error=None)
+            memory.result.return_value = {"samples": 12, "peakBytes": 2**30, "cgroupGenerationsWithOom": 1,
+                                          "dockerOomEvents": 1, "error": None}
+            archive = Mock()
+            docker = Mock()
+            docker.native_arch.return_value = "amd64"
+            sha = "3" * 40
+            runner = Mock(deadline=time.monotonic() + 60)
+            runner.run.return_value = sha + "\n"
+            agent = Mock()
+            state = {"source": {"cameraPixelFormat": "BayerRggb16"}}
+
+            def install(*_args):
+                memory.start.assert_called_once()
+                return agent, "silo", 0, {}, {}, state, "app", archive
+
+            def measure(*args, after_history, **_kwargs):
+                self.assertEqual(18, args[5])
+                after_history("capture")
+                return {"admissionMisses": 0, "archiveCatchUpWindow": {"admissionMisses": 0}, "restoreWindow": {}}, {}, {}
+
+            output = base / "evidence"
+            args = ["--root", str(root), "--output", str(output), "--docker-socket", str(socket_path),
+                    "--release-dir", "release", "--commit", sha, "--camera-config", "fixture",
+                    "--archive-profile", "archive", "--synthetic-bayer-seeder", str(binary)]
+            with patch.multiple(qualification, Commands=Mock(return_value=runner), Docker=Mock(return_value=docker),
+                                check_root=Mock(return_value=root), full_fixture=Mock(return_value={}),
+                                SiloMemorySamples=Mock(return_value=memory), install_release=Mock(side_effect=install),
+                                measure_trial=Mock(side_effect=measure), seed_bayer_archive=Mock(),
+                                compare_compression=Mock(), measure_capture_window=Mock(return_value=(
+                                    {"archiveRestoreWindows": {}}, {"admissionMisses": 0})),
+                                ResourceSamples=Mock(return_value=Mock(metrics=Mock(return_value={}))), cleanup_run=Mock()):
+                with self.assertRaisesRegex(QualificationError, "recorded an OOM event"):
+                    qualification.main(args)
+                qualification.seed_bayer_archive.assert_called_once()
+            memory.close.assert_called_once()
+            self.assertTrue(any(json.loads(row).get("cgroupGenerationsWithOom") == 1
+                                for row in (output / "events.jsonl").read_text().splitlines()))
+
+    def test_seed_checks_real_write_intervals_and_restarts_writer(self):
+        for interval in (1999, 2000):
+            with self.subTest(interval=interval), tempfile.TemporaryDirectory() as parent:
+                root = Path(parent)
+                binary = root / "seeder.dll"
+                binary.write_bytes(b"fixture")
+                agent = Mock(raw=root / "raw")
+                agent.s3.host = "192.0.2.4"
+                docker, ledger = Mock(), Mock()
+
+                def seed(_argv, *, seconds, log):
+                    for i in range(3):
+                        log.write(json.dumps({"size": 32 * 2**20, "capture": str(i), "writeStartedMs": i * interval}) + "\n")
+
+                docker.command.run.side_effect = seed
+                with patch.object(qualification, "BAYER_SEED_CAPTURES", 3), \
+                        patch.object(qualification.Archive, "receipt", return_value=True), \
+                        patch.object(qualification.Archive, "status", return_value={"backlogCount": 0}):
+                    if interval == 2000:
+                        qualification.seed_bayer_archive(docker, "app", agent, binary, root, ledger)
+                        self.assertEqual(2000, ledger.write.call_args.args[0]["minimumObservedWriteIntervalMs"])
+                    else:
+                        with self.assertRaisesRegex(QualificationError, "exceeded their paced rate"):
+                            qualification.seed_bayer_archive(docker, "app", agent, binary, root, ledger)
+                self.assertEqual([call("container", "stop", "app", seconds=60),
+                                  call("container", "start", "app", seconds=60)], docker.run.call_args_list)
+                self.assertEqual(["dotnet", str(binary), str(agent.raw), "192.0.2.4", "2"],
+                                 docker.command.run.call_args.args[0])
 
 
 class StartupTests(unittest.TestCase):
@@ -3088,6 +3252,12 @@ class CampaignTests(unittest.TestCase):
 
 
 class PressureTests(unittest.TestCase):
+    soft = 16 * 2**30
+    target = soft - qualification.PRESSURE_FILL_SLACK_BYTES
+    capacity = {"totalBytes": 28 * 2**30, "availableBytes": 27 * 2**30,
+                "admissionHoldFloorBytes": 11 * 2**30, "admissionReleaseFloorBytes": 12 * 2**30,
+                "pressureReclamationThresholdBytes": soft, "pressureReclamationActive": False,
+                "captureAdmissionState": "accepting"}
     def test_pressure_warmup_matches_shipped_processing_defaults(self):
         source = REPO / "src" / "HVO.SkyMonitor.CameraAgent"
         settings = json.loads((source / "appsettings.json").read_text())
@@ -3102,31 +3272,119 @@ class PressureTests(unittest.TestCase):
         self.assertEqual(2980, qualification.PRESSURE_WARMUP_SECONDS)
 
     def test_pressure_trial_distinguishes_warmup_headroom_and_allocation_cap(self):
-        total = 20 * 2**30
-        target = 10 * 2**30 - 128 * 2**20
-        max_bytes = 2**20
-        args = SimpleNamespace(pressure="disabled", max_fill_mib=1)
+        max_bytes = 1024 * 2**20
+        args = SimpleNamespace(pressure="disabled", max_fill_mib=1024)
         witness = {"groupId": "group", "revisionId": "raw-1"}
         for amount, error in (
-                (-1, "at or below the target fill level after warmup.*storage headroom"),
-                (0, "at or below the target fill level after warmup.*storage headroom"),
+                (0, "at or below the soft pressure threshold after warmup.*storage headroom"),
+                (qualification.PRESSURE_FILL_SLACK_BYTES, "at or below the soft pressure threshold"),
                 (max_bytes + 1, "allocation exceeds its explicit maximum")):
             with self.subTest(amount=amount), tempfile.TemporaryDirectory() as parent:
                 agent, docker, evidence = Mock(), Mock(), Mock()
                 agent.api.return_value = (204, b"")
                 docker.command.deadline = time.monotonic() + 60
                 root = Path(parent)
+                (root / "p/cameraagents/instance/silo").mkdir(parents=True)
                 with patch.multiple(qualification, read_sql=Mock(return_value=[
                                         {"artifactId": "pinned", "revision": "1", "key": "pinned-key"}]),
                                     pressure_eligible_allocations=Mock(return_value=({"raw": 4096}, {"raw": "v1"})),
+                                    pressure_capacity=Mock(return_value={**self.capacity, "availableBytes": self.target + amount}),
                                     capture_metrics=Mock(return_value={"admissionMisses": 0})), \
-                        patch.object(qualification.shutil, "disk_usage", return_value=(total, 0, target + amount)), \
                         self.assertRaisesRegex(QualificationError, error):
                     qualification.pressure_trial(agent, docker, "app", "silo", root, {"instance": "instance"},
                                                  None, args, evidence, witness)
                 agent.api.assert_called_once()
                 self.assertFalse((root / "pressure-allocation").exists())
                 docker.run.assert_not_called()
+
+    def test_restart_requires_fresh_capture_and_preserves_persisted_reclaim_checkpoint(self):
+        for loses_checkpoint in (False, True):
+            with self.subTest(loses_checkpoint=loses_checkpoint), tempfile.TemporaryDirectory() as parent:
+                raw = Path(parent)
+                ledger = raw / ".silo/retention-v1.json"
+                ledger.parent.mkdir()
+                original = {"lastSettledAttemptId": "settled", "reclaim": {"entries": [{"attemptId": "settled"}]}}
+                ledger.write_text(json.dumps(original))
+                agent, docker, evidence = Mock(raw=raw), Mock(), Mock()
+                boundary, cursor = {"cursor": 4}, (1, 5, 0)
+                stale, fresh = {"startedMs": 9, "capture": "stale"}, {"startedMs": 11, "capture": "new"}
+                capacity = {**self.capacity, "availableBytes": self.target, "pressureReclamationActive": True}
+                health = {"httpStatus": 200, "status": "Healthy", "disk-pressure": "Healthy", "silo-storage": "Healthy"}
+
+                def restart(*_args, **_kwargs):
+                    if loses_checkpoint:
+                        ledger.write_text(json.dumps({**original, "reclaim": None}))
+
+                docker.run.side_effect = restart
+                with patch.multiple(qualification, last_committed_admission=Mock(return_value=boundary),
+                                    raw_publication_cursor=Mock(return_value=cursor), pressure_capacity=Mock(return_value=capacity),
+                                    pressure_health=Mock(return_value=health), admissions=Mock(return_value=[stale, fresh]),
+                                    verify_capture_continuity=Mock(), unix_ms=Mock(return_value=10)):
+                    if loses_checkpoint:
+                        with self.assertRaisesRegex(QualificationError, "persisted reclaim ledger changed"):
+                            qualification.pressure_restart(agent, docker, "app", "silo", "disabled", evidence)
+                        evidence.write.assert_not_called()
+                    else:
+                        result = qualification.pressure_restart(agent, docker, "app", "silo", "disabled", evidence)
+                        self.assertEqual("new", result["freshVerifiedCapture"])
+                        self.assertEqual(1, result["pendingReclaimVersions"])
+                        self.assertTrue(result["reclaimLedgerPreserved"])
+                    qualification.verify_capture_continuity.assert_called_once_with(
+                        agent, boundary, cursor, "restart under pressure", admitted=fresh)
+                docker.inspect.assert_has_calls([call("container", "app"), call("container", "silo")])
+                docker.run.assert_called_once_with("container", "restart", "app", "silo", seconds=90)
+
+    def test_hard_hold_requires_503_zero_commits_and_release_above_hysteresis(self):
+        for failure in (None, "early-release", "unexpected-admission"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as parent:
+                filler = Path(parent) / "hard-hold"
+                agent, evidence = Mock(), Mock()
+                boundary, cursor = {"cursor": 4}, (1, 5, 0)
+                fresh = {"startedMs": 13, "capture": "resumed"}
+                clock = 10
+                hard, release = self.capacity["admissionHoldFloorBytes"], self.capacity["admissionReleaseFloorBytes"]
+                observed = []
+
+                def capacity(_agent):
+                    free = self.target - (filler.stat().st_size if filler.exists() else 0)
+                    held = free < release and (failure != "early-release" or free < hard)
+                    sample = {**self.capacity, "availableBytes": free, "pressureReclamationActive": True,
+                              "captureAdmissionState": "disk-pressure" if held else "accepting"}
+                    observed.append(sample)
+                    return sample
+
+                def health(_agent):
+                    held = observed[-1]["captureAdmissionState"] == "disk-pressure"
+                    status = "Unhealthy" if held else "Healthy"
+                    return {"httpStatus": 503 if held else 200, "status": status, "disk-pressure": status,
+                            "silo-storage": "Healthy"}
+
+                def sleep(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                with patch.multiple(qualification, last_committed_admission=Mock(return_value=boundary),
+                                    raw_publication_cursor=Mock(return_value=cursor), pressure_capacity=Mock(side_effect=capacity),
+                                    pressure_health=Mock(side_effect=health), admissions=Mock(return_value=[fresh]),
+                                    verify_capture_continuity=Mock(), unix_ms=lambda: clock, CADENCE=2,
+                                    read_sql=Mock(return_value=[{"count": int(failure == "unexpected-admission")}])), \
+                    patch.object(qualification.os, "posix_fallocate", side_effect=lambda fd, _, size: os.ftruncate(fd, size)), \
+                    patch.object(qualification.time, "sleep", sleep):
+                    if failure:
+                        with self.assertRaisesRegex(QualificationError, "installed (admission hold|hard hold)"):
+                            qualification.pressure_hard_hold(agent, filler, 8 * 2**30, "disabled", evidence)
+                        qualification.verify_capture_continuity.assert_not_called()
+                    else:
+                        result = qualification.pressure_hard_hold(agent, filler, 8 * 2**30, "disabled", evidence)
+                        self.assertLess(result["capped"]["capacity"]["availableBytes"], hard)
+                        self.assertEqual((hard + release) // 2, result["hysteresis"]["capacity"]["availableBytes"])
+                        self.assertEqual(503, result["hysteresis"]["health"]["httpStatus"])
+                        self.assertGreaterEqual(result["released"]["capacity"]["availableBytes"], release)
+                        self.assertEqual(0, result["admissionsWhileHeld"])
+                        self.assertEqual((10, 12), qualification.read_sql.call_args.args[2])
+                        qualification.verify_capture_continuity.assert_called_once_with(
+                            agent, boundary, cursor, "installed admission hold release", admitted=fresh)
+                self.assertFalse(filler.exists())
 
     def test_pressure_campaign_does_not_report_clean_local(self):
         self.addCleanup(os.umask, os.umask(0o077))
@@ -3151,7 +3409,8 @@ class PressureTests(unittest.TestCase):
                                     Commands=Mock(return_value=runner),
                                     pressure_mount=Mock(), full_fixture=Mock(return_value={}), measure_trial=measure,
                                     install_release=Mock(return_value=(None, "silo", 0, {}, {}, {"source": {}}, "app", archive)),
-                                    pressure_trial=Mock(return_value=("pass", {"pressureWarmupAdmissionMisses": 0})),
+                                    pressure_trial=Mock(return_value=("outside-admission-budget", {
+                                        "pressureWarmupAdmissionMisses": 0, "pressureAdmissionMisses": 15})),
                                     compare_compression=Mock(),
                                     ResourceSamples=Mock(return_value=Mock(metrics=Mock(return_value={}))),
                                     switchover=Mock(return_value={}), semantic_readiness=Mock(),
@@ -3162,7 +3421,8 @@ class PressureTests(unittest.TestCase):
                 runner.run.assert_called_once_with(["git", "rev-parse", "HEAD"], cwd=REPO)
                 self.assertEqual("3" * 40, report_data["source"]["toolingCommit"])
                 scenarios = report_data["scenarios"]
-                self.assertEqual("pass", scenarios[f"pressure-{mode}"])
+                self.assertEqual("outside-admission-budget", scenarios[f"pressure-{mode}"])
+                self.assertEqual(15, report_data["observations"]["admissionMisses"])
                 self.assertEqual("missing", scenarios["clean-local"])
 
     def test_unreachable_pressure_requires_fresh_last_copy_but_counts_replicated_allocations(self):
@@ -3174,7 +3434,7 @@ class PressureTests(unittest.TestCase):
             older = "p/full/dd/" + "d" * 64
             survivor = "p/full/ee/" + "e" * 64
             expired = {"artifactId": "b" * 32, "revision": "raw", "captureId": "c" * 32, "key": key}
-            expired_other = {**expired, "captureId": "e" * 32, "key": fresh_other}
+            expired_other = {**expired, "artifactId": "f" * 32, "captureId": "e" * 32, "key": fresh_other}
             agent, docker, evidence = Mock(), Mock(), Mock()
             now = 0
             first_aged_capture = 133 * CADENCE
@@ -3225,21 +3485,25 @@ class PressureTests(unittest.TestCase):
                     self.assertTrue(payload["underPressure"])
                     self.assertEqual({"raw", "Calibrated"}, {row["role"] for row in payload["policy"]["roles"]})
                     return 200, json.dumps(next(previews))
-                is_expired = payload["selection"]["artifactId"].replace("-", "") == expired["artifactId"]
-                role = expired if is_expired else pinned
+                role = next(row for row in (pinned, expired, expired_other)
+                            if row["artifactId"] == payload["selection"]["artifactId"].replace("-", ""))
+                is_expired = role is not pinned
                 self.assertEqual(role["revision"], payload["selection"]["revisionId"])
                 return 200, json.dumps({"objects": [{"state": "policy-expired" if is_expired else "transfer-ready",
                     "inputs": [{"id": role["artifactId"], "revision": "raw", "role": "raw"}]}]})
 
             agent.api.side_effect = api
-            target = 10 * 2**30 - 128 * 2**20
-            usage = [(20 * 2**30, 0, target + 4096), SimpleNamespace(free=target + 4096),
-                     SimpleNamespace(free=target)]
+            available = self.soft + 160 * 2**20
+            filled = {**self.capacity, "availableBytes": self.target, "pressureReclamationActive": True}
+            capacity = Mock(side_effect=[{**self.capacity, "availableBytes": self.soft + 4096},
+                                         {**self.capacity, "availableBytes": available}, filled, filled, filled, self.capacity])
 
-            def reclaim(_source, _bucket, allocations, started):
+            def reclaim(_source, _bucket, allocations, started, observe):
                 self.assertEqual({key, fresh_other, older, survivor}, allocations.keys())
                 self.assertGreaterEqual(started, first_aged_capture)
                 self.assertEqual(started, now)
+                observe()
+                advance(300)
                 create_file(source / "unrelated-growth", "bookkeeping grew")
                 return sum(allocations.values()), sum(allocations.values())
 
@@ -3248,28 +3512,37 @@ class PressureTests(unittest.TestCase):
                 now += seconds
 
             verify = Mock()
+
+            def resilience(*_args):
+                self.assertEqual("pressure-unreachable", evidence.write.call_args.args[0]["check"])
+                self.assertEqual(0, evidence.write.call_args.args[0]["pressureAdmissionWindow"]["admissionMisses"])
+                self.assertFalse((root / "pressure-allocation").exists())
+                return {"pressureRestart": {"reclaimLedgerPreserved": True}, "pressureHardHold": {"admissionsWhileHeld": 0}}
+
             with patch.multiple(qualification, read_sql=Mock(side_effect=sql),
-                                admissions=Mock(return_value=[{}]), pressure_reclamation=Mock(side_effect=reclaim),
+                                pressure_capacity=capacity, pressure_reclamation=Mock(side_effect=reclaim),
+                                pressure_resilience=Mock(side_effect=resilience),
                                 verify_publication=verify, capture_metrics=Mock(return_value={"admissionMisses": 0}),
                                 unix_ms=lambda: now * 1000), \
-                    patch.object(qualification.shutil, "disk_usage", side_effect=usage), \
                     patch.object(qualification.os, "posix_fallocate", create=True) as fill, \
                     patch.multiple(qualification.time, monotonic=lambda: now, sleep=advance):
                 result, metrics = qualification.pressure_trial(
                     agent, docker, "app", "silo", root, {"instance": "instance"}, archive,
-                    SimpleNamespace(pressure="unreachable", max_fill_mib=1), evidence,
+                    SimpleNamespace(pressure="unreachable", max_fill_mib=512), evidence,
                     {"groupId": "d" * 32, "revisionId": "raw-1"})
             self.assertEqual("pass", result)
-            self.assertEqual([(0, 4096), (4096, 4096)], [item.args[1:] for item in fill.call_args_list])
+            self.assertEqual([(0, available - self.target)], [item.args[1:] for item in fill.call_args_list])
             fill_evidence = next(entry.args[0] for entry in evidence.write.call_args_list
                                  if entry.args[0]["check"] == "pressure-fill")
-            self.assertEqual((8192, target), (fill_evidence["allocatedFillerBytes"], fill_evidence["freeBytesAfter"]))
-            self.assertEqual(2, verify.call_count)
-            self.assertGreaterEqual(verify.call_args_list[0].kwargs["recovery_deadline"], first_aged_capture + 120)
-            self.assertEqual(call(agent.s3, {"groupId": "d" * 32, "revisionId": "raw-1"}), verify.call_args_list[1])
-            self.assertEqual({"reclaimedFractionWithin600Seconds": 1, "pressureWarmupAdmissionMisses": 0}, metrics)
+            self.assertEqual((available - self.target, self.target),
+                             (fill_evidence["allocatedFillerBytes"], fill_evidence["freeBytesAfter"]))
+            verify.assert_called_once_with(agent.s3, {"groupId": "d" * 32, "revisionId": "raw-1"})
+            self.assertEqual(1, metrics["reclaimedFractionWithin600Seconds"])
+            self.assertEqual(0, metrics["pressureAdmissionMisses"])
+            self.assertTrue(metrics["pressureRestart"]["reclaimLedgerPreserved"])
+            self.assertEqual(0, metrics["pressureHardHold"]["admissionsWhileHeld"])
             pressure = evidence.write.call_args.args[0]
-            self.assertEqual(expired["captureId"], pressure["policyExpiredCapture"])
+            self.assertEqual([expired["captureId"], expired_other["captureId"]], pressure["policyExpiredCaptures"])
             self.assertLess(pressure["siloNetReclaimedBytes"], 0)
             self.assertFalse((root / "pressure-allocation").exists())
             archive.wait.assert_called_once_with("disconnect-archive-observed")
@@ -3278,7 +3551,7 @@ class PressureTests(unittest.TestCase):
                              agent.s3.object_versions.call_args_list)
             plans = [c.kwargs["payload"]["selection"]["purpose"] for c in agent.api.call_args_list
                      if c.args[0].endswith("/plan")]
-            self.assertEqual(["All", "Display", "All", "Display"], plans)
+            self.assertEqual(["All", "Display"] * 3, plans)
 
     def test_disabled_pressure_waits_for_protected_window_and_unpinned_exact_preview(self):
         with tempfile.TemporaryDirectory() as parent:

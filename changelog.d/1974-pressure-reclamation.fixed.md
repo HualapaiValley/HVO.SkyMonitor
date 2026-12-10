@@ -1,0 +1,1 @@
+- Start eligible CameraAgent Silo reclamation before disk headroom reaches the capture admission floor, and show both thresholds in storage status. (#1974)

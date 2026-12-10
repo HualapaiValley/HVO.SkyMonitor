@@ -8,13 +8,21 @@ internal static class SiloOperationsEndpoints
 {
     internal static void MapSiloOperationsEndpoints(this RouteGroupBuilder operations)
     {
-        operations.MapGet("/silo/status", (HttpContext context, ICameraAgentSiloOperations silo) =>
-        {
-            context.Response.Headers.CacheControl = "no-store";
-            return Results.Ok(silo.ReadStatus());
-        }).WithSiloAccess();
+        operations.MapSiloStatusEndpoint();
         operations.MapSiloRetentionEndpoints();
         operations.MapSiloRestoreEndpoints();
+    }
+
+    internal static void MapSiloStatusEndpoint(this RouteGroupBuilder parent, Func<HttpContext, IConfiguration, bool>? authorize = null)
+    {
+        parent.MapGet("/silo/status", (HttpContext context, IConfiguration configuration) =>
+        {
+            if (Refuse(context, configuration, authorize, mutation: false) is { } refused) return refused;
+            var silo = context.RequestServices.GetService<ICameraAgentSiloOperations>();
+            if (silo is null) return Results.NotFound();
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Ok(silo.ReadStatus());
+        }).WithSiloAccess(authorize);
     }
 
     internal static RouteHandlerBuilder WithSiloAccess(this RouteHandlerBuilder route,

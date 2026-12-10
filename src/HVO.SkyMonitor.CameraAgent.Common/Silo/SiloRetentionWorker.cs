@@ -26,13 +26,11 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 {
     private const int MaximumSweepsPerTick = 8;
 
+    private readonly object _capacityGate = new();
+
     private string _status = "awaiting-storage";
 
-    private CameraAgentSiloCapacity? _capacity;
-
     private (bool UnderPressure, int Eligible, string[] SkipReasons, string Status)? _lastEvaluation;
-
-    internal CameraAgentSiloCapacity? Capacity => Volatile.Read(ref _capacity);
 
     internal string Status => Volatile.Read(ref _status);
 
@@ -141,7 +139,7 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
     private async Task RunSweepsAsync(CancellationToken stoppingToken)
     {
         string? previous = null;
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15), clock);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(SiloDiskBudget.RetentionSweepSeconds), clock);
         do
         {
             string status;
@@ -221,16 +219,9 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         var evaluated = false;
         try
         {
-            var (headroom, statePressureCapacity, admissionHeld) = storage.DiskBudget.ReadCapacity();
-            Volatile.Write(ref _capacity, headroom);
+            var (headroom, _) = RefreshCapacity();
             if (headroom is not null) SiloOperationsTelemetry.RecordHeadroom(headroom.AvailableBytes);
-            var capacity = statePressureCapacity ??
-                (headroom is { } observed ? new StorageCapacity(observed.TotalBytes, observed.AvailableBytes) : default);
             var root = options.Value.RawIngressRoot;
-            // Keep the capture-admission snapshot under the root resolved by local operations.
-            services.GetRequiredService<StoragePressureState>().Set(new(
-                root, capacity, admissionHeld, EffectiveRetentionDays: 0,
-                clock.GetUtcNow(), headroom is null ? "silo-capacity-unavailable" : null));
             if (!storage.BindingVerified) return "awaiting-storage";
 
             var controls = services.GetService<CameraAgentControlStore>();
@@ -253,6 +244,22 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         {
             evaluated = true;
             LogEvaluation(diagnostics);
+        }
+    }
+
+    internal (CameraAgentSiloCapacity? Capacity, bool AdmissionHeld) RefreshCapacity()
+    {
+        // The status endpoint and the sweep can both sample. Publish in sample order so health
+        // observes the same admission hold and mount as the latest operator status.
+        lock (_capacityGate)
+        {
+            var (headroom, statePressureCapacity, admissionHeld) = storage.DiskBudget.ReadCapacity();
+            var capacity = statePressureCapacity ??
+                (headroom is { } observed ? new StorageCapacity(observed.TotalBytes, observed.AvailableBytes) : default);
+            services.GetRequiredService<StoragePressureState>().Set(new(
+                options.Value.RawIngressRoot, capacity, admissionHeld, EffectiveRetentionDays: 0,
+                clock.GetUtcNow(), headroom is null ? "silo-capacity-unavailable" : null));
+            return (headroom, admissionHeld);
         }
     }
 
