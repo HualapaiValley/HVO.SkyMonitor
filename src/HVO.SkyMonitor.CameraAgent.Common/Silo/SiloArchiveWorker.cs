@@ -17,6 +17,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private const int DiscoverLimit = 64;
     private const int PrefixLimit = 16;
     private const int VerifyLimit = 4;
+    internal const int RestoreReadLimit = 8;
     private const int IdlePollSeconds = 2;
     // Leave room in the 30-second receipt lookup window for verification and a replica retry.
     private const int MaxFaultPollSeconds = 8;
@@ -25,7 +26,9 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private static readonly TimeSpan AttemptLimit = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan ReadLimit = TimeSpan.FromMinutes(2);
     private readonly SiloArchiveReplicaRepair _replicaRepair = new(clock);
-    private int _downloadInProgress;
+    private readonly SiloArchiveReadPool _archiveReads = new(clock);
+    private int _downloadsInProgress;
+    private long _archiveScratchBytes;
     private PrefixRetry? _prefixRetry;
     private SiloArchiveMarker? _unreachableArchive;
 
@@ -36,6 +39,12 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private IConfigurationSection Settings => configuration.GetSection("CameraAgent:SiloArchive");
 
     public CameraAgentSiloArchiveStatus Status => Volatile.Read(ref _status);
+
+    public override void Dispose()
+    {
+        base.Dispose();
+        _archiveReads.Dispose();
+    }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) => RunLoopAsync(stoppingToken);
 
@@ -594,6 +603,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             : ValueTask.FromResult<CameraAgentSiloArchivePublication?>(null);
 
     [SuppressMessage("Reliability", "CA2000", Justification = "The response owns the verified scratch stream; failures dispose it in finally.")]
+    [SuppressMessage("Maintainability", "CA1508", Justification = "The archive lease can be acquired before a read or scratch operation throws.")]
     public async ValueTask<CameraAgentSiloArchiveContent> ReadAsync(CameraAgentSiloArchiveRead request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -609,14 +619,22 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             return new("invalid-request");
 
         var settings = Settings;
-        if (Interlocked.CompareExchange(ref _downloadInProgress, 1, 0) != 0)
+        if (Interlocked.Increment(ref _downloadsInProgress) > RestoreReadLimit)
+        {
+            Interlocked.Decrement(ref _downloadsInProgress);
             return new("blocked");
+        }
         FileStream? scratch = null;
+        SiloArchiveReadPool.Lease? lease = null;
+        long scratchBytes = 0;
         var releaseSlot = true;
         try
         {
             if (!HasArchiveConfiguration(settings) && !settings.GetValue("ReplicationEnabled", false))
+            {
+                _archiveReads.Reset();
                 return new("disabled");
+            }
             var marker = SiloArchiveStore.ReadMarker(settings);
             if (receipt.StoreId != marker.StoreId || receipt.Bucket != marker.Bucket)
                 return new("invalid-request");
@@ -624,11 +642,12 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             var maximumBytes = settings.GetValue("MaximumReadBytes", 512L * 1024 * 1024);
             if (maximumBytes is < 1 or > SiloS3ObjectStore.MaximumPutBytes)
                 return new("failed");
-            using var archive = SiloArchiveStore.Create(settings, marker, clock);
+            lease = _archiveReads.Rent(SiloArchiveStore.ReadConnection(settings, marker));
+            var archive = lease.Store;
 
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(ReadLimit);
-            await archive.VerifyAsync(deadline.Token).ConfigureAwait(false);
+            await archive.VerifyReadProfileAsync(deadline.Token).ConfigureAwait(false);
             var verification = new SiloArchiveVerification(archive, clock);
             var evidence = await verification.ReadReceiptAsync(
                 new(new(receipt.ReceiptGeneration, receipt.ReceiptSequence), receipt.ReceiptSha256, receipt.ReceiptVersionId),
@@ -643,8 +662,9 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             var scratchRoot = settings["ReadScratchRoot"] ?? rawRoot;
             if (OperatingSystem.IsWindows() || string.IsNullOrEmpty(scratchRoot) || !Path.IsPathFullyQualified(scratchRoot))
                 return new("blocked");
-            if (selected.Identity.Length > maximumBytes)
+            if (!TryReserveArchiveScratch(selected.Identity.Length, maximumBytes))
                 return new("blocked");
+            scratchBytes = selected.Identity.Length;
             var physical = PhysicalRoot.Open(scratchRoot);
             PhysicalRoot.Open(Path.GetPathRoot(physical.Path)!).Verify(physical.Path, "silo-archive-read-scratch");
             scratch = new FileStream(physical.Resolve($"hvo-archive-{Guid.NewGuid():N}.tmp"),
@@ -660,14 +680,19 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             File.Delete(scratch.Name);
             await verification.CopyAsync(selected, scratch, deadline.Token).ConfigureAwait(false);
             scratch.Position = 0;
-            var result = new CameraAgentSiloArchiveContent("reachable", scratch, selected.Identity.Sha256);
-            result.HoldDownloadSlot(() => Volatile.Write(ref _downloadInProgress, 0));
+            var result = new CameraAgentSiloArchiveContent("reachable", scratch, selected.Identity.Sha256)
+            {
+                VersionId = selected.Locator.VersionId
+            };
+            result.HoldDownloadSlot(() => ReleaseArchiveDownload(scratchBytes));
             releaseSlot = false;
             scratch = null;
             return result;
         }
         catch (SiloArchiveException exception)
         {
+            if (exception.State is "blocked" or "failed" && exception.Reason != "archive-copy-policy-expired")
+                lease?.Store.InvalidateReadProfile();
             cancellationToken.ThrowIfCancellationRequested();
             return new(exception.Reason == "archive-copy-policy-expired" ? "policy-expired" :
                 exception.State == "pending" ? "missing" : exception.State);
@@ -675,10 +700,15 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception) || exception is UnauthorizedAccessException)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            lease?.Store.InvalidateReadProfile();
             return new("blocked");
         }
         catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidOperationException or JsonException)
         {
+            if (lease is null)
+                _archiveReads.Reset();
+            else
+                lease.Store.InvalidateReadProfile();
             return new("failed");
         }
         finally
@@ -689,9 +719,34 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             }
             finally
             {
-                if (releaseSlot) Volatile.Write(ref _downloadInProgress, 0);
+                try
+                {
+                    lease?.Dispose();
+                }
+                finally
+                {
+                    if (releaseSlot) ReleaseArchiveDownload(scratchBytes);
+                }
             }
         }
+    }
+
+    private bool TryReserveArchiveScratch(long bytes, long limit)
+    {
+        while (true)
+        {
+            var reserved = Interlocked.Read(ref _archiveScratchBytes);
+            if (bytes > limit - reserved)
+                return false;
+            if (Interlocked.CompareExchange(ref _archiveScratchBytes, reserved + bytes, reserved) == reserved)
+                return true;
+        }
+    }
+
+    private void ReleaseArchiveDownload(long scratchBytes)
+    {
+        Interlocked.Add(ref _archiveScratchBytes, -scratchBytes);
+        Interlocked.Decrement(ref _downloadsInProgress);
     }
 
     [LoggerMessage(7395, LogLevel.Information, "CameraAgent Silo archive {State} ({Reason})")]

@@ -110,10 +110,16 @@ public sealed partial class CameraAgentLifecycleEndpointsTests
         var member = publish.Members[1];
         var read = new CameraAgentSiloArchiveRead(receipt, member.ArtifactId, member.ArtifactRevision);
         var worker = host.Services.GetRequiredService<ICameraAgentSiloArchive>();
-        using (var open = await worker.ReadAsync(read, token).ConfigureAwait(false))
+        var open = await Task.WhenAll(Enumerable.Range(0, SiloArchiveWorker.RestoreReadLimit)
+            .Select(_ => worker.ReadAsync(read, token).AsTask())).ConfigureAwait(false);
+        try
         {
-            Assert.AreEqual("reachable", open.State);
+            Assert.IsTrue(open.All(response => response.State == "reachable"));
             await AssertHttpReadAsync(HttpStatusCode.ServiceUnavailable, read).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var response in open) response.Dispose();
         }
 
         for (var download = 0; download < 2; download++)
@@ -122,6 +128,7 @@ public sealed partial class CameraAgentLifecycleEndpointsTests
             Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
             Assert.IsTrue(response.Headers.CacheControl?.NoStore);
             Assert.AreEqual(member.Sha256, response.Headers.GetValues("X-HVO-Content-Sha256").Single());
+            Assert.AreEqual(member.Locator.VersionId, response.Headers.GetValues("X-HVO-Object-Version-Id").Single());
             CollectionAssert.AreEqual(silo.Local.Read(member.Locator.Key, member.Locator.VersionId),
                 await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
         }

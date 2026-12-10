@@ -19,6 +19,7 @@ public sealed class CameraAgentSiloArchiveContent(string state, Stream? content 
     public string State { get; } = state;
     public Stream? Content { get; } = content;
     public string? Sha256 { get; } = sha256;
+    public string? VersionId { get; internal init; }
 
     internal void HoldDownloadSlot(Action release) => _release = release;
 
