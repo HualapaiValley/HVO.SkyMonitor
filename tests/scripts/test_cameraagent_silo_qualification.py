@@ -50,6 +50,37 @@ def setUpModule():
 
 
 class FixtureTests(unittest.TestCase):
+    def test_scene_uses_bounded_exposure_for_mono_and_bayer_at_every_utc_hour(self):
+        for hour in range(24):
+            utc = dt.datetime(2026, 3, 20, hour, 30, tzinfo=dt.timezone.utc)
+            for color, pixel in ((False, "Mono16"), (True, "BayerRggb16")):
+                with self.subTest(utc=utc, pixel=pixel), tempfile.TemporaryDirectory() as parent, \
+                        patch.object(qualification.time, "time", return_value=utc.timestamp()), \
+                        patch.object(qualification.dt, "datetime", wraps=dt.datetime) as clock:
+                    clock.now.return_value = utc
+                    config = json.loads(qualification.configure_scene(Path(parent), color, CADENCE).read_text())
+
+                    self.assertEqual(pixel, config["rig"]["sensor"]["pixelFormat"])
+                    options = config["module"]["options"]
+                    self.assertEqual(color, options.get("asi178Sensor", {}).get("enabled", False))
+                    self.assertEqual(not color, options["asi174Sensor"]["enabled"])
+                    self.assertEqual("SolarDriven", options["illuminationMode"])
+                    self.assertEqual(2.0, options["backgroundElectronsPerSecond"])
+                    self.assertFalse(options["renderSolarSystemDisks"])
+                    self.assertNotIn("fixedSceneUtc", options)
+                    self.assertNotIn("fixedSequenceStartUtc", options)
+                    for profile in config["schedule"]["setpointProfiles"]:
+                        self.assertEqual(("00:00:00.250", 0, "00:00:20", "MinimumStartInterval"),
+                                         (profile["exposure"], profile["gain"], profile["captureInterval"],
+                                          profile["cadenceMode"]))
+                    pipeline = config["rig"]["pipeline"]
+                    self.assertEqual("00:00:20", pipeline["captureInterval"])
+                    for regime in ("day", "night"):
+                        self.assertEqual("00:00:00.250", pipeline[f"{regime}Exposure"])
+                        self.assertEqual(0, pipeline[f"{regime}Gain"])
+                        self.assertEqual({"exposure": "00:00:00.250", "gain": 0},
+                                         pipeline["envelope"][f"{regime}Defaults"])
+
     def test_full_fixture_is_two_camera_seven_day_utc_cadence(self):
         rows = list(fixture(1))
         self.assertEqual(2 * 30240, len(rows))
@@ -1234,6 +1265,35 @@ class InstalledFixtureTests(unittest.TestCase):
         self.assertEqual(qualification.FIXTURE_CAMERA_PATH, self.setting.read_text())
         self.assertEqual("{}", (self.source / "config/camera-module.json").read_text())
         self.docker.run.assert_called_once_with("container", "stop", "primary", seconds=60)
+
+    def test_installed_campaign_stages_and_hashes_the_bounded_fixture_for_either_sensor(self):
+        for pixel in ("Mono16", "BayerRggb16"):
+            with self.subTest(pixel=pixel):
+                config = json.loads(self.config.read_text())
+                config["module"]["options"] = {"seed": 42, "renderSolarSystemDisks": True}
+                config["rig"]["sensor"]["pixelFormat"] = pixel
+                config["rig"]["pipeline"] = {"envelope": {"twilightDefaults": {"exposure": "00:00:10", "gain": 150}}}
+                config["schedule"]["setpointProfiles"][0].update(exposure="00:00:20", gain=150)
+                self.config.write_text(json.dumps(config))
+                result = qualification.installed_camera_fixture(
+                    self.config, self.source, self.docker, "primary", prepare_capture=True)
+                destination = self.source / qualification.FIXTURE_CAMERA_FILE
+                staged = json.loads(destination.read_text())
+                self.assertEqual({"cameraFixtureSha256": digest(destination), "cameraPixelFormat": pixel}, result)
+                self.assertEqual(config, json.loads(self.config.read_text()))
+                self.assertEqual({"seed": 42, "illuminationMode": "SolarDriven",
+                                  "renderSolarSystemDisks": False, "backgroundElectronsPerSecond": 2.0},
+                                 staged["module"]["options"])
+                self.assertEqual([{"exposure": "00:00:00.250", "gain": 0, "captureInterval": "00:00:20"}],
+                                 staged["schedule"]["setpointProfiles"])
+                self.assertEqual({"exposure": "00:00:00.250", "gain": 0},
+                                 staged["rig"]["pipeline"]["envelope"]["twilightDefaults"])
+                # A restart or replacement must consume the exact prepared bytes.
+                self.setting.write_text(qualification.INSTALLER_CAMERA_PATH)
+                self.assertEqual(result, qualification.installed_camera_fixture(
+                    destination, self.source, self.docker, "primary"))
+                destination.unlink()
+                self.setting.write_text(qualification.INSTALLER_CAMERA_PATH)
 
     def test_replacement_verifies_installer_configuration_then_resumes_the_same_fixture(self):
         source = self.root / "p"
@@ -3334,11 +3394,15 @@ class PressureTests(unittest.TestCase):
                 docker.inspect.assert_has_calls([call("container", "app"), call("container", "silo")])
                 docker.run.assert_called_once_with("container", "restart", "app", "silo", seconds=90)
 
-    def test_hard_hold_requires_503_zero_commits_and_release_above_hysteresis(self):
-        for failure in (None, "early-release", "unexpected-admission"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as parent:
+    def test_hard_hold_requires_503_zero_admissions_and_release_above_hysteresis(self):
+        for start, failure in ((9, None), (10, "unexpected-admission"), (11, "unexpected-admission"),
+                               (13, None), (9, "early-release")):
+            with self.subTest(exposure_started=start, failure=failure), tempfile.TemporaryDirectory() as parent:
                 filler = Path(parent) / "hard-hold"
-                agent, evidence = Mock(), Mock()
+                agent, evidence = Mock(admissions=Path(parent) / "raw.db"), Mock()
+                with closing(sqlite3.connect(agent.admissions)) as database, database:
+                    database.execute("CREATE TABLE raw_captures(state, exposure_started_unix_ms, committed_unix_ms)")
+                    database.execute("INSERT INTO raw_captures VALUES ('committed', ?, ?)", (start, max(11, start)))
                 boundary, cursor = {"cursor": 4}, (1, 5, 0)
                 fresh = {"startedMs": 13, "capture": "resumed"}
                 clock = 10
@@ -3366,9 +3430,9 @@ class PressureTests(unittest.TestCase):
                 with patch.multiple(qualification, last_committed_admission=Mock(return_value=boundary),
                                     raw_publication_cursor=Mock(return_value=cursor), pressure_capacity=Mock(side_effect=capacity),
                                     pressure_health=Mock(side_effect=health), admissions=Mock(return_value=[fresh]),
-                                    verify_capture_continuity=Mock(), unix_ms=lambda: clock, CADENCE=2,
-                                    read_sql=Mock(return_value=[{"count": int(failure == "unexpected-admission")}])), \
-                    patch.object(qualification.os, "posix_fallocate", side_effect=lambda fd, _, size: os.ftruncate(fd, size)), \
+                                    verify_capture_continuity=Mock(), unix_ms=lambda: clock, CADENCE=2), \
+                    patch.object(qualification.os, "posix_fallocate", create=True,
+                                 side_effect=lambda fd, _, size: os.ftruncate(fd, size)), \
                     patch.object(qualification.time, "sleep", sleep):
                     if failure:
                         with self.assertRaisesRegex(QualificationError, "installed (admission hold|hard hold)"):
@@ -3381,10 +3445,46 @@ class PressureTests(unittest.TestCase):
                         self.assertEqual(503, result["hysteresis"]["health"]["httpStatus"])
                         self.assertGreaterEqual(result["released"]["capacity"]["availableBytes"], release)
                         self.assertEqual(0, result["admissionsWhileHeld"])
-                        self.assertEqual((10, 12), qualification.read_sql.call_args.args[2])
+                        self.assertEqual((10, 12), (result["heldUnixMs"], result["releaseStartedUnixMs"]))
                         qualification.verify_capture_continuity.assert_called_once_with(
                             agent, boundary, cursor, "installed admission hold release", admitted=fresh)
                 self.assertFalse(filler.exists())
+
+    def test_pressure_resilience_restores_expiry_after_failed_phase(self):
+        for failed_phase, restore_status in (("restart", 204), ("hold", 204), ("hold", 503), (None, 503), (None, 204)):
+            with self.subTest(failed_phase=failed_phase, restore_status=restore_status), \
+                    tempfile.TemporaryDirectory() as parent, redirect_stderr(io.StringIO()) as diagnostics:
+                root = Path(parent)
+                agent = Mock()
+                agent.api.side_effect = [(204, b""), (restore_status, b"")]
+                policy = {"expiryHeld": False, "roles": [{"role": "raw"}]}
+                original = QualificationError("pressure phase failed")
+                restart = Mock(side_effect=original if failed_phase == "restart" else None, return_value={"restart": True})
+                hold = Mock(side_effect=original if failed_phase == "hold" else None, return_value={"hold": True})
+                with patch.multiple(qualification, pressure_capacity=Mock(return_value=self.capacity),
+                                    pressure_fill_plan=Mock(return_value=(self.target, 1024)),
+                                    pressure_restart=restart, pressure_hard_hold=hold), \
+                        patch.object(qualification.os, "posix_fallocate", create=True,
+                                     side_effect=lambda fd, _, size: os.ftruncate(fd, size)):
+                    def run():
+                        return qualification.pressure_resilience(
+                            agent, Mock(), "app", "silo", root, "disabled", policy, 4096, Mock())
+
+                    if failed_phase:
+                        with self.assertRaises(QualificationError) as raised:
+                            run()
+                        self.assertIs(original, raised.exception)
+                    elif restore_status != 204:
+                        with self.assertRaisesRegex(QualificationError, "expiry policy could not be restored"):
+                            run()
+                    else:
+                        self.assertEqual({"pressureRestart": {"restart": True}, "pressureHardHold": {"hold": True}}, run())
+                route = qualification.LIFECYCLE + "/silo/retention/policy"
+                self.assertEqual([call(route, method="PUT", payload={**policy, "expiryHeld": True}),
+                                  call(route, method="PUT", payload=policy)], agent.api.call_args_list)
+                self.assertFalse((root / "pressure-restart-allocation").exists())
+                self.assertEqual(failed_phase != "restart", hold.called)
+                self.assertEqual(bool(failed_phase and restore_status != 204), bool(diagnostics.getvalue()))
 
     def test_pressure_campaign_does_not_report_clean_local(self):
         self.addCleanup(os.umask, os.umask(0o077))

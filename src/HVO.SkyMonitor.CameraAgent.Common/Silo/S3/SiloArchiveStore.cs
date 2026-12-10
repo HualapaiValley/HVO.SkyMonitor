@@ -129,7 +129,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
             cancellationToken.ThrowIfCancellationRequested();
             Task check;
             long generation;
-            var ownsCheck = false;
+            TaskCompletionSource<Task>? ownedCheck = null;
             lock (_readProfileGate)
             {
                 generation = _readProfileGeneration;
@@ -143,14 +143,16 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
                 else
                 {
                     _readProfileVerifiedAt = null;
-                    check = _readProfileCheck = CheckReadProfileAsync(generation, cancellationToken);
-                    ownsCheck = true;
+                    // Publish the shared task before the owner starts any S3 work.
+                    ownedCheck = new();
+                    check = _readProfileCheck = ownedCheck.Task.Unwrap();
                 }
             }
 
             // The initiating reader holds its store lease until the check ends. Other readers can leave independently.
-            if (ownsCheck)
+            if (ownedCheck is not null)
             {
+                ownedCheck.SetResult(CheckReadProfileAsync(generation, cancellationToken));
                 await check.ConfigureAwait(false);
             }
             else
@@ -177,10 +179,11 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
     private async Task CheckReadProfileAsync(long generation, CancellationToken cancellationToken)
     {
         await VerifyAsync(cancellationToken).ConfigureAwait(false);
+        var verifiedAt = clock.GetTimestamp();
         lock (_readProfileGate)
         {
             if (generation == _readProfileGeneration)
-                _readProfileVerifiedAt = clock.GetTimestamp();
+                _readProfileVerifiedAt = verifiedAt;
         }
     }
 
