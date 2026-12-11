@@ -51,6 +51,7 @@ The private refresh starts at its next seeded UTC minute in `:05`–`:24` or
 and CameraAgent using that account so there is only one GP polling authority.
 Each attempt makes one TLS login POST
 and, after obtaining an in-memory session cookie, at most one fixed GP GET.
+The GP GET uses the shared [CSV response rules](#provider-policy).
 The whole exchange has one deadline of at most 30 seconds. The next admission
 is at least one hour after the previous attempt settled. The client follows no
 redirects, retries or conditional requests. It checks a bounded login
@@ -58,8 +59,10 @@ response in memory and discards it, HTTP validators and the session after
 the exchange.
 
 A non-200 response or unusable authentication session halts the private
-ledger. Inspect the Space-Track refresh log for the UTC halt timestamp and
-HTTP status, then investigate the refusal before resuming. With a verified
+ledger. An unexpected GP media type halts the provider before reading the
+body and records `orbital.space-track-unexpected-session-response`.
+Inspect the Space-Track refresh log for the UTC halt timestamp and HTTP
+status, then investigate the refusal before resuming. With a verified
 credential and access, set
 `CameraAgent__OrbitalElements__SpaceTrack__ResumeHaltSinceUtc` to that exact
 UTC timestamp and restart. Only the matching halt is resumed, once. Remove
@@ -77,10 +80,11 @@ or newest epoch.
 The private directory carries its own database, immutable CSV, normalized
 payloads and manifests. Keep any private backup at the account holder's
 site. Do not attach Space-Track data or derived planning results to public
-issues, releases or remote exports. See the approved source policy and
-the verification procedure for authenticated access.
+issues, releases or remote exports. The qualification record includes the
+successful authenticated poll after PR #2491 and the isolated verification
+procedure.
 [#527 policy](../planning/orbital-data-decision-527.md#optional-space-track)
-· [Qualification](../validation/orbital-source-closure-527.md)
+· [Live verification](../validation/orbital-source-closure-527.md#live-space-track-verification)
 
 ## Provider Policy
 

@@ -42,8 +42,9 @@ unresolved qualification has no approver or approval date.
 | Topology | Approved | Roy | 2026-10-19 | Each standalone installation has one local refresh authority and reads its immutable snapshots. Installations sharing egress share a request budget. [Site and fleet fetch budget](#site-and-fleet-fetch-budget) |
 | Additional population coverage | Approved | Roy | 2026-12-06 | The optional, operator-private on-orbit GP query includes active and inactive payloads, rocket bodies and debris with available records. Analyst identities and inaccessible data are excluded. [Coverage](#source-terms-and-coverage-evidence) |
 | Live CSV change rate and volume | Measured | — | 2026-12-07 | Two consecutive HTTP 200 responses contained 2,558,977 and 2,531,874 wire bytes and the same 16,930 identifiers. Canonical record sets changed for 7,453 (44.0224%). [Live observation](../validation/orbital-source-closure-527.md#live-celestrak-observation) |
-| Multi-update measurement | Approved | Roy | 2026-12-06 | Compare consecutive observations within one shared-egress budget. Publish aggregate measurements and hashes. [Measurement and closure](#remaining-research-and-qualification) |
-| Supplemental integration | Approved | Roy | 2026-12-06 | Optional per-operator Space-Track acquisition for local planning. Live account and dataset access verification requires operator credentials. SupGP retains separate decisions. [Source and access evidence](#optional-space-track) |
+| Multi-update measurement | Approved | Roy | 2026-12-06 | Compare consecutive observations within one shared-egress budget. Publish aggregate measurements and hashes. [Measurement](../validation/orbital-source-closure-527.md#live-celestrak-observation) |
+| Supplemental integration | Approved | Roy | 2026-12-06 | Optional per-operator Space-Track acquisition for local planning. SupGP retains separate decisions. [Source and access policy](#optional-space-track) |
+| Live authenticated Space-Track verification | Verified | — | 2026-12-11 | One isolated poll after PR #2491 activated the private on-orbit GP snapshot with HTTP 200, 32,420 objects and partial coverage. The returned CSV omitted `OPS_STATUS_CODE`, so every published object has unknown operational status. [Live verification](../validation/orbital-source-closure-527.md#live-space-track-verification) |
 | Current planning snapshot precedence | Implemented; separate approval unrecorded | — | — | CelesTrak remains primary. The private supplement can serve a current planning request only when it passes both freshness checks and a verified public snapshot is no newer by either measure. [Selection and fallback](#optional-space-track) |
 | Physical and integrated qualification | Unresolved | — | — | Record age and maneuvers, solar/shadow, real images and target-machine cadence and resources retain their issue-specific evidence gates. [Qualification owners](#remaining-research-and-qualification) |
 
@@ -161,9 +162,10 @@ serve its last verified snapshot within these limits. Explicit historical
 lookups still use the requested manifest identity. Individual records retain
 the same epoch and validity checks. Keep private raw files, records and
 derived results within the account holder's site. Public refresh, capture,
-replay and standard backups retain the CelesTrak store. Live authenticated
-dataset and CSV shape verification are pending operator-provided credentials.
+replay and standard backups retain the CelesTrak store. The live Space-Track
+poll verified account access, CSV normalization and private activation.
 [Installed provider and credential boundary](../runbooks/orbital-elements-refresh.md#optional-space-track-credentials-and-private-storage)
+· [Observed coverage and publication evidence](../validation/orbital-source-closure-527.md#live-space-track-verification)
 
 ### Retained scale sample (one acquisition, not a time series)
 
@@ -179,8 +181,10 @@ Local deterministic gzip of those bytes is 1,015,570 bytes. At twelve full
 acquisitions/day that is 84,686,868 raw bytes or a **local compression estimate**
 of 12,186,840 bytes/day, excluding HTTP overhead. Ten independently eligible
 installations would multiply the raw estimate to 846,868,680 bytes/day. These
-are historical JSON estimates from one sample. Current CSV wire volumes,
-compression ratios and changed-record rates need measured multi-update evidence.
+are historical JSON estimates from one sample. The consecutive CelesTrak
+windows measured CSV wire volumes and changed-record rates. Both used
+identity coding, so live compression ratios remain unmeasured.
+[CSV change, volume and storage](#csv-change-volume-and-storage)
 
 ### CSV change, volume and storage
 
@@ -400,10 +404,8 @@ fixtures. The exploratory 640-square, 20-second virtual images in #527 comment
 
 ### Remaining research and qualification
 
-- **#527 supplemental qualification.** Exercise live authenticated GP with
-  the operator's own account and verify its access, CSV shape, population and
-  provenance. Resolve SupGP terms, validity and precedence separately.
-  [Qualification and credential boundary](../validation/orbital-source-closure-527.md)
+- **SupGP adoption.** Resolve source terms, validity and precedence before
+  adopting any supplemental GP feeds. [Source scope](#source-terms-and-coverage-evidence)
 - **#529 physical uncertainty and illumination.** The signed epoch envelope
   governs eligibility. Angular and timing error versus record age, population
   and maneuvers remain unqualified. The current producer emits
@@ -434,6 +436,7 @@ fixtures. The exploratory 640-square, 20-second virtual images in #527 comment
   · [Component resource evidence](../validation/orbital-prediction-v1/component-resources.md)
   · [ReadyToRun trial](../runbooks/releases.md#cameraagent-readytorun-trial)
 
-The consecutive CelesTrak observation is recorded. Keep #527 open until
-live authenticated Space-Track evidence and the required review are
-recorded. Scientific and hardware claims remain with the owners above.
+The [per-criterion audit](../validation/orbital-source-closure-527.md#acceptance-and-test-audit)
+records the consecutive CelesTrak observations, wider population coverage and
+live authenticated Space-Track verification for #527 and the source-verification
+checkpoint tracked in [#1391](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1391).

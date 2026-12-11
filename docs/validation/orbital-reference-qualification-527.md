@@ -8,14 +8,17 @@ read with its discussion on 3 December 2026. The first, already checked
 decision-ledger item is recorded in the [source and update policy](../planning/orbital-data-decision-527.md#decision-ledger).
 The [operator source decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-7185255149)
 and [2 December reconciliation](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-7341532330)
-govern the provider scope. AC numbers below refer to the six unchecked items.
+governed the provider scope of this offline check. The AC numbers below refer
+to the October checklist. The [December acceptance audit](orbital-source-closure-527.md#acceptance-and-test-audit)
+maps the later 0.10.0-beta.2 criteria to the merged implementation and live
+results.
 
 ## Offline conformance
 
 | Issue item | Qualified result and pinned evidence |
 | --- | --- |
 | AC 1 · Snapshot, track and refresh-status contracts | `OrbitalContractTests` verifies six-digit NORAD keys, multiple epochs per object, separate record and acquisition identities, canonical snapshot and prediction bytes (including source and normalized hashes, parser/model versions and product lineage), and rejection of malformed hashes and noncanonical inputs. `CelesTrakGpClientTests` checks the digest of the original response bytes. `OrbitalSnapshotReaderTests` rejects stored manifest or payload bytes that fail their expected digest. `OrbitalSelectionTests` checks that aliases share the catalog-object identity and verifies interval-wide record choice, source validity and exact age boundaries. `OrbitalPredictionContractTests` checks observer, timing and projection evidence, explicit unknowns, and rejection of invalid measured facts or complete outcomes with unresolved work. `OrbitalRefreshStatusTests` round-trips acquisition status separately, including an unknown HTTP status. `OrbitalElementsHealthTests` checks that a fresh retrieval of unchanged elements preserves their older epoch. [Shared contract](../contracts/orbital-elements-v1.md) · [Canonical fixtures](../../tests/fixtures/orbital/contract-v1/README.md) |
-| AC 2 · Population coverage | The offline evidence covers representative records and makes coverage limits explicit. `RetainedPopulationPinsNamesAndPreservesUnknownGpClassification` checks the canonical retained ISS (25544), STARLINK-1008 (44714), CELESTIS-02 & TAURUS R/B (25160), and VANGUARD 1 (5) records. `HistoricalDebrisClassificationComesFromReferenceAnnotation` binds NORAD 6251 to the Vallado DELTA 1 DEB annotation and round-trips the assigned debris type in the shared snapshot parser. The propagation test exercises its orbit at three times. `CelesTrakGpNormalizerTests` and `OrbitalActivePopulationQualificationTests.RetainedActiveCsvSampleCompletesBoundedProjection` verify production CSV parsing and partial sample projection. AC 2 remains open pending the ledger’s **Additional population coverage** decision. [Population and limits](#population-and-source-boundaries) · [Decision ledger](../planning/orbital-data-decision-527.md#decision-ledger) |
+| AC 2 · Population coverage | The offline evidence covers representative records and makes coverage limits explicit. `RetainedPopulationPinsNamesAndPreservesUnknownGpClassification` checks the canonical retained ISS (25544), STARLINK-1008 (44714), CELESTIS-02 & TAURUS R/B (25160), and VANGUARD 1 (5) records. `HistoricalDebrisClassificationComesFromReferenceAnnotation` binds NORAD 6251 to the Vallado DELTA 1 DEB annotation and round-trips the assigned debris type in the shared snapshot parser. The propagation test exercises its orbit at three times. `CelesTrakGpNormalizerTests` and `OrbitalActivePopulationQualificationTests.RetainedActiveCsvSampleCompletesBoundedProjection` verify production CSV parsing and partial sample projection. The later wide-profile qualification recorded the live population, analyst exclusion and unknown operational status. [Population and limits](#population-and-source-boundaries) · [Live population evidence](orbital-source-closure-527.md#live-space-track-verification) |
 | AC 3 · Request and age policy | `OrbitalElementsStoreTests` checks durable two-hour admission for scheduled and manual attempts. `OrbitalElementsOperationsTests` verifies manual admission and status reporting through the runner. `OrbitalElementsEndToEndTests` covers floor enforcement, non-200 halts, last-known-good retention and restart. `OrbitalElementsRefreshJobTests` covers cancellation with recorded or unknown provider outcomes and last-known-good retention on transport failure. `CelesTrakGpClientTests` checks the canonical request, one request per fetch and a halt on non-200, including 304. `OrbitalElementsCompositionTests` verifies the absence of automatic retries and redirects in the configured client. `OrbitalCsvRefreshIntegrationTests.TheServerErrorCooldownSurvivesResumeAndRestart` checks the separate 15-minute floor after a recorded 5xx response. `OrbitalElementsHealthTests` distinguishes retrieval freshness from the newest element’s age. `OrbitalSelectionTests` verifies the signed age window at both exposure endpoints and the separate source-validity gate. `OrbitalReferenceQualification527Tests.UnapprovedSupplementCannotDisplacePrimaryEvenWithCloserEpoch` verifies that an unapproved supplemental record is ineligible even with a closer epoch. [Durable policy, fleet budget and offline recovery](../planning/orbital-data-decision-527.md#durable-acquisition-state-and-retention) · [Optional Space-Track terms](../planning/orbital-data-decision-527.md#optional-space-track) |
 | AC 4 · Original reproduction and retrospective reassessment | `CaptureSatelliteIntegrationTests.ArchivedReplayPinsOriginalProductsAndIgnoresChangedCurrentSiteAndSources` and `OrbitalCsvRefreshIntegrationTests.CsvRefreshPreservesLegacyJsonReplayAcrossRestart` exercise original bytes, snapshot, record and model lineage through replacement and restart. `CaptureOrbitalPredictionRecipeTests` covers missing inputs, changed cutoffs and distinct recipe/output identities. `CaptureSatelliteIntegrationTests.CausalSatelliteReview_VerifiesRetainedPacketsProjectsThroughThePinnedFitAndAppendsRetrospectiveHistory` verifies append-only reassessment against a later snapshot, preservation of the original cutoff, rejection of unverified inputs, and deterministic reproduction and idempotence across journal reopen. [Integration test](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/CausalSatelliteReviewServiceTests.cs) · [Retention and replay](../planning/orbital-data-decision-527.md#durable-acquisition-state-and-retention) |
 | AC 5 · Conditional parallelization | The 19 October approval activated #528 acquisition and #529 frozen-fixture work independently after #1402's contracts. #528 remains the dependency for live integration. This is the recorded resolution of the proposed start order after the approved checkpoint. [Operator activation](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-6274828321) · [Roadmap record](../roadmap.md#bounded-satellite-and-sky-context-activation--2026-10-19) |
@@ -41,12 +44,12 @@ The optional Space-Track policy is per operator and site. Polling is limited
 to once per hour at a randomized minute away from the top and bottom of the
 hour. The policy disallows shared credentials and requires local-only
 retention of direct downloads, normalized data, derived outputs and backups.
-Redistribution is prohibited by HVO policy. Precedence defaults to the
-approved CelesTrak GP dataset. Records with unknown source precedence are
-ineligible. An authenticated supplement requires separate approval of
-dataset access, terms, precedence and redistribution. Wider feeds and a
-Space-Track client are future adoption decisions tracked in the source ledger.
+Redistribution is prohibited by HVO policy. CelesTrak GP remains primary.
+Records with unknown source precedence are ineligible. The December
+qualification covers the approved, optional private on-orbit GP supplement
+and its local planning selection. SupGP retains separate adoption decisions.
 [Operator terms](../planning/orbital-data-decision-527.md#optional-space-track)
+· [Authenticated GP evidence](orbital-source-closure-527.md#live-space-track-verification)
 
 ## Numerical results
 
@@ -239,7 +242,7 @@ hardware, and full cadence remain with #530, #1166 and #1395, respectively.
 [Sampling evidence](orbital-prediction-v1/exposure-sampling.md)
 · [Pass evidence](orbital-prediction-v1/pass-search.md)
 
-## Reproduction and remaining live evidence
+## Offline reproduction
 
 Use Linux x64, SDK 10.0.402, `MSBUILDDISABLENODEREUSE=1`, an invalid Docker
 endpoint and a private short temporary directory. Run the Release build,
@@ -316,12 +319,9 @@ git diff --check origin/development/v1..HEAD
 The target profile is Development v1 / Preflight and Build and Unit. The
 results here are local candidate evidence.
 
-#527 stays open until live CelesTrak GP CSV change rates and volumes are measured
-across update windows and the ledger’s **Additional population coverage** and
-**Supplemental integration** decisions are resolved. For the live measurement,
-use consecutive two-hour windows from an already authorized installation.
-Report the observed windows and gaps, added and removed objects, changed
-record-hash sets per surviving object, raw and normalized byte sizes, distinct
-retained storage, and wire size and content coding where recorded. Apply the
-aggregate results to the site and fleet request budget.
-[Live measurement and closure evidence](../planning/orbital-data-decision-527.md#remaining-research-and-qualification)
+The follow-up qualification records consecutive CelesTrak GP CSV windows,
+including change rates, transfer sizes and their impact on retention and
+request budgets. It also records the single authenticated Space-Track
+activation and the observed limits of the wider population.
+[CelesTrak observations](orbital-source-closure-527.md#live-celestrak-observation)
+· [Space-Track verification](orbital-source-closure-527.md#live-space-track-verification)
