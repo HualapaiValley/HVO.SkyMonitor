@@ -1,0 +1,1 @@
+- CameraAgent now accepts Space-Track GP responses labeled `application/csv` for orbital snapshot refresh. (#527)

@@ -74,7 +74,7 @@ public sealed class CelesTrakGpTransportTests
                 string.Join(" | ", request.Headers.Select(static h => h.Name)));
             Assert.AreEqual("celestrak.org", request.Header("Host"));
             Assert.AreEqual(UserAgent, request.Header("User-Agent"));
-            Assert.AreEqual("text/csv, text/plain; q=0.9", request.Header("Accept"));
+            Assert.AreEqual("text/csv, application/csv, text/plain; q=0.9", request.Header("Accept"));
             Assert.AreEqual("gzip", request.Header("Accept-Encoding"));
         }
         await server.DrainAsync().ConfigureAwait(false);

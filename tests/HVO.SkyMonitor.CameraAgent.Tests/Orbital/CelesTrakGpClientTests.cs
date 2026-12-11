@@ -120,7 +120,12 @@ public sealed class CelesTrakGpClientTests
         Assert.AreEqual("https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=CSV", request.RequestUri!.OriginalString);
         Assert.IsFalse(request.HasContent);
         CollectionAssert.AreEquivalent(
-            new[] { ("User-Agent", CelesTrakGpTestData.UserAgent), ("Accept", "text/csv, text/plain; q=0.9"), ("Accept-Encoding", "gzip") },
+            new[]
+            {
+                ("User-Agent", CelesTrakGpTestData.UserAgent),
+                ("Accept", "text/csv, application/csv, text/plain; q=0.9"),
+                ("Accept-Encoding", "gzip")
+            },
             request.Headers.ToArray());
     }
 
@@ -201,6 +206,8 @@ public sealed class CelesTrakGpClientTests
     [TestMethod]
     [DataRow("text/csv")]
     [DataRow("TEXT/CSV")]
+    [DataRow("application/csv")]
+    [DataRow("Application/CSV; Charset=\"UTF-8\"")]
     [DataRow("text/plain")]
     [DataRow("text/plain; charset=utf-8")]
     [DataRow("text/csv; charset=utf-8")]
@@ -216,6 +223,7 @@ public sealed class CelesTrakGpClientTests
     [DataRow(null)]
     [DataRow("text/html")]
     [DataRow("application/json")]
+    [DataRow("application/xml")]
     [DataRow("text/json")]
     [DataRow("application/octet-stream")]
     [DataRow("application/problem+json")]
@@ -226,6 +234,7 @@ public sealed class CelesTrakGpClientTests
     [DataRow("text/csv; charset=utf-16")]
     [DataRow("text/csv; profile=gp")]
     [DataRow("text/csv; charset=utf-8; profile=gp")]
+    [DataRow("application/csv; charset=iso-8859-1")]
     [DataRow("text/csv, text/html")]
     [DataRow("text/csv;")]
     [DataRow("")]

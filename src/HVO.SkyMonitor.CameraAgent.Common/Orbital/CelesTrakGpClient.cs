@@ -204,6 +204,7 @@ public sealed class CelesTrakGpClient : IOrbitalElementsProviderClient
         // The constructor proved the value parses, so the exact configured text goes on the wire unaltered.
         request.Headers.TryAddWithoutValidation("User-Agent", settings.UserAgent);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/csv"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/csv"));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/plain", 0.9));
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("gzip"));
         if (sessionCookie is not null)
@@ -225,13 +226,15 @@ public sealed class CelesTrakGpClient : IOrbitalElementsProviderClient
     }
 
     /// <summary>
-    /// CSV or plain text, optionally with exactly one UTF-8 charset parameter. The CSV parser verifies the body.
+    /// Accepts <c>text/csv</c>, <c>application/csv</c> or <c>text/plain</c>, optionally with exactly one UTF-8
+    /// charset parameter. The CSV parser verifies the body.
     /// </summary>
     internal static bool IsAcceptedMediaType(HttpContentHeaders headers)
     {
         var value = CelesTrakGpSource.SingleHeaderValue(headers, "Content-Type");
         if (value is null || !MediaTypeHeaderValue.TryParse(value, out var parsed) ||
             !(string.Equals(parsed.MediaType, "text/csv", StringComparison.OrdinalIgnoreCase) ||
+              string.Equals(parsed.MediaType, "application/csv", StringComparison.OrdinalIgnoreCase) ||
               string.Equals(parsed.MediaType, "text/plain", StringComparison.OrdinalIgnoreCase)))
         {
             return false;
