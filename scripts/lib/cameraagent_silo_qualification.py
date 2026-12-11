@@ -258,7 +258,9 @@ def configure_qualification_exposure(config):
     exposure = "00:00:00.250"
     for profile in config["schedule"]["setpointProfiles"]:
         profile.update(exposure=exposure, gain=0)
-    pipeline = config["rig"]["pipeline"]
+    rig = config["rig"]
+    rig["controlPolicy"] = {**(rig.get("controlPolicy") or {}), "exposureControl": "Disabled", "gainControl": "Disabled"}
+    pipeline = rig["pipeline"]
     pipeline.update(dayExposure=exposure, nightExposure=exposure, dayGain=0, nightGain=0)
     if (envelope := pipeline.get("envelope")) is not None:
         for setting in ("dayDefaults", "twilightDefaults", "nightDefaults"):
@@ -3485,7 +3487,7 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
             source["installation"]["nvme"] = nvme_backed(root, runner)
     instance_root = root / "p" / "cameraagents" / state["instance"]
     source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app,
-                                           prepare_capture=args.phase == "campaign"))
+                                           prepare_capture=args.phase in ("campaign", "arm")))
     if archive:
         archive.configure(instance_root)
     started = time.monotonic()
@@ -4271,13 +4273,15 @@ def pressure_resilience(agent, docker, app, container, root, trial, policy, max_
         failure = error
         raise
     finally:
+        status = None
         try:
             status, _ = agent.api(route, method="PUT", payload=policy)
-            require(status == 204, "disposable expiry policy could not be restored after pressure resilience")
-        except Exception:
+            require(status == 204, f"disposable expiry policy could not be restored after pressure resilience (HTTP {status})")
+        except Exception as error:
+            reason = f"HTTP {status}" if status is not None else type(error).__name__
+            print(f"Disposable expiry policy could not be restored after pressure resilience ({reason}).", file=sys.stderr)
             if failure is None:
                 raise
-            print("Disposable expiry policy could not be restored after the failed pressure drill.", file=sys.stderr)
     return {"pressureRestart": restart, "pressureHardHold": hold}
 
 

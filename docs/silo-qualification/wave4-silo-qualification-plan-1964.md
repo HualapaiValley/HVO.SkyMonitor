@@ -167,6 +167,13 @@ fresh root on ext4 with at least 2 GiB free. Schedule its explicit host-wide
 sync cost on the disposable rig.
 [Exact-release trials](../runbooks/cameraagent-silo-runtime.md#exact-release-trials)
 
+Campaigns and `--phase arm` stage a fixture with `SolarDriven` lighting, an
+advancing sky, solar-system disk rendering disabled, and a background of 2
+electrons per second. The qualifier sets scheduled and pipeline default
+exposures to 250 ms and gains to zero. It sets `exposureControl` and
+`gainControl` to `Disabled` so those fixed settings are used throughout the
+day. `cameraFixtureSha256` hashes the staged fixture file.
+
 ```bash
 ./scripts/qualify:silo-runtime --docker-socket "$DOCKER_SOCKET" \
   --root "$QUAL_PARENT/stock-runtime" --samples 20

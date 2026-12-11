@@ -1272,6 +1272,8 @@ class InstalledFixtureTests(unittest.TestCase):
                 config = json.loads(self.config.read_text())
                 config["module"]["options"] = {"seed": 42, "renderSolarSystemDisks": True}
                 config["rig"]["sensor"]["pixelFormat"] = pixel
+                config["rig"]["controlPolicy"] = {"exposureControl": "HostMetered", "gainControl": "HostMetered",
+                                                  "temperature": {"mode": "Target", "targetC": -5.0}}
                 config["rig"]["pipeline"] = {"envelope": {"twilightDefaults": {"exposure": "00:00:10", "gain": 150}}}
                 config["schedule"]["setpointProfiles"][0].update(exposure="00:00:20", gain=150)
                 self.config.write_text(json.dumps(config))
@@ -1294,6 +1296,52 @@ class InstalledFixtureTests(unittest.TestCase):
                     destination, self.source, self.docker, "primary"))
                 destination.unlink()
                 self.setting.write_text(qualification.INSTALLER_CAMERA_PATH)
+                self.assertEqual({"exposureControl": "Disabled", "gainControl": "Disabled",
+                                  "temperature": config["rig"]["controlPolicy"]["temperature"]},
+                                 staged["rig"]["controlPolicy"])
+
+    def test_arm_activates_and_records_the_prepared_fixture_before_resume(self):
+        config = json.loads(self.config.read_text())
+        config["module"]["options"] = {"backgroundElectronsPerSecond": 500.0}
+        config["rig"]["pipeline"] = {"dayExposure": "00:00:10", "dayGain": 150}
+        self.config.write_text(json.dumps(config))
+        boot = self.root / "boot-id"
+        boot.write_text("boot-1\n")
+        agent = Mock()
+        agent.sample.return_value = []
+        agent.ready.return_value = {"inForce": True, "resumed": False}
+        args = SimpleNamespace(release_dir="release", pre_beta_unattested=False, release_tag=BASELINE_TAG,
+                               archive_profile=None, phase="arm", camera_config=self.config)
+        activate = Mock()
+
+        def installer(_runner, _docker, _install, command, _log):
+            if command[0] == "first-resume":
+                activate.assert_called_once()
+                self.assertEqual(qualification.FIXTURE_CAMERA_PATH, self.setting.read_text())
+
+        with patch.multiple(
+            qualification,
+            verified_release=Mock(return_value=("installer", "release", "catalog", {})),
+            free_port=Mock(return_value=12345),
+            installer=Mock(side_effect=installer),
+            installed_agent=Mock(return_value=(agent, "silo", {}, "img")),
+            installed_application=Mock(return_value="primary"),
+            wait_healthy=Mock(),
+            activate_camera_fixture=activate,
+            BOOT_ID=boot,
+        ):
+            qualification.install_release(args, Mock(), self.docker, self.root, "amd64", self.instance, "arm-test")
+            self.assertEqual(["install", "first-resume"], [entry.args[3][0] for entry in qualification.installer.call_args_list])
+
+        destination = self.source / qualification.FIXTURE_CAMERA_FILE
+        staged = json.loads(destination.read_text())
+        self.assertEqual(staged, activate.call_args.kwargs["fixture_config"])
+        self.assertEqual(2.0, staged["module"]["options"]["backgroundElectronsPerSecond"])
+        self.assertEqual("00:00:00.250", staged["rig"]["pipeline"]["dayExposure"])
+        self.assertEqual(0, staged["rig"]["pipeline"]["dayGain"])
+        self.assertEqual(config, json.loads(self.config.read_text()))
+        state = json.loads((self.root / "state.json").read_text())
+        self.assertEqual(digest(destination), state["source"]["cameraFixtureSha256"])
 
     def test_replacement_verifies_installer_configuration_then_resumes_the_same_fixture(self):
         source = self.root / "p"
@@ -3451,12 +3499,21 @@ class PressureTests(unittest.TestCase):
                 self.assertFalse(filler.exists())
 
     def test_pressure_resilience_restores_expiry_after_failed_phase(self):
-        for failed_phase, restore_status in (("restart", 204), ("hold", 204), ("hold", 503), (None, 503), (None, 204)):
-            with self.subTest(failed_phase=failed_phase, restore_status=restore_status), \
+        restore_timeout = TimeoutError("Sensitive request details")
+        for failed_phase, restore_result, diagnostic in (
+            ("restart", (204, b""), None),
+            ("hold", (204, b""), None),
+            ("hold", (503, b"Sensitive response details"), "HTTP 503"),
+            ("hold", restore_timeout, "TimeoutError"),
+            (None, (503, b""), "HTTP 503"),
+            (None, restore_timeout, "TimeoutError"),
+            (None, (204, b""), None),
+        ):
+            with self.subTest(failed_phase=failed_phase, diagnostic=diagnostic), \
                     tempfile.TemporaryDirectory() as parent, redirect_stderr(io.StringIO()) as diagnostics:
                 root = Path(parent)
                 agent = Mock()
-                agent.api.side_effect = [(204, b""), (restore_status, b"")]
+                agent.api.side_effect = [(204, b""), restore_result]
                 policy = {"expiryHeld": False, "roles": [{"role": "raw"}]}
                 original = QualificationError("pressure phase failed")
                 restart = Mock(side_effect=original if failed_phase == "restart" else None, return_value={"restart": True})
@@ -3474,8 +3531,12 @@ class PressureTests(unittest.TestCase):
                         with self.assertRaises(QualificationError) as raised:
                             run()
                         self.assertIs(original, raised.exception)
-                    elif restore_status != 204:
-                        with self.assertRaisesRegex(QualificationError, "expiry policy could not be restored"):
+                    elif restore_result is restore_timeout:
+                        with self.assertRaises(TimeoutError) as raised:
+                            run()
+                        self.assertIs(restore_timeout, raised.exception)
+                    elif diagnostic:
+                        with self.assertRaisesRegex(QualificationError, "expiry policy could not be restored.*HTTP 503"):
                             run()
                     else:
                         self.assertEqual({"pressureRestart": {"restart": True}, "pressureHardHold": {"hold": True}}, run())
@@ -3484,7 +3545,11 @@ class PressureTests(unittest.TestCase):
                                   call(route, method="PUT", payload=policy)], agent.api.call_args_list)
                 self.assertFalse((root / "pressure-restart-allocation").exists())
                 self.assertEqual(failed_phase != "restart", hold.called)
-                self.assertEqual(bool(failed_phase and restore_status != 204), bool(diagnostics.getvalue()))
+                if diagnostic:
+                    self.assertIn(diagnostic, diagnostics.getvalue())
+                    self.assertNotIn("Sensitive", diagnostics.getvalue())
+                else:
+                    self.assertEqual("", diagnostics.getvalue())
 
     def test_pressure_campaign_does_not_report_clean_local(self):
         self.addCleanup(os.umask, os.umask(0o077))

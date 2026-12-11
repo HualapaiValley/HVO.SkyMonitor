@@ -10,6 +10,7 @@ using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -188,6 +189,44 @@ public sealed partial class CameraAgentLifecycleEndpointsTests
             using var response = await client.PostAsJsonAsync(ArchiveReadRoute, request, token).ConfigureAwait(false);
             Assert.AreEqual(status, response.StatusCode);
             Assert.IsTrue(response.Headers.CacheControl?.NoStore);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(3)]
+    public async Task ArchiveReadThrowsWhenVerifiedScratchEndsBeforeItsContentLength(int availableBytes)
+    {
+        var request = new CameraAgentSiloArchiveRead(new("store", "bucket", "group", "1",
+            1, 2, 0, 1, 3, "receipt-version", new string('a', 64)), "artifact", "1");
+        using var downloaded = new CameraAgentSiloArchiveContent("reachable", new TruncatedArchiveBody(availableBytes));
+        var archive = new Mock<ICameraAgentSiloArchive>(MockBehavior.Strict);
+        archive.Setup(service => service.ReadAsync(request, CancellationToken.None)).ReturnsAsync(downloaded);
+        using var services = new ServiceCollection().AddSingleton(archive.Object).BuildServiceProvider();
+        var configuration = new ConfigurationManager { ["LifecycleControl:Token"] = ArchiveToken };
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Request.Headers["X-HVO-Installation-Token"] = ArchiveToken;
+        using var responseBody = new MemoryStream();
+        context.Response.Body = responseBody;
+
+        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => CameraAgentLifecycleEndpoints.ReadArchiveAsync(
+            request, context, configuration, CancellationToken.None)).ConfigureAwait(false);
+
+        Assert.AreEqual(availableBytes + 1L, context.Response.ContentLength);
+        CollectionAssert.AreEqual(new byte[availableBytes], responseBody.ToArray());
+    }
+
+    private sealed class TruncatedArchiveBody(int availableBytes) : MemoryStream(new byte[availableBytes])
+    {
+        private bool _ended;
+
+        public override long Length => availableBytes + 1L;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Assert.IsFalse(_ended, "The response must stop reading at premature EOF.");
+            _ended = Position == availableBytes;
+            return base.ReadAsync(buffer, cancellationToken);
         }
     }
 

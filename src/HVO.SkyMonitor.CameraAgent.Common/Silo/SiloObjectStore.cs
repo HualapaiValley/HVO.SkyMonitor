@@ -275,6 +275,7 @@ internal static class SiloVerifier
             var buffer = ArrayPool<byte>.Shared.Rent(capacity);
             byte[]? spare = null;
             ValueTask pendingWrite = default;
+            var readFailed = false;
             try
             {
                 long length = 0;
@@ -289,9 +290,12 @@ internal static class SiloVerifier
                     {
                         read = await opened.Content.ReadAsync(target, cancellationToken).ConfigureAwait(false);
                     }
-                    catch (IOException exception) when (exception is not SiloStoreUnavailableException)
+                    catch (Exception exception)
                     {
-                        return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "read-error");
+                        readFailed = true;
+                        if (exception is IOException and not SiloStoreUnavailableException)
+                            return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "read-error");
+                        throw;
                     }
                     if (read > maximumBytes - length)
                         return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "length-exceeds-identity");
@@ -345,7 +349,11 @@ internal static class SiloVerifier
             {
                 try
                 {
-                    await pendingWrite.ConfigureAwait(false);
+                    // Drain the write before returning its buffer, preserving the read failure.
+                    if (readFailed)
+                        await pendingWrite.AsTask().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    else
+                        await pendingWrite.ConfigureAwait(false);
                 }
                 finally
                 {

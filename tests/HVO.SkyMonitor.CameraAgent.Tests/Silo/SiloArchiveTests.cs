@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using Amazon.S3;
 using Amazon.S3.Model;
@@ -21,6 +22,44 @@ public sealed class SiloArchiveTests
         using var handler = SiloArchiveTransport.CreateHandler(new X509ChainPolicy());
         Assert.IsTrue(handler.PooledConnectionLifetime >= TimeSpan.FromMinutes(2));
         Assert.IsTrue(handler.PooledConnectionLifetime <= TimeSpan.FromMinutes(5));
+    }
+
+    [TestMethod]
+    public async Task CompletingImmediateProfileFailureDoesNotResumeJoinedReaderInline()
+    {
+        var token = CancellationToken.None;
+        var marker = new SiloArchiveMarker(SiloArchiveStore.MarkerFormat, SiloArchiveFixture.StoreId, SiloArchiveFixture.Bucket,
+            new string('a', 64), SiloArchiveStore.RetentionPolicy);
+        var client = new Mock<IAmazonS3>(MockBehavior.Strict);
+        using var store = new SiloArchiveStore(client.Object, marker, TimeProvider.System, Mock.Of<IDisposable>());
+        var ownerThread = Environment.CurrentManagedThreadId;
+        var startingOwner = true;
+        Task? joinedReader = null;
+        Task<bool>? resumedInline = null;
+        client.Setup(s3 => s3.GetBucketVersioningAsync(It.IsAny<GetBucketVersioningRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                // Join the published check before the initiating reader publishes its already-completed S3 task.
+                joinedReader = store.VerifyReadProfileAsync(token).AsTask();
+                resumedInline = joinedReader.ContinueWith(_ => Environment.CurrentManagedThreadId == ownerThread && startingOwner,
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                return Task.FromException<GetBucketVersioningResponse>(new AmazonS3Exception("Fixture refused credentials.")
+                {
+                    StatusCode = HttpStatusCode.Forbidden
+                });
+            });
+        client.Setup(s3 => s3.Dispose());
+
+        var owner = store.VerifyReadProfileAsync(token).AsTask();
+        startingOwner = false;
+
+        Assert.IsNotNull(joinedReader);
+        Assert.IsNotNull(resumedInline);
+        var ownerFailure = await Assert.ThrowsExactlyAsync<SiloArchiveException>(() => owner).ConfigureAwait(false);
+        var joinedFailure = await Assert.ThrowsExactlyAsync<SiloArchiveException>(() => joinedReader).ConfigureAwait(false);
+        Assert.AreEqual("archive-credentials-refused", ownerFailure.Reason);
+        Assert.AreEqual(ownerFailure.Reason, joinedFailure.Reason);
+        Assert.IsFalse(await resumedInline.ConfigureAwait(false));
     }
 
     [TestMethod]

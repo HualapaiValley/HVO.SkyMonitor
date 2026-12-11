@@ -6,8 +6,8 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 internal static class SiloArchiveScratchAdvice
 {
-    private const int Sequential = 2;
-    private const int WillNeed = 3;
+    internal const int Sequential = 2;
+    internal const int WillNeed = 3;
 
     internal static void PrepareForRead(SafeFileHandle handle)
     {
@@ -31,5 +31,5 @@ internal static class SiloArchiveScratchAdvice
     [SuppressMessage("Interoperability", "SYSLIB1054", Justification = "Use SafeHandle marshalling without enabling unsafe code for this project.")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("libc", EntryPoint = "posix_fadvise", ExactSpelling = true)]
-    private static extern int Advise(SafeFileHandle handle, long offset, long length, int advice);
+    internal static extern int Advise(SafeFileHandle handle, long offset, long length, int advice);
 }

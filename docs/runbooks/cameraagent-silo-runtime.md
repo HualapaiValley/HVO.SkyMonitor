@@ -1545,9 +1545,15 @@ requires GitHub build provenance for the checksum list, each asset and the
 CameraAgent OCI index digest. The release workflow, source commit and tag
 must agree. The native installer uses the verified assets to provision Silo.
 Supply the accepted centered VirtualSky camera configuration with a continuous
-20-second capture schedule. The qualifier applies it to the paused disposable
-runtime through its KeyPerFile mount and records its SHA-256. Use two distinct
-configurations and fresh installations for mono and Bayer on each architecture.
+20-second capture schedule. For the campaign and `--phase arm`, the qualifier
+stages a copy that keeps `SolarDriven` lighting and the advancing sky, disables
+rendered solar-system disks, and sets the background to 2 electrons per second.
+It uses 250 ms exposure and zero gain in scheduled setpoints and day, twilight,
+and night defaults, with `exposureControl` and `gainControl` both set to
+`Disabled`. The qualifier applies the staged fixture to the paused runtime
+through its KeyPerFile mount. The recorded `cameraFixtureSha256` hashes the
+staged file. Use two distinct configurations and fresh installations for mono
+and Bayer on each architecture.
 
 Run the same commands on both architectures, with fresh output names for each
 sensor and archive profile.
