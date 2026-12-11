@@ -8,11 +8,13 @@ results remain scoped to the reference models and fixtures.
 · [Offline reference qualification](orbital-reference-qualification-527.md)
 · [Decision ledger](../planning/orbital-data-decision-527.md)
 
-The issue body and discussion were read on 2026-12-06 UTC. The candidate
-starts from `development/v1` at `f5465a4998aa0e72bbaafe6dc44bf79ab863953f`.
-The local review tier is HIGH and validation tier is C. The protected
+The original closure implementation merged in
+[PR #2404](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2404).
+It used the issue body and discussion as of 2026-12-06 UTC and started from `development/v1` at
+`f5465a4998aa0e72bbaafe6dc44bf79ab863953f`. That implementation used HIGH
+review risk and local validation tier C. The protected
 profile is Development v1 / Preflight and Build and Unit.
-`scripts/ci:classify pull_request` selects
+`scripts/ci:classify pull_request` selected
 `mode=full complete=false shared=true cameraagent=true delivery=true`
 with the deployment lanes and docs fast path off. This classification
 selects affected local lanes under the Development v1 profile.
@@ -74,8 +76,8 @@ per-snapshot limits are 32 MiB raw, 128 MiB normalized and 1 MiB manifest.
 Space-Track keeps its own retention set and writes no rejected response
 body. Its at-most-hourly ceiling is 24 GP response bodies per day, with
 at most 768 MiB of body bytes per independently eligible account at the
-configured 32 MiB maximum. A private live-size estimate requires a real
-authorized response.
+configured 32 MiB maximum. The [live Space-Track poll](#live-space-track-verification)
+records the observed private response and snapshot sizes for one poll.
 
 ### Window 2 comparison
 
@@ -91,9 +93,9 @@ even when the snapshot retains many identical individual record hashes.
 | Criterion | Implementation and evidence | Status |
 | --- | --- | --- |
 | AC1 consecutive public observation | Two HTTP 200s, 7,205.191 seconds apart from Window 1 completion, same 16,930 identifiers, 7,453 canonical record-set changes and measured wire/retention reconciliation above. | Verified |
-| AC2 wider objects, provenance and retention | The fixed Space-Track bulk query covers available on-orbit GP across populations. The parser preserves explicit population and status values, excludes ambiguous analyst identities, records source and raw hashes and activates through a separate SQLite ledger. The normalizer and SQLite fixture cases below exercise the installed types and compatibility boundary. | Deterministic evidence, live population/access pending |
-| AC3 optional per-operator Space-Track | The provider is disabled by default. The private scheduler, cookie and response handling, durable floor/halt, and local-only reader boundary are exercised by the cases below. | Live authenticated verification requires the operator's credential |
-| AC4 contract and evidence | The contract, provider runbook, transient plan and decision ledger record the policy and point to this evidence. The offline reference report covers prior numerical exit criteria. | Closure depends on authenticated verification and final review |
+| AC2 wider objects, provenance and retention | `WideCsvRetainsAssertionsNumericalLineageAndSixDigitIds` covers explicit active/inactive classifications. The [live wide profile](#live-space-track-verification) published 32,420 objects with source provenance, retained six-digit IDs and excluded reused analyst identities. The live CSV omitted operational status. The fixture audit below covers private SQLite, retention, fallback and the public/private boundary. | Verified by fixtures and live population aggregates |
+| AC3 optional per-operator Space-Track | The provider is disabled by default. Fixtures cover login/session handling, credential hygiene, cadence, halt, cancellation, restart and last-known-good selection. After the [CSV media-type fix](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2491), the [authenticated poll](#live-space-track-verification) activated the private snapshot with HTTP 200 and zero credential matches in the checked artifacts. | Verified by fixtures and one isolated authenticated poll |
+| AC4 contract and evidence | The [contract](../contracts/orbital-elements-v1.md), [operator runbook](../runbooks/orbital-elements-refresh.md), [transient plan](../projects/fireball-transient-detection.md), and [decision ledger](../planning/orbital-data-decision-527.md) align with the acceptance evidence here. The [offline reference report](orbital-reference-qualification-527.md) maps the October checklist to the earlier contract, replay and numerical evidence. | Reconciled for coordinator review |
 
 The final focused SDK 10.0.402 Release build completed with zero warnings or
 errors. The orbital acquisition and planning selection reported 881
@@ -175,6 +177,57 @@ The 43 focused Space-Track cases are included in the CameraAgent totals.
 | AC3 session response handling | `OnlyTokenLengthCookieValuesCanTriggerSensitiveResponseHalt` checks a short auxiliary cookie and an echoed fixture session token. |
 
 ## Live Space-Track verification
+
+The isolated CameraAgent re-verification passed on `development/v1` at
+`101e441c84790b27c5dff201f8de560eaa6e0f40`, the merge commit for
+[PR #2491](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2491).
+The earlier login succeeded, but the client rejected the GP response's
+`application/csv` label. The fix accepts that label case-insensitively with
+no charset or with UTF-8. The shared GP request sends
+`Accept: text/csv, application/csv, text/plain; q=0.9`. The deterministic
+`LoginPostsOnlyToFixedOriginAndOnlyItsSessionReachesTheGpQuery` cases cover
+both `application/csv` variants. `UnexpectedGpMediaTypeHaltsAuthenticationWithoutReadingTheBody`
+covers the halt on unsupported responses before body read.
+
+The poll ran from `2026-12-11T13:45:00Z` to `2026-12-11T13:45:05Z`
+(`4.998 s`) in a fresh, isolated mode-0700 store. The host stopped after
+the first terminal poll. The closure query returned:
+
+```text
+('space-track', 'Activated', 200, 'orbital.activated', 32420, 32420, 18914808, 42510729, 'B1267F1156F2D85C1BFC07C716B7CD7D7CA5AB250FCDB9DD66DC3ABC21F338C7')
+```
+
+| Manifest field | Verified result |
+| --- | --- |
+| Publication | `published`, attempt 1 `Scheduled` → `Activated`, 0 quarantined |
+| Profile and dataset | `space-track-gp-csv-v1`, `space-track:gp:on-orbit` |
+| Retrieved UTC | `2026-12-11T13:45:02Z` |
+| Sizes | 18,914,808 raw bytes, 42,510,729 normalized payload bytes, 1,720 manifest bytes |
+| Hash verification | Raw, payload and manifest SHA-256 hashes verified against the files. `manifest_sha256` is `B1267F1156F2D85C1BFC07C716B7CD7D7CA5AB250FCDB9DD66DC3ABC21F338C7`. |
+| Epoch range UTC | `2026-12-01T13:59:05Z` to `2026-12-17T17:36:23Z` |
+| Coverage | `Partial`. Known exclusions are `analyst-objects`, `decayed-objects`, `elements-older-than-ten-days`, `missing-records`, `restricted-objects`, `supplemental-gp` and `unpublicized-objects`. |
+
+| Wide-profile population | Raw response rows | Published objects |
+| --- | ---: | ---: |
+| Payloads | 19,807 | 19,807 |
+| Rocket bodies | 2,224 | 2,224 |
+| Debris | 10,096 | 10,096 |
+| Unknown type | 500 | 293 |
+| **Total** | **32,627** | **32,420** |
+
+The raw response had zero decayed rows and every row had security
+classification `U`. All 207 excluded rows were unknown type in the analyst
+range `80000–89999`. Zero objects in that range were retained. The snapshot
+kept 1,635 six-digit catalog identifiers. The returned GP CSV omitted
+`OPS_STATUS_CODE`, so the live result could not distinguish active and
+inactive payloads. All 32,420 published objects, including all 19,807
+payloads, were recorded with unknown operational status.
+
+The credential scan found zero matches across the agent log, monitor log,
+SQLite database, raw CSV, normalized payload, manifest and evidence summary.
+The isolated store and temporary build artifacts were removed.
+
+### Isolated verification procedure
 
 An operator must provision the process environment with their own
 `HVO_SPACE_TRACK_IDENTITY` and `HVO_SPACE_TRACK_PASSWORD` via non-persisting

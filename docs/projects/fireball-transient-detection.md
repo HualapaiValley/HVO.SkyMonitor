@@ -40,8 +40,10 @@ records the integration and release gates.
 Roy approved CelesTrak GP CSV/OMM as the primary source for standalone
 CameraAgent on 2026-11-26. The
 [#527 decision ledger](../planning/orbital-data-decision-527.md#decision-ledger)
-records attribution, refresh and offline rules, the optional per-site
-Space-Track decision, and the remaining coverage and qualification research.
+records attribution, refresh and offline rules, and the optional per-site
+Space-Track decision. The [source qualification](../validation/orbital-source-closure-527.md)
+covers consecutive CelesTrak windows and the isolated authenticated Space-Track
+poll.
 
 #530 additionally requires the approved measured-geometry and transient inputs;
 the assignment does not transfer calibration work from #523. Detect from pixels
@@ -349,7 +351,7 @@ Resolved platform decisions:
 | Queue topology | Observable top-level lanes; no nested queues inside arbitrary operations | #95 |
 | Event contract owner | Processing; pure detector image algorithms remain in Imaging | #62 |
 | Virtual completion | Deterministic software evidence; physical sensitivity, false-positive, and ARM64 acceptance deferred | #65/#89 |
-| Satellite orbital-element source, terms and offline policy | Standalone CameraAgent uses local CelesTrak GP CSV/OMM snapshots. The optional per-operator Space-Track GP supplement adds wider coverage for site-only planning under its own account, cadence and retention rules. The public cadence measurement is recorded. Live authenticated access remains a qualification gate. | [#527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527) |
+| Satellite orbital-element source, terms and offline policy | Standalone CameraAgent uses local CelesTrak GP CSV/OMM snapshots. The optional per-operator Space-Track GP supplement adds wider coverage for site-only planning under its own account, cadence and retention rules. Consecutive public observations and one isolated authenticated private activation are recorded. The private snapshot has partial coverage and unknown operational status. [Per-criterion evidence](../validation/orbital-source-closure-527.md#acceptance-and-test-audit) | [#527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527) |
 
 The epic must not silently resolve the remaining product choices during an
 unrelated implementation:
