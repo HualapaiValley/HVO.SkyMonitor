@@ -7,6 +7,14 @@ on:
         description: Full commit SHA covered by the converged review
         required: true
         type: string
+      apt_source:
+        description: APT package source (snapshot default; ubuntu-mirror-unpinned during snapshot.ubuntu.com outage)
+        required: false
+        default: snapshot
+        type: choice
+        options:
+          - snapshot
+          - ubuntu-mirror-unpinned
   repository_dispatch:
     types: [cameraagent-arm64]
   schedule:
@@ -174,6 +182,8 @@ jobs:
           driver-opts: image=moby/buildkit:v0.26.1@sha256:8290a3b1183f45fb0c7ccd2faa7aa88eeb9af0ea85ff54458cbd8cbdb576e721
       - name: Build, run ARM64 Unit tests, and package smoke inputs
         id: build
+        env:
+          HVO_APT_SOURCE: ${{ github.event_name == 'workflow_dispatch' && inputs.apt_source || 'snapshot' }}
         run: |
           # CameraAgent's full Unit assembly opens many configuration file watchers.
           instances="$(sysctl -n fs.inotify.max_user_instances)"

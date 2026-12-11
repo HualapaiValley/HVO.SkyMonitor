@@ -68,12 +68,20 @@ def replay(shell, workspace, catalog, head, label, *, attempt="1", producer_run=
     print(f"ARM64 catalog restore {label}: {'refused' if refusal else 'accepted'} as expected")
 
 
-def check_workflow(jobs):
+def check_workflow(workflow):
+    jobs = workflow["jobs"]
+    dispatch = workflow[True]["workflow_dispatch"]  # PyYAML's YAML 1.1 parser reads `on` as true.
+    apt_source = dispatch["inputs"]["apt_source"]
+    assert apt_source["required"] is False and apt_source["default"] == "snapshot"
+    assert apt_source["type"] == "choice" and apt_source["options"] == ["snapshot", "ubuntu-mirror-unpinned"]
     catalog, producer, native = (jobs[name] for name in ("catalog-contracts", "build-arm64", "cameraagent-arm64"))
     assert catalog["runs-on"] == "ubuntu-24.04"
     assert producer["runs-on"] == "ubuntu-24.04-arm" and producer["needs"] == "catalog-contracts"
     assert native["runs-on"] == ["self-hosted", "linux", "ARM64", "hvo-skymonitor-arm64"]
     assert native["needs"] == "build-arm64"
+    build = next(step for step in producer["steps"] if step.get("id") == "build")
+    assert "./scripts/build:cameraagent-arm64-advisory" in build["run"]
+    assert build["env"]["HVO_APT_SOURCE"] == "${{ github.event_name == 'workflow_dispatch' && inputs.apt_source || 'snapshot' }}"
     native_commands = "\n".join(step.get("run", "") for step in native["steps"])
     harness = (REPO / "scripts/test:cameraagent-arm64-ci").read_text()
     assert "./scripts/test:cameraagent-arm64-ci" in native_commands
@@ -127,6 +135,9 @@ def replay_payload(root, head):
         print(f"ARM64 payload restore {label}: {'refused' if refusal else 'accepted'} as expected")
 
     check("first-attempt")
+    check("snapshot-apt-source", changes={"aptSource": "snapshot"})
+    check("unpinned-apt-source", changes={"aptSource": "ubuntu-mirror-unpinned",
+          "aptSourceNote": "built from regular Ubuntu mirror, NOT the date-pinned snapshot"})
     check("native-only-retry", attempt="2")
     check("modified-archive", tampered=True, refusal="SHA-256 does not match")
     check("future-producer", producer_attempt="2", refusal="eligible producer attempt")
@@ -142,7 +153,7 @@ def main():
     parser.add_argument("--pinned-bundles", nargs=2, metavar=("HYG", "OPENNGC"), type=Path)
     args = parser.parse_args()
     workflow = yaml.safe_load((REPO / ".github/workflows/cameraagent-arm64.yml").read_text())
-    check_workflow(workflow["jobs"])
+    check_workflow(workflow)
     shell = next(step["run"] for step in workflow["jobs"]["build-arm64"]["steps"]
                  if step["name"] == "Restore exact production catalog contract")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()

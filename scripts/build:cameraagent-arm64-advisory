@@ -3,6 +3,17 @@
 set -euo pipefail
 export LC_ALL=C MSBUILDDISABLENODEREUSE=1
 
+readonly HVO_APT_SOURCE="${HVO_APT_SOURCE:-snapshot}"
+apt_source_note=''
+apt_source_labels=()
+case "$HVO_APT_SOURCE" in
+    snapshot) ;;
+    ubuntu-mirror-unpinned)
+        apt_source_note='built from regular Ubuntu mirror, NOT the date-pinned snapshot'
+        apt_source_labels=(--label 'hvo.apt-source=ubuntu-mirror-unpinned') ;;
+    *) printf '%s\n' 'HVO_APT_SOURCE must be snapshot or ubuntu-mirror-unpinned.' >&2; exit 64 ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -40,9 +51,11 @@ cp -- "$(dirname "$(dirname "$OPENNGC")")/"{openngc-fixture.json,openngc.sha256}
 jq -n --arg head "$SOURCE_REVISION" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
     --arg architecture "$ARCHITECTURE" --arg runner "${RUNNER_ENVIRONMENT:-local}" \
     --arg sdk "$(dotnet --version)" --arg imageTag "$IMAGE_TAG" \
+    --arg aptSource "$HVO_APT_SOURCE" --arg aptSourceNote "$apt_source_note" \
     '{schemaVersion:"hvo-arm64-advisory-producer-v1",headSha:$head,runId:$run,producerAttempt:$attempt,
       producerArchitecture:$architecture,runnerEnvironment:$runner,producerExecution:"virtualized-arm64",
-      buildMode:"arm64-on-arm64",targetPlatform:"linux/arm64",dotnetSdk:$sdk,imageTag:$imageTag}' \
+      buildMode:"arm64-on-arm64",targetPlatform:"linux/arm64",dotnetSdk:$sdk,imageTag:$imageTag,
+      aptSource:$aptSource} + (if $aptSourceNote == "" then {} else {aptSourceNote:$aptSourceNote} end)' \
     > "$TEMP_ROOT/producer.json"
 
 fail() {
@@ -209,14 +222,19 @@ for base_image in "${base_images[@]}"; do
 done
 readonly SDK_IMAGE_DIGEST ASPNET_IMAGE_DIGEST
 [[ -n "$SDK_IMAGE_DIGEST" && -n "$ASPNET_IMAGE_DIGEST" ]] || fail "resolved base-image digests are incomplete"
+: > "$RESULTS/docker-build.log"
+if [[ -n "$apt_source_note" ]]; then
+    printf '%s\n' "$apt_source_note" | tee -a "$RESULTS/docker-build.log"
+fi
 docker buildx build --pull --platform linux/arm64 --build-arg "HVO_SOURCE_REVISION=$(<"$RESULTS/source-revision.txt")" \
     --build-arg "SOURCE_DATE_EPOCH=$(git -C "$REPO_ROOT" show -s --format=%ct "$(<"$RESULTS/source-revision.txt")")" \
     --build-arg "DOTNET_SDK_IMAGE=$SDK_IMAGE_DIGEST" \
     --build-arg "DOTNET_ASPNET_IMAGE=$ASPNET_IMAGE_DIGEST" \
+    --build-arg "HVO_APT_SOURCE=$HVO_APT_SOURCE" \
     --provenance=false --sbom=false --output "type=docker,dest=$TEMP_ROOT/image.tar,rewrite-timestamp=true" \
-    --label "$OWNERSHIP_LABEL" --tag "$IMAGE_TAG" \
+    --label "$OWNERSHIP_LABEL" "${apt_source_labels[@]}" --tag "$IMAGE_TAG" \
     --file "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/Dockerfile" "$REPO_ROOT" \
-    > "$RESULTS/docker-build.log"
+    >> "$RESULTS/docker-build.log"
 image_config="$(tar -xOf "$TEMP_ROOT/image.tar" manifest.json | jq -er 'if length == 1 then .[0].Config else empty end')"
 image_config_digest="$(tar -xOf "$TEMP_ROOT/image.tar" "$image_config" | sha256sum)"
 image_config_digest="sha256:${image_config_digest%% *}"
