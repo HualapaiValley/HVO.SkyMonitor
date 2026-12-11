@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
+UNPINNED_NOTICE = 'built from regular Ubuntu mirror, NOT the date-pinned snapshot\n'
 
 
 def fake_image_store(directory):
@@ -129,8 +130,10 @@ class ImageReproducibility(unittest.TestCase):
     def test_arm64_advisory_uses_loaded_image_id_for_inspect_smoke_and_history(self):
         script = (ROOT / 'scripts/test:cameraagent-arm64-ci').read_text()
         producer = (ROOT / 'scripts/build:cameraagent-arm64-advisory').read_text()
-        build = producer[producer.index('docker buildx build --pull --platform linux/arm64'):
-                         producer.index('finish_phase', producer.index('docker buildx build --pull --platform linux/arm64'))]
+        apt_source = producer[producer.index('readonly HVO_APT_SOURCE='):producer.index('SCRIPT_DIR=')]
+        metadata = producer[producer.index('jq -n --arg head'):producer.index('\n\nfail()')]
+        build_start = producer.index(': > "$RESULTS/docker-build.log"')
+        build = producer[build_start:producer.index('finish_phase', build_start)]
         load = script[script.index('start_phase image-load'):script.index('readonly IMAGE_ID')]
         self.assertRegex(build, r'--output [^\n]*type=docker,dest=')
         self.assertIn('rewrite-timestamp=true', build)
@@ -138,8 +141,8 @@ class ImageReproducibility(unittest.TestCase):
         inspect = next(line for line in script.splitlines() if line.startswith('docker image inspect "$IMAGE_ID"'))
         smoke_start = script.index('docker run --rm --network none')
         smoke = script[smoke_start:script.index('\nfinish_phase', smoke_start)]
-        for store in ('classic', 'containerd'):
-            with self.subTest(store=store), tempfile.TemporaryDirectory() as temporary:
+        for store, mode in (('classic', 'snapshot'), ('containerd', 'ubuntu-mirror-unpinned')):
+            with self.subTest(store=store, mode=mode), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
                 (directory / 'source-revision.txt').write_text(revision)
@@ -147,18 +150,40 @@ class ImageReproducibility(unittest.TestCase):
                            REPO_ROOT=str(ROOT), SDK_IMAGE_DIGEST='sdk@sha256:fake', ASPNET_IMAGE_DIGEST='aspnet@sha256:fake',
                            OWNERSHIP_LABEL='hvo1299r2-fake=true', IMAGE_TAG='hvo1299r2-fake:advisory',
                            PAYLOAD=temporary, RUN_ID='42', PRODUCER_ATTEMPT='1', FAKE_ADVISORY_OWNER='42-1',
-                           OWNERSHIP_LABEL_KEY='io.hvo.skymonitor.arm64-ci-run')
-                helpers = 'start_phase() { :; }; fail() { echo "$*" >&2; exit 1; }; run_workload() { "$@"; };\n'
-                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', helpers + build + load + inspect + '\n' + smoke],
-                                        env=env, text=True, capture_output=True)
+                           OWNERSHIP_LABEL_KEY='io.hvo.skymonitor.arm64-ci-run', SOURCE_REVISION=revision,
+                           GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1', ARCHITECTURE='aarch64')
+                unpinned = mode == 'ubuntu-mirror-unpinned'
+                env.pop('HVO_APT_SOURCE', None)
+                if unpinned:
+                    env['HVO_APT_SOURCE'] = mode
+                helpers = ('start_phase() { :; }; fail() { echo "$*" >&2; exit 1; }; '
+                           'run_workload() { "$@"; }; dotnet() { echo 10.0.402; };')
+                result = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', '\n'.join([helpers, apt_source, metadata, build, load, inspect, smoke])],
+                    env=env, text=True, capture_output=True,
+                )
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((directory / 'docker-build.log').read_text(), UNPINNED_NOTICE if unpinned else '')
+                self.assertEqual(UNPINNED_NOTICE in result.stdout, unpinned)
+                provenance = json.loads((directory / 'producer.json').read_text())
+                self.assertEqual(provenance['aptSource'], mode)
+                self.assertEqual(provenance.get('aptSourceNote'), UNPINNED_NOTICE.strip() if unpinned else None)
                 image = json.loads((directory / 'calls.store').read_text())
                 self.assertEqual((directory / 'image-id.txt').read_text().strip(), image['id'])
                 self.assertTrue((directory / 'image-config-digest.txt').is_file())
                 self.assertEqual((directory / 'image-config-digest.txt').read_text().strip(), image['config'])
                 calls = [json.loads(line) for line in (directory / 'calls').read_text().splitlines()]
+                self.assertIn(f'HVO_APT_SOURCE={mode}', calls[0])
+                labels = [calls[0][i + 1] for i, arg in enumerate(calls[0]) if arg == '--label']
+                self.assertEqual(labels, ['hvo1299r2-fake=true'] + ([f'hvo.apt-source={mode}'] if unpinned else []))
                 self.assertEqual(sum(call[0] == 'run' for call in calls), 2)
                 self.assertEqual(calls[-1], ['history', '--no-trunc', image['id']])
+
+    def test_arm64_advisory_rejects_invalid_apt_source_before_preflight(self):
+        result = subprocess.run([ROOT / 'scripts/build:cameraagent-arm64-advisory'],
+                                env={**os.environ, 'HVO_APT_SOURCE': 'unknown'}, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 64, result.stderr)
+        self.assertIn('HVO_APT_SOURCE must be snapshot or ubuntu-mirror-unpinned.', result.stderr)
 
     def test_builder_rejects_short_output_overrides(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -204,24 +229,55 @@ class ImageReproducibility(unittest.TestCase):
         workdirs = re.findall(r'^WORKDIR (.+)$', build[:last_restore], re.M)
         self.assertTrue(all(path == '/' for path in workdirs), workdirs)
 
-    def test_snapshot_rewrite_fails_closed_before_apt(self):
+    def test_runtime_apt_source_selection_fails_closed(self):
         dockerfile = (ROOT / 'src/HVO.SkyMonitor.CameraAgent/Dockerfile').read_text()
-        command = dockerfile.split('RUN sed ', 1)[1].split('&& apt-get', 1)[0]
-        command = ('sed ' + command).replace('\\\n', '').strip().removesuffix('&&').strip()
-        for uris, success in (
-                ('http://archive.ubuntu.com/ubuntu/\nhttp://security.ubuntu.com/ubuntu/', True),
-                ('http://ports.ubuntu.com/ubuntu-ports/', True),
-                ('http://mirrors.example.net/ubuntu/', False),
-                ('http://archive.ubuntu.com/ubuntu/\nhttp://mirrors.example.net/ubuntu/', False),
-                ('https://snapshot.ubuntu.com.evil.test/ubuntu/', False),
-                ('https://snapshot.ubuntu.com/ubuntu/20261021T000000Z http://mirrors.example.net/ubuntu/', False),
-                ('', False)):
-            with self.subTest(uris=uris), tempfile.TemporaryDirectory() as temporary:
+        argument, run = dockerfile.split('# Stage 2: Runtime\n', 1)[1].split('\nARG HVO_APT_SOURCE=', 1)[1].split('\nRUN ', 1)
+        self.assertEqual(argument, 'snapshot')
+        command = run.split('&& apt-get', 1)[0].replace('\\\n', '').strip()
+        archive = 'http://archive.ubuntu.com/ubuntu/'
+        security = 'https://security.ubuntu.com/ubuntu'
+        ports = 'http://ports.ubuntu.com/ubuntu-ports/'
+        third_party = 'http://mirrors.example.net/ubuntu/'
+        pinned = 'https://snapshot.ubuntu.com/ubuntu/20261021T000000Z'
+        mirror = 'ubuntu-mirror-unpinned'
+        for mode, fields, expected in (
+                (argument, f'URIs: {archive}\n\nURIs: {security}\n', f'URIs: {pinned}\n\nURIs: {pinned}\n'),
+                (argument, f'URIs: {ports}\n', f'URIs: {pinned}\n'),
+                (argument, f'URIs: {third_party}\n', None),
+                (argument, f'URIs: {archive}\n\nURIs: {third_party}\n', None),
+                (argument, 'URIs: https://snapshot.ubuntu.com.evil.test/ubuntu/\n', None),
+                (argument, f'URIs: {pinned} {third_party}\n', None),
+                (argument, '', None),
+                (mirror, f'URIs: {archive} {security}\n\nURIs: {ports}\n', True),
+                (mirror, f'URIs: {archive}\n {security}\n', True),
+                (mirror, f'URIs: {archive} {third_party}\n', None),
+                (mirror, f'URIs: {archive}\n {third_party}\n', None),
+                (mirror, f'URIs: {archive}\n\nuris: {third_party}\n', None),
+                (mirror, f'URIs: {archive}\n\nURIs : {third_party}\n', None),
+                (mirror, f'URIs:{third_party} {archive}\n', None),
+                (mirror, 'URIs: https://archive.ubuntu.com.evil.test/ubuntu/\n', None),
+                (mirror, 'URIs: https://ports.ubuntu.com/ubuntu/\n', None),
+                (mirror, f'URIs: {pinned}\n', None),
+                (mirror, 'URIs:\n', None),
+                (mirror, '', None),
+                ('other', f'URIs: {archive}\n', None),
+                ('', f'URIs: {archive}\n', None)):
+            with self.subTest(mode=mode, fields=fields), tempfile.TemporaryDirectory() as temporary:
                 sources = Path(temporary) / 'ubuntu.sources'
-                sources.write_text(''.join(f'Types: deb\nURIs: {uri}\nSuites: noble\n\n' for uri in uris.splitlines()))
-                result = subprocess.run(['sh', '-c', command.replace('/etc/apt/sources.list.d/ubuntu.sources', str(sources))],
-                                        text=True, capture_output=True)
-                self.assertEqual(result.returncode == 0, success, result.stderr)
+                sources.write_text(fields)
+                result = subprocess.run(
+                    ['sh', '-c', command.replace('/etc/apt/sources.list.d/ubuntu.sources', '"$1"'), 'apt', str(sources)],
+                    env={**os.environ, 'HVO_APT_SOURCE': mode}, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                self.assertEqual(result.stdout, UNPINNED_NOTICE if mode == mirror and expected else '')
+                if mode == mirror:
+                    self.assertEqual(sources.read_text(), fields)
+                elif expected is not None:
+                    self.assertEqual(sources.read_text(), expected)
+                if mode not in (argument, mirror):
+                    self.assertEqual(result.returncode, 64)
+                    self.assertIn('HVO_APT_SOURCE must be snapshot or ubuntu-mirror-unpinned.', result.stderr)
 
     def test_snapshot_has_release_owner_and_monthly_update_cadence(self):
         runbook = (ROOT / 'docs/runbooks/releases.md').read_text()

@@ -20,13 +20,14 @@ public sealed class CameraAgentImageBuildIdentityTests
     private static readonly string[] GlobalIdentityDeclarations = ["ARG HVO_VERSION=\"\"", "ARG HVO_SOURCE_REVISION=unknown"];
 
     // Version/revision inherit the global defaults. ReadyToRun is a build-only opt-in, and the release's created time
-    // has no default in either stage: only a release build is dated.
-    private static readonly string[] StageIdentityDeclarations =
+    // has no default in either stage: only a release build is dated. Runtime packages use the snapshot by default.
+    private static readonly string[] StageBuildArgumentDeclarations =
         [
             "ARG HVO_READY_TO_RUN=false",
             "ARG HVO_CREATED",
             "ARG HVO_VERSION",
             "ARG HVO_SOURCE_REVISION",
+            "ARG HVO_APT_SOURCE=snapshot",
             "ARG HVO_VERSION",
             "ARG HVO_SOURCE_REVISION",
             "ARG HVO_CREATED"
@@ -44,7 +45,7 @@ public sealed class CameraAgentImageBuildIdentityTests
             GlobalIdentityDeclarations,
             global.Where(static instruction => instruction.StartsWith("ARG HVO_", StringComparison.Ordinal)).ToArray());
         CollectionAssert.AreEqual(
-            StageIdentityDeclarations,
+            StageBuildArgumentDeclarations,
             instructions[firstStage..].Where(static instruction => instruction.StartsWith("ARG HVO_", StringComparison.Ordinal)).ToArray());
     }
 

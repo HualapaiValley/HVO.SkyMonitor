@@ -41,6 +41,12 @@ access; the workflow has no pull-request trigger. A persistent self-hosted runne
 must not execute unreviewed pull-request code or receive repository,
 environment, deployment, camera, or application secrets.
 
+During a `snapshot.ubuntu.com` outage, add `-f apt_source=ubuntu-mirror-unpinned`
+to the reviewed manual dispatch to use official Ubuntu mirrors. The image carries
+`hvo.apt-source=ubuntu-mirror-unpinned`, and `docker-build.log` and `producer.json`
+record the fallback. The date-pinned snapshot is the default for all triggers and
+is used for release images.
+
 ## Host Qualification
 
 Use a dedicated native Linux ARM64 host with:
