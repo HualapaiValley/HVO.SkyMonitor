@@ -18,7 +18,7 @@ the `orbital-elements` health entry and the metrics remain available.
 
 CelesTrak GP is a public HTTPS source and needs no credentials.
 
-- The request carries only the fixed User-Agent, `Accept: text/csv, text/plain; q=0.9`
+- The request carries only the fixed User-Agent, `Accept: text/csv, application/csv, text/plain; q=0.9`
   and `Accept-Encoding: gzip`. It never sends a cookie, an `Authorization` header or a
   conditional header.
 - The named HttpClient disables cookies, pre-authentication and handler credentials.
@@ -125,8 +125,9 @@ Request facts:
 
 - The URI `https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=CSV` is fixed.
 - Dataset key: `celestrak:gp:active`.
-- Profile: `celestrak-gp-csv-v1`. The client accepts `text/csv` and `text/plain`
-  with no charset or with UTF-8. A validated CSV header identifies the OMM columns.
+- Profile: `celestrak-gp-csv-v1`. Both GP clients accept `text/csv`, `application/csv`
+  and `text/plain` with no charset or with UTF-8. A validated CSV header identifies
+  the OMM columns.
 - User-Agent: `HVO.SkyMonitor.CameraAgent/<version>`, with build metadata removed.
 - Bounds: a client deadline of at most 30 s, at most 32 MiB on the wire and 32 MiB
   decoded. The request asks for gzip, and a response must be either gzip or
