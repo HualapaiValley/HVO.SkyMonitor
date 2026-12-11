@@ -1,0 +1,1 @@
+- CameraAgent Silo qualification gives each exact read its full timeout and reports when a pressure trial needs more storage after warmup. (#1974)

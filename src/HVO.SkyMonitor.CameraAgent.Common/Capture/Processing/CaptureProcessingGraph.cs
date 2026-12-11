@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Processing;
 using System.Text.Json;
@@ -211,6 +212,8 @@ public sealed class CaptureProcessingGraph
     internal IReadOnlyList<CaptureProcessingCatalogNode> NodeCatalog { get; }
 
     internal CapturePipelineConfig? LoadedPipeline { get; init; }
+
+    internal ImmutableArray<string> PresentationOmissions { get; init; } = [];
 
     public void DisposeSteps()
     {

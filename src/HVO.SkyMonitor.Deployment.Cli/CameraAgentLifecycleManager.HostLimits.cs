@@ -31,7 +31,8 @@ internal sealed partial class CameraAgentLifecycleManager
         HostPrerequisiteReport? hostLimits,
         string operationRoot,
         CancellationToken cancellationToken,
-        bool restart = false)
+        bool restart = false,
+        bool recreate = false)
     {
         var composeFile = compose.ComposeFile;
         if (hostLimits is not null && HostPrerequisites.WithholdsCpuLimits(hostLimits))
@@ -43,6 +44,7 @@ internal sealed partial class CameraAgentLifecycleManager
                     await File.ReadAllTextAsync(compose.ComposeFile, cancellationToken).ConfigureAwait(false)));
         }
         await docker.ComposeAsync(composeFile, compose.EnvironmentFile, compose.ProjectName,
-            restart ? ["restart"] : ["up", "--detach", "--remove-orphans"], cancellationToken).ConfigureAwait(false);
+            restart ? ["restart"] : recreate ? ["up", "--detach", "--force-recreate", "--remove-orphans"] :
+                ["up", "--detach", "--remove-orphans"], cancellationToken).ConfigureAwait(false);
     }
 }

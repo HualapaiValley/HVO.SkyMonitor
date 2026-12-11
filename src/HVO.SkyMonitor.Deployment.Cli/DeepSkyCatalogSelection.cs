@@ -255,7 +255,7 @@ internal static class DeepSkyCatalogSelection
         var owner = ownerFactory?.Invoke(result.Url) ?? new OwnerBootstrapClient(result.Url);
         await owner.WaitForHealthAsync(ProductionCatalog.Get(manifest.Catalog.CatalogId), cancellationToken).ConfigureAwait(false);
         await docker.VerifyContainerAsync(compose, InstallationPaths.Create(manifest.ProductRoot, manifest.InstanceId, manifest.Catalog.CatalogId),
-            manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken, manifest.DeepSkyCatalog?.InstallRoot).ConfigureAwait(false);
+            manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, manifest.DeepSkyCatalog?.InstallRoot, cancellationToken).ConfigureAwait(false);
         return await owner.VerifyInstallationAsync(
             verificationToken, CameraAgentLifecycleManager.CurrentInstallationExpectation(manifest, result), cancellationToken).ConfigureAwait(false);
     }

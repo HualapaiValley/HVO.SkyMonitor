@@ -44,7 +44,7 @@ public sealed class SpaceTrackRefreshIntegrationTests : OrbitalStoreTestBase
                     return Task.FromResult(SpaceTrackGpTestData.Session());
                 }
                 clock.Advance(TimeSpan.FromSeconds(20));
-                return Task.FromResult(SpaceTrackGpTestData.Csv(raw));
+                return Task.FromResult(SpaceTrackGpTestData.Csv(raw, "application/csv"));
             });
             using var http = new HttpClient(handler);
             var job = Job(catalog, options, clock, http);

@@ -9,11 +9,14 @@ namespace HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
 
 /// <summary>One recoverable video worker. Failure is contained here and never terminates capture or automation.</summary>
 internal sealed partial class TimeLapseWorker(IOptions<CameraAgentHostOptions> options, SqliteTimeLapseStore store,
-    TimeLapseGenerator generator, TimeProvider clock, ILogger<TimeLapseWorker> logger) : BackgroundService
+    TimeLapseGenerator generator, TimeProvider clock, ILogger<TimeLapseWorker> logger,
+    Configuration.ICameraAgentConfigurationAccessor? installedConfiguration = null) : BackgroundService
 {
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Optional background video failures must never terminate acquisition; errors are logged and retried under the worker lease.")]
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (installedConfiguration is not null)
+            await installedConfiguration.WaitForConfigurationAsync(stoppingToken).ConfigureAwait(false);
         if (!options.Value.TimeLapses.Enabled) return;
         while (!stoppingToken.IsCancellationRequested)
         {

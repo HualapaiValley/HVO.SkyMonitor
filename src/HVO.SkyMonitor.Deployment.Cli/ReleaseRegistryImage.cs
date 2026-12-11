@@ -35,7 +35,7 @@ internal static class ReleaseRegistryImage
     /// <see cref="InstallerException"/> when the registry cannot be read or does not serve the release's image. Reading
     /// pulls nothing, so either way that is a refusal (exit 3, #1315).
     /// </summary>
-    public static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release)> ReadAsync(
+    public static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, string? ConfigurationDefaultsLabel)> ReadAsync(
         ReleaseImageSelection release,
         Func<IReadOnlyList<string>, CancellationToken, Task<ProcessResult>> runDocker,
         CancellationToken cancellationToken)
@@ -50,7 +50,7 @@ internal static class ReleaseRegistryImage
         }
     }
 
-    private static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release)> ReadReleaseImageAsync(
+    private static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, string? ConfigurationDefaultsLabel)> ReadReleaseImageAsync(
         ReleaseImageSelection release,
         Func<IReadOnlyList<string>, CancellationToken, Task<ProcessResult>> runDocker,
         CancellationToken cancellationToken)
@@ -180,7 +180,8 @@ internal static class ReleaseRegistryImage
                 $"The CameraAgent image {release.DigestReference} in its registry is not labelled as CameraAgent {release.Version} " +
                 $"from commit {release.Commit}, created {release.Created}, as release {release.ReleaseTag} requires. Nothing was pulled.");
         }
-        return (identity, release with { ImageIds = [.. new[] { digest, manifestDigest, configDigest }.Distinct(StringComparer.Ordinal)] });
+        return (identity, release with { ImageIds = [.. new[] { digest, manifestDigest, configDigest }.Distinct(StringComparer.Ordinal)] },
+            CameraAgentImageLabels.Label(labels, CameraAgentImageLabels.ConfigurationDefaultsLabel));
     }
 
     private static bool Names(string digest, ReadOnlySpan<byte> bytes)

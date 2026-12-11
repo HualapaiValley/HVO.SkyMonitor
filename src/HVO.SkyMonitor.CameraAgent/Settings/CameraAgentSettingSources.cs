@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration.CommandLine;
 using Microsoft.Extensions.Configuration.EnvironmentVariables;
 using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.Configuration.KeyPerFile;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
 
 namespace HVO.SkyMonitor.CameraAgent.Settings;
 
@@ -52,6 +53,12 @@ internal sealed class CameraAgentSettingSources
     }
 
     internal IConfiguration Configuration { get; }
+
+    internal bool HasInstallerNightlyDefaults =>
+        _configuration?.Providers.Any(static provider => provider is InstalledNightlyDefaultsSource) == true;
+
+    internal bool HasExplicitValue(string key) =>
+        _configuration?.Providers.Any(provider => provider is not InstalledNightlyDefaultsSource && provider.TryGet(key, out _)) == true;
 
     internal bool IsSettingsFileProvider(IConfigurationProvider provider) => _isSettingsFile(provider);
 

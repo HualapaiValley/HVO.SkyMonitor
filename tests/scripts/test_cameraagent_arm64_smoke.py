@@ -26,6 +26,7 @@ import cameraagent_arm64_smoke as smoke
 import cameraagent_arm64_test_activity as test_activity
 
 HARNESS = (ROOT / "scripts/test:cameraagent-arm64-ci").read_text()
+PRODUCER = (ROOT / "scripts/build:cameraagent-arm64-advisory").read_text()
 TRACE_LINE_PREFIX = b"TpTrace Verbose: 0 : 123, 4, 2026/12/07, 19:02:50.221, 42, testhost.dll, "
 
 
@@ -220,6 +221,7 @@ time.sleep(30)
         bin_dir = self.root / "bin"
         for directory in (self.runner_temp, self.upload, scripts, bin_dir, self.root / "hyg", self.root / "openngc"):
             directory.mkdir()
+        (self.root / "payload.tar").touch()
         (self.upload / "workflow-start.json").write_text('{"start":"sentinel"}\n')
         (scripts / "lib").symlink_to(ROOT / "scripts/lib", target_is_directory=True)
         self.executable(scripts / "test:linux-build-rids", "#!/usr/bin/env bash\nexit 0\n")
@@ -235,16 +237,21 @@ exec /usr/bin/grep "$@"
         self.env = {
             **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.runner_temp),
             "HVO_ARM64_RESULTS_ROOT": str(self.upload), "HVO_OPENNGC_CATALOG_BUNDLE": str(self.root / "openngc"),
-            "GITHUB_RUN_ID": "artifact-test", "GITHUB_RUN_ATTEMPT": "1", "FIXTURE": str(self.root),
+            "GITHUB_RUN_ID": "artifact-test", "GITHUB_RUN_ATTEMPT": "2", "FIXTURE": str(self.root),
             "SILO_TEST_SECRET": self.secret,
         }
-        # Run the real startup, sampler, build/test loop, and cleanup. A disposable
-        # host fixture stands in for the native host and later smoke workload.
-        tool_check = HARNESS.index("\nfor command in cc ")
+        # Run the real native startup, sampler, process wrapper, and cleanup. Use
+        # the producer Unit recorder with fake commands as a controllable workload.
+        tool_check = HARNESS.index("\nfor command in curl ")
         startup = HARNESS.index('\nupload_path=', tool_check)
         host_check = HARNESS.index('\nHOST_ARCH=', startup)
-        projects = HARNESS.index('\nreadonly CAMERA_PROJECT=', host_check)
-        publish = HARNESS.index('\nstart_phase publish\n', projects)
+        projects = PRODUCER.index('\nreadonly CAMERA_PROJECT=')
+        publish = PRODUCER.index('\nstart_phase publish\n', projects)
+        unit_runner = PRODUCER[PRODUCER.index("run_unit_project() {"):projects].replace(
+            'local uploaded_tests="$RESULTS/', 'local uploaded_tests="$UPLOAD_RESULTS/'
+        ).replace('        python3 -B', '        run_workload python3 -B').replace(
+            'mktemp -d /var/tmp/hXXXX', 'mktemp -d "$TEMP_ROOT/hXXXX"'
+        )
         self.harness = scripts / "test:cameraagent-arm64-ci"
         self.executable(self.harness, HARNESS[:tool_check] + HARNESS[startup:host_check] + r'''
 printf '%s\n' "$$" "$WATCHDOG_PID" > "$FIXTURE/harness-pids"
@@ -252,7 +259,8 @@ if [[ "$SCENARIO" == stubborn ]]; then
 ''' + CleanupTests.DOCKER + r'''
     mkdir -p "$FIXTURE"/{container,image,network}
     printf '%s\n' "$RUN_KEY" | tee "$FIXTURE/container/silo" "$FIXTURE/container/$CONTAINER" \
-        "$FIXTURE/image/agent" > "$FIXTURE/network/silo-bridge"
+        > "$FIXTURE/network/silo-bridge"
+    printf '%s\n' "$RUN_ID-$PRODUCER_ATTEMPT" > "$FIXTURE/image/agent"
     INSTALL_TOKEN="$SILO_TEST_SECRET"
     DOCKER_RESOURCES_ACTIVE=true
 fi
@@ -286,7 +294,11 @@ if [[ "$INJECT_LAUNCH_INTERRUPT" == 1 ]]; then
         builtin printf "$@"
     }
 fi
-''' + HARNESS[projects:publish])
+''' + r'''
+finish_phase
+BUNDLE="$FIXTURE/hyg" OPENNGC="$FIXTURE/openngc"
+source "$SCRIPT_DIR/lib/trx-evidence.sh"
+''' + unit_runner + PRODUCER[projects:publish])
 
     @staticmethod
     def executable(path, content):
@@ -298,10 +310,10 @@ fi
         return self.upload / "unit-cameraagent/unit-cameraagent-arm64.trx"
 
     def launch(self, scenario, output, *, wrapped=False, launch_interrupt=False):
-        command = [str(self.harness), str(self.root / "hyg")]
+        command = [str(self.harness), str(self.root / "payload.tar"), "unused-digest", "1"]
         if wrapped:
             wrapper = self.root / "runner-step.sh"
-            wrapper.write_text('"$FIXTURE/scripts/test:cameraagent-arm64-ci" "$FIXTURE/hyg"\n:\n')
+            wrapper.write_text('"$FIXTURE/scripts/test:cameraagent-arm64-ci" "$FIXTURE/payload.tar" unused-digest 1\n:\n')
             command = ["bash", "-e", str(wrapper)]
         return subprocess.Popen(
             command, start_new_session=True, stdout=output, stderr=subprocess.STDOUT,
@@ -373,7 +385,7 @@ fi
                 if sig == signal.SIGKILL:
                     self.assertFalse((self.upload / "cleanup.json").exists())
                 else:
-                    self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-1").exists())
+                    self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-2").exists())
                     self.assertTrue(json.loads((self.upload / "cleanup.json").read_text())["cleanupFailed"])
                 shutil.rmtree(self.runner_temp)
                 phases = self.check_retained_evidence()
@@ -422,12 +434,12 @@ fi
                             if stat := self.process_stat(pid):
                                 self.assertEqual(stat[0], "Z", f"process {pid} survived cleanup")
                         self.assertFalse((self.root / "removal-while-live").exists())
-                        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-1").exists())
+                        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-2").exists())
                         self.assertEqual(json.loads((self.upload / "cleanup.json").read_text()),
                                          {"exitCode": 128 + sig, "cleanupFailed": False, "remainingContainers": 0,
                                           "remainingImages": 0, "remainingNetworks": 0})
                         self.assertEqual(removed.read_text().splitlines(),
-                                         ["container hvo-arm64-artifact-test-1", "container silo",
+                                         ["container hvo-arm64-artifact-test-2", "container silo",
                                           "image agent", "network silo-bridge"])
                         self.assertEqual((self.upload / "health.json").read_text(), "clean smoke evidence\n")
                         self.assertNotIn("warning:", output_path.read_text())
@@ -495,13 +507,13 @@ fi
         self.assertEqual(inspection["Config"]["Env"], ["ASPNETCORE_ENVIRONMENT=Production"])
         self.assertEqual(inspection["NetworkSettings"]["Networks"]["silo"], {"Aliases": ["agent"]})
         self.assertFalse((self.root / "removal-while-live").exists())
-        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-1").exists())
+        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-2").exists())
         self.assertFalse((self.upload / "cleanup-errors.txt").exists())
         self.assertEqual(json.loads((self.upload / "cleanup.json").read_text()),
                          {"exitCode": 143, "cleanupFailed": False, "remainingContainers": 0,
                           "remainingImages": 0, "remainingNetworks": 0})
         self.assertEqual((self.root / "removed").read_text().splitlines(),
-                         ["container hvo-arm64-artifact-test-1", "container silo", "image agent", "network silo-bridge"])
+                         ["container hvo-arm64-artifact-test-2", "container silo", "image agent", "network silo-bridge"])
 
     def test_success_reaps_watchdog_without_an_interrupt(self):
         result = self.root / "wrapper.log"
@@ -511,7 +523,7 @@ fi
         self.assertIsNone(self.process_stat(watchdog), "watchdog was not reaped")
         phases = self.check_retained_evidence()
         self.assertFalse(any("-interrupted-" in phase for phase in phases), phases)
-        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-1").exists())
+        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-2").exists())
 
     def test_trx_survives_nonzero_test_exit_and_validation_failure(self):
         for scenario, status, outcome in (("failed-process", 23, "Passed"), ("rejected-trx", 1, "NotExecuted")):
@@ -527,13 +539,13 @@ fi
                 self.check_retained_evidence()
 
     def test_refuses_overlapping_upload_and_private_paths(self):
-        private = self.runner_temp / "hvo-arm64-artifact-test-1"
+        private = self.runner_temp / "hvo-arm64-artifact-test-2"
         alias = self.root / "alias"
         alias.symlink_to(self.runner_temp, target_is_directory=True)
         for upload in (alias, alias / private.name / "upload"):
             with self.subTest(upload=upload):
                 result = subprocess.run(
-                    [str(self.harness), str(self.root / "hyg")],
+                    [str(self.harness), str(self.root / "payload.tar"), "unused-digest", "1"],
                     env={**self.env, "HVO_ARM64_RESULTS_ROOT": str(upload)},
                     capture_output=True, text=True, timeout=10,
                 )
@@ -601,6 +613,33 @@ class SiloStartupTests(unittest.TestCase):
                 else:
                     with self.assertRaises(smoke.QualificationError):
                         smoke.private_bridge(docker, service, (service, "camera"))
+
+    def test_smoke_graph_materializes_and_stores_the_annotated_preview(self):
+        start = HARNESS.index('\n(\n    umask 077\n    printf')
+        end = HARNESS.index('\nstart_phase publish-smoke', start)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.json"
+            publish = root / "publish-config.json"
+            subprocess.run(["bash", "-e", "-c", HARNESS[start:end]], check=True, env={
+                **os.environ, "OWNER_PASSWORD": "fixture-password", "PASSWORD_PATH": str(root / "password"),
+                "REPO_ROOT": str(ROOT), "RUN_KEY": "fixture", "CONFIG_PATH": str(config),
+                "PUBLISH_SMOKE_CONFIG": str(publish),
+            })
+            smoke_config = json.loads(config.read_text())
+            steps = {step["id"]: step for step in smoke_config["pipeline"]["steps"]}
+            materializer = steps["presentation-materializer"]
+            self.assertEqual(materializer["type"], "PresentationMaterializer")
+            self.assertEqual(materializer["options"]["basePreviewVariant"], steps["preview"]["options"]["outputVariant"])
+            self.assertEqual(set(materializer["dependsOn"]), {"preview", "scene-presentation", "frame-facts", "overlay-manifest"})
+            self.assertIn("presentation-materializer", steps["storage"]["dependsOn"])
+            self.assertEqual(steps["preview"]["dependsOn"], ["smoke-stack"])
+            self.assertEqual(steps["smoke-stack"]["dependsOn"], ["smoke-linear"])
+            self.assertEqual(steps["smoke-stack"]["options"]["windowSize"], 1)
+            self.assertEqual(smoke_config["rig"]["readout"]["pixelFormat"], "Mono16")
+            facts = steps["frame-facts"]["options"]
+            self.assertEqual((facts["widthPixels"], facts["heightPixels"]), (160, 120))
+            self.assertEqual(json.loads(publish.read_text())["pipeline"], smoke_config["pipeline"])
 
     def test_cameraagent_launches_use_separate_key_per_file_directories(self):
         setup, publish = HARNESS.split('start_phase publish-smoke\n', 1)
@@ -670,7 +709,8 @@ mkdir -p "$RESULTS" "$UPLOAD_RESULTS" "$FIXTURE"/{container,image,network} "$SIL
 touch "$FIXTURE/network/unlabelled-bridge"
 printf '%s\n' "$RUN_KEY" > "$FIXTURE/network/silo-bridge"
 if [[ "$SCENARIO" != partial && "$SCENARIO" != stale ]]; then
-    printf '%s\n' "$RUN_KEY" | tee "$FIXTURE/container/silo" "$FIXTURE/container/camera" > "$FIXTURE/image/agent"
+    printf '%s\n' "$RUN_KEY" | tee "$FIXTURE/container/silo" "$FIXTURE/container/camera" >/dev/null
+    printf '%s\n' "$RUN_ID-$PRODUCER_ATTEMPT" > "$FIXTURE/image/agent"
 fi
 printf '%s' "$SILO_TEST_SECRET" > "$SILO_ROOT/store-secrets/root-password"
 if [[ "$SCENARIO" == secret ]]; then
@@ -701,17 +741,18 @@ esac
     def run_cleanup(self, scenario):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            prefix = HARNESS[:HARNESS.index('\nif [[ $# -ne 1')]
+            prefix = HARNESS[:HARNESS.index('\nif [[ $# -ne 3')]
             prefix = prefix.replace('SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
                                     'SCRIPT_DIR="$TEST_SCRIPTS"')
             fixture = root / "fixture"
             results = root / "results"
             env = {**os.environ, "RUNNER_TEMP": directory, "TEST_SCRIPTS": str(ROOT / "scripts"),
-                   "HVO_ARM64_RESULTS_ROOT": str(results), "GITHUB_RUN_ID": "fixture", "GITHUB_RUN_ATTEMPT": "1",
+                   "HVO_ARM64_RESULTS_ROOT": str(results), "GITHUB_RUN_ID": "fixture", "GITHUB_RUN_ATTEMPT": "2",
                    "FIXTURE": str(fixture), "SCENARIO": scenario, "SILO_TEST_SECRET": secrets.token_hex(24)}
-            process = subprocess.run(["bash", "-c", prefix + self.DOCKER + self.FIXTURE],
+            process = subprocess.run(["bash", "-c", prefix + self.DOCKER + self.FIXTURE,
+                                      "fixture", "payload.tar", "unused-digest", "1"],
                                      env=env, capture_output=True, text=True, timeout=10)
-            self.assertEqual((root / "hvo-arm64-fixture-1").exists(), scenario == "process-cleanup-error", process.stderr)
+            self.assertEqual((root / "hvo-arm64-fixture-2").exists(), scenario == "process-cleanup-error", process.stderr)
             self.assertFalse((results / "leak.log").exists())
             self.assertTrue((fixture / "network/unlabelled-bridge").exists())
             removed = fixture / "removed"

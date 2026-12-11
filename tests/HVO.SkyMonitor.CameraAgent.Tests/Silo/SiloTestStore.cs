@@ -82,6 +82,8 @@ internal sealed class SiloTestStore(string storeId, string bucket, SiloStoreClas
     /// <summary>A HEAD for the key's current version times out: a read failure that says nothing about any write.</summary>
     public Func<string, bool>? HeadUnavailable { get; set; }
 
+    public Action<string, string>? ExactHeadObserved { get; set; }
+
     public Func<CancellationToken, Task>? BeforeList { get; set; }
 
     public int Puts { get; private set; }
@@ -89,6 +91,7 @@ internal sealed class SiloTestStore(string storeId, string bucket, SiloStoreClas
     public ValueTask<long?> ReadVersionLengthAsync(string key, string versionId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        ExactHeadObserved?.Invoke(key, versionId);
         ThrowIfUnreachable("head");
         if (HeadUnavailable?.Invoke(key) == true)
             throw new SiloStoreUnavailableException(Descriptor.StoreId, "head " + key, writeMayHaveLanded: false);

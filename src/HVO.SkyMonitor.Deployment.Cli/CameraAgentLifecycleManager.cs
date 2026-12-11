@@ -189,7 +189,7 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         // Every refusal that can be decided before the first write is decided here, for the command and its plan alike,
         // so a refusal says truthfully that nothing changed (#1315).
-        (signedImage, var imported, var hostLimits) = await AdmitBeforeWritingAsync(
+        (signedImage, var imported, var hostLimits, var candidateAlreadyActive) = await AdmitBeforeWritingAsync(
                 request, paths, manifest, compose, docker, capabilities, signedImage, processRunner, uid, gid, error, cancellationToken)
             .ConfigureAwait(false);
         var written = ReadWrittenState(paths);
@@ -249,11 +249,11 @@ internal sealed partial class CameraAgentLifecycleManager
                 LifecycleOperationKind.Upgrade => await ChangeImageAsync(
                     request, paths, manifest, result, compose, docker, lifecycleClientFactory, uid, gid,
                     ownerClientFactory, lifecycleControlToken!, installationVerificationToken!, signedImage,
-                    rollback: false, hostLimits, output, error, cancellationToken).ConfigureAwait(false),
+                    rollback: false, hostLimits, output, error, candidateAlreadyActive, cancellationToken).ConfigureAwait(false),
                 LifecycleOperationKind.Rollback => await ChangeImageAsync(
                     request, paths, manifest, result, compose, docker, lifecycleClientFactory, uid, gid,
                     ownerClientFactory, lifecycleControlToken!, installationVerificationToken!, signedImage: null,
-                    rollback: true, hostLimits, output, error, cancellationToken).ConfigureAwait(false),
+                    rollback: true, hostLimits, output, error, candidateAlreadyActive: false, cancellationToken).ConfigureAwait(false),
                 LifecycleOperationKind.Reinstall => await ReinstallAsync(
                     request, paths, manifest, result, compose, docker, lifecycleClientFactory, ownerClientFactory,
                     lifecycleControlToken!, installationVerificationToken!, daemon, cancellationToken)
@@ -314,6 +314,7 @@ internal sealed partial class CameraAgentLifecycleManager
         HostPrerequisiteReport? hostLimits,
         TextWriter output,
         TextWriter error,
+        bool candidateAlreadyActive,
         CancellationToken cancellationToken)
     {
         if (manifest.LifecycleCondition != InstanceLifecycleCondition.Installed)
@@ -331,6 +332,17 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             await UpgradeNotes.ShowAsync(upgradeNotes, request.Json, output, error).ConfigureAwait(false);
         }
+        ImageInstallationIdentity? activeCandidate = null;
+        if (candidateAlreadyActive && !request.Resume)
+        {
+            var candidate = await CandidateWithoutImportAsync(request, manifest, docker, signedImage, cancellationToken).ConfigureAwait(false);
+            if (candidate?.ImageId != manifest.Image.ImageId)
+                throw InstallerException.Refused("The active image changed during upgrade admission. Retry cameraagent upgrade.");
+            if (await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false,
+                    cancellationToken, signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false) is null)
+                throw InstallerException.Refused(AlreadyActive);
+            activeCandidate = candidate;
+        }
         // A release candidate was checked, and a registry image pulled, before the locks (AdmitBeforeWritingAsync).
         var operation = await BeginAsync(request, paths, rollback ? LifecycleOperationKind.Rollback : LifecycleOperationKind.Upgrade,
             manifest, cancellationToken, docker).ConfigureAwait(false);
@@ -346,7 +358,7 @@ internal sealed partial class CameraAgentLifecycleManager
             var changed = await ChangeImageAsync(
                     request, paths, manifest, installationResult, compose, docker, lifecycleClientFactory,
                     uid, gid, ownerClientFactory, lifecycleControlToken, verificationToken, signedImage, rollback, operation,
-                    hostLimits, error, cancellationToken)
+                    hostLimits, error, activeCandidate, cancellationToken)
                 .ConfigureAwait(false);
             return upgradeNotes is null ? changed : changed with { UpgradeNotes = upgradeNotes };
         }
@@ -382,6 +394,7 @@ internal sealed partial class CameraAgentLifecycleManager
         LifecycleOperationState operation,
         HostPrerequisiteReport? hostLimits,
         TextWriter error,
+        ImageInstallationIdentity? activeCandidate,
         CancellationToken cancellationToken)
     {
         if (operation.SignedReleaseChecksumsSha256 is { } retainedChecksums &&
@@ -392,7 +405,7 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             await ValidateComposeAuthorityAsync(docker, compose, manifest, cancellationToken).ConfigureAwait(false);
             await docker.VerifyContainerAsync(
-                compose, paths, manifest.Image, uid, gid, cancellationToken).ConfigureAwait(false);
+                compose, paths, manifest.Image, uid, gid, manifest.DeepSkyCatalog?.InstallRoot, cancellationToken).ConfigureAwait(false);
             EnsureUpgradeStorage(paths, request.ImageArchive, snapshotRequired: false);
         }
         var operationRoot = Path.Combine(paths.OperationsRoot, "lifecycle", operation.OperationId.ToString("D"));
@@ -455,6 +468,10 @@ internal sealed partial class CameraAgentLifecycleManager
             }
             candidate = target;
         }
+        else if (activeCandidate is not null || ReleaseTargetsActiveImage(manifest, signedImage))
+        {
+            candidate = activeCandidate ?? manifest.Image;
+        }
         else
         {
             var synthetic = ImageRequest(
@@ -475,16 +492,18 @@ internal sealed partial class CameraAgentLifecycleManager
                 candidate = prepared.Image;
             }
         }
-        if (candidate.ImageId == manifest.Image.ImageId)
+        if (candidate.ImageId == manifest.Image.ImageId && request.Resume && manifest.LastLifecycleOperationId == operation.OperationId)
         {
-            if (request.Resume && manifest.LastLifecycleOperationId == operation.OperationId)
-            {
-                await SettleInstallRecordAsync(request, paths, manifest, operation.Kind, cancellationToken, signedImage?.VerifiedRelease).ConfigureAwait(false);
-                await CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
-                return Result(operation.Kind, "completed", operation.OperationId, paths, manifest, manifest.DockerDaemon, true, true);
-            }
-            throw InstallerException.Refused("The candidate image is already active.");
+            await SettleInstallRecordAsync(request, paths, manifest, operation.Kind, cancellationToken, signedImage?.VerifiedRelease).ConfigureAwait(false);
+            await CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
+            return Result(operation.Kind, "completed", operation.OperationId, paths, manifest, manifest.DockerDaemon, true, true);
         }
+        var configuration = operation.MutationStarted
+            ? await ReadConfigurationTransitionAsync(operationRoot, operation, cancellationToken).ConfigureAwait(false)
+            : await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback, cancellationToken,
+                signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false);
+        if (candidate.ImageId == manifest.Image.ImageId && configuration is null)
+            throw InstallerException.Refused(AlreadyActive);
         RequireLifecycleImageContract(manifest, candidate);
         if (!IsCanonicalImage(
                 candidate,
@@ -496,6 +515,17 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         CameraAgentInstaller.EnsureImageSupportsCatalog(candidate, manifest.Catalog.CatalogId);
         if (manifest.DeepSkyCatalog is { } deepSky) CameraAgentInstaller.EnsureImageSupportsCatalog(candidate, deepSky.CatalogId);
+        if (!rollback && candidate.ImageId == manifest.Image.ImageId)
+            candidate = manifest.Image;
+        if (configuration is not null && !operation.MutationStarted)
+        {
+            operation = operation with
+            {
+                ConfigurationChange = new(ConfigurationIdentity(manifest), configuration.Original.Sha256,
+                    configuration.CandidateIdentity)
+            };
+        }
+        var originalFileIdentity = configuration?.OriginalIdentity;
         CameraAgentStateDatabaseView? preflightDatabases = null;
         if (operation is { MutationStarted: true, StateSnapshot: { } pendingSnapshot, StateSnapshotRestoredUtc: null })
         {
@@ -562,14 +592,17 @@ internal sealed partial class CameraAgentLifecycleManager
             var planned = Result(operation.Kind, "planned", operation.OperationId, paths, manifest with { Image = candidate }, manifest.DockerDaemon, null, null);
             return planned with
             {
-                Plan = ImagePlan(request, paths, manifest, candidate, rollback, hostLimits)
+                Plan = ImagePlan(request, paths, manifest, candidate, rollback, hostLimits, configuration)
             };
         }
         var expectedOwnerState = operation.ExpectedOwnerBootstrapState;
         if (!operation.MutationStarted)
         {
             var verified = await owner.ReadInstallationStateAsync(
-                verificationToken, CurrentInstallationExpectation(manifest, installationResult), cancellationToken)
+                verificationToken, CurrentInstallationExpectation(manifest, installationResult) with
+                {
+                    AlternateConfiguration = originalFileIdentity
+                }, cancellationToken)
                 .ConfigureAwait(false);
             manifest = verified.ApplyLocationTo(manifest);
             var currentOwnerState = verified.OwnerBootstrapState;
@@ -686,19 +719,26 @@ internal sealed partial class CameraAgentLifecycleManager
             SafeFileSystem.WriteTextAtomic(compose.EnvironmentFile, originalEnvironment);
             SafeFileSystem.FlushDirectoryChain(Path.GetDirectoryName(compose.ComposeFile)!, paths.ProductRoot);
             EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
-            if (operation.StateSnapshot is { } interrupted && operation.StateSnapshotRestoredUtc is null)
+            if (configuration is not null || operation is { StateSnapshot: not null, StateSnapshotRestoredUtc: null })
             {
                 await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
                     ["stop"], cancellationToken).ConfigureAwait(false);
                 OwnerRecoverySocket.RemoveStoppedSocket(paths, uid, gid);
+            }
+            if (configuration is not null)
+                await PublishConfigurationAsync(paths, configuration.Candidate, configuration.Original, cancellationToken).ConfigureAwait(false);
+            if (operation.StateSnapshot is { } interrupted && operation.StateSnapshotRestoredUtc is null)
+            {
                 operation = await RestoreStateSnapshotAsync(
                     paths, manifest, operation, interrupted, request.Json, error, cancellationToken).ConfigureAwait(false);
             }
-            await StartOnThisHostAsync(docker, compose, hostLimits, operationRoot, cancellationToken).ConfigureAwait(false);
+            await StartOnThisHostAsync(docker, compose, hostLimits, operationRoot, cancellationToken, recreate: configuration is not null)
+                .ConfigureAwait(false);
             var restored = await VerifyCandidateAsync(
                 owner, docker, compose, paths, manifest, installationResult, manifest.Image,
                 verificationToken, uid, gid, cancellationToken, expectedOwnerState, allowOwnerStateProgression,
-                allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
+                allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout,
+                alternateConfiguration: originalFileIdentity)
                 .ConfigureAwait(false);
             if (!rollback && manifest.Silo is { } resumedSilo)
             {
@@ -736,6 +776,11 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         SafeFileSystem.WriteTextAtomic(previousEnvironmentPath, originalEnvironment);
         SafeFileSystem.WriteTextAtomic(previousComposePath, originalCompose);
+        if (configuration is not null && !operation.MutationStarted)
+        {
+            SafeFileSystem.WriteTextAtomic(Path.Combine(operationRoot, PreviousConfigurationFileName), configuration.Original.Text);
+            SafeFileSystem.WriteTextAtomic(Path.Combine(operationRoot, CandidateConfigurationFileName), configuration.Candidate.Text);
+        }
         SafeFileSystem.WriteTextAtomic(
             previousManifestPath,
             await File.ReadAllTextAsync(paths.ManifestPath, cancellationToken).ConfigureAwait(false));
@@ -788,14 +833,28 @@ internal sealed partial class CameraAgentLifecycleManager
                 Phase = LifecycleOperationPhase.Mutating,
                 MutationStarted = true
             }, cancellationToken).ConfigureAwait(false);
+            if (configuration is not null)
+                await PublishConfigurationAsync(paths, configuration.Original, configuration.Candidate, cancellationToken).ConfigureAwait(false);
+            var candidateIdentity = operation.ConfigurationChange?.Candidate ?? ConfigurationIdentity(manifest);
+            var candidateManifest = manifest with
+            {
+                ConfigurationSha256 = candidateIdentity.ConfigurationSha256,
+                RigProfileSha256 = candidateIdentity.RigProfileSha256,
+                ScheduleSha256 = candidateIdentity.ScheduleSha256,
+                RigProfileName = candidateIdentity.RigProfileName,
+                RigProfileVersion = candidateIdentity.RigProfileVersion,
+                ScheduleSchemaVersion = candidateIdentity.ScheduleSchemaVersion
+            };
             EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
-            await StartOnThisHostAsync(docker, candidateCompose, hostLimits, operationRoot, cancellationToken).ConfigureAwait(false);
+            await StartOnThisHostAsync(docker, candidateCompose, hostLimits, operationRoot, cancellationToken, recreate: configuration is not null)
+                .ConfigureAwait(false);
             var verified = await VerifyCandidateAsync(
-                owner, docker, candidateCompose, paths, manifest, installationResult, candidate, verificationToken, uid, gid,
+                owner, docker, candidateCompose, paths, candidateManifest,
+                installationResult, candidate, verificationToken, uid, gid,
                 cancellationToken, expectedOwnerState, allowOwnerStateProgression,
                 allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
                 .ConfigureAwait(false);
-            manifest = verified.ApplyLocationTo(manifest);
+            candidateManifest = verified.ApplyLocationTo(candidateManifest);
             expectedOwnerState = verified.OwnerBootstrapState;
             allowOwnerStateProgression = allowLegacyOwnerStateProgression ||
                                          expectedOwnerState == "owner-password-change-required";
@@ -809,11 +868,12 @@ internal sealed partial class CameraAgentLifecycleManager
             await StartOnThisHostAsync(docker, candidateCompose, hostLimits, operationRoot, cancellationToken, restart: true)
                 .ConfigureAwait(false);
             verified = await VerifyCandidateAsync(
-                owner, docker, candidateCompose, paths, manifest, installationResult, candidate, verificationToken, uid, gid,
+                owner, docker, candidateCompose, paths, candidateManifest,
+                installationResult, candidate, verificationToken, uid, gid,
                 cancellationToken, expectedOwnerState, allowOwnerStateProgression,
                 allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
                 .ConfigureAwait(false);
-            manifest = verified.ApplyLocationTo(manifest);
+            candidateManifest = verified.ApplyLocationTo(candidateManifest);
             if (verified.OwnerBootstrapState != expectedOwnerState)
             {
                 expectedOwnerState = verified.OwnerBootstrapState;
@@ -841,7 +901,7 @@ internal sealed partial class CameraAgentLifecycleManager
             SafeFileSystem.WriteTextAtomic(compose.ComposeFile, await File.ReadAllTextAsync(stagedCompose, cancellationToken).ConfigureAwait(false));
             SafeFileSystem.WriteTextAtomic(compose.EnvironmentFile, candidateEnvironment);
             SafeFileSystem.FlushDirectoryChain(Path.GetDirectoryName(compose.ComposeFile)!, paths.ProductRoot);
-            var committed = manifest with
+            var committed = candidateManifest with
             {
                 Image = candidate,
                 PreviousImage = manifest.Image,
@@ -861,6 +921,12 @@ internal sealed partial class CameraAgentLifecycleManager
                 installationResult with
                 {
                     ComposeModelSha256 = candidateComposeSha256,
+                    ConfigurationSha256 = candidateIdentity.ConfigurationSha256,
+                    RigProfileSha256 = candidateIdentity.RigProfileSha256,
+                    ScheduleSha256 = candidateIdentity.ScheduleSha256,
+                    RigProfileName = candidateIdentity.RigProfileName,
+                    RigProfileVersion = candidateIdentity.RigProfileVersion,
+                    ScheduleSchemaVersion = candidateIdentity.ScheduleSchemaVersion,
                     Image = candidate
                 },
                 DeploymentJsonContext.Default.InstallationResult,
@@ -956,14 +1022,18 @@ internal sealed partial class CameraAgentLifecycleManager
                         operation = await RestoreStateSnapshotAsync(
                             paths, manifest, operation, taken, request.Json, error, recovery.Token).ConfigureAwait(false);
                     }
-                    await StartOnThisHostAsync(docker, compose, hostLimits, operationRoot, recovery.Token).ConfigureAwait(false);
+                    if (configuration is not null)
+                        await PublishConfigurationAsync(paths, configuration.Candidate, configuration.Original, recovery.Token).ConfigureAwait(false);
+                    await StartOnThisHostAsync(docker, compose, hostLimits, operationRoot, recovery.Token, recreate: configuration is not null)
+                        .ConfigureAwait(false);
                     // Restoring the checkpoint and starting the predecessor can spend most of the preparation budget.
                     // Allow full semantic startup, protected proof, Docker verification and admission settlement after it.
                     using var settlement = new CancellationTokenSource(ImageRecoverySettlementTimeout);
                     var restored = await VerifyCandidateAsync(
                         owner, docker, compose, paths, manifest, installationResult, manifest.Image,
                         verificationToken, uid, gid, settlement.Token, expectedOwnerState, allowOwnerStateProgression,
-                        allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout)
+                        allowQuarantinedReadiness: request.AllowQuarantinedReadiness, readinessTimeout: ImageChangeReadinessTimeout,
+                        alternateConfiguration: originalFileIdentity)
                         .ConfigureAwait(false);
                     var restoredOwnerState = restored.OwnerBootstrapState;
                     if (restoredOwnerState != expectedOwnerState)
@@ -1601,7 +1671,8 @@ internal sealed partial class CameraAgentLifecycleManager
         string? ownerBootstrapState = null,
         bool allowCompletedPasswordReplacement = true,
         bool allowQuarantinedReadiness = false,
-        TimeSpan? readinessTimeout = null)
+        TimeSpan? readinessTimeout = null,
+        LifecycleConfigurationIdentity? alternateConfiguration = null)
     {
         await owner.WaitForHealthAsync(
             ProductionCatalog.Get(manifest.Catalog.CatalogId), cancellationToken, timeout: readinessTimeout,
@@ -1611,10 +1682,11 @@ internal sealed partial class CameraAgentLifecycleManager
             CurrentInstallationExpectation(manifest, result) with
             {
                 OwnerBootstrapState = ownerBootstrapState ?? result.OwnerBootstrapState,
-                AllowCompletedPasswordReplacement = allowCompletedPasswordReplacement
+                AllowCompletedPasswordReplacement = allowCompletedPasswordReplacement,
+                AlternateConfiguration = alternateConfiguration
             },
             cancellationToken).ConfigureAwait(false);
-        await docker.VerifyContainerAsync(compose, paths, image, uid, gid, cancellationToken, manifest.DeepSkyCatalog?.InstallRoot).ConfigureAwait(false);
+        await docker.VerifyContainerAsync(compose, paths, image, uid, gid, manifest.DeepSkyCatalog?.InstallRoot, cancellationToken).ConfigureAwait(false);
         return verified;
     }
 
@@ -1656,10 +1728,10 @@ internal sealed partial class CameraAgentLifecycleManager
             return release;
         }
         // Reading the registry pulls nothing, so a plan reads and checks it too, as the command does (#1315).
-        var (registryImage, selection) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
+        var (registryImage, selection, configurationDefaultsLabel) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
             .ConfigureAwait(false);
         ValidateReleaseCandidate(manifest, registryImage);
-        return release with { Image = selection, RegistryImage = registryImage };
+        return release with { Image = selection, RegistryImage = registryImage, ConfigurationDefaultsLabel = configurationDefaultsLabel };
     }
 
     /// <summary>
@@ -1982,6 +2054,10 @@ internal sealed partial class CameraAgentLifecycleManager
             value.Phase == LifecycleOperationPhase.Completed && value.Status != InstallationStatus.Completed ||
             value.Status == InstallationStatus.Completed && value.MutationStarted ||
             value.SignedReleaseChecksumsSha256 is { } checksums && (value.Kind != LifecycleOperationKind.Upgrade || !IsSha256(checksums)) ||
+            value.ConfigurationChange is { } change &&
+                (value.Kind is not (LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback) ||
+                 change.Original is null || !ValidConfigurationIdentity(change.Original) ||
+                 change.Candidate is null || !ValidConfigurationIdentity(change.Candidate) || !IsSha256(change.OriginalFileSha256)) ||
             value.SiloReinstallResumeOwner is { } resumeOwner &&
                 (value.Kind != LifecycleOperationKind.Reinstall || resumeOwner == Guid.Empty || value.PostMutationContinuity is null) ||
             value.FailureCode == RefusedFailureCode && (value.Status != InstallationStatus.Failed || value.MutationStarted))
@@ -2559,15 +2635,12 @@ internal sealed partial class CameraAgentLifecycleManager
             manifest.LatitudeDegrees != result.LatitudeDegrees || manifest.LongitudeDegrees != result.LongitudeDegrees ||
             manifest.ElevationMeters != result.ElevationMeters || manifest.TimeZoneId != result.TimeZoneId ||
             PublicHost(manifest.BindAddress) != result.Url.Host || manifest.Port != result.Url.Port ||
-            manifest.RigProfileName != result.RigProfileName || manifest.RigProfileVersion != result.RigProfileVersion ||
-            manifest.ScheduleSchemaVersion != result.ScheduleSchemaVersion || manifest.ScheduleState != result.ScheduleState ||
+            manifest.ScheduleState != result.ScheduleState ||
             manifest.ComposeTemplateVersion != result.ComposeTemplateVersion ||
             manifest.ReplayProfile != result.ReplayProfile ||
-            manifest.ConfigurationSha256 != result.ConfigurationSha256 ||
-            manifest.RigProfileSha256 != result.RigProfileSha256 || manifest.ScheduleSha256 != result.ScheduleSha256 ||
             manifest.DeploymentLocationId != $"installer-{instanceId:D}" || manifest.DockerDaemon != result.DockerDaemon ||
             (!allowTransactionalDrift &&
-             (manifest.ComposeModelSha256 != result.ComposeModelSha256 ||
+             (ConfigurationIdentity(manifest) != ConfigurationIdentity(result) || manifest.ComposeModelSha256 != result.ComposeModelSha256 ||
               manifest.Image != result.Image || manifest.Catalog != result.Catalog || manifest.DeepSkyCatalog != result.DeepSkyCatalog)))
         {
             throw new InstallerException("The retained instance identities do not correlate.");
@@ -2579,10 +2652,10 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             MutationStarted: true,
             Status: not InstallationStatus.Completed,
-            Phase: LifecycleOperationPhase.CandidateVerified,
             Kind: LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback or
                 LifecycleOperationKind.CatalogSelect or LifecycleOperationKind.CatalogRollback
-        };
+        } && (operation.Phase == LifecycleOperationPhase.CandidateVerified ||
+              operation is { Phase: LifecycleOperationPhase.Restoring, ConfigurationChange: not null });
 
     private static string PublicHost(string bindAddress)
         => bindAddress is "0.0.0.0" or "::" ? "localhost" : bindAddress;
@@ -2608,7 +2681,13 @@ internal sealed partial class CameraAgentLifecycleManager
             ? (manifest.DeepSkyCatalog == operation.OriginalDeepSkyCatalog || manifest.DeepSkyCatalog == operation.CandidateDeepSkyCatalog) &&
               (result.DeepSkyCatalog == operation.OriginalDeepSkyCatalog || result.DeepSkyCatalog == operation.CandidateDeepSkyCatalog)
             : manifest.DeepSkyCatalog == operation.OriginalDeepSkyCatalog && result.DeepSkyCatalog == operation.OriginalDeepSkyCatalog;
-        if (!imagesCorrelate || !catalogsCorrelate || !deepSkyCorrelates)
+        var manifestConfiguration = ConfigurationIdentity(manifest);
+        var resultConfiguration = ConfigurationIdentity(result);
+        var configurationCorrelates = operation.ConfigurationChange is { } change
+            ? (manifestConfiguration == change.Original || manifestConfiguration == change.Candidate) &&
+              (resultConfiguration == change.Original || resultConfiguration == change.Candidate)
+            : manifestConfiguration == resultConfiguration;
+        if (!imagesCorrelate || !catalogsCorrelate || !deepSkyCorrelates || !configurationCorrelates)
             throw new InstallerException("The retained transactional identities do not match the lifecycle operation.");
     }
 

@@ -19,6 +19,7 @@ if __name__ == "__main__":
     # The shell wrapper uses Python isolated mode.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wave4_silo_evidence_verifier as verifier
+from wave4_release import add_release_arguments, check_release_selection, is_commit_release, select_release
 
 
 _TRACKS = ("populated", "powerLoss", "canary")
@@ -38,7 +39,7 @@ _GATE_LABELS = {
 _REVIEW_DECISION = "ready-for-cutover-review"
 _REVIEW_NOTICE = "Human sign-off is required for cutover."
 # Update with the committed qualification schema when its contract changes.
-_CANONICAL_SCHEMA_SHA256 = "324d3080adf4e6a5f263ed0103022e6e5617a0dc737b8dcfa84790fdab7ff9dc"
+_CANONICAL_SCHEMA_SHA256 = "3917bb563342263142dda5246bc64f9369393351194847d68638c68be9a11762"
 
 
 class InputError(ValueError):
@@ -290,6 +291,7 @@ def _evidence_gates(verified, bundle, canonical):
                 for name in ("decision1", "decision2", *_TRACKS)]
 
     tracks, release = bundle["tracks"], bundle["release"]
+    dev = is_commit_release(release)
     verdicts = {name: tracks.get(name, {}).get("verdict", "missing") for name in _TRACKS}
     populated = tracks.get("populated", {}).get("results", {})
     power_loss = tracks.get("powerLoss", {}).get("results", {})
@@ -303,11 +305,14 @@ def _evidence_gates(verified, bundle, canonical):
     release_verified = (
         live
         and _matches_canonical(canonical, release, canonical.definitions["release"], ("release",))
-        and _matches_canonical(canonical, release, canonical.definitions["wave4ReleaseTag"], ("release",))
-        and _matches_canonical(canonical, release, canonical.definitions["verifiedRelease"], ("release",))
+        and _matches_canonical(canonical, release, canonical.definitions["wave4Selector"], ("release",))
+        and _matches_canonical(canonical, release, canonical.definitions["verifiedCandidate"], ("release",))
     )
     if not live:
         release_detail = f"executionMode is {verified.execution_mode}. A live installed exact-release run is required."
+    elif dev:
+        release_detail = ("The live evidence records the approved source commit, image digests and checked local assets."
+                          if release_verified else "Decision 2 requires the pinned commit and verified local build assets.")
     elif release_verified:
         release_detail = "The live evidence records release authorization, checked assets, and provenance."
     else:
@@ -324,9 +329,13 @@ def _evidence_gates(verified, bundle, canonical):
         "powerLoss": (
             "powerLossPass", "faultWindows", "admission, staging, object-write, and group-commit windows",
         ),
-        "canary": ("canaryPass", None, "the disposable rehearsal and site canary with required approval records"),
+        "canary": (("rehearsalPass", None, "the disposable rehearsal and its approval records") if dev else
+                   ("canaryPass", None, "the disposable rehearsal and site canary with required approval records")),
     }
     for name, verdict in verdicts.items():
+        if dev and name == "canary" and verdict == "missing":
+            gates.append(_gate(name, "not-evaluated", "Disposable rehearsal follows qualification."))
+            continue
         passed = verdict == "pass"
         detail = f"{name} track verdict is {verdict}."
         if passed:
@@ -354,6 +363,7 @@ def build_report(
     baseline=None,
     open_cases=None,
     require_jsonschema=False,
+    selection=None,
 ):
     """Return a report dictionary. Check verification.valid and inputErrors before using its decision."""
     verification_errors = []
@@ -361,7 +371,9 @@ def build_report(
     verified, bundle, canonical = None, {}, None
     try:
         verified, bundle, canonical = _verify_and_read(manifest, schema, require_jsonschema, input_digests)
-    except (verifier.BundleError, verifier.ConfigurationError) as error:
+        check_release_selection(bundle["release"], selection)
+    except ValueError as error:
+        verified, bundle = None, {}
         verification_errors.append(str(error))
 
     uses_canonical_schema = input_digests["schema"] == _CANONICAL_SCHEMA_SHA256
@@ -408,9 +420,10 @@ def build_report(
 
     release = bundle.get("release", {})
     release_tag, source_commit = release.get("tag"), release.get("sourceCommit")
+    dev = is_commit_release(release)
     return {
-        "adoptionDecision": "blocked" if reasons else _REVIEW_DECISION,
-        "reviewNotice": _REVIEW_NOTICE,
+        "adoptionDecision": "blocked" if reasons else "ready-for-disposable-rehearsal" if dev else _REVIEW_DECISION,
+        "reviewNotice": "Human sign-off is required for disposable rehearsal." if dev else _REVIEW_NOTICE,
         "inputDigests": input_digests,
         "usesCanonicalSchema": uses_canonical_schema,
         "baselineProvided": baseline is not None,
@@ -700,6 +713,7 @@ def main(argv=None):
     parser.add_argument("--output-md", type=Path, help="write Markdown to this file")
     parser.add_argument("--output-json", type=Path, help="write JSON to this file")
     parser.add_argument("--fail-on-blocked", action="store_true", help="exit 2 for a valid but blocked report")
+    add_release_arguments(parser, default_help="default: identity in the manifest")
     args = parser.parse_args(argv)
 
     paths = {"markdown": args.output_md, "json": args.output_json}
@@ -724,8 +738,12 @@ def main(argv=None):
                   file=sys.stderr)
             return 1
 
-    report = build_report(manifest, schema=args.schema, baseline=args.baseline,
-                          open_cases=args.open_cases, require_jsonschema=args.require_jsonschema)
+    try:
+        selection = select_release(args, default=None)
+    except ValueError as error:
+        parser.error(str(error))
+    report = build_report(manifest, schema=args.schema, baseline=args.baseline, open_cases=args.open_cases,
+                          require_jsonschema=args.require_jsonschema, selection=selection)
     renderers = {"markdown": render_markdown, "json": render_json}
     rendered = {name: renderers[name](report) for name in formats}
     errors = report["verification"]["errors"] + report["inputErrors"]

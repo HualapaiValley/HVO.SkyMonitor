@@ -45,7 +45,9 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
     internal string? MissingRetentionKey { get; set; }
     internal string? UnavailableKey { get; set; }
     internal string? StallKey { get; set; }
+    internal string? WrongVersionHeaderKey { get; set; }
     internal Func<CancellationToken, Task>? BeforeProfileCheckAsync { get; set; }
+    internal Action<CancellationToken>? ObserveProfileConnection { get; set; }
     internal TaskCompletionSource Stalled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int LegalHoldWrites => Volatile.Read(ref _legalHoldWrites);
 
@@ -160,6 +162,7 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
                     await response.WriteAsync("<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>").ConfigureAwait(false);
                     return;
                 case "object-lock":
+                    ObserveProfileConnection?.Invoke(context.Features.GetRequiredFeature<IConnectionLifetimeFeature>().ConnectionClosed);
                     if (BeforeProfileCheckAsync is { } beforeProfileCheck)
                         await beforeProfileCheck(context.RequestAborted).ConfigureAwait(false);
                     await response.WriteAsync("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>").ConfigureAwait(false);
@@ -206,7 +209,7 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
             await RespondToLegalHoldAsync(context, (key, version)).ConfigureAwait(false);
             return;
         }
-        response.Headers["x-amz-version-id"] = version;
+        response.Headers["x-amz-version-id"] = key == WrongVersionHeaderKey ? "wrong-version" : version;
         if (_retention.TryGetValue((key, version), out var until))
         {
             response.Headers["x-amz-object-lock-mode"] = "GOVERNANCE";

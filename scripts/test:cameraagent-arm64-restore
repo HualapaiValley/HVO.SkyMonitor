@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Replay the advisory's restore step with disposable catalog artifacts."""
+"""Replay both ARM64 advisory transfers with disposable artifacts."""
 
 import argparse
 from contextlib import closing
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -38,8 +40,6 @@ def replay(shell, workspace, catalog, head, label, *, attempt="1", producer_run=
     download.mkdir(parents=True)
     with tarfile.open(download / "catalog-contracts.tar.gz", "w:gz") as archive:
         archive.add(catalog, arcname=".")
-    evidence = runner / f"arm64-workflow-start-{RUN_ID}-{attempt}"
-    evidence.mkdir()
     github_env = runner / "github-env"
     github_env.touch()
     result = subprocess.run(
@@ -51,10 +51,10 @@ def replay(shell, workspace, catalog, head, label, *, attempt="1", producer_run=
     log = result.stdout + result.stderr
     if refusal:
         transfer_checked = refusal != REJECTION or f"{DATABASE}: OK" in log
-        unpublished = not github_env.stat().st_size and not any(evidence.iterdir())
+        unpublished = not github_env.stat().st_size
         if result.returncode != 1 or refusal not in log or not transfer_checked or not unpublished:
             raise SystemExit(
-                f"{label}: expected refusal before export or evidence copy ({refusal}), "
+                f"{label}: expected refusal before export ({refusal}), "
                 f"got exit {result.returncode}\n{log}"
             )
     else:
@@ -63,12 +63,89 @@ def replay(shell, workspace, catalog, head, label, *, attempt="1", producer_run=
             f"HVO_PRODUCTION_CATALOG_BUNDLE={restored / HYG}\n"
             f"HVO_OPENNGC_CATALOG_BUNDLE={restored / OPENNGC}\n"
         )
-        if result.returncode or github_env.read_text() != expected or any(
-            (evidence / name).read_bytes() != (catalog / name).read_bytes()
-            for name in ("openngc-fixture.json", "openngc.sha256")
-        ):
-            raise SystemExit(f"{label}: expected both bundle paths and producer evidence\n{log}")
+        if result.returncode or github_env.read_text() != expected:
+            raise SystemExit(f"{label}: expected both bundle paths\n{log}")
     print(f"ARM64 catalog restore {label}: {'refused' if refusal else 'accepted'} as expected")
+
+
+def check_workflow(workflow):
+    jobs = workflow["jobs"]
+    dispatch = workflow[True]["workflow_dispatch"]  # PyYAML's YAML 1.1 parser reads `on` as true.
+    apt_source = dispatch["inputs"]["apt_source"]
+    assert apt_source["required"] is False and apt_source["default"] == "snapshot"
+    assert apt_source["type"] == "choice" and apt_source["options"] == ["snapshot", "ubuntu-mirror-unpinned"]
+    catalog, producer, native = (jobs[name] for name in ("catalog-contracts", "build-arm64", "cameraagent-arm64"))
+    assert catalog["runs-on"] == "ubuntu-24.04"
+    assert producer["runs-on"] == "ubuntu-24.04-arm" and producer["needs"] == "catalog-contracts"
+    assert native["runs-on"] == ["self-hosted", "linux", "ARM64", "hvo-skymonitor-arm64"]
+    assert native["needs"] == "build-arm64"
+    build = next(step for step in producer["steps"] if step.get("id") == "build")
+    assert "./scripts/build:cameraagent-arm64-advisory" in build["run"]
+    assert build["env"]["HVO_APT_SOURCE"] == "${{ github.event_name == 'workflow_dispatch' && inputs.apt_source || 'snapshot' }}"
+    native_commands = "\n".join(step.get("run", "") for step in native["steps"])
+    harness = (REPO / "scripts/test:cameraagent-arm64-ci").read_text()
+    assert "./scripts/test:cameraagent-arm64-ci" in native_commands
+    assert not re.search(r"dotnet (tool|restore|build|test|publish|run)|docker (build|buildx)", native_commands + harness)
+    download = next(step["with"] for step in native["steps"] if "actions/download-artifact@" in step.get("uses", ""))
+    assert download["artifact-ids"] == "${{ needs.build-arm64.outputs.artifact_id }}"
+    assert download["digest-mismatch"] == "error"
+    assert "name" not in download and "run-id" not in download
+    smoke = next(step for step in native["steps"] if "./scripts/test:cameraagent-arm64-ci" in step.get("run", ""))
+    assert smoke["env"] == {
+        "PAYLOAD_SHA256": "${{ needs.build-arm64.outputs.payload_sha256 }}",
+        "PRODUCER_ATTEMPT": "${{ needs.build-arm64.outputs.producer_attempt }}",
+    }
+    print("ARM64 workflow routing and transfer contract: passed")
+
+
+def replay_payload(root, head):
+    script = REPO / "scripts/lib/cameraagent-arm64-artifact.sh"
+    provenance = {
+        "schemaVersion": "hvo-arm64-advisory-producer-v1", "headSha": head,
+        "runId": RUN_ID, "producerAttempt": "1", "producerArchitecture": "aarch64",
+        "runnerEnvironment": "github-hosted", "producerExecution": "virtualized-arm64",
+        "buildMode": "arm64-on-arm64", "targetPlatform": "linux/arm64",
+        "imageTag": f"hvo-cameraagent-arm64-ci:{RUN_ID}-1",
+    }
+
+    def check(label, *, changes=None, attempt="1", producer_attempt="1", refusal=None, tampered=False):
+        archive = root / "payload.tar"
+        with tarfile.open(archive, "w") as tar:
+            for name, data, mode in (
+                ("producer.json", json.dumps(provenance | (changes or {})).encode(), 0o600),
+                ("publish/cameraagent", b"prebuilt apphost", 0o700),
+            ):
+                entry = tarfile.TarInfo(name)
+                entry.size, entry.mode = len(data), mode
+                tar.addfile(entry, io.BytesIO(data))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if tampered:
+            archive.write_bytes(archive.read_bytes().replace(b"prebuilt apphost", b"modified apphost"))
+        destination = root / label
+        result = subprocess.run(
+            [script, archive, digest, producer_attempt, head, RUN_ID, attempt, destination],
+            capture_output=True, text=True,
+        )
+        if refusal:
+            assert result.returncode == 1 and refusal in result.stderr and not destination.exists(), result
+        else:
+            apphost = destination / "publish/cameraagent"
+            assert result.returncode == 0, result.stderr
+            assert apphost.read_bytes() == b"prebuilt apphost" and os.access(apphost, os.X_OK)
+        print(f"ARM64 payload restore {label}: {'refused' if refusal else 'accepted'} as expected")
+
+    check("first-attempt")
+    check("snapshot-apt-source", changes={"aptSource": "snapshot"})
+    check("unpinned-apt-source", changes={"aptSource": "ubuntu-mirror-unpinned",
+          "aptSourceNote": "built from regular Ubuntu mirror, NOT the date-pinned snapshot"})
+    check("native-only-retry", attempt="2")
+    check("modified-archive", tampered=True, refusal="SHA-256 does not match")
+    check("future-producer", producer_attempt="2", refusal="eligible producer attempt")
+    for field, value in (("headSha", "0" * 40), ("runId", "1900"), ("producerAttempt", "2"),
+                         ("producerArchitecture", "x86_64"), ("buildMode", "cross-built"),
+                         ("runnerEnvironment", "self-hosted"), ("targetPlatform", "linux/amd64"),
+                         ("imageTag", "another-image")):
+        check(f"wrong-{field}", changes={field: value}, refusal="provenance does not match")
 
 
 def main():
@@ -76,12 +153,14 @@ def main():
     parser.add_argument("--pinned-bundles", nargs=2, metavar=("HYG", "OPENNGC"), type=Path)
     args = parser.parse_args()
     workflow = yaml.safe_load((REPO / ".github/workflows/cameraagent-arm64.yml").read_text())
-    shell = next(step["run"] for step in workflow["jobs"]["cameraagent-arm64"]["steps"]
+    check_workflow(workflow)
+    shell = next(step["run"] for step in workflow["jobs"]["build-arm64"]["steps"]
                  if step["name"] == "Restore exact production catalog contract")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
 
     with tempfile.TemporaryDirectory(prefix="arm64-restore-") as temporary:
         root = Path(temporary)
+        replay_payload(root, head)
         checkout = root / "checkout"
         spec = checkout / SPEC
         spec.parent.mkdir(parents=True)
@@ -99,7 +178,7 @@ def main():
         spec.write_text(json.dumps(registry))
 
         replay(shell, checkout, catalog, head, "synthetic-first-attempt")
-        replay(shell, checkout, catalog, head, "synthetic-native-only-retry", attempt="2")
+        replay(shell, checkout, catalog, head, "synthetic-build-only-retry", attempt="2")
         replay(shell, checkout, catalog, head, "different-run", producer_run="1900",
                refusal="OpenNGC bundle provenance does not match the workflow run and commit.")
 
@@ -120,7 +199,7 @@ def main():
             catalog = root / "pinned"
             for source, destination in zip(args.pinned_bundles, (HYG, OPENNGC), strict=True):
                 shutil.copytree(source, catalog / destination)
-            replay(shell, REPO, catalog, head, "pinned-native-only-retry", attempt="2")
+            replay(shell, REPO, catalog, head, "pinned-build-only-retry", attempt="2")
             database = catalog / DATABASE
             database.chmod(0o600)
             with database.open("ab") as stream:

@@ -254,7 +254,7 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
     /// anything (<see cref="ReleaseRegistryImage"/>). Returns the image's configuration identity, which the caller holds to
     /// its own requirements before anything is pulled, and the selection extended by every identity the registry gave.
     /// </summary>
-    public Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release)> ReadRegistryReleaseImageAsync(
+    public Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, string? ConfigurationDefaultsLabel)> ReadRegistryReleaseImageAsync(
         ReleaseImageSelection release,
         CancellationToken cancellationToken)
         => ReleaseRegistryImage.ReadAsync(release, RunDockerRawAsync, cancellationToken);
@@ -654,8 +654,8 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         ImageInstallationIdentity imageIdentity,
         uint uid,
         uint gid,
-        CancellationToken cancellationToken,
-        string? expectedDeepSkyRoot = null)
+        string? expectedDeepSkyRoot,
+        CancellationToken cancellationToken)
     {
         var expectedCatalog = paths.CatalogRoot;
         var deadline = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(2);

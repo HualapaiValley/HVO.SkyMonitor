@@ -1,6 +1,8 @@
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Tests.NightlyProducts;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -20,6 +22,46 @@ public sealed class LocalAutomationOccurrenceStoreTests : IDisposable
     private LocalAutomationWindowPlanner _planner = null!;
     private SqliteLocalAutomationStore _store = null!;
     private readonly StubCaptureSequenceSource _captures = new();
+
+    [TestMethod]
+    public async Task LocalAutomationRunnerService_DefersDueStillsAndQueuedVideoUntilCaptureIsConfigured()
+    {
+        await SaveAsync("daily-stills", LocalAutomationSourceWindowKind.SunriseDay).ConfigureAwait(false);
+        await SaveAsync("daily-video", LocalAutomationSourceWindowKind.SunriseDay, taskKind: LocalAutomationTaskKind.TimeLapseGeneration)
+            .ConfigureAwait(false);
+        var periodic = await _store.SaveAsync(new("periodic", "Periodic", true,
+            LocalAutomationTaskKind.EnvironmentalOnDemandAcquisition, "environment",
+            LocalAutomationTriggerKind.Periodic, 3600, 0, "save-periodic", "owner", null), default).ConfigureAwait(false);
+        Assert.AreEqual(LocalAutomationCommandStatus.Applied, periodic.Status);
+        var reportDate = new DateOnly(2026, 10, 12);
+        var window = _planner.ResolveWindows(reportDate, LocalAutomationWindowTests.Policy(LocalAutomationSourceWindowKind.SunriseDay)).Single();
+        MoveTo(window.EarliestFinalUtc);
+        var queued = await _store.BackfillAsync(new("daily-video", reportDate, null, 1, "backfill-video", "owner", "test"),
+            default).ConfigureAwait(false);
+        Assert.AreEqual(LocalAutomationCommandStatus.Applied, queued.Status);
+        var runKey = Assert.ContainsSingle(queued.State.ActiveRuns).RunKey;
+        var configuration = new CameraAgentConfigurationAccessor();
+        using var runner = CreateRunner(configuration);
+
+        await runner.SweepAsync(default).ConfigureAwait(false);
+
+        var waiting = await _store.GetStateAsync(default).ConfigureAwait(false);
+        Assert.AreEqual(runKey, Assert.ContainsSingle(waiting.ActiveRuns).RunKey);
+        Assert.AreEqual(LocalAutomationRunOutcome.Queued, Assert.ContainsSingle(waiting.ActiveRuns).Outcome);
+        Assert.IsFalse(waiting.Runs.Any(static run => run.DefinitionId == "daily-stills"));
+        Assert.AreEqual("periodic", Assert.ContainsSingle(_registry.Executed).Definition.DefinitionId);
+        Assert.IsTrue(waiting.Runs.Any(static run => run.DefinitionId == "periodic" && run.Outcome == LocalAutomationRunOutcome.Succeeded));
+
+        configuration.SetConfiguration(NightlyProductFixture.Configuration());
+        await runner.SweepAsync(default).ConfigureAwait(false);
+
+        var after = await _store.GetStateAsync(default).ConfigureAwait(false);
+        Assert.IsEmpty(after.ActiveRuns);
+        Assert.AreEqual(LocalAutomationRunOutcome.Succeeded, after.Runs.Single(run => run.RunKey == runKey).Outcome);
+        Assert.HasCount(3, _registry.Executed);
+        Assert.IsTrue(_registry.Executed.Any(static occurrence => occurrence.Definition.DefinitionId == "daily-stills"));
+        Assert.IsTrue(_registry.Executed.Any(static occurrence => occurrence.Definition.DefinitionId == "daily-video"));
+    }
 
     [TestInitialize]
     public async Task InitializeAsync()
@@ -461,16 +503,17 @@ public sealed class LocalAutomationOccurrenceStoreTests : IDisposable
         Assert.AreEqual(windows[2].IdentitySha256, _registry.Executed[^1].SourceWindow!.IdentitySha256);
     }
 
-    private LocalAutomationRunnerService CreateRunner() => new(_store, _registry, _captures,
+    private LocalAutomationRunnerService CreateRunner(ICameraAgentConfigurationAccessor? configuration = null) => new(_store, _registry, _captures,
         Options.Create(new CameraAgentHostOptions()), _time,
-        NullLogger<LocalAutomationRunnerService>.Instance, windowPlanner: _planner);
+        NullLogger<LocalAutomationRunnerService>.Instance, windowPlanner: _planner, installedConfiguration: configuration);
 
     private void MoveTo(DateTimeOffset utc) => _time.Advance(utc - _time.GetUtcNow());
 
-    private async Task SaveAsync(string id, LocalAutomationSourceWindowKind kind, long version = 0, TimeSpan? settle = null)
+    private async Task SaveAsync(string id, LocalAutomationSourceWindowKind kind, long version = 0, TimeSpan? settle = null,
+        LocalAutomationTaskKind taskKind = LocalAutomationTaskKind.StillImageGeneration)
     {
         var policy = LocalAutomationWindowTests.Policy(kind) with { ProcessingSettleAllowance = settle ?? TimeSpan.Zero };
-        var result = await _store.SaveAsync(new(id, id, true, LocalAutomationTaskKind.StillImageGeneration,
+        var result = await _store.SaveAsync(new(id, id, true, taskKind,
             "test-rig", LocalAutomationTriggerKind.SourceWindowClosed, 1, version, Guid.NewGuid().ToString("N"),
             "owner", "test schedule", policy), CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(LocalAutomationCommandStatus.Applied, result.Status);

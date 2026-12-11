@@ -67,6 +67,7 @@ public sealed partial class ArchitectureBoundaryTests
         "coverlet",
         "Testcontainers",
         "Microsoft.AspNetCore.Mvc.Testing",
+        "Microsoft.Extensions.TimeProvider.Testing",
         "FluentAssertions",
         "Moq",
         "bunit"

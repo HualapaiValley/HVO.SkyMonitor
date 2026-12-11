@@ -45,7 +45,7 @@ internal sealed class CaptureProcessingStateRefreshService(
         if (graphOperations is not null)
         {
             ObserveActiveRevision(
-                await graphOperations.FindSupersededActiveRevisionAsync(cancellationToken).ConfigureAwait(false));
+                await graphOperations.FindSupersededActiveRevisionAsync(cancellationToken, state).ConfigureAwait(false));
             ObserveActiveStoragePolicy(
                 await graphOperations.FindActiveStoragePolicyMismatchAsync(cancellationToken).ConfigureAwait(false));
         }

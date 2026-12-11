@@ -81,9 +81,10 @@ internal static class SiloInfrastructureFixture
         root = StorageRootIdentity.CanonicalPath(root);
         var bucket = GetOrCreateBucket(root);
 
-        var settings = new ConfigurationBuilder()
-            .AddConfiguration(configuration)
-            .AddInMemoryCollection(new Dictionary<string, string?> { [rootSetting] = root })
+        IConfigurationBuilder builder = configuration is ConfigurationManager manager
+            ? manager
+            : new ConfigurationBuilder().AddConfiguration(configuration);
+        var settings = builder.AddInMemoryCollection(new Dictionary<string, string?> { [rootSetting] = root })
             .AddInMemoryCollection(bucket.Configuration).Build();
         services.TryAddSingleton<IConfiguration>(settings);
         var hasCapacityOverride = services.Any(service => service.ServiceType == typeof(IStorageCapacityProvider));

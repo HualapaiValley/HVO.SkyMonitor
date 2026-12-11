@@ -19,9 +19,11 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<CaptureProcessingPipelineFactory> _logger;
     private readonly CaptureProcessingTelemetry _telemetry;
+    private readonly CaptureProcessingState? _processingState;
     private readonly Dictionary<string, CaptureProcessingStepRegistration> _registrationsByAlias = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CaptureProcessingStepRegistration> _registrationsByCanonicalAlias = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Type, CaptureProcessingStepRegistration> _registrationsByType = new();
+    private CapturePipelineConfig? _filePipeline;
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
     {
         PropertyNameCaseInsensitive = true,
@@ -35,11 +37,13 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
         IServiceProvider serviceProvider,
         IEnumerable<CaptureProcessingStepRegistration> registrations,
         ILogger<CaptureProcessingPipelineFactory> logger,
-        CaptureProcessingTelemetry telemetry)
+        CaptureProcessingTelemetry telemetry,
+        CaptureProcessingState? processingState = null)
     {
         _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
+        _processingState = processingState;
 
         ArgumentNullException.ThrowIfNull(registrations);
 
@@ -60,6 +64,11 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
         .Order(StringComparer.Ordinal)
         .ToArray();
 
+    public void SetFilePipeline(CapturePipelineConfig pipeline) => Volatile.Write(ref _filePipeline, pipeline);
+
+    void ICaptureProcessingPipelineFactory.RecordStartupPresentationOmissions(CaptureProcessingGraph graph)
+        => _processingState?.SetPresentationOmissions(graph.PresentationOmissions);
+
     public CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config)
         => PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);
 
@@ -73,6 +82,17 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
 
     public CaptureProcessingPlanPreview PreviewRetainedPlan(CameraModuleConfig config)
         => PreviewPlan(config, CaptureProcessingGraphCompilation.RetainedCapture);
+
+    public CaptureProcessingPlanPreview PreviewActiveProfilePlan(CameraModuleConfig config)
+        => PreviewRetainedPlan(ProjectInstallerPresentation(config.Pipeline) is { } projected
+            ? config with { Pipeline = projected }
+            : config);
+
+    private CapturePipelineConfig? ProjectInstallerPresentation(CapturePipelineConfig pipeline)
+        => Volatile.Read(ref _filePipeline) is { } filePipeline &&
+           pipeline.Steps.Any(static step => InstallerPresentationGraph.IsRetiredLayer(step.Type))
+            ? InstallerPresentationGraph.ProjectSavedPipeline(pipeline, filePipeline)
+            : null;
 
     private CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config, CaptureProcessingGraphCompilation compilation)
     {
@@ -174,6 +194,10 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
         var stopwatch = Stopwatch.StartNew();
         using var activity = CaptureProcessingTelemetry.ActivitySource.StartActivity("processing-graph.validate");
         ArgumentNullException.ThrowIfNull(config);
+        var projectedPipeline = compilation is CaptureProcessingGraphCompilation.ActiveProfile or CaptureProcessingGraphCompilation.ConfiguredBootstrap
+            ? ProjectInstallerPresentation(config.Pipeline)
+            : null;
+        if (projectedPipeline is not null) config = config with { Pipeline = projectedPipeline };
         var dependencyPolicy = config.Pipeline.DependencyPolicy;
         if (compilation != CaptureProcessingGraphCompilation.Proposal)
             dependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(dependencyPolicy);
@@ -266,10 +290,11 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
                 configured.Add((effectiveConfig, step));
             }
 
-            CapturePipelineConfig? loadedPipeline = null;
+            var loadedPipeline = projectedPipeline;
+            ImmutableArray<string> presentationOmissions = [];
             if (retired.Length > 0)
             {
-                configuredSteps = OmitRetiredNodesAndBrokenInputs(retired, configuredSteps, configured);
+                configuredSteps = OmitRetiredNodesAndBrokenInputs(retired, configuredSteps, configured, out presentationOmissions);
                 if (explicitV2) explicitSteps = ValidateExplicitConfiguration(configuredSteps);
                 loadedPipeline = config.Pipeline with { Steps = configuredSteps };
             }
@@ -390,7 +415,11 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
             activity?.SetStatus(ActivityStatusCode.Ok);
             _logger.CaptureProcessingGraphValidated(nodes.Count);
             _logger.CaptureProcessingPipelineBuilt(nodes.Count);
-            return new CaptureProcessingGraph(nodes, sharedPlan, previousAstrometryPlan, catalog) { LoadedPipeline = loadedPipeline };
+            return new CaptureProcessingGraph(nodes, sharedPlan, previousAstrometryPlan, catalog)
+            {
+                LoadedPipeline = loadedPipeline,
+                PresentationOmissions = presentationOmissions
+            };
         }
         catch
         {
@@ -479,13 +508,8 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
     private static bool IsRetiredPresentationKind(string? type)
     {
         // Match the removed aliases and legacy CLR spellings only at the load boundary.
-        if (string.IsNullOrWhiteSpace(type)) return false;
-        var implementation = type.Split(',', 2)[0].Trim();
-        var kind = implementation[(implementation.LastIndexOf('.') + 1)..];
-        return kind.Equals("ScenePresentationLayer", StringComparison.OrdinalIgnoreCase) ||
-            kind.Equals("ScenePresentationLayerCaptureProcessingStep", StringComparison.OrdinalIgnoreCase) ||
-            kind.Equals("EnvironmentPresentationLayer", StringComparison.OrdinalIgnoreCase) ||
-            kind.Equals("EnvironmentPresentationLayerCaptureProcessingStep", StringComparison.OrdinalIgnoreCase) ||
+        var kind = InstallerPresentationGraph.UnqualifiedKind(type);
+        return InstallerPresentationGraph.IsRetiredLayer(type) ||
             kind.Equals("Annotation", StringComparison.OrdinalIgnoreCase) ||
             kind.Equals("AnnotationCaptureProcessingStep", StringComparison.OrdinalIgnoreCase) ||
             kind.Equals("projected-annotation-v5", StringComparison.OrdinalIgnoreCase);
@@ -494,9 +518,11 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
     private CaptureProcessingStepConfig[] OmitRetiredNodesAndBrokenInputs(
         IReadOnlyList<CaptureProcessingStepConfig> retired,
         IReadOnlyList<CaptureProcessingStepConfig> remaining,
-        List<(CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> configured)
+        List<(CaptureProcessingStepConfig Config, ICaptureProcessingStep Step)> configured,
+        out ImmutableArray<string> presentationOmissions)
     {
         var omitted = retired.Select(ConfiguredId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var lostPresentation = retired.Any(static step => step.Enabled != false);
         foreach (var step in retired)
         {
             _logger.CaptureProcessingRetiredNodeIgnored(ConfiguredId(step), step.Type);
@@ -522,6 +548,8 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
                     omitted.Add(item.Step.Name);
                     active.Remove(item.Step.Name);
                     configured.RemoveAt(index);
+                    lostPresentation |= item.Step is OverlayManifestCaptureProcessingStep or
+                        ICaptureProcessingGraphStep { OutputRole: FrameArtifactRole.Preview or FrameArtifactRole.AnnotatedPreview };
                     (item.Step as IDisposable)?.Dispose();
                     _logger.CaptureProcessingDependentNodeIgnored(item.Step.Name);
                     changed = true;
@@ -533,6 +561,7 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
             }
         } while (changed);
 
+        presentationOmissions = lostPresentation ? [.. omitted.Order(StringComparer.OrdinalIgnoreCase)] : [];
         return remaining.Where(step => !omitted.Contains(ConfiguredId(step)))
             .Select(step => step.DependsOn?.Any(omitted.Contains) == true
                 ? step with { DependsOn = step.DependsOn.Where(id => !omitted.Contains(id)).ToArray() }

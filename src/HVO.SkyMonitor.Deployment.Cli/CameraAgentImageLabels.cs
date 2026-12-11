@@ -7,6 +7,7 @@ namespace HVO.SkyMonitor.Deployment;
 internal static class CameraAgentImageLabels
 {
     public const string FirstBootContractLabel = "io.hvo.skymonitor.first-boot-contract";
+    public const string ConfigurationDefaultsLabel = "io.hvo.skymonitor.configuration-defaults";
 
     public static ImageInstallationIdentity Identity(
         string source,

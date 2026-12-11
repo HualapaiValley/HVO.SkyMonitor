@@ -1,0 +1,1 @@
+- Operators can qualify CameraAgent Silo and rehearse the disposable canary using a pinned development commit and verified local artifact digests. (#1974)

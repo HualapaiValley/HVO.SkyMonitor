@@ -54,8 +54,12 @@ are for 12-bit native values. No frame histogram or percentile changes the
 transfer. The durable output records `fixed-display-transfer` version
 `fixed-native-levels-gamma-v1` and the exact recipe identity.
 
-After verifying a published fixed preview, pin its source recipe identity and
-rig profile in host configuration:
+The [installer](deployment-installer.md#nightly-products-and-time-lapses)
+enables still-product generation using the active graph's durable fixed-preview
+recipe and the active rig. It seeds enabled keogram, star trail, and daily
+summary definitions in the local automation store. For a manually managed host,
+verify a published fixed preview and pin its source recipe identity and rig
+profile in host configuration:
 
 ```json
 {

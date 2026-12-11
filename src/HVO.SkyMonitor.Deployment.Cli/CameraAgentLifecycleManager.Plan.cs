@@ -59,7 +59,8 @@ internal sealed partial class CameraAgentLifecycleManager
         InstanceManifest manifest,
         ImageInstallationIdentity candidate,
         bool rollback,
-        HostPrerequisiteReport? hostLimits)
+        HostPrerequisiteReport? hostLimits,
+        ConfigurationTransition? configuration)
     {
         var resources = rollback ? manifest.Resources : CameraAgentContainerResources.UpgradeTarget(manifest.Resources);
         var limits = resources is null
@@ -75,10 +76,17 @@ internal sealed partial class CameraAgentLifecycleManager
         var items = new List<DeploymentPlanItem>
         {
             new(DeploymentPlanAction.Change, "container", Container(manifest),
-                $"image {manifest.Image.ImageId} to {candidate.ImageId}, {limits}; capture is paused and drained first"),
+                candidate.ImageId == manifest.Image.ImageId
+                    ? $"recreate on image {candidate.ImageId}, {limits}; capture is paused and drained first"
+                    : $"image {manifest.Image.ImageId} to {candidate.ImageId}, {limits}; capture is paused and drained first"),
             new(DeploymentPlanAction.Change, "file", Path.Combine(paths.ConfigRoot, "compose", "compose.yml"), "Compose model"),
             new(DeploymentPlanAction.Change, "file", paths.ManifestPath, "instance manifest")
         };
+        if (configuration is not null)
+        {
+            items.Add(new(DeploymentPlanAction.Change, "file", ConfigurationPath(paths),
+                rollback ? "restore the previous presentation configuration" : "migrate retired presentation steps"));
+        }
         items.Add(new(DeploymentPlanAction.Create, "snapshot", Path.Combine(paths.OperationsRoot, "lifecycle"),
             "the small databases, before the candidate starts"));
         items.Add(new(DeploymentPlanAction.Unchanged, "folder", paths.StateRoot,

@@ -18,7 +18,7 @@ the `orbital-elements` health entry and the metrics remain available.
 
 CelesTrak GP is a public HTTPS source and needs no credentials.
 
-- The request carries only the fixed User-Agent, `Accept: text/csv, text/plain; q=0.9`
+- The request carries only the fixed User-Agent, `Accept: text/csv, application/csv, text/plain; q=0.9`
   and `Accept-Encoding: gzip`. It never sends a cookie, an `Authorization` header or a
   conditional header.
 - The named HttpClient disables cookies, pre-authentication and handler credentials.
@@ -51,6 +51,7 @@ The private refresh starts at its next seeded UTC minute in `:05`–`:24` or
 and CameraAgent using that account so there is only one GP polling authority.
 Each attempt makes one TLS login POST
 and, after obtaining an in-memory session cookie, at most one fixed GP GET.
+The GP GET uses the shared [CSV response rules](#provider-policy).
 The whole exchange has one deadline of at most 30 seconds. The next admission
 is at least one hour after the previous attempt settled. The client follows no
 redirects, retries or conditional requests. It checks a bounded login
@@ -58,8 +59,10 @@ response in memory and discards it, HTTP validators and the session after
 the exchange.
 
 A non-200 response or unusable authentication session halts the private
-ledger. Inspect the Space-Track refresh log for the UTC halt timestamp and
-HTTP status, then investigate the refusal before resuming. With a verified
+ledger. An unexpected GP media type halts the provider before reading the
+body and records `orbital.space-track-unexpected-session-response`.
+Inspect the Space-Track refresh log for the UTC halt timestamp and HTTP
+status, then investigate the refusal before resuming. With a verified
 credential and access, set
 `CameraAgent__OrbitalElements__SpaceTrack__ResumeHaltSinceUtc` to that exact
 UTC timestamp and restart. Only the matching halt is resumed, once. Remove
@@ -77,10 +80,11 @@ or newest epoch.
 The private directory carries its own database, immutable CSV, normalized
 payloads and manifests. Keep any private backup at the account holder's
 site. Do not attach Space-Track data or derived planning results to public
-issues, releases or remote exports. See the approved source policy and
-the verification procedure for authenticated access.
+issues, releases or remote exports. The qualification record includes the
+successful authenticated poll after PR #2491 and the isolated verification
+procedure.
 [#527 policy](../planning/orbital-data-decision-527.md#optional-space-track)
-· [Qualification](../validation/orbital-source-closure-527.md)
+· [Live verification](../validation/orbital-source-closure-527.md#live-space-track-verification)
 
 ## Provider Policy
 
@@ -125,8 +129,9 @@ Request facts:
 
 - The URI `https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=CSV` is fixed.
 - Dataset key: `celestrak:gp:active`.
-- Profile: `celestrak-gp-csv-v1`. The client accepts `text/csv` and `text/plain`
-  with no charset or with UTF-8. A validated CSV header identifies the OMM columns.
+- Profile: `celestrak-gp-csv-v1`. Both GP clients accept `text/csv`, `application/csv`
+  and `text/plain` with no charset or with UTF-8. A validated CSV header identifies
+  the OMM columns.
 - User-Agent: `HVO.SkyMonitor.CameraAgent/<version>`, with build metadata removed.
 - Bounds: a client deadline of at most 30 s, at most 32 MiB on the wire and 32 MiB
   decoded. The request asks for gzip, and a response must be either gzip or

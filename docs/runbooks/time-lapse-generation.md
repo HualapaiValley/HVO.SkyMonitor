@@ -104,8 +104,11 @@ quota refusal fails generation while acquisition continues.
 
 ## CameraAgent configuration
 
-The feature is disabled by default. Configure the `CameraAgent:TimeLapses`
-section alongside the existing capture configuration, for example:
+The [installer](deployment-installer.md#nightly-products-and-time-lapses)
+enables time-lapse generation for the active rig and seeds an enabled daily
+definition. The runtime image includes FFmpeg and ffprobe. For a manually
+managed host, enable the feature in `CameraAgent:TimeLapses` and supply the
+encoder and probe paths:
 
 ```json
 {

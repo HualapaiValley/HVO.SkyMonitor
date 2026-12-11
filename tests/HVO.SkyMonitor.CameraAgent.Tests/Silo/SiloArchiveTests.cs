@@ -1,7 +1,10 @@
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Amazon.S3;
 using Amazon.S3.Model;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
@@ -12,6 +15,215 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 public sealed class SiloArchiveTests
 {
     public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    public void ArchiveTransportRetiresPooledConnectionsForDnsRefresh()
+    {
+        using var handler = SiloArchiveTransport.CreateHandler(new X509ChainPolicy());
+        Assert.IsTrue(handler.PooledConnectionLifetime >= TimeSpan.FromMinutes(2));
+        Assert.IsTrue(handler.PooledConnectionLifetime <= TimeSpan.FromMinutes(5));
+    }
+
+    [TestMethod]
+    public async Task CompletingImmediateProfileFailureDoesNotResumeJoinedReaderInline()
+    {
+        var token = CancellationToken.None;
+        var marker = new SiloArchiveMarker(SiloArchiveStore.MarkerFormat, SiloArchiveFixture.StoreId, SiloArchiveFixture.Bucket,
+            new string('a', 64), SiloArchiveStore.RetentionPolicy);
+        var client = new Mock<IAmazonS3>(MockBehavior.Strict);
+        using var store = new SiloArchiveStore(client.Object, marker, TimeProvider.System, Mock.Of<IDisposable>());
+        var ownerThread = Environment.CurrentManagedThreadId;
+        var startingOwner = true;
+        Task? joinedReader = null;
+        Task<bool>? resumedInline = null;
+        client.Setup(s3 => s3.GetBucketVersioningAsync(It.IsAny<GetBucketVersioningRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                // Join the published check before the initiating reader publishes its already-completed S3 task.
+                joinedReader = store.VerifyReadProfileAsync(token).AsTask();
+                resumedInline = joinedReader.ContinueWith(_ => Environment.CurrentManagedThreadId == ownerThread && startingOwner,
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                return Task.FromException<GetBucketVersioningResponse>(new AmazonS3Exception("Fixture refused credentials.")
+                {
+                    StatusCode = HttpStatusCode.Forbidden
+                });
+            });
+        client.Setup(s3 => s3.Dispose());
+
+        var owner = store.VerifyReadProfileAsync(token).AsTask();
+        startingOwner = false;
+
+        Assert.IsNotNull(joinedReader);
+        Assert.IsNotNull(resumedInline);
+        var ownerFailure = await Assert.ThrowsExactlyAsync<SiloArchiveException>(() => owner).ConfigureAwait(false);
+        var joinedFailure = await Assert.ThrowsExactlyAsync<SiloArchiveException>(() => joinedReader).ConfigureAwait(false);
+        Assert.AreEqual("archive-credentials-refused", ownerFailure.Reason);
+        Assert.AreEqual(ownerFailure.Reason, joinedFailure.Reason);
+        Assert.IsFalse(await resumedInline.ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task RestoreReadersShareOneProfileCheckUntilInvalidationExpiryOrReconfiguration()
+    {
+        var token = TestContext.CancellationToken;
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        var clock = new FakeTimeProvider(SiloHarness.Start);
+        var checks = 0;
+        fixture.BeforeProfileCheckAsync = _ =>
+        {
+            Interlocked.Increment(ref checks);
+            return Task.CompletedTask;
+        };
+        using var pool = new SiloArchiveReadPool(clock);
+        var connection = SiloArchiveStore.ReadConnection(fixture.Settings, fixture.Marker);
+        using var first = pool.Rent(connection);
+        using var second = pool.Rent(connection);
+        Assert.AreSame(first.Store, second.Store);
+        await Task.WhenAll(first.Store.VerifyReadProfileAsync(token).AsTask(),
+            second.Store.VerifyReadProfileAsync(token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(1, checks);
+
+        first.Store.InvalidateReadProfile();
+        fixture.UnavailableKey = SiloArchiveStore.MarkerKey;
+        await Assert.ThrowsExactlyAsync<SiloArchiveException>(() => second.Store.VerifyReadProfileAsync(token).AsTask()).ConfigureAwait(false);
+        fixture.UnavailableKey = null;
+        await first.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(3, checks);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await second.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        using var replacement = pool.Rent(connection with { AccessKey = "ReplacementReader" });
+        Assert.AreNotSame(first.Store, replacement.Store);
+        await replacement.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        await first.Store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(5, checks);
+    }
+
+    [TestMethod]
+    public async Task InvalidatingInFlightProfileRequiresFreshVerificationBeforeAnyReaderSucceeds()
+    {
+        var token = TestContext.CancellationToken;
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        using var store = SiloArchiveStore.Create(fixture.Settings, new FakeTimeProvider(SiloHarness.Start));
+        var oldCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishOldCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var freshCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishFreshCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        fixture.BeforeProfileCheckAsync = requestToken => Interlocked.Increment(ref checks) switch
+        {
+            1 => SignalAndWaitAsync(oldCheckStarted, finishOldCheck, requestToken),
+            2 => SignalAndWaitAsync(freshCheckStarted, finishFreshCheck, requestToken),
+            _ => Task.CompletedTask
+        };
+
+        var first = store.VerifyReadProfileAsync(token).AsTask();
+        try
+        {
+            await oldCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            var joinedOldCheck = store.VerifyReadProfileAsync(token).AsTask();
+            store.InvalidateReadProfile();
+            finishOldCheck.SetResult();
+
+            // Only the original readers can launch the fresh check, after the stale success.
+            await freshCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            var joinedFreshCheck = store.VerifyReadProfileAsync(token).AsTask();
+            Assert.IsFalse(first.IsCompleted);
+            Assert.IsFalse(joinedOldCheck.IsCompleted);
+            Assert.IsFalse(joinedFreshCheck.IsCompleted);
+            finishFreshCheck.SetResult();
+            await Task.WhenAll(first, joinedOldCheck, joinedFreshCheck).WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            await store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(2, checks);
+        }
+        finally
+        {
+            finishOldCheck.TrySetResult();
+            finishFreshCheck.TrySetResult();
+        }
+
+        static Task SignalAndWaitAsync(TaskCompletionSource entered, TaskCompletionSource resume, CancellationToken cancellationToken)
+        {
+            entered.SetResult();
+            return resume.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    [TestMethod]
+    public async Task ConcurrentRestoreReadersShareOneUnreachableCheckAndRecoverImmediately()
+    {
+        var token = TestContext.CancellationToken;
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        using var store = SiloArchiveStore.Create(fixture.Settings, new FakeTimeProvider(SiloHarness.Start));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        fixture.BeforeProfileCheckAsync = async requestToken =>
+        {
+            Interlocked.Increment(ref checks);
+            entered.TrySetResult();
+            await resume.Task.WaitAsync(requestToken).ConfigureAwait(false);
+        };
+        fixture.DisconnectKey = SiloArchiveStore.MarkerKey;
+
+        var first = store.VerifyReadProfileAsync(token).AsTask();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        var waiting = Enumerable.Range(1, SiloArchiveWorker.RestoreReadLimit - 1)
+            .Select(_ => store.VerifyReadProfileAsync(token).AsTask()).ToArray();
+        resume.SetResult();
+        foreach (var reader in waiting.Prepend(first))
+        {
+            var failure = await Assert.ThrowsExactlyAsync<SiloArchiveException>(() => reader).ConfigureAwait(false);
+            Assert.AreEqual(SiloArchiveStore.UnreachableReason, failure.Reason);
+        }
+        Assert.AreEqual(1, checks);
+
+        fixture.DisconnectKey = null;
+        await store.VerifyReadProfileAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(2, checks);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CancelingOneProfileReaderLeavesTheOtherReaderAbleToVerify(bool cancelOwner)
+    {
+        var token = TestContext.CancellationToken;
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var fixtureLifetime = fixture.ConfigureAwait(false);
+        using var store = SiloArchiveStore.Create(fixture.Settings, TimeProvider.System);
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checks = 0;
+        fixture.BeforeProfileCheckAsync = async requestToken =>
+        {
+            if (Interlocked.Increment(ref checks) != 1) return;
+            entered.SetResult();
+            await resume.Task.WaitAsync(requestToken).ConfigureAwait(false);
+        };
+
+        var first = store.VerifyReadProfileAsync(cancelOwner ? canceled.Token : token).AsTask();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        var second = store.VerifyReadProfileAsync(cancelOwner ? token : canceled.Token).AsTask();
+        await canceled.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            await Assert.ThrowsAsync<OperationCanceledException>(() => cancelOwner ? first : second).ConfigureAwait(false);
+            if (cancelOwner)
+                await second.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        }
+        finally
+        {
+            resume.SetResult();
+        }
+        if (!cancelOwner)
+            await first.ConfigureAwait(false);
+        Assert.AreEqual(cancelOwner ? 2 : 1, checks);
+    }
 
     [TestMethod]
     [DataRow("Endpoint", "http://127.0.0.1")]

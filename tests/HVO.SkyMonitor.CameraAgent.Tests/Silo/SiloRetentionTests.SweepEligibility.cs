@@ -137,6 +137,61 @@ public sealed partial class SiloRetentionTests
     }
 
     [TestMethod]
+    public async Task SoftPressureExpiresOnlyAuthorizedUnpinnedRolesWhileCaptureContinues()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var store = new TestRemoval(silo.Local);
+        var physical = Healthy;
+        var budget = new SiloDiskBudget(() => physical, SiloDiskBudget.GiB, 1, 1, SiloDiskBudget.GiB);
+        var retention = Open(silo, store, budget);
+        var pinned = await PublishIssueProductsAsync(silo, "pinned", SiloHarness.Start, token).ConfigureAwait(false);
+        var other = await PublishIssueProductsAsync(silo, "other", SiloHarness.Start, token).ConfigureAwait(false);
+        var pending = await silo.Index.ReadRoleAsync(new(SiloIdentityKind.Member, "other-raw", "1"), token).ConfigureAwait(false);
+        Assert.IsNotNull(pending);
+        // The bytes have reached the archive but no verified receipt or copy is in the catalog yet.
+        var pendingReplica = silo.ReplicateToArchive(new(pending.Role.Kind, pending.Role.Id, pending.Role.Revision,
+            pending.Sha256, pending.Length), other[^1]);
+        var pin = new SiloRoleKey(SiloIdentityKind.Member, "pinned-raw", "1");
+        await retention.SetPinAsync("pressure-pin", pin, true, "operator", token).ConfigureAwait(false);
+        await retention.SetPolicyAsync(new(false, [new("raw", ExpireUnderPressure: true)]), token).ConfigureAwait(false);
+        Assert.AreEqual("no-eligible-versions", await SweepAsync(retention, token).ConfigureAwait(false));
+
+        var (thresholds, _, _) = budget.ReadCapacity();
+        Assert.IsNotNull(thresholds);
+        physical = physical with { AvailableBytes = (long)thresholds.PressureReclamationThresholdBytes - 4096 };
+        SiloRetentionSweepDiagnostics? evaluation = null;
+        Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, NoHolds, null, token,
+            reportEvaluation: item => evaluation = item).ConfigureAwait(false));
+        Assert.IsNotNull(evaluation);
+        Assert.IsTrue(evaluation.UnderPressure);
+        Assert.AreEqual(1, evaluation.Skipped["last-copy"], "A pending archive copy confers no survivor authority.");
+        Assert.AreEqual(1, evaluation.Skipped["pin"]);
+        Assert.IsTrue(evaluation.Skipped["role-without-rule"] > 0);
+
+        await retention.SetPolicyAsync(new(false, [new("raw", ExpireUnderPressure: true, AllowLastCopyExpiry: true)]), token)
+            .ConfigureAwait(false);
+        store.BeforeDelete = _ =>
+        {
+            Assert.IsNull(budget.AdmissionRelease);
+            using var capture = budget.TryReserve(SiloSpacePurpose.Capture, 4096);
+            Assert.IsNotNull(capture);
+            return Task.CompletedTask;
+        };
+        Assert.AreEqual("deleted", await SweepAsync(retention, token).ConfigureAwait(false));
+        Assert.AreEqual("no-eligible-versions", await SweepAsync(retention, token).ConfigureAwait(false));
+        Assert.AreEqual(1, store.Deletes);
+        foreach (var locator in pinned.Concat(other))
+        {
+            using var version = await store.OpenVersionAsync(locator.Key, locator.VersionId, token).ConfigureAwait(false);
+            Assert.AreEqual(locator == other[^1] ? SiloOpenStatus.NoSuchVersion : SiloOpenStatus.Found, version.Status);
+        }
+        using var archived = await silo.Archive.OpenVersionAsync(pendingReplica.Locator.Key, pendingReplica.Locator.VersionId, token)
+            .ConfigureAwait(false);
+        Assert.AreEqual(SiloOpenStatus.Found, archived.Status);
+    }
+
+    [TestMethod]
     public async Task SweepCountsPlannerSkipsAndNewHoldsAtTheDeleteFence()
     {
         var token = TestContext.CancellationToken;

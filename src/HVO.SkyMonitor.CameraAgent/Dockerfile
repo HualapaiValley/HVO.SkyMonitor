@@ -107,13 +107,26 @@ COPY --from=build /app/publish /
 FROM ${DOTNET_ASPNET_IMAGE}
 WORKDIR /app
 
-# Install health-check and ASI SDK runtime dependencies. The proprietary SDK is mounted separately.
-# Freeze package bytes for both native architectures. Advance this snapshot with dependency updates;
-# never replace it with a moving mirror, even when the base-image digest remains pinned.
-RUN sed -i -E 's@https?://[^ ]*(archive.ubuntu.com/ubuntu/?|security.ubuntu.com/ubuntu/?|ports.ubuntu.com/ubuntu-ports/?)@https://snapshot.ubuntu.com/ubuntu/20261021T000000Z@g' /etc/apt/sources.list.d/ubuntu.sources \
-    && awk '/^URIs:/ { count++; if (NF < 2) bad=1; for (i=2; i<=NF; i++) if ($i !~ /^https:\/\/snapshot\.ubuntu\.com\/ubuntu\/[0-9]+T[0-9]+Z\/?$/) bad=1 } END { exit (count == 0 || bad) }' /etc/apt/sources.list.d/ubuntu.sources \
+# Install health-check, time-lapse encoding and ASI SDK runtime dependencies. The proprietary SDK is mounted separately.
+# Freeze package bytes by default for both native architectures. Advance the snapshot with dependency updates.
+# The manual ARM64 advisory workflow can opt into regular Ubuntu mirrors during a snapshot outage.
+ARG HVO_APT_SOURCE=snapshot
+RUN case "${HVO_APT_SOURCE}" in \
+        snapshot) \
+            sed -i -E 's@https?://[^ ]*(archive.ubuntu.com/ubuntu/?|security.ubuntu.com/ubuntu/?|ports.ubuntu.com/ubuntu-ports/?)@https://snapshot.ubuntu.com/ubuntu/20261021T000000Z@g' /etc/apt/sources.list.d/ubuntu.sources \
+            && awk '/^URIs:/ { count++; if (NF < 2) bad=1; for (i=2; i<=NF; i++) if ($i !~ /^https:\/\/snapshot\.ubuntu\.com\/ubuntu\/[0-9]+T[0-9]+Z\/?$/) bad=1 } END { exit (count == 0 || bad) }' /etc/apt/sources.list.d/ubuntu.sources ;; \
+        ubuntu-mirror-unpinned) \
+            awk 'function check_uris() { for (i=1; i<=NF; i++) if ($i !~ /^https?:\/\/(archive\.ubuntu\.com\/ubuntu|security\.ubuntu\.com\/ubuntu|ports\.ubuntu\.com\/ubuntu-ports)\/?$/) bad=1 } \
+                tolower($0) ~ /^uris[[:blank:]]*:/ { count++; sub(/^[^:]+:/, ""); if (NF == 0) bad=1; uris=1; check_uris(); next } \
+                /^#/ { next } \
+                /^[[:blank:]]/ && uris { check_uris(); next } \
+                { uris=0 } \
+                END { exit (count == 0 || bad) }' /etc/apt/sources.list.d/ubuntu.sources \
+            && printf '%s\n' 'built from regular Ubuntu mirror, NOT the date-pinned snapshot' ;; \
+        *) printf '%s\n' 'HVO_APT_SOURCE must be snapshot or ubuntu-mirror-unpinned.' >&2; exit 64 ;; \
+    esac \
     && apt-get -o Acquire::Check-Valid-Until=false update \
-    && apt-get install -y --no-install-recommends curl libusb-1.0-0 \
+    && apt-get install -y --no-install-recommends curl ffmpeg libusb-1.0-0 \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/cache/ldconfig/aux-cache \
     && rm -f /var/lib/dpkg/status-old /var/lib/apt/extended_states \
     && find /var/log -type f -delete

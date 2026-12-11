@@ -754,7 +754,11 @@ Contract:
 - No charge is recorded without a reliable intent and allocation link, for an unknown allocation, or for bytes that
   were never allocated. A charge never predicts physical bytes; only the filesystem and trash observations above show
   actual reclamation.
-- If sweeps make no physical progress, further expiry stops and the pressure pause holds admission.
+- The soft pressure threshold starts eligible expiry while capture continues. Above the hard admission floor,
+  allow both staging queues their configured byte limit and 615 seconds of worst-case capture allocation,
+  plus the recovery margin. The window covers the 15-second sweep interval and the 600-second physical reclaim budget.
+  If sweeps make no physical progress, further expiry stops at the reclaim-ledger limits. Admission holds at
+  the existing hard floor and resumes at its existing hysteresis boundary.
 - When CameraAgent can read the Silo data filesystem, set `CameraAgent:Silo:DataRoot` to its visible path. Retention
   samples that filesystem and the Silo trash directory independently of the CameraAgent State filesystem. Exact
   allocation that cannot be attributed to an individual Silo version carries a count and zero estimated bytes.

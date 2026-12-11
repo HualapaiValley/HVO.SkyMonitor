@@ -26,6 +26,7 @@ internal static class CameraAgentLifecycleEndpoints
         group.MapGet("/silo/archive", ReadArchiveStatus);
         group.MapGet("/silo/archive/publication", FindArchivePublicationAsync);
         group.MapPost("/silo/archive/read", ReadArchiveAsync);
+        group.MapSiloStatusEndpoint(IsAuthorized);
         group.MapSiloRetentionEndpoints(IsAuthorized);
         group.MapSiloRestoreEndpoints(IsAuthorized);
         return endpoints;
@@ -79,8 +80,31 @@ internal static class CameraAgentLifecycleEndpoints
         context.Response.RegisterForDispose(downloaded);
         if (downloaded.Content is { } content)
         {
-            context.Response.Headers["X-HVO-Content-Sha256"] = downloaded.Sha256;
-            return Results.Stream(content, "application/octet-stream");
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = context.Response;
+            var remaining = content.Length - content.Position;
+            response.ContentLength = remaining;
+            response.ContentType = "application/octet-stream";
+            response.Headers["X-HVO-Content-Sha256"] = downloaded.Sha256;
+            response.Headers["X-HVO-Object-Version-Id"] = downloaded.VersionId;
+            var writer = response.BodyWriter;
+            while (remaining > 0)
+            {
+                var count = (int)Math.Min(256 * 1024, remaining);
+                var read = await content.ReadAsync(writer.GetMemory(count)[..count], cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                    throw new EndOfStreamException("The verified archive scratch file ended before its content length.");
+                writer.Advance(read);
+                remaining -= read;
+                var flush = await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+                if (flush.IsCanceled || flush.IsCompleted)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (remaining > 0 || flush.IsCanceled) context.Abort();
+                    break;
+                }
+            }
+            return Results.Empty;
         }
         var status = downloaded.State switch
         {

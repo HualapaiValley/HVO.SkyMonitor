@@ -302,7 +302,25 @@ public sealed record LifecycleOperationState(
     bool DeepSkyTransition = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SignedReleaseChecksumsSha256 = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? SiloReinstallResumeOwner = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CaptureWasRunning = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CaptureWasRunning = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LifecycleConfigurationChange? ConfigurationChange { get; init; }
+}
+
+/// <summary>Identities that authenticate the retained camera configuration across an image transaction.</summary>
+public sealed record LifecycleConfigurationChange(
+    LifecycleConfigurationIdentity Original,
+    string OriginalFileSha256,
+    LifecycleConfigurationIdentity Candidate);
+
+public sealed record LifecycleConfigurationIdentity(
+    string ConfigurationSha256,
+    string RigProfileSha256,
+    string ScheduleSha256,
+    string RigProfileName,
+    string RigProfileVersion,
+    string ScheduleSchemaVersion);
 
 /// <summary>
 /// What a snapshot restore covers, journaled before it replaces any store so that an interrupted retry still knows it:

@@ -42,7 +42,7 @@ internal static class CameraConfigurationDefaults
     /// The CameraAgent image label that declares the newest configuration-default generation the image runs, such as
     /// <c>installer-defaults-4</c>. An image without it declares none.
     /// </summary>
-    public const string ImageLabel = "io.hvo.skymonitor.configuration-defaults";
+    public const string ImageLabel = CameraAgentImageLabels.ConfigurationDefaultsLabel;
 
     /// <summary>The lighting a request can name, omitted lighting first (<see cref="InstallRequest.IlluminationMode"/>).</summary>
     private static readonly string?[] IlluminationModes = [null, .. InstallRequest.IlluminationModes];
@@ -136,11 +136,17 @@ internal static class CameraConfigurationDefaults
             foreach (var mode in IlluminationModes)
             {
                 var generated = generations[index].Generate(installed with { IlluminationMode = mode }, applicationIdentity);
-                if (string.Equals(generated.Sha256, configurationSha256, StringComparison.Ordinal) &&
-                    string.Equals(generated.RigProfileSha256, rigProfileSha256, StringComparison.Ordinal) &&
-                    string.Equals(generated.ScheduleSha256, scheduleSha256, StringComparison.Ordinal))
+                if (generated.RigProfileSha256 != rigProfileSha256 || generated.ScheduleSha256 != scheduleSha256)
+                    continue;
+                if (generated.Sha256 == configurationSha256)
                 {
                     return new RecognizedConfiguration(generations[index], mode, generated);
+                }
+                if (generations[index].Number < 3 &&
+                    CameraAgentLifecycleManager.RecognizeMigratedPresentation(generated) is { } migrated &&
+                    migrated.Sha256 == configurationSha256)
+                {
+                    return new RecognizedConfiguration(generations[index], mode, migrated);
                 }
             }
         }

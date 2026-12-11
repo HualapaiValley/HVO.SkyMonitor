@@ -55,10 +55,12 @@ The Space-Track profile is `space-track-gp-csv-v1` with dataset key
 supplied, along with source-asserted `OBJECT_TYPE` values for payloads, rocket
 bodies and debris. When a payload carries an `OPS_STATUS_CODE`, `+`, `P`, `B`,
 `S` and `X` map to active and `-` maps to inactive. Absent or unrecognized
-type and status stay unknown. GP may omit operational status. The complete
-query includes potentially inactive payloads regardless of label, and does
-not infer inactivity from a name, age or absence from the CelesTrak group.
+type and status stay unknown. The live qualification response omitted
+`OPS_STATUS_CODE`, leaving every published object's operational status unknown.
+The query can return inactive payloads regardless of label. The parser never
+infers inactivity from a name, age or absence from the CelesTrak group.
 Analyst numbers 80,000–89,999 are excluded from normalized stable identities.
+[Live Space-Track qualification](../validation/orbital-source-closure-527.md#live-space-track-verification)
 
 DOT/DDOT retain the provider GP/TLE-field convention; adapter unit conversion
 matches the pinned reference initializer, with no extra factors of two/six.
@@ -224,10 +226,10 @@ clock, calibration, physical orbit and sampling errors remain separate.
 
 ## Host refresh read model
 
-The installed host refresh implements the [#527 source policy](../planning/orbital-data-decision-527.md#decision-ledger)
-approved on 2026-11-26. It is disabled by default. Its sole live input is
-`celestrak:gp:active`, CelesTrak GP CSV with OMM fields. One durable refresh
-authority serves each installation. Allow at most one fetch per two-hour
+The public host refresh implements the [#527 source policy](../planning/orbital-data-decision-527.md#decision-ledger)
+approved on 2026-11-26. It is disabled by default and uses `celestrak:gp:active`,
+CelesTrak GP CSV with OMM fields. One durable refresh authority serves each
+installation. Allow at most one fetch per two-hour
 update window, stop and report any non-200 response, and require operator
 resume. After an HTTP `5xx`, wait until both the two-hour attempt floor and
 at least 15 minutes from the recorded response have elapsed. Coordinate the

@@ -588,8 +588,8 @@ this evidence in Actions.
 
 ## Wave 4 Offline Contract Tests
 
-The six `scripts/test:wave4-*` suites cover Silo evidence, release verification,
-evidence packaging, the restore campaign, plan-verifier parity, and adoption
+The seven `scripts/test:wave4-*` suites cover Silo evidence, release verification,
+pinned development-commit evidence, evidence packaging, the restore campaign, plan-verifier parity, and adoption
 reporting. `scripts/test:silo-power-loss-windows` checks the power-loss evidence
 contract. Both workflows verify that the isolated, hash-pinned Python environment
 can import `jsonschema` 4.26.0 before running any suite.

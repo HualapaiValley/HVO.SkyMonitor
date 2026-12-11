@@ -142,8 +142,9 @@ RM-008, or obtain optional fleet candidate-ready enrollment for this slice.
 It does not resolve the technical decisions by itself.
 
 - #527's reviewed source, model and policy checkpoint preceded #1402's
-  executable contracts and portable conformance fixtures. #527 remains open
-  for broader coverage and qualification research.
+  executable contracts and portable conformance fixtures. The
+  [source qualification](validation/orbital-source-closure-527.md) records
+  the later public cadence measurements and private Space-Track verification.
 - After that approved checkpoint and #1402 delivery (or an explicitly
   coordinated stack), #528 acquisition and #529 propagation against frozen
   fixtures may proceed in parallel. #528 remains a live-integration dependency
@@ -184,7 +185,7 @@ This supersedes the historical scheduling-only manual reservations on #523,
 #529 and #1393 for these five issues. Existing claims and each issue's technical
 acceptance still govern ownership and execution. The #527 software checkpoint,
 #1402 contracts and #528 acquisition are delivered prerequisites. The
-[#527 coverage and physical qualification work](planning/orbital-data-decision-527.md#remaining-research-and-qualification)
+[physical and integrated qualification work](planning/orbital-data-decision-527.md#remaining-research-and-qualification)
 and wider #526/#530 acceptance retain their own gates. Configured-rig prediction
 and accepted measured calibration, detection, visibility and sensitivity each
 require their own evidence.

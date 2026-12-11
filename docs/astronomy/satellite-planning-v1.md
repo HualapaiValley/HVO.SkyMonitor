@@ -37,9 +37,11 @@ carries the same credit in its manifest and notice. See
 The separate refresh job fetches CelesTrak GP CSV with OMM fields at most once
 per two-hour window. A non-200 response halts refresh until operator resume.
 An HTTP `5xx` also imposes a minimum 15-minute backoff. Direct Space-Track
-refresh remains deferred. The optional supplement policy limits it to the
-site operator's own account and at most one poll per hour at a randomized
-minute. See the [orbital source decisions](../planning/orbital-data-decision-527.md#decision-ledger).
+GP refresh is an optional supplement for local planning and defaults off.
+An opted-in site uses the operator's own account and polls at most once
+per hour at a seeded minute away from the hour and half-hour.
+[Orbital source decisions](../planning/orbital-data-decision-527.md#optional-space-track)
+· [Space-Track setup](../runbooks/orbital-elements-refresh.md#optional-space-track-credentials-and-private-storage)
 
 A valid filter with zero matching records has the explicit `NoMatches` outcome.
 Its fixed UI description states matching zero and selected zero in this snapshot,

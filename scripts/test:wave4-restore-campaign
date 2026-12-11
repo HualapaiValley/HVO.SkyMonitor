@@ -26,8 +26,10 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS / "lib"))
 
 from wave4_restore_campaign import (
-    EVIDENCE, MANIFEST, MAX_EXPECTED_ITEMS_JSON, CampaignOptions, QualificationError, RestoreApi, main, run_campaign, utc_now,
+    EVIDENCE, MANIFEST, MAX_EXPECTED_ITEMS_JSON, RELEASE_CONTRACT, CampaignOptions, QualificationError, RestoreApi,
+    main, run_campaign, utc_now,
 )
+from wave4_release import commit_identity
 
 
 PATH = "/api/v1/operations/silo/restore/"
@@ -1391,6 +1393,42 @@ class CampaignTests(unittest.TestCase):
             self.assertIn("HTTP 404", failed.stderr)
             self.assertNotIn(SECRET, failed.stdout + failed.stderr)
             self.assertEqual(stat.S_IMODE((self.output / EVIDENCE).stat().st_mode), 0o600)
+    def dev_options(self, interrupt):
+        commit = "a" * 40
+        manifest_sha = "b" * 64
+        release = {**RELEASE_CONTRACT, "sourceCommit": commit, "cameraAgentImageDigest": "sha256:" + "c" * 64,
+                   "checksumsSha256": digest_bytes(f"{manifest_sha}  release.json\n".encode()),
+                   "checksumsVerified": True, "provenanceVerified": False, "ownerBuildRef": "approved fixture build",
+                   "verificationEvidence": "proof/build.json"}
+        receipt = {"verdict": "pass", "checksumsVerified": True, "attestationsVerified": False,
+                   "release": release, "assetChecksums": {"release.json": manifest_sha}}
+        return replace(self.options, release_tag=commit, release_receipt=receipt, interrupt_batch_hook=interrupt)
+
+    def test_pinned_development_restore_binds_the_observations_and_saved_checkpoints(self):
+        def bind(hook):
+            return lambda context: {**hook(context), **context["releaseIdentity"]}
+
+        options = self.dev_options(bind(self.interrupt))
+        identity = commit_identity(options.release_receipt["release"])
+        report = self.qualify(options=options, sample=bind(lambda _: TELEMETRY),
+                              restart_hook=bind(self.restart), lease_hook=bind(lambda _: LEASE_WITNESS))
+        self.assertEqual(report["verdict"], "passed")
+        self.assertNotIn("releaseTag", report)
+        manifest = self.assert_manifest("blocked")
+        self.assertEqual(commit_identity(manifest["release"]), identity)
+        for artifact in manifest["artifacts"]:
+            record = json.loads((self.output / artifact["path"]).read_bytes())
+            self.assertEqual(commit_identity(record), identity)
+
+    def test_pinned_development_restore_refuses_an_observed_image_mismatch(self):
+        options = self.dev_options(lambda context: {**self.interrupt(context), **context["releaseIdentity"]})
+
+        def wrong_image(context):
+            return {**context["releaseIdentity"], "cameraAgentImageDigest": "sha256:" + "d" * 64}
+
+        self.assert_failure("cameraAgentImageDigest",
+                            options=replace(options, restart_after_batch=None), sample=wrong_image,
+                            lease_hook=lambda context: {**LEASE_WITNESS, **context["releaseIdentity"]})
 
 
 if __name__ == "__main__":

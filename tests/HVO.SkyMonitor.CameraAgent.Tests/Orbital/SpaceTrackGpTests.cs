@@ -74,7 +74,10 @@ public sealed class SpaceTrackGpTests
     }
 
     [TestMethod]
-    public async Task LoginPostsOnlyToFixedOriginAndOnlyItsSessionReachesTheGpQuery()
+    [DataRow("text/csv")]
+    [DataRow("application/csv")]
+    [DataRow("application/csv; charset=utf-8")]
+    public async Task LoginPostsOnlyToFixedOriginAndOnlyItsSessionReachesTheGpQuery(string contentType)
     {
         var raw = SpaceTrackGpTestData.WideCsv();
         using var http = new HttpClient(new SpaceTrackGpTestData.Handler(async (request, index, token) =>
@@ -92,7 +95,8 @@ public sealed class SpaceTrackGpTests
             Assert.AreEqual(HttpMethod.Get, request.Method);
             Assert.IsNull(request.Content);
             Assert.AreEqual("session=" + SpaceTrackGpTestData.SessionMarker, request.Headers.GetValues("Cookie").Single());
-            return SpaceTrackGpTestData.Csv(raw);
+            Assert.AreEqual("text/csv, application/csv, text/plain; q=0.9", request.Headers.Accept.ToString());
+            return SpaceTrackGpTestData.Csv(raw, contentType);
         }));
         var client = SpaceTrackGpTestData.Client(http);
 
@@ -103,6 +107,39 @@ public sealed class SpaceTrackGpTests
         Assert.IsNull(result.EntityTag);
         Assert.IsNull(result.LastModified);
         Assert.DoesNotContain(SpaceTrackGpTestData.SessionMarker, result.ToString());
+    }
+
+    [TestMethod]
+    [DataRow("text/html")]
+    [DataRow("application/json")]
+    [DataRow("application/xml")]
+    [DataRow("application/octet-stream")]
+    [DataRow(null)]
+    [DataRow("")]
+    public async Task UnexpectedGpMediaTypeHaltsAuthenticationWithoutReadingTheBody(string? contentType)
+    {
+        using var handler = new SpaceTrackGpTestData.Handler((_, index, _) =>
+        {
+            if (index == 1)
+            {
+                return Task.FromResult(SpaceTrackGpTestData.Session());
+            }
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new UnreadableContent() };
+            if (contentType is not null)
+            {
+                response.Content.Headers.TryAddWithoutValidation("Content-Type", contentType);
+            }
+            return Task.FromResult(response);
+        });
+        using var http = new HttpClient(handler);
+
+        var result = await SpaceTrackGpTestData.Client(http).FetchAsync(Token).ConfigureAwait(false);
+
+        Assert.AreEqual(OrbitalFetchDisposition.AuthenticationHalt, result.Disposition);
+        Assert.AreEqual("orbital.space-track-unexpected-session-response", result.ReasonCode);
+        Assert.AreEqual("orbital.space-track-unexpected-session-response", result.Detail);
+        Assert.IsNull(result.RawBytes);
+        Assert.AreEqual(2, handler.Requests);
     }
 
     [TestMethod]
@@ -274,10 +311,10 @@ internal static class SpaceTrackGpTestData
         return response;
     }
 
-    internal static HttpResponseMessage Csv(byte[] raw)
+    internal static HttpResponseMessage Csv(byte[] raw, string contentType = "text/csv")
     {
         var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(raw) };
-        response.Content.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
+        response.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
         response.Headers.ETag = new EntityTagHeaderValue("\"" + SessionMarker + "\"");
         return response;
     }

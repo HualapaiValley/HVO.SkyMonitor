@@ -255,7 +255,15 @@ the app. Use the same values as the verified archive binding and the dedicated r
 | `AccessKey`, `SecretKey` | The scoped archive reader |
 | `ReplicationEnabled` | `true` after successful rule readback, `false` for archive-only reads |
 | `ReadScratchRoot` | Optional absolute writable physical directory for checked downloads. Defaults to CameraAgent's raw state directory. |
-| `MaximumReadBytes` | Optional per-download limit. Defaults to 512 MiB and can be set up to 5 GiB. |
+| `MaximumReadBytes` | Optional limit on a single checked download and on total scratch space reserved by concurrent checked downloads. Defaults to 512 MiB and can be set up to 5 GiB. |
+
+CameraAgent can serve up to eight checked archive downloads concurrently. Each
+response is verified against the receipt's exact version, SHA-256, and length
+before the payload is sent, and exposes the version in `X-HVO-Object-Version-Id`.
+The archive connection and its successful bucket profile check are shared
+across requests. CameraAgent refreshes the check after 30 seconds, when the
+archive configuration changes, or after a read failure indicating loss of
+trust in the profile.
 
 CameraAgent publishes and opens local captures independently of the archive. The verifier reads the archived
 publication journal entry, manifest, payloads and dependencies by exact version, computes lengths and SHA-256
@@ -328,8 +336,8 @@ validation. Keep keys out of URLs and logs.
 | --- | --- |
 | `GET /status` | Local readiness, physical capacity and reserves, staging and cache use, archive verification, and bounded alarm codes |
 | `GET /retention?afterPin=<cursor>` | Current policy and one page of active exact-version pins |
-| `POST /retention/preview` | Evaluate the proposed `policy` with `asOfUtc` and `underPressure`, without installing it |
-| `GET /retention/dry-run` | Evaluate the installed policy at the requested time and pressure scenario |
+| `POST /retention/preview` | Evaluate the proposed `policy` with `asOfUtc` and `underPressure`, without installing it. Each candidate includes a nullable `skipReason` |
+| `GET /retention/dry-run` | Evaluate the installed policy at the requested time and pressure scenario. Returns the same candidate fields as preview |
 | `PUT /retention/policy`, `PUT /retention/pin` | Journal a policy or update an exact-version pin |
 | `POST /restore/plan`, `/restore/batch`, `/restore/file` | Plan, verify or read a bounded selection through the same restore contract below |
 
@@ -343,6 +351,15 @@ protected survivor. `expire-role` proposes permanent role expiry.
 do not authorize a deletion. The sweep rechecks holds, authority, protection and
 physical reclaim budget before acting. The dry run can show eligibility while
 the policy's expiry hold is on.
+
+`skipReason` is `null` when the preview has no skip reason for the exact version.
+For `held-reference`, possible values are `catalog-authority-incomplete`,
+`reference-count`, `time-lapse-hold`, `missing-role-or-publication-time`,
+`staged-publication`, `read-lease`, `delete-in-progress`, `pin`, `metadata-hold`,
+and `runtime-hold`. For `within-policy`, the values are `role-without-rule`,
+`future-publication`, `younger-than-maximum-age`, `pressure-not-active`, and
+`no-expiry-trigger`. The `last-copy-policy-or-survivor-required` decision uses
+`last-copy`.
 
 For capacity triage, measure actual allocated growth over representative day,
 twilight and night windows. Divide free bytes above the installer, catalog,
@@ -416,11 +433,15 @@ time-lapse inputs and archive fallback for historical artifact reads.
 
 ### Archive verification and receipt reads
 
-The worker uses at most four publication attempts per pass, a 45-second deadline per attempt, and exponential
-retry from two seconds to about four minutes per publication. A verified publication becomes due for a repeat
+The worker uses at most four publication attempts per pass and a 45-second deadline per attempt. Retry starts
+at two seconds and caps at 16 seconds for missing replicas. Other failures can back off to about four minutes.
+A verified publication becomes due for a repeat
 check after one day. Restore reads are serialized and use one bounded scratch file. Use a scratch filesystem with
 headroom for the configured limit. When connectivity, credentials or headroom recover, the worker rechecks the same versions.
-Silo retries asynchronous replication through its scanner. Check archive capacity and the source's replication
+After the archive passes its profile check, an exact-version miss can trigger a bounded HEAD on the local source.
+Stock Silo uses that request to requeue failed replication. The worker still requires an exact archive GET and
+digest match before accepting a copy. Silo also retries asynchronous replication through its default scanner.
+Check archive capacity and the source's replication
 target separately, then use the stock resync command only for an authorized catch-up. Resync can re-transfer
 previously expired versions, so archive disposition remains authoritative for the exact version.
 
@@ -477,7 +498,7 @@ maintaining display history.
 | Optional setting | Effect |
 | --- | --- |
 | `CameraAgent:Silo:DataRoot` | Set this to the Silo data directory as seen by CameraAgent. A read-only mount is sufficient. On Linux, CameraAgent can then measure allocated blocks in `.minio.sys/tmp/.trash` as well as filesystem headroom. When omitted, CameraAgent uses the State filesystem's headroom and has no trash sample. Use that default when State and Silo share a filesystem. |
-| `CameraAgent:Silo:ReclaimCaptureHourBytes` | Set this positive byte count from the allocation budget for one hour of capture at the installed cadence. It defaults to half of `MaximumStagedBytes`. The pending measured-allocation limit is the smaller of this setting and 5% of Silo filesystem capacity. |
+| `CameraAgent:Silo:ReclaimCaptureHourBytes` | Set this positive byte count from the worst-case physical allocation for one hour of capture at the installed cadence, including derived products. It defaults to half of `MaximumStagedBytes`. It sets the capture-rate allowance in the early pressure band. The pending measured-allocation limit is the smaller of this setting and 5% of Silo filesystem capacity. |
 
 After a resize or data-root change, CameraAgent starts measuring from the new
 baseline. A jump in free space or a smaller trash count at that point earns no
@@ -1486,6 +1507,33 @@ manifest and role reads, capture-ID restore, Silo process recovery, and stock
 compression. The short smoke fixture preserves the canonical UTC slot and
 scene seed for each generated row. Its observations are for the local build.
 
+### Pinned development commit trials
+
+For #1974 qualification and the disposable #1975 rehearsal, use an approved
+40-character lowercase commit from `development/v1`. On the trusted builder,
+confirm the commit belongs to the fetched branch, check out that exact commit
+with a clean tree, and build the complete installer asset set. Use a
+development build version such as `0.10.0-dev` for the local installer manifest.
+
+```bash
+git merge-base --is-ancestor "$RELEASE_COMMIT" origin/development/v1
+./scripts/release:assets --commit "$RELEASE_COMMIT" --version 0.10.0-dev \
+  --output "$RELEASE_DIR" --image-oci "$IMAGE_OCI"
+./scripts/verify:wave4-release-assets --commit "$RELEASE_COMMIT" --release-dir "$RELEASE_DIR" \
+  --owner-build-ref "$BUILD_APPROVAL_REF" --verification-evidence proof/build.json \
+  --output "$BUILD_RECEIPT"
+```
+
+Retain the receipt and the trusted SHA-256 of `SHA256SUMS` with the asset set.
+Use the installed `--release-dir` path and replace each
+`--release-tag "$RELEASE_TAG"` below with `--commit "$RELEASE_COMMIT"`
+or `--release "$RELEASE_COMMIT"`. Supply the same commit to campaign, arm,
+verify, aggregate and populated export. The qualifier checks the bytes and
+digest inventory, checks the installed images, and revalidates the staged
+assets after boot before restarting a power-loss trial. These runs qualify for
+a pass when all required evidence and technical gates pass. A GitHub release
+tag and GitHub attestations are unnecessary for the pinned build.
+
 ### Exact release trials
 
 Stage the complete asset folder in `RELEASE` and set `RELEASE_TAG` to the
@@ -1497,9 +1545,15 @@ requires GitHub build provenance for the checksum list, each asset and the
 CameraAgent OCI index digest. The release workflow, source commit and tag
 must agree. The native installer uses the verified assets to provision Silo.
 Supply the accepted centered VirtualSky camera configuration with a continuous
-20-second capture schedule. The qualifier applies it to the paused disposable
-runtime through its KeyPerFile mount and records its SHA-256. Use two distinct
-configurations and fresh installations for mono and Bayer on each architecture.
+20-second capture schedule. For the campaign and `--phase arm`, the qualifier
+stages a copy that keeps `SolarDriven` lighting and the advancing sky, disables
+rendered solar-system disks, and sets the background to 2 electrons per second.
+It uses 250 ms exposure and zero gain in scheduled setpoints and day, twilight,
+and night defaults, with `exposureControl` and `gainControl` both set to
+`Disabled`. The qualifier applies the staged fixture to the paused runtime
+through its KeyPerFile mount. The recorded `cameraFixtureSha256` hashes the
+staged file. Use two distinct configurations and fresh installations for mono
+and Bayer on each architecture.
 
 Run the same commands on both architectures, with fresh output names for each
 sensor and archive profile.
@@ -1525,15 +1579,77 @@ enables archive verification and resumes the installed runtime. When signaled
 by `disconnect-request` and `reconnect-request`, apply the fault or restore
 connectivity in the disposable archive environment, then create the owner-only
 `disconnected` and `reconnected` files. The qualifier checks live archive state,
-local admissions and exact restore. The optional TCP measurement uses
-`iperf3` in reverse mode against the archive's host during capture.
+local admissions and exact restore. The optional TCP measurement runs the
+host's `iperf3` in reverse mode from the disposable CameraAgent container's
+network namespace. On the disposable qualification host, install `iperf3` and
+run the qualifier as root or scope `nsenter --net` privileges to the qualification
+account on that host.
+Serve TCP port 5201 at the same uniquely resolved archive address and ensure
+its traffic traverses the same route as the archive HTTPS traffic.
+The qualifier retains periodic status and journal positions, state or error
+transitions, and the final observation in `events.jsonl`, including on a
+300-second catch-up timeout. Before teardown, it summarizes unsettled receipts by state and reason and probes
+the journal after the verified prefix. The failure record includes the exact key and version, destination GET
+status and source HEAD replication status when the probe can reach both stores. The qualifier takes the
+destination observation first because the source HEAD can requeue replication. Local hour, day, and week restore records count
+all verified objects and distinguish bytes fetched from Silo from bytes
+reverified in the restore cache. The transfer rate uses only newly fetched
+bytes. The archive windows read and hash exact versions from disjoint age bands
+within the frozen hour, day, and week ranges. Use enough distinct data in every
+band for real transfer to overlap capture and publication at the 20-second
+cadence. The reported rate includes receipt resolution, downloading and
+verification, and credits each exact payload version once across the archive
+windows.
 
 Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
-have initial installer headroom and room for the test allocations. Supply the
-maximum permitted filler allocation in MiB. For archive-enabled trials supply
+leave free space above CameraAgent's soft reclamation threshold after install and warmup.
+The qualifier reads both thresholds from `/api/internal/deployment/lifecycle/silo/status`
+with the local lifecycle credential. Size the filesystem for the soft threshold plus
+the expected allocated history, processing outputs and State. Supply a filler limit
+large enough to reach 128 MiB below the hard admission floor in the final drill.
+The first fill targets 128 MiB below the soft threshold. The actual installed status
+must show the filler has entered the band and capture is accepting.
+
+The soft threshold is the hard admission-hold floor plus the 1 GiB recovery margin,
+room for both staging queues at their byte limit, and 615 seconds of the configured
+capture allocation rate. The 615 seconds cover a 15-second sweep and a 600-second
+physical reclaim budget. The status panel shows the live free bytes, both floors,
+and whether pressure reclamation is active. The hard floor still includes the
+installer reserve, catalog and cleanup allowances, and current reservations.
+Admission still waits for the existing recovery margin after a hard hold.
+
+The default fixture holds
+the newest 100 committed raws directly and up to 128 available outputs per processing node
+with `MaximumWindowInputs` set to 32. `CombinedPreview` uses `RollingCombination` with a
+five-capture window, so the oldest protected preview can hold four earlier raw inputs.
+The resulting raw protection depth is 132 captures (128 + 5 − 1). At a 20-second cadence,
+plan space for up to 149 more captures and their processing products during the 2,980-second
+warmup, in addition to initial history and the free-space reserve. For archive-enabled trials supply
 a fresh archive profile each time. On the qualifier's request file, apply the
 archive-only disconnect or cap, then write the corresponding owner-only
 `disconnect-archive-observed` or `fill-archive-observed` control file.
+Keep that fault active through reclamation and expiry verification. Allow time for a fresh post-fault
+capture and more than 132 captures of history after the fault, with a further five minutes for
+processing and publication to settle. The expiry preview must identify an eligible unpinned exact
+last copy from after the fault. The archive-disabled trial also waits for an eligible last copy to
+age out of processing protection. On failure, `events.jsonl` retains the final raw-version preview
+and counts by `skipReason`, including runtime holds and pins. The
+600-second reclamation measurement begins after the dedicated extent is
+allocated and synced. Keep the writer and stock Silo running during this window
+so the stock trash drain provides the physical reclamation. The native report
+counts missed admissions from warmup through exact pinned reads, `All` and `Display`
+expiry verification, and a new committed exposure after filler removal.
+
+After that measurement, the qualifier holds new expiry so it can compare the
+persisted reclaim ledger across a restart. It tops up the soft band as needed,
+restarts both installed containers, and verifies `/health`, the ledger checkpoint,
+and a fresh exact raw publication. A second filler then brings free space below
+the hard admission floor. The qualifier samples HTTP `503` and Operations
+`disk-pressure` for a full capture interval and checks for zero committed admissions.
+It shrinks the second filler into the hysteresis band to verify that the hold persists
+above the hard floor. Removing the second filler crosses the release floor and
+allows `/health` and a fresh verified capture to recover. The restart and hard hold
+have their own `pressureRestart` and `pressureHardHold` observations in the report.
 
 ```bash
 ./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" --release-tag "$RELEASE_TAG" \
@@ -1550,6 +1666,21 @@ archive-only disconnect or cap, then write the corresponding owner-only
   --pressure full --max-fill-mib "$FILL_MIB" \
   --root "$CAP_PARENT/full" --output "$EVIDENCE_PARENT/full"
 ```
+
+For a bounded Bayer archive diagnostic on an installed development commit, build
+[the synthetic seeder](../../scripts/silo-qualification-seed.cs)
+with `dotnet build scripts/silo-qualification-seed.cs -c Release -o "$SEED_BUILD"`.
+Pass the absolute path to `HVO.SkyMonitor.CameraAgent.SiloQualificationSeed.dll`
+via `--synthetic-bayer-seeder`. Use a
+Bayer RGGB16 fixture, dedicated archive profile, at least 12 GiB for the generated
+payloads on both stores in addition to runtime headroom, and the same tooling and
+installed artifact commit. The qualifier seeds 384 distinct 32 MiB captures through
+durable ingress and publication with at least two seconds between write starts.
+Their historical timestamps keep the 20-second fixture cadence. The source Silo
+keeps the shipped 1 GiB limit. The campaign records cgroup v2 memory, file cache,
+and OOM counters in `source-silo-memory.jsonl` starting as the installer creates
+the container. Docker OOM events remain in the evidence when a restart replaces
+the cgroup between samples. This bounded diagnostic produces a smoke report.
 
 The `--replacement-restore` drill uses the seal, stage, retire, and activate
 operations from the installer verified with `SHA256SUMS` and GitHub provenance
@@ -1619,7 +1750,8 @@ report format for independently measured cases.
 
 To stage Wave 4 Track 1 evidence offline, run
 `./scripts/qualify:cameraagent-silo export-populated --release-tag "$RELEASE_TAG" --output "$BUNDLE" "$AMD64_REPORT" "$ARM64_REPORT"`
-with the native `report.json` files for the same attested release. Supply
+with the native `report.json` files for the same attested release or pinned
+development build. Supply
 absolute paths to owner-only files and a fresh output path under an owner-only
 directory. Include additional native reports as needed. The export writes
 `manifest.json` and copies the reports with SHA-256 hashes. Its verdict is
@@ -1634,8 +1766,9 @@ gives the explicit site go-ahead and operations executes production work.
 
 ### Pre-beta unattested power-loss qualification
 
-**Pre-beta unattested runs MUST NOT count toward #1975 canary sign-off. Re-confirm
-the power-loss results on the attested Wave 4 release approved for qualification.**
+**Pre-beta unattested runs MUST NOT count toward #1975 canary sign-off.**
+Use the approved pinned development commit mode for eligible disposable
+qualification evidence.
 
 For an authorized disposable trial, build the release assets from a clean
 checkout at the approved `development/v1` commit. Set `RELEASE_COMMIT` to the
@@ -1664,5 +1797,4 @@ The run state, witness header and reports record `githubProvenance` as
 `unattested-pre-beta`, `qualificationMode` as `pre-beta-unattested`, and
 `canarySignOffEligible` as `false`. Read the results locally or use
 `aggregate --pre-beta-unattested` with reports from the same pinned build.
-The attested aggregate and Wave 4 populated export refuse these reports.
-Keep pre-beta results outside the exact-release Wave 4 evidence bundle.
+Keep these exploratory reports in the legacy aggregate.

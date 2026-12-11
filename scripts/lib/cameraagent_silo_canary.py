@@ -15,6 +15,7 @@ import uuid
 from cameraagent_silo_runtime import (
     PIN, Commands, QualificationError, create_file, encode, private, require, sync_directory,
 )
+from wave4_release import STATE_CONTRACT, add_release_arguments, check_release_claims, is_commit, select_release
 
 
 DECOMMISSION_RELEASE = "0.10.0-beta.1"
@@ -175,6 +176,10 @@ def validate_sheet(sheet, *, release=DECOMMISSION_RELEASE, max_interruption=None
     require(re.fullmatch(r"[0-9a-f]{40}", field(proof, "commit")), "invalid release commit")
     for key in ("checksumsSha256", "cameraAgentSha256", "siloSha256"):
         digest_field(proof, key)
+    if is_commit(release):
+        matches(proof, commit=release, siloSha256=PIN.removeprefix("sha256:"))
+        require(proof.keys() == {"commit", "checksumsSha256", "cameraAgentSha256", "siloSha256"},
+                "unexpected fields in development release proof")
     interruption = positive_seconds(sheet, "interruptionSeconds")
     if max_interruption is not None:
         require(interruption <= max_interruption, f"rehearsal interruption limit exceeds {max_interruption} seconds")
@@ -199,6 +204,8 @@ def validate_sheet(sheet, *, release=DECOMMISSION_RELEASE, max_interruption=None
     for key in ("record", "operator"):
         field(authority, key)
     require(field(authority, "scope") in ("disposable", "site"), "invalid cutover authorization scope")
+    if is_commit(release):
+        matches(authority, scope="disposable")
     old_resources = resources(old, owned=True)
     active_resources = resources(active, owned=True)
     active_resources[0].extend(placed.values())
@@ -293,12 +300,19 @@ def check_step(step, row, sheet, history):
     active = sheet["active"]["instanceId"]
     old = sheet["obsolete"]["instanceId"]
     matches(row, hostId=sheet["hostId"], daemonId=sheet["daemonId"], camera=sheet["camera"])
+    dev = is_commit(sheet["release"])
+    if dev:
+        matches(row, releaseProof=sheet["releaseProof"])
+        try:
+            check_release_claims(row, rehearsal_release(sheet["releaseProof"]), step, required=True)
+        except ValueError as error:
+            raise QualificationError(str(error)) from error
     if step != "identify-disposable":
         matches(row, obsoleteRunning=False)
     if step == "identify-disposable":
         matches(row, disposable=True, oldInstance=old, newInstance=active,
                 authorizationRecord=sheet["cutoverAuthorization"]["record"], releaseProof=sheet["releaseProof"],
-                checksumsVerified=True, provenanceVerified=True, sheetSha256=checksum(sheet))
+                checksumsVerified=True, provenanceVerified=not dev, sheetSha256=checksum(sheet))
         uuid_field(row, "bootId")
         minimum = positive_seconds(row, "observationMinimumSeconds")
         if "observationMinimumSeconds" in sheet:
@@ -424,6 +438,12 @@ def observed_rehearsal(sheet, observations):
     }
 
 
+def rehearsal_release(proof):
+    return {**({"tag": proof["tag"]} if "tag" in proof else {}), "stateContract": STATE_CONTRACT,
+            "stockSiloIndexDigest": PIN, "sourceCommit": proof["commit"], "checksumsSha256": proof["checksumsSha256"],
+            "cameraAgentImageDigest": "sha256:" + proof["cameraAgentSha256"]}
+
+
 def planning_manifest(sheet, summary, summary_digest):
     results = {"evidence": [SUMMARY]}
     if summary["mode"] == "simulation":
@@ -431,15 +451,10 @@ def planning_manifest(sheet, summary, summary_digest):
             rehearsal=summary["rehearsal"], activeOwner=summary["observations"]["resume-and-verify"]["owner"],
             labAuthorizationRef=sheet["cutoverAuthorization"]["record"], operator=sheet["cutoverAuthorization"]["operator"],
         )
-    proof = sheet["releaseProof"]
     return {
         "schemaVersion": 1, "executionMode": "synthetic-example", "verdict": "blocked",
         "recordedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
-        "release": {
-            "tag": proof["tag"], "stateContract": "cameraagent-silo-state-v1", "stockSiloIndexDigest": PIN,
-            "sourceCommit": proof["commit"], "checksumsSha256": proof["checksumsSha256"],
-            "cameraAgentImageDigest": "sha256:" + proof["cameraAgentSha256"],
-        },
+        "release": rehearsal_release(sheet["releaseProof"]),
         "tracks": {"canary": {
             "verdict": "blocked", "results": results,
             "note": "Planning evidence only. Exact-release qualification, installed rehearsal and site sign-off are pending.",
@@ -456,7 +471,10 @@ def rehearse(sheet, output, mode, run=None, *, release):
     summary = {"format": 1, "mode": mode, "status": "incomplete", "steps": [], "observations": {}}
     try:
         fingerprint = validate_sheet(sheet, release=release, max_interruption=1800)
-        matches(sheet["releaseProof"], tag=f"v{release}")
+        if is_commit(release):
+            summary.update(release=release, releaseProof=sheet["releaseProof"])
+        else:
+            matches(sheet["releaseProof"], tag=f"v{release}")
         summary["sheetSha256"] = fingerprint
         if "observationMinimumSeconds" in sheet:
             positive_seconds(sheet, "observationMinimumSeconds")
@@ -550,10 +568,13 @@ class DisposableFixture:
     def run(self, step, sheet, history):
         old, active = sheet["obsolete"]["instanceId"], sheet["active"]["instanceId"]
         row = {key: sheet[key] for key in ("hostId", "daemonId", "camera")}
+        dev = is_commit(sheet["release"])
+        if dev:
+            row["releaseProof"] = sheet["releaseProof"]
         if step == "identify-disposable":
             row.update(disposable=True, bootId=self.boot_id, oldInstance=old, newInstance=active,
                        authorizationRecord=sheet["cutoverAuthorization"]["record"], releaseProof=sheet["releaseProof"],
-                       checksumsVerified=True, provenanceVerified=True, sheetSha256=checksum(sheet),
+                       checksumsVerified=True, provenanceVerified=not dev, sheetSha256=checksum(sheet),
                        observationMinimumSeconds=sheet.get("observationMinimumSeconds", 1))
         elif step in ("stop-obsolete", "reboot-and-check"):
             if step == "stop-obsolete":
@@ -727,8 +748,7 @@ Track 3 driver observations supplement the runbook as follows.
   resume-and-verify reports peakWriters over the handoff, historyCaptureIds,
     measured cadenceSeconds, interruptionSeconds and observationSeconds.""")
     rehearsal.add_argument("--sheet", required=True, type=Path)
-    rehearsal.add_argument("--release", metavar="VERSION-OR-TAG",
-                           help="release to rehearse (default: the repository version from scripts/release:version)")
+    add_release_arguments(rehearsal, default_help="default: repository version from scripts/release:version", legacy=True)
     rehearsal.add_argument("--output", required=True, type=Path, help="new owner-only evidence directory")
     rehearsal.add_argument("--max-seconds", type=int, default=3600, help="total deadline for the disposable driver")
     modes = rehearsal.add_mutually_exclusive_group(required=True)
@@ -743,7 +763,8 @@ Track 3 driver observations supplement the runbook as follows.
     args = parser.parse_args(argv)
     try:
         if args.command == "rehearse":
-            release = resolve_release(args.release)
+            selection = select_release(args, default=None, version_pattern=RELEASE_VERSION)
+            release = selection if is_commit(selection) else resolve_release(selection)
         sheet = read_json(args.sheet)
         if args.command == "decommission":
             if args.phase == "inventory":

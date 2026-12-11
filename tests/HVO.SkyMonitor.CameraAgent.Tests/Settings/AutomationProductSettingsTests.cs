@@ -120,6 +120,45 @@ public sealed class AutomationProductSettingsTests
     }
 
     [TestMethod]
+    public async Task EditingKeogramSettingsPreservesStillSourcePinsSuppliedByTheCommandLine()
+    {
+        const string section = CameraAgentSettingsCatalogue.NightlySection;
+        const string columnSeconds = "nightlyProducts.keogramColumnSeconds";
+        const string alternateNode = "different-preview";
+        var graph = new ActiveGraph { AlternateNodeId = alternateNode };
+        using var host = await CameraAgentSettingsHarness.CreateAsync(sourceCatalogue: graph.Create).ConfigureAwait(false);
+        var source = (await graph.Catalogue!.ReadAsync(Token).ConfigureAwait(false)).Sources.Single(choice => choice.NodeId == Node);
+        host.Configuration.AddCommandLine([
+            $"--{section}:Enabled=true",
+            $"--{section}:SourceNodeId={source.NodeId}",
+            $"--{section}:SourceRecipeIdentitySha256={source.RecipeIdentitySha256}",
+            $"--{section}:RigProfileSha256={source.RigProfileSha256}"
+        ]);
+
+        var current = await host.GroupAsync(Stills).ConfigureAwait(false);
+        var request = new CameraAgentSettingsUpdateRequest(current.Version,
+            new Dictionary<string, JsonElement> { [columnSeconds] = JsonSerializer.SerializeToElement(120) });
+        var preview = await host.Service.PreviewAutomationSettingsAsync(Stills, request, Token).ConfigureAwait(false);
+        var result = await host.Service.WriteAsync(Stills, request, "owner", null, Token).ConfigureAwait(false);
+
+        Assert.IsNotNull(preview);
+        Assert.IsNull(preview.Problem, preview.Problem);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.PendingRestart, result.Outcome, result.Message);
+        var saved = host.ReadSettingsFile();
+        var stills = JsonNode.Parse(saved)!["CameraAgent"]!["NightlyProducts"]!.AsObject();
+        Assert.HasCount(3, stills);
+        Assert.AreEqual(120, stills["KeogramColumnSeconds"]!.GetValue<int>());
+        Assert.AreEqual(source.OutputVariant, stills["SourceOutputVariant"]!.GetValue<string>());
+        Assert.AreEqual(source.GraphRevisionId, stills["SourceGraphRevisionId"]!.GetValue<string>());
+
+        var rebind = await host.WriteAsync(Stills, result.Group!.Version,
+            new Dictionary<string, object?> { [Source] = alternateNode }).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSettingsWriteOutcome.ReadOnly, rebind.Outcome, rebind.Message);
+        Assert.Contains("The command line", rebind.Problems![Source], StringComparison.Ordinal);
+        Assert.AreEqual(saved, host.ReadSettingsFile());
+    }
+
+    [TestMethod]
     public async Task FreshVideoAndStillSettingsStageValidatedPinsWithoutChangingEffectivePresets()
     {
         var graph = new ActiveGraph();
@@ -583,6 +622,7 @@ public sealed class AutomationProductSettingsTests
     {
         public string RevisionId { get; set; } = "graph-1";
         public double Gamma { get; set; } = 2.2;
+        public string? AlternateNodeId { get; init; }
         public FrameArtifactRole? UpstreamRole { get; init; }
         public bool UpstreamEnabled { get; set; }
         public Exception? ReadFailure { get; set; }
@@ -612,9 +652,12 @@ public sealed class AutomationProductSettingsTests
                     return new CaptureProcessingPlanPreview("v2", CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
                         "", "", [], [producer, node with { Dependencies = [producer.Id] }]);
                 }
+                CaptureProcessingPlanNode[] nodes = [node, node with { Id = "memory-only", Publication = null },
+                    node with { Id = "stretched", RecipeName = BuiltInProcessingRecipes.EncodedPreview }];
+                if (AlternateNodeId is { } alternate)
+                    nodes = [.. nodes, node with { Id = alternate, OutputVariant = "alternate-preview" }];
                 return new CaptureProcessingPlanPreview("v2", CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
-                    "", "", [], [node, node with { Id = "memory-only", Publication = null },
-                        node with { Id = "stretched", RecipeName = BuiltInProcessingRecipes.EncodedPreview }]);
+                    "", "", [], nodes);
             });
             return Catalogue = new(graphs.Object, configurationAccessor, factory.Object);
         }

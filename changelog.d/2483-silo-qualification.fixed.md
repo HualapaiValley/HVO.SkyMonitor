@@ -1,0 +1,1 @@
+- Keep Mono16 and Bayer Silo qualification captures distinct across UTC daylight, twilight, and night, and restore the expiry policy after a failed storage pressure drill. (#2483)

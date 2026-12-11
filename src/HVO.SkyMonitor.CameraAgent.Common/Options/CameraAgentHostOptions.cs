@@ -60,10 +60,29 @@ public sealed class CameraAgentHostOptions : IValidatableObject
     [Required]
     public SpaceWeatherOptions SpaceWeather { get; init; } = new();
 
-    [Required]
-    public NightlyProductOptions NightlyProducts { get; init; } = new();
+    private NightlyProductOptions _nightlyProducts = new();
+    private TimeLapseOptions _timeLapses = new();
+    private InstalledProductPresets? _installedProductPresets;
 
-    public TimeLapseOptions TimeLapses { get; init; } = new();
+    [Required]
+    public NightlyProductOptions NightlyProducts
+    {
+        get => Volatile.Read(ref _installedProductPresets)?.Stills ?? _nightlyProducts;
+        init => _nightlyProducts = value;
+    }
+
+    public TimeLapseOptions TimeLapses
+    {
+        get => Volatile.Read(ref _installedProductPresets)?.Video ?? _timeLapses;
+        init => _timeLapses = value;
+    }
+
+    // Installer defaults can only be pinned after startup resolves the actual rig and graph.
+    // Publish the validated presets together because automation and the UI share this options snapshot.
+    internal void ApplyInstalledProductPresets(NightlyProductOptions stills, TimeLapseOptions video) =>
+        Volatile.Write(ref _installedProductPresets, new(stills, video));
+
+    private sealed record InstalledProductPresets(NightlyProductOptions Stills, TimeLapseOptions Video);
 
     [Required]
     public TimeLapseSampleOptions TimeLapseSample { get; init; } = new();
@@ -575,8 +594,10 @@ public sealed class TransientCandidateAssociationOptions
 /// </summary>
 public sealed class NightlyProductOptions : IValidatableObject
 {
+    private bool _enabled;
+
     /// <summary>Whether the nightly product task is offered to automation definitions.</summary>
-    public bool Enabled { get; init; }
+    public bool Enabled { get => _enabled; init => _enabled = value; }
 
     /// <summary>
     /// The processing graph node whose published Preview outputs are the nightly sources. It is a deployment fact,
@@ -630,6 +651,12 @@ public sealed class NightlyProductOptions : IValidatableObject
     /// <summary>The JPEG quality of the browser rendition published beside each packed product.</summary>
     [Range(1, 100)]
     public int RenditionJpegQuality { get; init; } = 90;
+
+    internal void DeferIfUnpinned()
+    {
+        if (SourceNodeId is null || SourceRecipeIdentitySha256 is null || RigProfileSha256 is null)
+            _enabled = false;
+    }
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {

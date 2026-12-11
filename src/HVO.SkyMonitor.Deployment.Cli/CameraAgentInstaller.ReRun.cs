@@ -857,8 +857,8 @@ internal sealed partial class CameraAgentInstaller
         CancellationToken cancellationToken)
     {
         await owner.WaitForHealthAsync(ProductionCatalog.Get(instance.Catalog.CatalogId), cancellationToken).ConfigureAwait(false);
-        await docker.VerifyContainerAsync(compose, instance.Paths, instance.Image, uid, gid, cancellationToken,
-            instance.Manifest.DeepSkyCatalog?.InstallRoot).ConfigureAwait(false);
+        await docker.VerifyContainerAsync(compose, instance.Paths, instance.Image, uid, gid,
+            instance.Manifest.DeepSkyCatalog?.InstallRoot, cancellationToken).ConfigureAwait(false);
         return await owner.VerifyInstallationAsync(
                 instance.VerificationToken,
                 new InstallationVerificationExpectation(

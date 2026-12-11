@@ -31,10 +31,22 @@ CHILDREN = {
 LABEL = "io.hvo.qualification.invocation"
 INSTANCE_LABEL = "io.hvo.skymonitor.instance-id"
 PROJECT_LABEL = "com.docker.compose.project"
+SILO_MEMORY_LIMIT = 2**30
+DOCKER_RESOURCES = {"container", "network", "image", "volume", "compose"}
+DOCKER_VERBS = {"create", "events", "exec", "info", "inspect", "kill", "load", "logs", "ls", "ps", "pull",
+                "restart", "rm", "run", "start", "stop", "up", "version"}
+_SENSITIVE_LINE = re.compile(
+    r"(?i)\b(?:[\w-]*(?:password|passwd|secret|token|credential|access[_-]?key|root[_-]?user|authorization)[\w-]*"
+    r"|bearer|basic)[\"']?\s*(?:[=:]|\s)"
+)
 
 
 class QualificationError(Exception):
     pass
+
+
+class S3StartupError(QualificationError):
+    """A known temporary failure before an exact object can be read."""
 
 
 def require(condition, message):
@@ -85,6 +97,25 @@ def create_file(path, content):
     sync_directory(path.parent)
 
 
+def docker_failure(args, returncode, stderr):
+    # Keep command names only. Arguments and stdin may contain credentials.
+    prefix = args[1:3] if len(args) > 1 and args[1] in DOCKER_RESOURCES else args[1:2]
+    verb = " ".join(word for word in prefix if word in DOCKER_RESOURCES or word in DOCKER_VERBS)
+    message = f"docker {verb or 'command'} failed (exit {returncode})"
+    # Docker and commands run by `exec` can echo env entries, signed URLs and login diagnostics.
+    lines = []
+    for line in stderr.splitlines():
+        line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+        if _SENSITIVE_LINE.search(line):
+            lines.append("[redacted Docker stderr line]")
+        else:
+            line = re.sub(r"(https?://)[^\s/@]+@([^\s/]+)", r"\1[redacted]@\2", line)
+            line = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[redacted]", line)
+            lines.append("".join(character for character in line if character.isprintable()).strip())
+    detail = "\n".join(lines).strip()
+    return f"{message}: {detail[:4096]}" if detail else message
+
+
 class Commands:
     def __init__(self, seconds):
         self.deadline = time.monotonic() + seconds
@@ -92,12 +123,13 @@ class Commands:
     def run(self, args, *, env=None, data=None, cwd=None, seconds=30, log=None):
         remaining = self.deadline - time.monotonic()
         require(remaining > 0, "command deadline elapsed")
+        docker = Path(args[0]).name == "docker"
         with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                               stdout=subprocess.PIPE if log is None else log,
-                              stderr=subprocess.DEVNULL if log is None else log,
+                              stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
                               text=True, start_new_session=True) as child:
             try:
-                result, _ = child.communicate(data, timeout=min(seconds, remaining))
+                result, stderr = child.communicate(data, timeout=min(seconds, remaining))
             except BaseException:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
@@ -105,8 +137,42 @@ class Commands:
                     pass
                 child.wait()
                 raise
-            require(child.returncode == 0, f"{Path(args[0]).name} command failed (exit {child.returncode})")
+            if child.returncode:
+                raise QualificationError(docker_failure(args, child.returncode, stderr) if docker else
+                                         f"{Path(args[0]).name} command failed (exit {child.returncode})")
             return result
+
+
+def silo_cgroup_memory(item, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    pid = item["State"]["Pid"]
+    if pid <= 0:
+        return None
+    identity = item["Id"]
+    require(ID.fullmatch(identity) is not None, "invalid Silo container ID")
+    try:
+        membership = (proc / str(pid) / "cgroup").read_text().splitlines()
+        paths = [Path(line.removeprefix("0::")) for line in membership if line.startswith("0::/")]
+        require(len(paths) == 1 and paths[0].name in (identity, f"docker-{identity}.scope") and
+                ".." not in paths[0].parts, "Silo process has no matching cgroup v2 membership")
+        path = cgroups / paths[0].relative_to("/")
+        generation = path.stat().st_ino
+        stats = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+        events = {key: int(value) for key, value in
+                  (line.split() for line in (path / "memory.events").read_text().splitlines())}
+        limit = (path / "memory.max").read_text().strip()
+        require(limit == str(SILO_MEMORY_LIMIT) and item["HostConfig"]["Memory"] == SILO_MEMORY_LIMIT,
+                "Silo did not retain the shipped 1 GiB memory limit")
+        current = int((path / "memory.current").read_text())
+        if path.stat().st_ino != generation:
+            return None
+        require({"oom", "oom_kill"} <= events.keys(), "Silo cgroup did not expose OOM event counters")
+        return {"containerId": identity, "cgroupInode": generation, "limitBytes": SILO_MEMORY_LIMIT,
+                "currentBytes": current, "anonymousBytes": int(stats["anon"]), "fileBytes": int(stats["file"]),
+                "fileDirtyBytes": int(stats["file_dirty"]), "fileWritebackBytes": int(stats["file_writeback"]),
+                "events": events, "containerOomKilled": item["State"]["OOMKilled"]}
+    except (FileNotFoundError, ProcessLookupError):
+        # A container exit may remove this generation between Docker inspection and sampling.
+        return None
 
 
 class Docker:
@@ -207,6 +273,21 @@ class Docker:
                                 "an existing container has an overlapping mount")
         return owned, foreign
 
+    def require_retired_instance(self):
+        owned, foreign = self.inventory(check_mounts=True)
+        names = {self.project + suffix for suffix in ("", "-silo", "-replay")}
+        for kind, identity in owned + foreign:
+            if kind != "container":
+                continue
+            item = self.inspect_if_present(kind, identity)
+            if item is None:
+                continue
+            labels = self.labels(kind, item)
+            managed_service = (labels.get(INSTANCE_LABEL) == self.instance and labels.get(PROJECT_LABEL) == self.project
+                               and labels.get("com.docker.compose.service") in ("cameraagent", "silo", "replay-runner"))
+            require(item["Name"].lstrip("/") not in names and not managed_service,
+                    "previous CameraAgent or Silo container survived retirement")
+
     def require_fresh(self):
         owned, foreign = self.inventory(check_mounts=True)
         require(not owned and not foreign, "Docker resources already occupy the reserved identity or names")
@@ -261,7 +342,7 @@ def check_silo(item, arch, *, sync="on"):
     return {"indexDigest": PIN, "manifestDigest": manifest, "configDigest": config, "osync": sync}, networks[0]
 
 
-def retry(action, seconds, message, *, process=None):
+def retry(action, seconds, message, *, process=None, interval=0.2):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if process is not None:
@@ -275,19 +356,23 @@ def retry(action, seconds, message, *, process=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(0.2, remaining))
+        time.sleep(min(interval, remaining))
     raise QualificationError(message)
 
 
 class S3:
-    def __init__(self, host, port, bucket, access, secret):
+    STARTUP_CODES = {"SlowDown", "ServiceUnavailable", "XMinioServerNotInitialized", "XMinioIAMNotInitialized"}
+    INITIALIZING_CODES = {"XMinioServerNotInitialized", "XMinioIAMNotInitialized"}
+
+    def __init__(self, host, port, bucket, access, secret, *, tls_context=None):
         self.host = host
         self.port = port
         self.bucket = bucket
         self.access = access
         self.secret = secret
+        self.tls_context = tls_context
 
-    def open(self, method, key, *, version=None, body=b"", content_type=None, query=None):
+    def open(self, method, key, *, version=None, body=b"", content_type=None, query=None, timeout=10):
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         scope = f"{stamp[:8]}/us-east-1/s3/aws4_request"
         payload_hash = hashlib.sha256(body).hexdigest()
@@ -301,7 +386,8 @@ class S3:
             query["versioning"] = ""
         query = urlencode(sorted(query.items()), quote_via=quote)
         method = "PUT" if method == "VERSION" else method
-        headers = {"host": f"{self.host}:{self.port}", "x-amz-content-sha256": payload_hash, "x-amz-date": stamp}
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        headers = {"host": f"{host}:{self.port}", "x-amz-content-sha256": payload_hash, "x-amz-date": stamp}
         if content_type is not None:
             headers["content-type"] = content_type
         headers = dict(sorted(headers.items()))
@@ -314,7 +400,10 @@ class S3:
             signing_key = hmac.digest(signing_key, part.encode(), "sha256")
         signature = hmac.digest(signing_key, message.encode(), "sha256").hex()
         headers["authorization"] = f"AWS4-HMAC-SHA256 Credential={self.access}/{scope}, SignedHeaders={signed}, Signature={signature}"
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        if self.tls_context is None:
+            connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        else:
+            connection = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.tls_context)
         try:
             connection.request(method, path + ("?" + query if query else ""), body=body, headers=headers)
             return connection, connection.getresponse()
@@ -328,9 +417,7 @@ class S3:
             try:
                 initializing = False
                 if response.status == 503 and delay is not None:
-                    error = response.read(8192)
-                    initializing = (b"<Code>XMinioServerNotInitialized</Code>" in error or
-                                    response.getheader("x-minio-error-code") == "XMinioServerNotInitialized")
+                    initializing = self.error_code(response) in self.INITIALIZING_CODES
                 if not initializing:
                     require(response.status in (200, 201, 204), f"Silo {method} returned HTTP {response.status}")
                     payload = response.read(limit + 1)
@@ -350,23 +437,86 @@ class S3:
         return {item.findtext("{*}VersionId") for item in listing
                 if item.tag.rsplit("}", 1)[-1] in ("Version", "DeleteMarker") and item.findtext("{*}Key") == key}
 
-    def verify(self, locator, *, document=False):
+    def verify(self, locator, *, document=False, recovery_deadline=None):
         require(locator["bucket"] == self.bucket, "publication names a different bucket")
-        connection, response = self.open("GET", locator["key"], version=locator["versionId"])
+        while True:
+            try:
+                return self._verify_exact(locator, document)
+            except S3StartupError:
+                if recovery_deadline is None or (remaining := recovery_deadline - time.monotonic()) <= 0:
+                    raise
+                time.sleep(min(0.2, remaining))
+                if time.monotonic() >= recovery_deadline:
+                    raise
+
+    def bucket_ready(self, timeout):
+        connection, response = self.open("GET", "", query={"versioning": ""}, timeout=timeout)
         try:
-            require(response.status == 200 and response.getheader("x-amz-version-id") == locator["versionId"],
-                    "exact Silo version is unavailable")
+            if response.status == 200:
+                payload = response.read(4097)
+                require(len(payload) <= 4096, "Silo bucket versioning readiness exceeded its response bound")
+                try:
+                    versioning = ET.fromstring(payload)
+                except ET.ParseError:
+                    raise QualificationError("Silo bucket versioning readiness returned invalid XML") from None
+                require(versioning.findtext("{*}Status") == "Enabled", "Silo bucket versioning is not enabled")
+                return True
+            code = self.error_code(response)
+            if self.is_starting(response.status, code):
+                return False
+            raise QualificationError(f"Silo bucket readiness returned HTTP {response.status} s3Code={code!r}")
+        finally:
+            connection.close()
+
+    @classmethod
+    def is_starting(cls, status, code):
+        return (status == 503 and code is None or
+                status in (429, 500, 503) and code in cls.STARTUP_CODES)
+
+    @staticmethod
+    def error_code(response):
+        """Read a bounded S3 error body, falling back to the response headers."""
+        header = response.getheader("x-minio-error-code") or response.getheader("x-amz-error-code")
+        try:
+            body = response.read(8192)
+            code = ET.fromstring(body).findtext("{*}Code") if body else None
+        except (OSError, http.client.HTTPException, ET.ParseError):
+            code = None
+        return code or header
+
+    def _verify_exact(self, locator, document):
+        key, version = locator["key"], locator["versionId"]
+        witness = f"Silo exact read key={key!r} requestedVersionId={version!r}"
+        try:
+            connection, response = self.open("GET", key, version=version)
+        except (ConnectionError, TimeoutError) as error:
+            raise S3StartupError(f"{witness} HTTP=unavailable s3Code=None returnedVersionId=None "
+                                 f"({type(error).__name__})") from None
+        try:
+            status = response.status
+            returned = response.getheader("x-amz-version-id")
+            code = self.error_code(response) if status != 200 else (
+                response.getheader("x-minio-error-code") or response.getheader("x-amz-error-code"))
+            detail = f"{witness} HTTP={status} s3Code={code!r} returnedVersionId={returned!r}"
+            if status != 200 or returned != version:
+                if self.is_starting(status, code):
+                    raise S3StartupError(detail)
+                raise QualificationError(detail)
             hasher = hashlib.sha256()
             size = 0
             content = bytearray()
-            for block in iter(lambda: response.read(1024 * 1024), b""):
-                size += len(block)
-                require(size <= locator.get("length", 16 * 1024 * 1024), "Silo object length exceeds its committed bound")
-                hasher.update(block)
-                if document:
-                    content.extend(block)
+            try:
+                for block in iter(lambda: response.read(1024 * 1024), b""):
+                    size += len(block)
+                    require(size <= locator.get("length", 16 * 1024 * 1024),
+                            f"{detail}: object exceeds its committed length bound")
+                    hasher.update(block)
+                    if document:
+                        content.extend(block)
+            except (TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+                raise S3StartupError(f"{detail} ({type(error).__name__})") from None
             require(hasher.hexdigest() == locator["sha256"] and size == locator.get("length", size),
-                    "exact Silo version has an unequal SHA-256 or length")
+                    f"{detail}: unequal SHA-256 or length")
             return (size, json.loads(content) if document else None)
         finally:
             connection.close()

@@ -480,6 +480,50 @@ continues to hash that baseline file. Upgrade and reinstall preserve it and its
 canonical identity. Canonical JSON hashing ignores whitespace and property order.
 Use the active-rig setting to change lighting on an existing installation.
 
+### Nightly products and time-lapses
+
+Fresh installs enable `NightlyProducts` and `TimeLapses`. At startup, CameraAgent
+binds the still-product preset to the durable fixed-transfer `NightlyPreview`
+in the active graph and pins both producers to the active rig. The CameraAgent
+image includes FFmpeg and ffprobe for video generation.
+
+Open **Operations → Automations → Definitions** to edit or disable the four
+enabled defaults, **Keogram**, **Star trail**, **Daily summary**, and **Time-lapse**.
+They run when the local sunrise-to-sunrise reporting period closes, after a
+15-minute publication allowance. The star trail selects captures at or below
+−18° geometric solar altitude. The other definitions select all actual
+sources in the period.
+
+After an upgrade, CameraAgent derives defaults from the active rig and graph
+and respects explicit producer settings. It checks still and time-lapse
+definitions independently. A saved definition, including a disabled one, or
+retained revision history prevents seeding defaults of that task kind.
+Restarting preserves definition versions and disabled states. New schedules
+start with the next eligible close. Use **Backfill** for earlier reporting
+periods within the supported lookback. A rig or fixed-transfer recipe change
+can require rebinding an older definition to the new preset in Automations.
+See the [local automation runbook](cameraagent-local-automation.md#installer-defaults).
+
+An image upgrade from `v0.10.0-beta.3` keeps the generation 4 graph. Its
+`CombinedPreview` uses an adaptive transfer, so the upgrade enables time-lapses
+and seeds **Time-lapse**. To adopt the generation 6 graph on the existing Silo
+installation, open **Operations → Pipeline → Named graphs → New draft graph**.
+This starts with the current installer template. Review it, choose **Save as
+draft**, then **Validate** and **Activate** the new revision in **Named graphs**.
+For a customized graph, keep your settings by adding the
+[durable fixed-transfer preview](cameraagent-still-products.md#source-configuration-and-preset-identity)
+to a draft of the active revision and activating that revision instead.
+With the new graph active, choose **Operations → Control → Restart
+CameraAgent** or run `hvo-sky restart`. CameraAgent binds `NightlyPreview` and
+seeds the three still schedules if the still task kind has no saved definitions
+or retained history.
+
+Fresh installs write the `CameraAgent__InstallerNightlyDefaults` setting in
+`config/secrets`. On the prior filesystem layout, the first installer re-run
+after upgrade writes the new secret file and redeploys once. On Silo, completed
+installer re-runs verify the retained deployment. The upgraded image uses the
+retained installer location setting to enable defaults.
+
 ### Re-running an install
 
 For a completed Silo installation, supply its recorded instance ID (`--instance-id`,
@@ -2090,14 +2134,22 @@ A snapshot whose manifest cannot be read, or that belongs to another instance, i
 ### Checkpoint and image recovery
 
 For a Silo installation, `upgrade --plan` and upgrade preflight check the running
-CameraAgent for an unhealthy `disk-pressure` check. They also measure the data and
-state filesystems and budget the small database checkpoint and recovery writes
-where they will land. The Silo release threshold includes the installer reserve
+CameraAgent for an unhealthy `disk-pressure` check. If the `/health` probe times
+out, exits with a non-zero status, or returns a report the installer cannot
+parse, preflight proceeds with the filesystem headroom check as its fallback.
+Preflight measures the state, operations and Silo data filesystems and budgets
+the small database checkpoint and recovery writes where they will land.
+The Silo release threshold includes the installer reserve
 (the larger of 10 GiB and 5% free), the catalog and cleanup reserves, and the
 1 GiB recovery margin. When the projected space is below the threshold, the
 refusal gives the shortfall in bytes. Free space or grow the indicated volume,
 wait for any active hold to clear, then rerun the original command if preflight
 refused before starting an operation.
+
+The installer groups paths by filesystem device identity (`st_dev`). Separate
+btrfs subvolumes or ZFS datasets can report distinct device identities while
+drawing space from the same pool. Maintain enough combined headroom in that pool
+for state, operations and Silo data.
 
 Before an upgrade or rollback, the installer pauses and drains capture, records the operation and
 its exact predecessor identities, and stops the writers. It checkpoints the small databases and
@@ -2130,6 +2182,10 @@ To run the retained earlier build of the baseline contract, use
 The previous image and Compose model must still match the retained identities. Rollback keeps
 the live databases, captures and instance settings. It has its own checkpoint for recovery
 if the rollback itself fails.
+
+Manual rollback skips the upgrade disk-pressure preflight so it remains available in an
+emergency. During an active disk-pressure hold, verify there is enough free space for
+the rollback checkpoint and recovery writes before running the command.
 
 ### Upgrade notes and older targets
 
@@ -2604,9 +2660,9 @@ each check that `--version` prints exactly `<version>+<commit>`. On ARM64 they c
 string.
 
 Run the x64 output with `--capabilities`; require protocol version `1` and
-completed runtime/native-library warmup. On an ARM64 builder, the existing
-`scripts/test:cameraagent-arm64-ci` gate performs the equivalent native publish,
-capability, image, and constrained-container checks.
+completed runtime/native-library warmup. The ARM64 advisory publishes the ARM64
+artifacts on a hosted VM, then `scripts/test:cameraagent-arm64-ci` verifies the
+equivalent capabilities and constrained-container behavior on native hardware.
 
 The campaign additionally proves the state preflight, the operator-confirmed CameraAgent-only reset, and the
 reset-then-reinstall convergence against a real image and a real product root.
