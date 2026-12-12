@@ -129,6 +129,154 @@ public sealed class SiloSchemaInspectionTests
         finally { root.Delete(recursive: true); }
     }
 
+    [TestMethod]
+    [DataRow("sqliteXforeign", "")]
+    [DataRow("sqliteXforeign", "-shm")]
+    [DataRow("sqliteXforeign", "-wal")]
+    [DataRow("application_data", "")]
+    [DataRow("application_data", "-shm")]
+    [DataRow("application_data", "-wal")]
+    public async Task UnversionedCatalogAdmissionDependsOnRecoveryFiles(string table, string sidecar)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = Path.Combine(root.FullName, "catalog.db");
+            var binding = new SiloStorageBinding("instance-0001", "local-silo", "instance-bucket");
+            var token = CancellationToken.None;
+            var scratch = root.CreateSubdirectory("references").FullName;
+            var foreign = table == "sqliteXforeign" ? WildcardTable :
+                "CREATE TABLE application_data(value TEXT); INSERT INTO application_data VALUES('keep');";
+            var input = await CreateInputAsync(scratch, foreign, sidecar).ConfigureAwait(false);
+            foreach (var (suffix, bytes) in input)
+                await File.WriteAllBytesAsync(path + suffix, bytes, token).ConfigureAwait(false);
+
+            var metadata = SiloPublicationState.BindingMetadata(binding);
+            var inspect = () => SiloSqlite.InspectAsync(path, Format, metadata, root.FullName, token).AsTask();
+            if (table == "sqliteXforeign")
+                Assert.IsFalse(await inspect().ConfigureAwait(false));
+            else
+                await AssertRefusedAsync(inspect, Unversioned).ConfigureAwait(false);
+            AssertFiles(input);
+
+            if (table == "application_data" || string.IsNullOrEmpty(sidecar))
+            {
+                await AssertRefusedAsync(StartAsync, Unversioned).ConfigureAwait(false);
+                AssertFiles(input);
+                await AssertRefusedAsync(StartAsync, Unversioned).ConfigureAwait(false);
+                AssertFiles(input);
+                return;
+            }
+
+            // Existing behavior: the recovery probe and writable check both overlook sqliteXforeign.
+            await StartAsync().ConfigureAwait(false);
+            var adopted = await File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
+            CollectionAssert.AreNotEqual(input[""], adopted);
+            var closed = new Dictionary<string, byte[]> { [""] = adopted };
+            AssertFiles(closed);
+            await AssertAdoptedAsync(scratch, adopted, binding).ConfigureAwait(false);
+            Assert.IsTrue(await inspect().ConfigureAwait(false));
+            AssertFiles(closed);
+            await StartAsync().ConfigureAwait(false);
+            AssertFiles(closed);
+
+            async Task StartAsync()
+            {
+                using var catalog = new SiloCatalogIndex(path, binding, new SiloTestClock(DateTimeOffset.UnixEpoch));
+                await catalog.InitializeAsync(token).ConfigureAwait(false);
+            }
+
+            void AssertFiles(Dictionary<string, byte[]> expected)
+            {
+                Assert.HasCount(expected.Count, root.GetFiles());
+                foreach (var (suffix, bytes) in expected)
+                    CollectionAssert.AreEqual(bytes, File.ReadAllBytes(path + suffix));
+            }
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    private static async Task<Dictionary<string, byte[]>> CreateInputAsync(string scratch, string foreign, string sidecar)
+    {
+        var token = CancellationToken.None;
+        var writerPath = Path.Combine(scratch, "writer.db");
+        var input = new Dictionary<string, byte[]>();
+        using (var writer = new SqliteConnection($"Data Source={writerPath};Pooling=False"))
+        {
+            await writer.OpenAsync(token).ConfigureAwait(false);
+            if (sidecar == "-wal")
+                await SiloSqlite.ExecuteAsync(writer, null, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;", token).ConfigureAwait(false);
+            await SiloSqlite.ExecuteAsync(writer, null, foreign, token).ConfigureAwait(false);
+            input[""] = await File.ReadAllBytesAsync(writerPath, token).ConfigureAwait(false);
+            if (sidecar == "-wal")
+                input[sidecar] = await File.ReadAllBytesAsync(writerPath + sidecar, token).ConfigureAwait(false);
+        }
+
+        // Verify the captured bytes independently. Closing the writer may already have checkpointed its own files.
+        var path = Path.Combine(scratch, "input.db");
+        await File.WriteAllBytesAsync(path, input[""], token).ConfigureAwait(false);
+        if (sidecar == "-wal")
+        {
+            var main = Path.Combine(scratch, "main-only.db");
+            File.Copy(path, main);
+            using var bare = new SqliteConnection($"Data Source={main};Pooling=False");
+            await bare.OpenAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(0L, await SiloSqlite.ScalarLongAsync(bare, null, "SELECT count(*) FROM sqlite_schema;", token).ConfigureAwait(false));
+            await File.WriteAllBytesAsync(path + sidecar, input[sidecar], token).ConfigureAwait(false);
+        }
+        else if (sidecar == "-shm")
+            input[sidecar] = "stray"u8.ToArray();
+
+        using var recovered = new SqliteConnection($"Data Source={path};Pooling=False");
+        await recovered.OpenAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(0L, await SiloSqlite.ScalarLongAsync(recovered, null, "PRAGMA application_id;", token).ConfigureAwait(false));
+        Assert.AreEqual(0L, await SiloSqlite.ScalarLongAsync(recovered, null, "PRAGMA user_version;", token).ConfigureAwait(false));
+        await AssertSchemaAndRowAsync(recovered, foreign, adopted: false).ConfigureAwait(false);
+        return input;
+    }
+
+    private static async Task AssertAdoptedAsync(string scratch, byte[] adopted, SiloStorageBinding binding)
+    {
+        var token = CancellationToken.None;
+        var path = Path.Combine(scratch, "adopted.db");
+        await File.WriteAllBytesAsync(path, adopted, token).ConfigureAwait(false);
+        using var check = new SqliteConnection($"Data Source={path};Pooling=False");
+        await check.OpenAsync(token).ConfigureAwait(false);
+        await AssertSchemaAndRowAsync(check, WildcardTable, adopted: true).ConfigureAwait(false);
+        Assert.AreEqual(0x48534349L, await SiloSqlite.ScalarLongAsync(check, null, "PRAGMA application_id;", token).ConfigureAwait(false));
+        Assert.AreEqual(1L, await SiloSqlite.ScalarLongAsync(check, null, "PRAGMA user_version;", token).ConfigureAwait(false));
+        Assert.AreEqual("wal", await SiloSqlite.ScalarStringAsync(check, null, "PRAGMA journal_mode;", token).ConfigureAwait(false));
+        Assert.AreEqual(5L, await SiloSqlite.ScalarLongAsync(check, null, "SELECT count(*) FROM silo_meta;", token).ConfigureAwait(false));
+        Assert.AreEqual(5L, await SiloSqlite.ScalarLongAsync(check, null, """
+            SELECT count(*) FROM silo_meta WHERE (key, value) IN (
+                ('format', 'hvo.cameraagent.silo.catalog-index/1'), ('instance_id', 'instance-0001'),
+                ('store_id', 'local-silo'), ('bucket', 'instance-bucket'), ('storage_binding_id', $id));
+            """, token, ("$id", binding.BindingId)).ConfigureAwait(false));
+        Assert.AreEqual(1L, await SiloSqlite.ScalarLongAsync(check, null, """
+            SELECT count(*) FROM catalog_cursor WHERE generation=0 AND sequence=0 AND sha256 IS NULL;
+            """, token).ConfigureAwait(false));
+        Assert.AreEqual(1L, await SiloSqlite.ScalarLongAsync(check, null, """
+            SELECT count(*) FROM catalog_authority WHERE start_kind='genesis' AND start_generation IS NULL
+            AND start_sequence IS NULL AND end_reason='tail' AND unknown_interval=0 AND evaluated_unix_ms=0;
+            """, token).ConfigureAwait(false));
+    }
+
+    private static async Task AssertSchemaAndRowAsync(SqliteConnection actual, string foreign, bool adopted)
+    {
+        var token = CancellationToken.None;
+        using var expected = new SqliteConnection("Data Source=:memory:");
+        await expected.OpenAsync(token).ConfigureAwait(false);
+        await SiloSqlite.ExecuteAsync(expected, null, foreign, token).ConfigureAwait(false);
+        if (adopted)
+            await SiloSqlite.ExecuteAsync(expected, null, SiloCatalogIndex.SchemaSql, token).ConfigureAwait(false);
+        const string schema = "SELECT json_group_array(json_array(type, name, tbl_name, sql) ORDER BY type, name) FROM sqlite_schema;";
+        Assert.AreEqual(await SiloSqlite.ScalarStringAsync(expected, null, schema, token).ConfigureAwait(false),
+            await SiloSqlite.ScalarStringAsync(actual, null, schema, token).ConfigureAwait(false));
+        var rows = foreign == WildcardTable ? "SELECT json_group_array(value) FROM sqliteXforeign;" :
+            "SELECT json_group_array(value) FROM application_data;";
+        Assert.AreEqual("[\"keep\"]", await SiloSqlite.ScalarStringAsync(actual, null, rows, token).ConfigureAwait(false));
+    }
+
     private static async Task OpenAsync(string path)
     {
         var token = CancellationToken.None;

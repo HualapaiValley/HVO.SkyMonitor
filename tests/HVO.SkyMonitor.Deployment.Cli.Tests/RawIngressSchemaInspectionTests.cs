@@ -111,8 +111,8 @@ public sealed class RawIngressSchemaInspectionTests
                 Assert.AreEqual(CameraAgentStateContract.FreshInstallRequired, finding.Remediation);
             }
 
-            // #727. The last writer checkpoints between copying the main file and copying the WAL.
-            // Preflight must retry from the new main file, never report the stale copy.
+            // #727. Checkpoint and last close remove the WAL between copies. The committed version
+            // survives, but it is the same in the WAL and the checkpointed main file.
             var previous = CameraAgentStatePreflight.SnapshotCopyBarrier;
             try
             {
