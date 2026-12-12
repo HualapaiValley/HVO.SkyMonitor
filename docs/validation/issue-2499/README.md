@@ -16,8 +16,8 @@ The commands below use the two shared locks on the measurement host.
 ```sh
 d=docs/validation/issue-2499
 out=TestResults/rolling
-export MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0
-flock -o /tmp/hvo-heavy-gate.lock flock -o /tmp/hvo-1170-heavy.lock \
+export MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0 UseSharedCompilation=false
+flock -w 3 -o /tmp/hvo-1170-heavy.lock flock -w 3 -o /tmp/hvo-heavy-gate.lock \
   python3 -B "$d/measure.py" "$out" --trials 3
 python3 -B "$d/summarize.py" "$out" --details "$out-detail" > "$out-summary.json"
 python3 -B "$d/controls.py" "$out"

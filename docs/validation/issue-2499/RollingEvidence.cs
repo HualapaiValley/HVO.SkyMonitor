@@ -22,6 +22,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 public sealed partial class RollingCombinationWindowLineageTests
 {
     private static readonly TimeSpan Exposure = TimeSpan.FromSeconds(20);
+    private static readonly int[] EmptyCheckpoint = [0, 0, 0];
 
     // Stabilize persisted times without substituting the monotonic clock used by timers.
     private sealed class EvidenceClock : TimeProvider
@@ -269,7 +270,7 @@ public sealed partial class RollingCombinationWindowLineageTests
         using var reader = command.ExecuteReader();
         Assert.IsTrue(reader.Read());
         int[] result = [reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2)];
-        CollectionAssert.AreEqual(new[] { 0, 0, 0 }, result);
+        CollectionAssert.AreEqual(EmptyCheckpoint, result);
         return result;
     }
 
