@@ -19,20 +19,27 @@ public sealed class DuplicateJsonPropertyTests
 
     private const string DuplicateMessage = "Processing graph JSON contains a duplicate property.";
     private const string SurrogateMessage = "Cannot read incomplete UTF-16 JSON text as string with missing low surrogate.";
+    private const string Samples = """{"samples":[{"v":1,"V":2},{"v":3}]}""";
+    private static readonly EnvironmentalObservationTarget Target = new(Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+
+    private static EnvironmentalObservationFactV1 CreateFact(JsonElement parameters)
+    {
+        var now = new DateTimeOffset(2026, 1, 15, 6, 0, 0, TimeSpan.Zero);
+        return new EnvironmentalObservationFactV1(
+            EnvironmentalObservationSchemaVersions.V3,
+            Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            new("weather", "station", "1", EnvironmentalObservationSourceKind.Imported,
+                new(new("weather", "1"), parameters, CaptureContractJson.ComputeCanonicalJsonSha256(parameters))),
+            now, null, null, now, now.AddMinutes(10), now.AddMinutes(5),
+            new(EnvironmentalObservationKind.RelativeHumidity, EnvironmentalObservationUnit.Percent, 45, null, EnvironmentalObservationQuality.Good),
+            []);
+    }
 
     [TestMethod]
     public void EnvironmentalFactPreservesCaseDistinctProviderParametersAndSiblingReuse()
     {
-        using var parameters = JsonDocument.Parse("""{"samples":[{"v":1,"V":2},{"v":3}]}""");
-        var now = new DateTimeOffset(2026, 1, 15, 6, 0, 0, TimeSpan.Zero);
-        var fact = new EnvironmentalObservationFactV1(
-            EnvironmentalObservationSchemaVersions.V3,
-            Guid.Parse("11111111-1111-1111-1111-111111111111"),
-            new("weather", "station", "1", EnvironmentalObservationSourceKind.Imported,
-                new(new("weather", "1"), parameters.RootElement, CaptureContractJson.ComputeCanonicalJsonSha256(parameters.RootElement))),
-            now, null, null, now, now.AddMinutes(10), now.AddMinutes(5),
-            new(EnvironmentalObservationKind.RelativeHumidity, EnvironmentalObservationUnit.Percent, 45, null, EnvironmentalObservationQuality.Good),
-            []);
+        using var parameters = JsonDocument.Parse(Samples);
+        var fact = CreateFact(parameters.RootElement);
         var bytes = EnvironmentalObservationFactJson.Serialize(fact);
         var parsed = EnvironmentalObservationFactJson.Parse(Pad(bytes, 65_536));
 
@@ -55,6 +62,77 @@ public sealed class DuplicateJsonPropertyTests
         AssertFactFailure(Encoding.UTF8.GetBytes(duplicate), "environment.invalid-json", "$");
         AssertFactFailure(Pad(Encoding.UTF8.GetBytes(duplicate), 65_537), "environment.payload-too-large", "$");
     }
+
+    [TestMethod]
+    public void ObservationPreservesCaseDistinctParametersSiblingReuseAndIdentities()
+    {
+        using var parameters = JsonDocument.Parse(Samples);
+        var fact = CreateFact(parameters.RootElement);
+        var observation = fact.Enrich(Target);
+        var bytes = EnvironmentalObservationJson.Serialize(observation);
+        var parsed = EnvironmentalObservationJson.Parse(Pad(bytes, 65_536));
+
+        Assert.AreEqual(EnvironmentalObservationValidationResult.Success, EnvironmentalObservationFactJson.Validate(fact));
+        Assert.AreEqual(EnvironmentalObservationValidationResult.Success, EnvironmentalObservationJson.Validate(observation));
+        Assert.AreEqual(EnvironmentalObservationValidationResult.Success, parsed.Validation);
+        Assert.IsNotNull(parsed.Observation);
+        Assert.AreEqual(Target, parsed.Observation.Target);
+        Assert.AreEqual("""{"samples":[{"V":2,"v":1},{"v":3}]}""", parsed.Observation.Source.Provenance.Parameters.GetRawText());
+        AssertWire(bytes, EnvironmentalObservationJson.Serialize(parsed.Observation),
+            "5E03A0B153FC3D06E9B62370CD17083A5292C13C9619DA3E10300B3DB6EAA6C6");
+        Assert.AreEqual("A126F25BF75B2C3C9CE69367E1C8D82F2F7BE080EDFFD81C041A1E67FB2258A3",
+            EnvironmentalObservationJson.ComputeContentSha256(parsed.Observation));
+        Assert.AreEqual("311406C4ECFC5EFF7C296516654DD66C568AA60970D267FCD094A885AE567B92",
+            EnvironmentalObservationJson.ComputeSourceIdentitySha256(parsed.Observation));
+        Assert.AreEqual("C0947E38D04C0F6D0E1FAED85800C642A08F1A21AEB502BEBFA3212E1514CDD4",
+            EnvironmentalObservationJson.ComputeSourceContentSha256(parsed.Observation));
+    }
+
+    [TestMethod]
+    [DataRow("""{"v":1,"v":2}""")]
+    [DataRow("""{"v":1,"\u0076":2}""")]
+    [DataRow("""{"samples":[{},[{"v":1,"\u0076":2}]]}""")]
+    public void ObservationDistinguishesDuplicateJsonFromInvalidProvenance(string json)
+    {
+        // Match the parameter hash so a stale digest cannot explain the validation failure.
+        using var parameters = JsonDocument.Parse(json);
+        var fact = CreateFact(parameters.RootElement);
+        var expected = new EnvironmentalObservationValidationResult(false, "environment.invalid-provenance", "source.provenance");
+        Assert.AreEqual(expected, EnvironmentalObservationJson.Validate(fact.Enrich(Target)));
+        Assert.AreEqual(expected, EnvironmentalObservationFactJson.Validate(fact));
+
+        using var empty = JsonDocument.Parse("{}");
+        var observation = CreateFact(empty.RootElement).Enrich(Target);
+        var payload = Encoding.UTF8.GetString(EnvironmentalObservationJson.Serialize(observation))
+            .Replace("\"parameters\":{}", "\"parameters\":" + json, StringComparison.Ordinal);
+        AssertObservationFailure(payload, "environment.invalid-json", "$");
+        AssertObservationFailure(payload.Replace(observation.SchemaVersion, "bad", StringComparison.Ordinal),
+            "environment.invalid-json", "$");
+    }
+
+    [TestMethod]
+    public void ObservationChecksSizeThenDocumentDepthThenDuplicatesBeforeSchema()
+    {
+        using var parameters = JsonDocument.Parse("""{"samples":[]}""");
+        var observation = CreateFact(parameters.RootElement).Enrich(Target);
+        var json = Encoding.UTF8.GetString(EnvironmentalObservationJson.Serialize(observation));
+        AssertObservationFailure(json.Insert(1, "\"schemaVersion\":\"other\","), "environment.invalid-json", "$");
+        var duplicate = json.Insert(1, "\"schema\\u0056ersion\":\"other\",");
+        AssertObservationFailure(duplicate, "environment.invalid-json", "$");
+        AssertObservationFailure(duplicate.PadRight(65_537), "environment.payload-too-large", "$");
+
+        // The four containing objects count toward MaxDepth. Unsupported schema proves validation was reached.
+        var unsupported = json.Replace(observation.SchemaVersion, "bad", StringComparison.Ordinal);
+        var arrays = new string('[', 60) + "1" + new string(']', 60);
+        AssertObservationFailure(unsupported.Replace("\"samples\":[]", "\"samples\":" + arrays, StringComparison.Ordinal),
+            "environment.unsupported-schema", "SchemaVersion");
+        AssertObservationFailure(unsupported.Replace("\"samples\":[]", "\"samples\":[" + arrays + "]", StringComparison.Ordinal),
+            "environment.invalid-json", "$");
+    }
+
+    private static void AssertObservationFailure(string json, string code, string path)
+        => Assert.AreEqual(new EnvironmentalObservationParseResult(null, new(false, code, path)),
+            EnvironmentalObservationJson.Parse(Encoding.UTF8.GetBytes(json)));
 
     [TestMethod]
     public void TransientDeliveryPreservesNestedEvidenceAndReceiptIdentities()
