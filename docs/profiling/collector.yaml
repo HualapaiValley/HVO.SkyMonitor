@@ -1,0 +1,26 @@
+# Dedicated OTLP/HTTP receiver. Never persist or print request contents.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        tls:
+          cert_file: /run/collector/tls.crt
+          key_file: /run/collector/tls.key
+exporters:
+  nop: {}
+service:
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    metrics: {receivers: [otlp], exporters: [nop]}
+    traces: {receivers: [otlp], exporters: [nop]}
+    logs: {receivers: [otlp], exporters: [nop]}

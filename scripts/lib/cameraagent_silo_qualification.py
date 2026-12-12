@@ -3457,10 +3457,12 @@ def activate_camera_fixture(
         active_password = None
 
 
-def install_release(args, runner, docker, root, arch, instance, invocation):
+def install_release(args, runner, docker, root, arch, instance, invocation, *, prepare_held=None):
     install, release, catalog, source = verified_release(args.release_dir, runner, arch, root,
                                                          pre_beta_unattested=args.pre_beta_unattested,
                                                          release_tag=args.release_tag)
+    if prepare_held is not None:
+        require(source["checksumsSha256"] == args.expect_checksums_sha256, "profiling package changed before install")
     port = free_port()
     common = ["--instance-id", instance, "--product-root", str(root / "p"), "--json"]
     log = root / "installer.log"
@@ -3488,6 +3490,8 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     instance_root = root / "p" / "cameraagents" / state["instance"]
     source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app,
                                            prepare_capture=args.phase in ("campaign", "arm")))
+    if prepare_held is not None:
+        prepare_held(instance_root, app, source)
     if archive:
         archive.configure(instance_root)
     started = time.monotonic()

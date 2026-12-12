@@ -1,0 +1,332 @@
+"""Offline negative controls for the installed profiling worksheet. All package bytes and numbers here are synthetic."""
+
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import sqlite3
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+import installed_profiling as profile
+import installed_profiling_rehearsal as native
+from cameraagent_silo_runtime import CHILDREN, PIN, QualificationError, digest
+
+
+class ProfilingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.kit = self.root / "kit"
+        self.packet = self.root / "packet"
+        self.packet.mkdir(mode=0o700)
+        self.assets = self.root / "assets"
+        self.assets.mkdir()
+        self.commit = "a" * 40
+        self.options = ["package", "--commit", self.commit, "--platform", "arm64", "--owner-build-ref",
+                        "synthetic-only", "--release-dir", self.assets, "--output", self.kit]
+
+    def run_tool(self, *args, code=0):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = profile.main([str(a) for a in args])
+        self.assertEqual(code, result, err.getvalue())
+        self.assertNotIn(str(self.root), err.getvalue())
+        return json.loads(out.getvalue()) if out.getvalue() else None
+
+    def make_assets(self, arch="arm64"):
+        image = "sha256:" + "c" * 64
+        repo = profile.assets.CAMERA_REPOSITORY
+        archive = "camera.oci.tar"
+        for name in ("hvo-sky-install-linux-x64", "hvo-sky-install-linux-arm64", "stars.bundle.tar.gz", archive):
+            (self.assets / name).write_bytes(b"not executable, test fixture only")
+        manifest = dict(schemaVersion=1, version="0.10.0-dev", tag="v0.10.0-dev", commit=self.commit,
+                        prerelease=True, repository="https://github.com/HualapaiValley/HVO.SkyMonitor",
+                        stateContracts={"cameraAgent": {"name": profile.release.STATE_CONTRACT}},
+                        assets=[dict(name=p.name, size=p.stat().st_size, sha256=digest(p)) for p in self.assets.iterdir()],
+                        images={"silo": dict(repository="docker.io/pgsty/silo", digest=PIN, platforms=[
+                            dict(platform="linux/" + key, manifestDigest=child, configDigest=config)
+                            for key, (child, config) in CHILDREN.items()]),
+                            "cameraAgent": dict(repository=repo, digest=image, tag="0.10.0-dev",
+                                                reference=repo + ":0.10.0-dev@" + image, offlineArchives=[
+                                                    dict(platform="linux/" + arch, name=archive,
+                                                         sha256=digest(self.assets / archive),
+                                                         manifestDigest=image, configDigest=image)])})
+        (self.assets / "release.json").write_text(json.dumps(manifest))
+        sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(self.assets.iterdir()))
+        (self.assets / "SHA256SUMS").write_text(sums)
+        self.options.extend(["--expect-checksums-sha256", hashlib.sha256(sums.encode()).hexdigest()])
+
+    def test_rehearsal_is_private_and_cannot_be_screened(self):
+        result = self.run_tool("rehearse", "--output", self.kit)
+        self.assertEqual(("incomplete", 120, 66404710400),
+                         (result["qualification"], result["totalTrials"], result["rawBytes"]))
+        plan = json.loads((self.kit / "plan.json").read_bytes())
+        self.assertIsNone(plan["package"])
+        self.assertEqual("Information", plan["logLevel"])
+        self.assertEqual(0o700, stat.S_IMODE(self.kit.stat().st_mode))
+        for name, expected in plan["files"].items():
+            self.assertEqual(expected, digest(self.kit / name))
+            self.assertEqual(0o600, stat.S_IMODE((self.kit / name).stat().st_mode))
+        self.run_tool("screen", "--kit", self.kit, "--packet", self.packet,
+                      "--plan-sha256", result["planSha256"], "--index-sha256", "0" * 64, code=2)
+        self.run_tool("rehearse", "--output", self.kit, code=2)
+
+    def test_generated_profiles_match_installed_qualifier(self):
+        for key, width, height in (("W1", 1936, 1216), ("W2", 3096, 2080)):
+            config = json.loads(profile.fixture(key))
+            profile.silo.configure_qualification_exposure(config)
+            self.assertEqual(profile.fixture(key), profile.encode(config))
+            data = profile.silo._extract_expected_fixture_identity(config)
+            self.assertEqual((width, height), (data["sensor"]["widthPixels"], data["sensor"]["heightPixels"]))
+            self.assertEqual(["ProjectedScene", "Preview"], [step["type"] for step in config["pipeline"]["steps"]])
+            self.assertEqual("00:00:20", config["rig"]["pipeline"]["captureInterval"])
+
+    def test_matrix(self):
+        identities = set()
+        for key in profile.BLOCKS:
+            block = profile.schedule(key)
+            self.assertEqual(100 if key == "W3MP" else 30, block["captures"])
+            self.assertEqual(10000 if key == "W3MP" else 0, block["metadataRecords"])
+            if key.startswith("W4"):
+                self.assertEqual((int(key[-1]), 20, 200),
+                                 (block["concurrency"], block["warmupRequests"], block["requests"]))
+            for i in range(1, 6):
+                self.assertCountEqual(profile.ARMS, [t["arm"] for t in block["trials"] if t["round"] == i])
+            for i in range(4):
+                self.assertCountEqual(profile.ARMS, [t["arm"] for t in block["trials"][i:16:4]])
+            identities.update(t["id"] for t in block["trials"])
+        self.assertEqual(120, len(identities))
+
+    def test_refuse_mismatched_package(self):
+        self.make_assets()
+        self.run_tool(*self.options[:-1], "e" * 64, code=2)
+        (self.assets / "camera.oci.tar").write_bytes(b"changed")
+        self.run_tool(*self.options, code=2)
+        self.assertFalse(self.kit.exists())
+
+    def test_refuse_wrong_platform(self):
+        self.make_assets("amd64")
+        self.run_tool(*self.options, code=2)
+
+    def test_refuse_unsafe_output(self):
+        self.kit.symlink_to(self.packet)
+        self.run_tool("rehearse", "--output", self.kit, code=2)
+        self.packet.chmod(0o755)
+        self.run_tool("rehearse", "--output", self.packet / "new", code=2)
+
+    def examples(self, block):
+        rows = []
+        faults = {}
+        for entry in block["trials"]:
+            size = block["captures"]
+            scrape = int(entry["arm"] != "Disabled")
+            rows.append(dict(id=entry["id"], arm=entry["arm"], seconds=size * 20, cpuMs=10 * size,
+                             allocatedBytes=10000, rssBytes=30 * profile.MIB, lohBytes=0,
+                             startMs=list(range(1, size + 1)), publicationMs=[10] * size,
+                             verified=size, terminalWork=0, misses=0, lost=0, mismatches=0, duplicates=0,
+                             oom=0, reserveBreaches=0, drainSeconds=8, collectorCores=.05,
+                             collectorRssBytes=128 * profile.MIB, scrapeSamples=4000 * scrape,
+                             scrapeBytes=100000 * scrape, requestMs=[1] * block["requests"], drainedMetadata=10000))
+            if entry["arm"] == "Enabled":
+                window = dict(seconds=120, acks=5, previews=4, missedExports=3, freshMetrics65s=2, freshSpans300s=1,
+                              observedDrops=12, dropsAfterRecovery=0, drainSeconds=12, unchangedProcess=True,
+                              independentScrape=True, heldRequests=1)
+                faults[entry["id"]] = dict(stopped=window.copy(), stalled=window.copy(),
+                                           scrapeLost=dict(seconds=150, alertAndRecovery=True, pushContinued=True),
+                                           silo=dict(seconds=60, spooled=2, drainSeconds=200, degradedThenReady=True,
+                                                     exactReadback=True, burstSeconds=60))
+        return rows, faults
+
+    def test_nearest_rank_and_resource_boundaries(self):
+        block = profile.schedule("W1")
+        rows, faults = self.examples(block)
+        enabled = [r for r in rows if r["arm"] == "Enabled"]
+        for row in enabled:
+            row.update(cpuMs=315, rssBytes=34 * profile.MIB)
+        result = profile.measurements(block, rows, faults)
+        self.assertEqual([], result["violations"])
+        self.assertEqual([29] * 3, result["minMedianMax"]["Baseline"]["startMsP95"])
+        self.assertEqual("incomplete", result["qualification"])
+        for row in enabled:
+            row.update(cpuMs=316, rssBytes=34 * profile.MIB + 1, startMs=[35] * 30, seconds=700)
+        self.assertCountEqual(["Enabled/" + k for k in ("cpuMsPerCapture", "rss", "startMsP95", "throughput")],
+                              profile.measurements(block, rows, faults)["violations"])
+
+    def test_request_tail_counts_bursts_once(self):
+        timings = {"requestMs": list(range(1, 201))}
+        self.assertEqual({"requestMsMedian": 104, "requestMsMax": 200},
+                         profile.timings(timings, "requestMs", 200, burst=8))
+        self.assertEqual(192, profile.timings(timings, "requestMs", 200, burst=4)["requestMsP95"])
+        self.assertEqual(190, profile.timings(timings, "requestMs", 200)["requestMsP95"])
+
+    def test_bad_population_and_order(self):
+        for key in profile.BLOCKS:
+            block = profile.schedule(key)
+            rows, _ = self.examples(block)
+            for invalid in (rows[:-1], rows[::-1], rows + rows[:1]):
+                with self.assertRaises(QualificationError):
+                    profile.measurements(block, invalid, None)
+            field = "requestMs" if block["requests"] else "publicationMs"
+            rows[-1][field].pop()
+            with self.assertRaises(QualificationError):
+                profile.measurements(block, rows, None)
+
+    def test_fault_violation_and_missing_drop_witness(self):
+        block = profile.schedule("W2")
+        rows, faults = self.examples(block)
+        windows = next(iter(faults.values()))
+        windows["stalled"]["heldRequests"] = 0
+        windows["stopped"]["freshMetrics65s"] = 1
+        windows["silo"]["spooled"] = 0
+        windows["scrapeLost"]["pushContinued"] = False
+        rows[-1].update(mismatches=1, collectorCores=.051)
+        self.assertEqual(6, len(profile.measurements(block, rows, faults)["violations"]))
+        windows["stopped"]["observedDrops"] = None
+        with self.assertRaises(QualificationError):
+            profile.measurements(block, rows, faults)
+
+    def test_sealed_packet_and_tampering(self):
+        self.make_assets()
+        receipt = self.run_tool(*self.options)
+        plan = json.loads((self.kit / "plan.json").read_bytes())
+        rows, faults = self.examples(plan["blocks"]["W1"])
+        artifacts = {role: {"fixture": True} for role in profile.ROLES}
+        artifacts["preflight"]["package"] = plan["package"]
+        artifacts["measurements"]["trials"] = rows
+        artifacts["silo"]["windows"] = {k: v.pop("silo") for k, v in faults.items()}
+        artifacts["collector"]["windows"] = faults
+        index = dict(block="W1", planSha256=receipt["planSha256"], artifacts={})
+        for role, record in artifacts.items():
+            path = self.packet / (role + ".json")
+            path.write_text(json.dumps(record))
+            index["artifacts"][role] = digest(path)
+        manifest = self.packet / "index.json"
+        manifest.write_text(json.dumps(index))
+        args = ["screen", "--kit", self.kit, "--packet", self.packet, "--plan-sha256",
+                receipt["planSha256"], "--index-sha256", digest(manifest)]
+        self.assertEqual("incomplete", self.run_tool(*args)["qualification"])
+        self.run_tool(*args[:-1], "f" * 64, code=2)
+        (self.packet / "paging.json").write_text("{}")
+        self.run_tool(*args, code=2)
+        index["artifacts"]["paging"] = digest(self.packet / "paging.json")
+        manifest.write_text(json.dumps(index))
+        self.run_tool(*args[:-1], digest(manifest), code=2)
+
+    def test_invalid_documents(self):
+        path = self.packet / "input.json"
+        for value in ('{"a":1,"a":2}', '{"a":NaN}', '{"a":1e999}', '[]'):
+            path.write_text(value)
+            with self.assertRaises(ValueError):
+                profile.read_record(path, digest(path))
+        path.write_text("{}")
+        link = self.packet / "alias.json"
+        link.symlink_to(path)
+        with self.assertRaises(QualificationError):
+            profile.read_record(link, digest(path))
+
+    def test_held_settings_are_exclusive(self):
+        keys = self.root / "config/secrets"
+        keys.mkdir(parents=True)
+        native.configure(self.root, "collector.invalid", "Enabled", "Information")
+        self.assertEqual("Enabled", (keys / "Telemetry__ProductionProfiling").read_text())
+        self.assertEqual("https://collector.invalid:4318", (keys / "OTEL_EXPORTER_OTLP_ENDPOINT").read_text())
+        with self.assertRaises(FileExistsError):
+            native.configure(self.root, "collector.invalid", "Disabled", "Warning")
+
+    def test_collector_must_be_private_and_exclusive(self):
+        docker = Mock()
+        identity = "a" * 64
+        config = dict(Image=profile.COLLECTOR, Labels={"io.hvo.profiling": "244-disposable"}, User="10001")
+        network = dict(Internal=True, Driver="bridge", Id="b" * 64, Containers={identity: {}})
+        item = dict(State={"Running": True}, Config=config, Name="/hvo244-" + "c" * 32 + ".example.org",
+                    HostConfig=dict(Privileged=False, PortBindings={}, ReadonlyRootfs=True, CapDrop=["ALL"], CapAdd=[]),
+                    NetworkSettings=dict(Networks={"lab": dict(NetworkID=network["Id"], IPAddress="172.20.0.2")}))
+        docker.inspect.side_effect = lambda kind, _: item if kind == "container" else network
+        self.assertEqual("172.20.0.2", native.receiver(docker, identity)[2])
+        for target, change in [(network, {"Internal": False}), (config, {"User": "0"}),
+                               (network, {"Containers": {identity: {}, "foreign": {}}}),
+                               (item["HostConfig"], {"PortBindings": {"4318/tcp": []}})]:
+            with patch.dict(target, change), self.assertRaises(QualificationError):
+                native.receiver(docker, identity)
+
+    def test_changed_package_never_reaches_installer(self):
+        args = Mock(pre_beta_unattested=False, expect_checksums_sha256="a" * 64)
+        with patch.object(native.silo, "verified_release", return_value=(None, None, None, {"checksumsSha256": "b" * 64})), \
+                patch.object(native.silo, "installer") as installer, self.assertRaises(QualificationError):
+            native.silo.install_release(args, Mock(), Mock(), self.root, "arm64", "instance", "id", prepare_held=Mock())
+        installer.assert_not_called()
+
+    def test_rehearsal_cleanup_after_success_and_interruption(self):
+        self.make_assets()
+        receipt = self.run_tool(*self.options)
+        docker = Mock()
+        docker.native_arch.return_value = "arm64"
+        docker.inspect.return_value = dict(State={"Running": True}, HostConfig=dict(
+            Privileged=False, ReadonlyRootfs=True, CapDrop=["ALL"], CapAdd=[]), Config={"User": "1234:1234"},
+            NetworkSettings={"Networks": {"fixture": {"NetworkID": "internal"}}})
+        seen = []
+
+        def install(args, runner, host, root, arch, instance, invocation, *, prepare_held):
+            (root / "config/secrets").mkdir(parents=True)
+            source = {"cameraFixtureSha256": digest(args.camera_config)}
+            with patch.dict(docker.inspect.return_value["State"], Running=False):
+                prepare_held(root, "app", source)
+            seen.append((root / "config/secrets/Telemetry__ProductionProfiling").read_text())
+            return Mock(), None, None, None, None, {"source": source}, "app", None
+
+        for case in ("normal", "interrupted"):
+            args = SimpleNamespace(kit=self.kit, plan_sha256=receipt["planSha256"], camera="W2",
+                                   output=self.root / case, root=self.root / ("temp-" + case),
+                                   release_dir=self.assets, docker_socket="unused", collector_id="collector")
+            with patch.object(native, "Docker", return_value=docker), \
+                    patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
+                    patch.object(native, "receiver", return_value=("collector.invalid", "internal", "172.20.0.2")), \
+                    patch.object(native, "points", side_effect=[None, 1, 2]), \
+                    patch.object(native, "exact_pairs") as observe, \
+                    patch.object(native.silo, "check_root", return_value=args.root), \
+                    patch.object(native.silo, "install_release", side_effect=install), \
+                    patch.object(native.silo, "cleanup_run") as cleanup:
+                if case == "normal":
+                    native.rehearse(args)
+                else:
+                    observe.side_effect = InterruptedError
+                    with self.assertRaises(InterruptedError):
+                        native.rehearse(args)
+                cleanup.assert_called_once()
+                events = [json.loads(line) for line in (args.output / "rehearsal.jsonl").read_text().splitlines()]
+                self.assertTrue(all(e["qualification"] == "incomplete" for e in events))
+                self.assertEqual("cleanup" if case == "normal" else "aborted", events[-1]["kind"])
+        self.assertEqual(["Enabled", "Enabled"], seen)
+
+    def test_exact_raw_and_preview_join_rejects_corruption(self):
+        agent = Mock(catalog=self.root / "catalog.db")
+        raw = [dict(capture=str(i), length=100, sha256="a" * 64, sequence=i) for i in range(6)]
+        db = self.enterContext(contextlib.closing(sqlite3.connect(agent.catalog)))
+        db.executescript("""
+            CREATE TABLE publications(group_id, revision_id, state, group_kind, manifest_json, generation, sequence, record_index);
+            CREATE TABLE publication_members(group_id, revision_id, role, sha256, length);
+        """)
+        for i, row in enumerate(raw):
+            for role, rev, kind in (("raw", "raw-1", "raw-capture"), ("Preview", "1", "processing-products")):
+                manifest = json.dumps({"provenance": {"retentionCaptureId": str(i)}})
+                db.execute("INSERT INTO publications VALUES (?,?,'visible',?,?,1,?,0)", (str(i), rev, kind, manifest, i))
+                db.execute("INSERT INTO publication_members VALUES (?,?,?,?,100)", (str(i), rev, role, row["sha256"]))
+        db.commit()
+        agent.sample.side_effect = lambda pos: [dict(generation=1, sequence=pos[1], ordinal=0,
+                                                      objects=[{}, dict(sha256="a" * 64, length=100)])]
+        with patch.object(native.silo, "admissions", return_value=raw), patch.object(native.silo, "verify_publication") as verify:
+            native.exact_pairs(agent, 100, Mock())
+            self.assertEqual(12, verify.call_count)
+            raw[0]["sha256"] = "b" * 64
+            with self.assertRaises(QualificationError):
+                native.exact_pairs(agent, 100, Mock())
+
+
+if __name__ == "__main__":
+    unittest.main()

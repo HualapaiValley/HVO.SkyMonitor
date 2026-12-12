@@ -1,0 +1,342 @@
+# Installed profiling worksheet for standalone CameraAgent (#244)
+
+This is preparation. **No slot, site setting or qualification is granted by this sheet.**
+Run one authorized block at a time and retain failures. Stop at the first
+unmet prerequisite. A short rehearsal can reject a setup but cannot admit a
+profile. No new service, application instrumentation or CI job is required.
+
+## What settles the question
+
+| Source | Already delivered | Required on the selected installation |
+| --- | --- | --- |
+| [#244](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/244), [#2161](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2161), [#2353](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2353) | [Signal inventory](../validation/cameraagent-profiling-closeout-244.md#requirement-behavior-and-evidence), protected scrape, dashboard and alert contracts. Run `./scripts/verify:cameraagent-observability --json` and `./scripts/test:cameraagent-observability`. | Confirm actual series, diagnostic value, budgets and routing with the installed graph, device and load. |
+| [#2249](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2249) | [Escalation, tool dispositions and private helper](../runbooks/cameraagent-production-profiling.md). Run `./scripts/test:cameraagent-profiling`. | Verify same-UID access, observer cost, teardown, redaction and expiry. Keep dotnet-monitor automation and continuous profiling deferred. |
+| [#2256](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2256), [#2258](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2258), [#2280](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2280) | [Stock trials](../validation/cameraagent-telemetry-overhead-244.md#stock-silo-overhead), dual held-request test, 2,048 observed queue-full drops from 4,096 offers and subsequent fresh span. The test's 15 s HTTP override never applies here. | [Matched arms and thresholds](../validation/cameraagent-profiling-qualification.md), actual outages and fresh recovery on the same process, W3M/W3P and applicable W4 under the [canonical protocol](../planning/performance-validation.md#2-canonical-workloads). |
+| [#1974 completion](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1974#issuecomment-7609016121) | Bounded Silo work at `d46dcb61d305` and AC4 at `35e54f6afd57` used mirror builds. Seven-day trials moved to #2490. | Reuse package and exact-read checks. Storage qualification cannot certify telemetry. No power loss, physical camera operation or populated-week campaign here. |
+
+Preserve both numeric ledgers. At Warning, W1 met the stock limits. W2
+Enabled start p95 rose **29.63%** with OTLP and **8.14%** scrape-only.
+Retain W2 Baseline for that fixture. In the separate
+[Information trials](../validation/cameraagent-profiling-closeout-244.md#measured-information-level-results)
+W1 Baseline vs Disabled start/publication p95 rose **25.00% / 25.07%**,
+W1 Enabled vs Baseline RSS **5.31%**, W2 Enabled start p95 **5.65%**,
+and W2 Refused start p95 and RSS **22.58% / 7.92%**. Baseline accepted
+43 more logs per trial at Information on both workloads. No pooling across
+stores, levels, architectures or builds. Do not erase rejected arms on retry.
+
+[The earlier proposal](https://github.com/HualapaiValley/HVO.SkyMonitor/tree/83f2a9c1491af412164ee2cc2e0a44bb454fe233/docs/profiling)
+informs the private packet, strict JSON, reversible drills and shadow paging.
+Its four-hour W3M minimum, Warning default, exact outage times, paging
+multipliers and schema are **unmerged proposals**. The times below are
+limits for this design pending operator sign-off. Keep the merged budgets,
+five independent trials, W1/W2 and per-population sample minimums.
+The old example is synthetic and cannot be submitted to this checker.
+
+## Phase 1 — offline preparation and Collector reservation
+
+Use Python 3.12+, Bash, a trusted checkout and SDK 10.0.402. Create an
+owner-only parent outside the repo. Retain UTC, tooling SHA and hashes of
+the plan and its input files separately from the writable packet.
+
+```bash
+set -euo pipefail
+umask 077
+./scripts/test:installed-profiling
+./scripts/prepare:cameraagent-profiling rehearse --output "$PRIVATE/worksheet"
+python3 -I -B tests/scripts/rehearse_profiling_collector.py --docker-socket "$LOCAL_SOCKET"
+```
+
+The offline command needs no package or Docker. The optional transport
+check needs OpenSSL with `-addext`, a local Unix socket and the two cached
+images pinned in [the probe](../../tests/scripts/rehearse_profiling_collector.py)
+and [the planner](../../scripts/lib/installed_profiling.py). It submits
+empty protobuf requests to the real receiver over verified loopback TLS,
+checks refusal and recovery, and removes its isolated non-root containers.
+No host ports, external network, application or artificial performance data.
+
+Reserve **OpenTelemetry Collector Contrib 0.157.0**,
+`otel/opentelemetry-collector-contrib@sha256:f2f01157055a9b2aab9df7118e1f1c9abf345e99b23bc7a2bc791db374a7d0f6`,
+with [collector.yaml](collector.yaml). Its nop exporter measures receipt
+only. A real downstream backend needs a separate capacity and failure check.
+Keep the dedicated receiver, independent HTTPS scraper and controlled
+stall endpoint separately stoppable. App, Silo, Collector, scraper and
+observer each have separate accounting. No shared monitoring stack.
+
+## Phase 2 — one bounded installed rehearsal per sensor
+
+Only the reserved native Linux operator runs this section. Use a clean
+non-root Docker account with a **local** Unix socket, private ext4 work
+parent, at least 16 GiB free for rehearsal plus any larger installer,
+image, catalog, spool, WAL, derivative and reserve needs, separate private
+evidence storage, no archive and no route to a live site. Stage all assets
+from the same approved [development build](../runbooks/cameraagent-silo-runtime.md#pinned-development-commit-trials).
+Require the trusted builder's independent checksum-list digest, authorized
+build reference and immutable commit. Do not substitute a beta tag, arbitrary
+DLL, mutable image, or `--local-build --smoke`. Never invoke the seven-day
+campaign entry point. Begin on linux/amd64, then schedule native linux/arm64
+separately with Rigel. Rebuild the worksheet for each platform.
+
+```bash
+git merge-base --is-ancestor "$RELEASE_COMMIT" origin/development/v1
+./scripts/prepare:cameraagent-profiling package --commit "$RELEASE_COMMIT" \
+  --release-dir "$RELEASE_DIR" --platform "$ARCH" --output "$KIT" \
+  --expect-checksums-sha256 "$BUILDER_SUMS_SHA256" --owner-build-ref "$APPROVAL"
+```
+
+Use absolute canonical paths, a fresh kit and the emitted `planSha256`.
+The Wave 4 verifier checks every package file. `build.json` attests only to
+the asset check with the supplied build reference. The native installer
+must still validate the OCI contents. Check the generated full Mono16 and
+RGGB16 profiles, seed 2025, centered acquisition, 20 s MinimumStartInterval,
+250 ms exposure, gain zero, advancing sky and identical scene/preview graph.
+These full profiles differ from the small smoke profile and fixed-epoch
+in-process tests. Use per-capture producer checksums for advancing time.
+
+Stage a **fresh** isolated Collector for each invocation. The operator supplies a
+unique DNS suffix with a chain already trusted by the package, a matching
+certificate and owner-only key. The container name is the TLS name on its
+own internal bridge. No insecure certificate override. On a reserved host,
+with Docker pointed at the same local socket as the qualifier, run in Bash
+with `set -euo pipefail` and `umask 077`. The image and config must match
+the independently retained plan. Keep the key outside the kit.
+
+```bash
+[[ "$LOCAL_SOCKET" = /* && -S "$LOCAL_SOCKET" && ! -L "$LOCAL_SOCKET" ]] || exit 2
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+export DOCKER_HOST="unix://$LOCAL_SOCKET"
+[[ "$(sha256sum < "$KIT/plan.json" | cut -d' ' -f1)" = "$PLAN_SHA256" ]] || exit 2
+[[ "$(sha256sum < "$KIT/collector.yaml" | cut -d' ' -f1)" = "$(jq -er '.files["collector.yaml"]' "$KIT/plan.json")" ]] || exit 2
+nonce=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+name="hvo244-$nonce.$LAB_DNS_SUFFIX"
+network=$(docker network create --internal "hvo244-$nonce")
+receiver=
+cleanup_collector() {
+  if [[ -n "$receiver" ]]; then docker container rm --force "$receiver"; fi
+  docker network rm "$network"
+}
+trap cleanup_collector EXIT
+receiver=$(docker run --detach --pull never --name "$name" --network "$network" \
+  --label io.hvo.profiling=244-disposable --user "$(id -u):$(id -g)" \
+  --cap-drop ALL --security-opt no-new-privileges --read-only --pids-limit 64 \
+  --cpus 0.5 --memory 192m --log-driver none \
+  -v "$TLS_DIR/tls.crt:/run/collector/tls.crt:ro" -v "$TLS_DIR/tls.key:/run/collector/tls.key:ro" \
+  -v "$KIT/collector.yaml:/config.yaml:ro" "$(jq -er .collector "$KIT/plan.json")" --config=/config.yaml)
+./scripts/rehearse:installed-profiling --disposable-install --camera "$CAMERA" \
+  --kit "$KIT" --plan-sha256 "$PLAN_SHA256" --release-dir "$RELEASE_DIR" \
+  --collector-id "$receiver" --docker-socket "$LOCAL_SOCKET" \
+  --root "$WORK/$nonce" --output "$EVIDENCE/$nonce"
+```
+
+Use `CAMERA=W1` or `W2`. The [driver](../../scripts/lib/installed_profiling_rehearsal.py)
+uses the [installed qualifier](../../scripts/lib/cameraagent_silo_qualification.py)
+for a new UUID, private product root, versioned store, writer fence,
+loopback port, held first boot, authenticated rig activation and first resume.
+It checks the checksum again before install, stages KeyPerFile settings
+while stopped, connects only the app to the dedicated receiver network,
+and leaves Silo private with `MINIO_FS_OSYNC=on`. Require native image
+digests, matching fixture SHA, non-root UID, read-only root and no added
+capabilities. Verify ingress and scrape authorization separately.
+
+The rehearsal seeks six exact raw/preview pairs within 240 s after the
+first positive metric receipt, more received metric points and healthy
+storage. Overall deadline 900 s plus bounded teardown. Its private JSONL
+survives errors. Inspect the final cleanup record, confirm no instance
+resources, grants or temporary mounts remain, retire the external receiver
+and destroy the test key. A kill, ambiguous cleanup or missing counter
+requires reconciliation by invocation ID before retry. **No overhead
+percentile, outage clearance or physical approval follows from these six.**
+
+## Phase 3 — smallest meaningful installed comparisons
+
+This section is a **reserved operator protocol**, separate from the six-pair
+driver. No unattended matrix or fault injection. Freeze the operator's driver,
+ordered plan, input and graph digests, exact image index/child/config, catalog,
+kernel, architecture, runtime/libc/GC, quota, storage media, temperature limits,
+time sync, observer and scraper versions, request rates, deadlines, safe
+capacities and drain budgets before opening a measurement window. Require
+readable cgroup v2, process I/O and pressure counters. Missing controls,
+unsupported fixture loading or insufficient timing resolution block the
+affected result. Do not change production code to manufacture an observation.
+
+One row of the table is the smallest independently reportable block.
+Use five fresh trials each of Disabled, Baseline and Enabled plus five paired
+Baseline controls without the extra resource observer. The plan orders
+the arms so every arm occupies each position once before the last round.
+Use the trial ID for a new installation and isolated state. Reuse the
+rehearsal's held configuration and activation procedure per trial. Set
+`Telemetry__ProductionProfiling` to the arm (Baseline for ObserverOff)
+and keep `Logging__LogLevel__HVO.SkyMonitor.CameraAgent.Common` fixed.
+Information is the shipped default. A separately approved `--log-level Warning`
+kit is a distinct comparison. Preserve the Information disposition.
+Do not reuse the same process, store, cache, credentials or pending work
+across trials. Verify identical starting counts and input snapshot semantics.
+
+| Block | Work per trial after five camera warm-ups | Scheduled time for 20 trials | Raw bytes per trial including warm-ups |
+| --- | --- | ---: | ---: |
+| W1 | 30 Mono16, 1936 × 1216 | 3 h 53 m 20 s | 164,792,320 |
+| W2 | 30 Bayer RGGB16, 3096 × 2080 | 3 h 53 m 20 s | 450,777,600 |
+| W3MP | 10,000 durable metadata records plus 100 W2 payloads (1,287,936,000 measured raw bytes) | 11 h 40 m | 1,352,332,800 |
+| W4-1, W4-4, W4-8 | Per level, 20 warm-up and 200 measured requests alongside 30 measured W2 captures | 3 h 53 m 20 s each | 450,777,600 each |
+
+W1 and W2 together need 40 trials, 1,200 measured captures and 7 h 46 m
+40 s scheduled. For the shown topology the full set is 120 trials, 5,600
+captures including warm-ups, 66,404,710,400 cumulative raw bytes and 31 h
+6 m 40 s per platform. These are **estimates**, excluding preparation,
+derivatives, verification, recovery, repeats and all fault windows. Reserve
+one trial at a time. Add at least 510 s of stimulus per W1/W2 Enabled
+trial plus recovery. Do not schedule a long campaign under this assignment.
+
+- W3M needs an approved, hashed same-build metadata fixture with distinct
+  references and no duplicate payloads. Count scan, stable pagination,
+  claim, restart rediscovery, completion and drain separately. Hold the same
+  fixture for W3P, freeze arrival and recovery rate, verify payloads and
+  queue convergence. Use the [durable lane workload](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Distribution/DurableCaptureDistributionPerformanceTests.cs)
+  as the scale and invariant reference. Its internal seeding and the
+  [archive seeder](../../scripts/silo-qualification-seed.cs) cannot substitute
+  for an accepted installed seed. No direct edits to installation databases.
+  Until this input exists, mark W3MP incomplete.
+- W4 applies to simultaneous UI, SQLite readers or Silo retrieval.
+  Use [restore_selection](../../scripts/lib/cameraagent_silo_qualification.py)
+  with the same verified W2 capture, raw role and local-only reads. Count
+  a full plan/batch/readback as one request. Fix the mix and schedule 200
+  operations in 600 s in bursts of 1, 4 or 8 every 3, 12 or 24 s respectively
+  with separate clients. Record overlap, service times, cache hits, misses,
+  bytes and deadlines. Supply timings in burst order. Use one maximum per
+  burst for tail analysis. At concurrency 8 the 25 bursts support a median
+  and worst case only. At 1 and 4 confirm independence of the 200 and 50
+  bursts before interpreting p95. If the topology excludes contention, record the
+  approved reason and scope. A failed level cannot become inapplicable.
+- Sample CPU time, RSS, post-GC LOH, allocations, GC counts/pauses, quota,
+  OOM, PSI, disk and network bytes, write/sync counts, capture, ingress,
+  processing, required-lane depth/bytes/oldest/retry/quarantine and drain.
+  Account for Collector CPU, RSS and receiver transport separately. Use
+  monotonic intervals and trusted UTC correlation. Keep equal external
+  instrumentation in all primary arms. Use the runbook's 5–60 s bounded
+  helper in matched windows with an uninstrumented control. Record gaps.
+  A missing LOH or allocation witness is unknown. Never extrapolate across
+  gaps or treat an absent counter as an observed zero.
+- For each scheduled operation join the request, observed exposure start,
+  acquisition completion and durable standard-lane acknowledgement to
+  the same sequence and output lineage. Use request to exposure start and
+  acquisition completion to acknowledgement as in
+  [TelemetryWorkload](../../tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/Telemetry/TelemetryWorkload.cs).
+  Cadence jitter, simulated sky time, histogram buckets and millisecond
+  journal timestamps cannot resolve microsecond request latency. Obtain a
+  validated per-operation observer before using this screen. Log every
+  aborted or invalid attempt. Verify *all* committed raw and preview bytes
+  against exact reopened versions and producer SHA-256, with manifest,
+  segment, dependencies and sequence checks. Hold expiry through verification.
+  No lost, duplicated, mismatched or unaccounted outputs.
+- Report median and nearest-rank p95 on each independent post-warm-up population with
+  at least 30 observations, then min/median/max across five trials. Report
+  worst observed values instead of p99. For short fault or checkpoint
+  windows report count, range and worst only. Report noise and observer
+  cost. Relative to Baseline, Enabled may add at most 5% CPU/capture,
+  allocation rate and start/publication p95, keep at least 95% throughput,
+  and add at most max(5%, 4 MiB) each for RSS and LOH. Also report Baseline
+  vs Disabled and Baseline vs ObserverOff. No unexplained regression,
+  growing backlog, missed schedule, terminal work, headroom breach or OOM.
+  Collector per-agent ceiling 0.05 core and 128 MiB RSS, independent of
+  container hard limits. Reject or narrow failures. Baseline needs its own
+  acceptable evidence before retention on this profile.
+
+## Independent failure windows
+
+At 20 s cadence expect 0.05 captures/s, about 0.2 Silo readiness events/s
+at idle, plus per-output file and journal events. Declare retry and UI
+rates and count actuals. Use 30 s Read-authorized HTTPS scrapes, 5 s
+timeout, no redirects, 401/403 without the key, 404 in Disabled. Check
+the [bounded dimensions and buckets](../runbooks/cameraagent-production-profiling.md#collection-policy),
+512 streams per reader, 64 labeled points per stream, expected 4,000
+samples, 12,949 incident budget and 16,000/4 MB hard caps. Check actual
+overflow, redaction and 1% parent-based roots. Record OTLP interval
+15–30 s, 5 s timeout, trace queue/batch at most 2,048/512, independent
+log sink pressure and failed metric intervals. Never force sampling.
+
+After the reachable measurement in each W1/W2 Enabled trial, run isolated
+windows on the same process/providers. Restore to measured steady state
+between faults. Record actual monotonic durations including restoration
+latency, allowing at most five seconds of actuation margin. Start only
+with verified ownership, available reserves and an independent restore
+watchdog. Abort and restore immediately on missed admission, publication
+deadline, unexpected identity, OOM, thermal, device or reserve violation.
+Keep the failed and partial packet. Never use host firewall or power changes.
+
+1. **Collector.** Confirm receipt of real metrics, logs and sampled spans.
+   Stop only the dedicated listener for 120 s, restore and independently
+   confirm refusal ended. Separately hold HTTP acknowledgements for 120 s
+   with a bounded test proxy on the same trusted route. Verify requests
+   actually reached the hold. Keep scraping throughout. For each fault
+   require at least three durable acknowledgements, one verified preview,
+   a missed export, and bounded resource use. Record accepted, refused,
+   failed and retried sends. Observe local SDK `otel.sdk.processor.span.processed`
+   with `error.type=queue_full` in matched, active 5–60 s windows during and
+   after each fault. Backend counts cannot establish local drops.
+   Require two fresh metric exports within 65 s, fresh post-recovery
+   sampled span and queue recovery within 300 s, zero further local drops.
+   Insufficient sampled activity is incomplete. No flush or restart.
+2. **Scrape.** Separately withhold the private scraper's access for 150 s,
+   verify the missing-target alert while OTLP continues, restore, and
+   confirm authorized scrapes and clear. Do not disable both observers.
+3. **Silo.** With the Collector healthy, verify the disposable Silo ID,
+   mounts and writer, then gracefully stop only that service for 60 s.
+   Use the qualifier's `last_committed_admission`, `spooled_admission`,
+   `verify_capture_continuity` and `verify_publication` witnesses.
+   Require a fresh committed unpublished spool item, degraded readiness,
+   reserve preservation, restored readiness, fresh publication and complete
+   drain within the declared budget (600 s maximum). Separately bound a
+   60 s local read burst to 20 verified raw reads from that trial (94,167,040
+   W1 or 257,587,200 W2 payload bytes). Correlate device and cgroup I/O, SQLite busy/locked/checkpoint
+   outcomes and required-lane pressure. Do not infer readiness from /alive.
+
+## Private evidence and decision
+
+Predeclare immutable inputs, site limits, invalidation rules and identity
+checks with the owner. In an owner-only 0700 directory use 0600 files,
+no links, 8 MiB per summary. Keep raw diagnostic data on separate private
+quota storage with 1 MiB helper and 64 MiB attribution caps. Delete raw
+logs, traces and incident bundles within seven days unless an incident
+hold specifies a new expiry. Keep aggregate metrics for 15 days. Revoke
+temporary access, remove tool processes, sockets and mounts and verify
+healthy baseline capture after the drill. Never publish addresses, keys,
+paths, SQL, identifiers, raw pixels or credentials.
+
+One block per packet. Seal UTF-8 JSON objects, preserving hashes outside
+the packet. `index.json` contains `planSha256`, `block` and `artifacts`,
+a map of the following role names to lowercase SHA-256 of `<role>.json`.
+The kit supplies the eighth role, the workload manifest.
+
+| Role | Recorded fields and supporting evidence |
+| --- | --- |
+| preflight | `package` must match the plan, backed by the running image and installer checks. Include host, quotas, fixture, trial and process bindings. |
+| measurements | `trials` in plan order. Each has `id, arm, seconds, cpuMs, startMs, publicationMs, verified, misses, lost, duplicates, mismatches, terminalWork, oom, reserveBreaches, drainSeconds, collectorCores, collectorRssBytes, scrapeSamples, scrapeBytes`. Timing arrays contain measured operations only. Use measured interval seconds for throughput, total CPU ms, peak resource and scrape values. Add `allocatedBytes, rssBytes, lohBytes` except ObserverOff, `drainedMetadata` for W3MP and `requestMs` for W4. Keep the backing measurements and excluded attempts. |
+| integrity | Sequences, acknowledgement, hash comparisons, version lineage, terminal state and failure reconciliation. |
+| collector | W1/W2 `windows` keyed by Enabled trial ID, each with `stopped` and `stalled` containing `seconds, acks, previews, missedExports, freshMetrics65s, freshSpans300s, drainSeconds, observedDrops, dropsAfterRecovery, unchangedProcess, independentScrape`, plus `heldRequests` for the stall. Include `scrapeLost` with `seconds, alertAndRecovery, pushContinued`. Record activity and observation coverage. |
+| silo | W1/W2 `windows` keyed by Enabled trial ID with `seconds, spooled, drainSeconds, degradedThenReady, exactReadback, burstSeconds`. Include pressure and checkpoint timelines. For other blocks use both dependency files for their actual healthy observations. |
+| escalation | Observer cost, permission boundaries, identity, tool scope, termination, hashes, expiry and return to baseline. |
+| paging | Actual signal mapping, baselines, shadow evaluation, owner disposition and routing tests. |
+
+```bash
+./scripts/prepare:cameraagent-profiling screen --kit "$KIT" --plan-sha256 "$PLAN_SHA256" \
+  --packet "$PACKET" --index-sha256 "$INDEX_SHA256"
+```
+
+Exit 2 rejects invalid input, 1 flags a measured screen failure, 0 means
+only that the numeric screen found no violation. **No code path grants
+qualification.** Review raw witness coverage, actual configuration, timing,
+outages, retention and sign-off independently. An observed failure remains
+a failure when other evidence is missing. Missing evidence alone stays
+incomplete. Keep #244 open pending accepted installed evidence or explicit
+owner deferral.
+
+Until site evidence is accepted, keep only the shipped availability,
+ingress and OOM rules (enroll the independent OOM source first). Shadow
+candidate warning/page thresholds against accepted same-load baselines.
+For example test 1.25×/1.5× latency p95 with ≥30 samples, 50%/80% of safe
+queue bytes, oldest age 3/6 cadences and immediate hard-reserve action.
+Require measured support for each threshold and its bucket resolution.
+Test quiet, warning, page, stale or absent input, recovery, five healthy
+minutes before clear, grouping and 15-minute repeat cooldown. Check
+Prometheus fixtures with `promtool test rules cameraagent.rules.test.yml`
+from `deploy/observability/cameraagent` and shadow routing in isolation.
+No real notification or paging activation without separate approval.
