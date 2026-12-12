@@ -235,12 +235,28 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await windowPublisher.PublishReadyAsync(token).ConfigureAwait(false);
 
         Assert.IsNotNull(stream);
-        var single3 = (await views.ReadArchiveAsync(stream, admitted[2].Key.CaptureId, token).ConfigureAwait(false))
-            .Single(item => item.Base.Definition.Kind == CenteredViewKind.Single);
-        var stack3 = (await views.ReadArchiveAsync(stream, admitted[2].Key.CaptureId, token).ConfigureAwait(false))
-            .Single(item => item.Base.Definition.Kind == CenteredViewKind.Stack);
-        var stack4 = (await views.ReadArchiveAsync(stream, admitted[3].Key.CaptureId, token).ConfigureAwait(false))
-            .Single(item => item.Base.Definition.Kind == CenteredViewKind.Stack);
+        // Registering a base or layer commits it locally and wakes the Silo publisher.
+        // Snapshot each stage only once that revision is visible to archive readers.
+        async Task<CenteredViewArchiveBase> WaitForArchiveAsync(Guid captureId, CenteredViewKind kind,
+            CenteredViewArchiveBase? previous = null)
+        {
+            while (true)
+            {
+                var current = (await views.ReadArchiveAsync(stream, captureId, token).ConfigureAwait(false))
+                    .SingleOrDefault(item => item.Base.Definition.Kind == kind);
+                if (current is not null && current.LatestRevisionId != previous?.LatestRevisionId)
+                {
+                    if (previous is not null)
+                        Assert.AreEqual(previous.Base.BaseId, current.Base.BaseId);
+                    return current;
+                }
+                await Task.Delay(50, token).ConfigureAwait(false);
+            }
+        }
+
+        var single3 = await WaitForArchiveAsync(admitted[2].Key.CaptureId, CenteredViewKind.Single).ConfigureAwait(false);
+        var stack3 = await WaitForArchiveAsync(admitted[2].Key.CaptureId, CenteredViewKind.Stack).ConfigureAwait(false);
+        var stack4 = await WaitForArchiveAsync(admitted[3].Key.CaptureId, CenteredViewKind.Stack).ConfigureAwait(false);
         Assert.AreEqual(5, stack3.Base.Definition.Contributors.Count);
         Assert.AreEqual(4, stack4.Base.Definition.Contributors.Count);
 
@@ -286,10 +302,8 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             persistence, layerProducer, admitted[3].Key, admitted[3].Descriptor, stack4.Base.BaseId, layout, refMarker4, token)
             .ConfigureAwait(false);
 
-        stack3 = (await views.ReadArchiveAsync(stream, admitted[2].Key.CaptureId, token).ConfigureAwait(false))
-            .Single(item => item.Base.BaseId == stack3.Base.BaseId);
-        stack4 = (await views.ReadArchiveAsync(stream, admitted[3].Key.CaptureId, token).ConfigureAwait(false))
-            .Single(item => item.Base.BaseId == stack4.Base.BaseId);
+        stack3 = await WaitForArchiveAsync(admitted[2].Key.CaptureId, CenteredViewKind.Stack, stack3).ConfigureAwait(false);
+        stack4 = await WaitForArchiveAsync(admitted[3].Key.CaptureId, CenteredViewKind.Stack, stack4).ConfigureAwait(false);
         var stack3InitialRevId = stack3.LatestRevisionId;
         var stack4InitialRevId = stack4.LatestRevisionId;
 
@@ -366,10 +380,8 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             persistence, layerProducer, admitted[4].Key, admitted[4].Descriptor, layout,
             trailStart5, trailEnd5, token).ConfigureAwait(false);
 
-        stack3 = (await views.ReadArchiveAsync(stream, admitted[2].Key.CaptureId, token).ConfigureAwait(false))
-            .Single(item => item.Base.BaseId == stack3.Base.BaseId);
-        stack4 = (await views.ReadArchiveAsync(stream, admitted[3].Key.CaptureId, token).ConfigureAwait(false))
-            .Single(item => item.Base.BaseId == stack4.Base.BaseId);
+        stack3 = await WaitForArchiveAsync(admitted[2].Key.CaptureId, CenteredViewKind.Stack, stack3).ConfigureAwait(false);
+        stack4 = await WaitForArchiveAsync(admitted[3].Key.CaptureId, CenteredViewKind.Stack, stack4).ConfigureAwait(false);
         var stack3EnrichedRevId = stack3.LatestRevisionId;
         var stack4EnrichedRevId = stack4.LatestRevisionId;
         Assert.AreNotEqual(stack3InitialRevId, stack3EnrichedRevId, "Delayed trail must create a new revision on archived Stack #3.");
@@ -400,6 +412,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             "Later enriched #3 revision must carry the delayed trail.");
         Assert.AreEqual(stack4.Base.BaseId, apiStack4Enriched.Base.BaseId);
         Assert.AreEqual(stack4EnrichedRevId, apiStack4Enriched.Revision.RevisionId);
+        Assert.IsTrue(apiStack4Enriched.Revision.Layers.Any(layer =>
+                layer.Key.Kind == TransientTrailPresentation.LayerKind && layer.Readiness == CenteredViewReadiness.Ready),
+            "Live Stack #4 revision must carry the delayed trail.");
 
         var source5TransformOn3 = ReadContributorSimilarity(apiStack3Enriched, admitted[4].Key.CaptureId);
         var source5TransformOn4 = ReadContributorSimilarity(apiStack4Enriched, admitted[4].Key.CaptureId);
