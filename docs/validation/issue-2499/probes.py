@@ -70,11 +70,23 @@ def instrument(root: Path) -> None:
     after(common / "Silo/SiloFilePayloadSpool.cs", "await CopyVerifiedAsync(input, output, member, ct).ConfigureAwait(false);",
           'RollingProbe.Current.Record("spool.hash", member.Sha256, member.Length); RollingProbe.Current.Record("spool.write", member.Sha256, member.Length);')
     edit(common / "Silo/SiloObjectStore.cs", "return new(mismatch is null ? SiloProbeStatus.Verified",
-         'if (mismatch is null) { RollingProbe.Current.Record("silo.get", expectedSha256, length); '
+         'if (mismatch is null) { RollingProbe.Current.Record("silo.get", expectedSha256, length, destination: bytes is not null); '
          'RollingProbe.Current.Record("silo.hash", expectedSha256, length); }\nreturn new(mismatch is null ? SiloProbeStatus.Verified')
     fixture = tests / "Silo/SiloTestStore.cs"
+    # Count actual retained full-size versions, including warmup products. Only
+    # digest strings escape this check. The measurement never takes ownership.
+    edit(fixture, "public long BytesStored", """
+    internal string[] FrameVersions(int length)
+    {
+        lock (_gate)
+            return _objects.Values.SelectMany(static versions => versions)
+                .Where(version => version.Bytes.Length == length)
+                .Select(static version => version.Metadata[SiloObjectHeaders.Sha256].ToUpperInvariant()).ToArray();
+    }
+
+    public long BytesStored""")
     after(fixture, "bytes = buffer.ToArray();",
-          'RollingProbe.Current.Record("fixture.put", request.Sha256, bytes.Length); '
+          'RollingProbe.Current.Record("fixture.put", request.Sha256, bytes.Length, capacity: buffer.Capacity); '
           'RollingProbe.Current.Record("fixture.buffer.copy", request.Sha256, bytes.Length); '
           'RollingProbe.Current.Record("fixture.array.copy", request.Sha256, bytes.Length);')
     edit(fixture, "SiloHash.Sha256(bytes), request.Sha256",

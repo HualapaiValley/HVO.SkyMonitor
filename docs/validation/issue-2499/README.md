@@ -1,234 +1,230 @@
 # Local rolling measurement (#2499)
 
-This measures the live, same-gain, trailing `$raw → RollingCombination` path.
-It answers two separate questions. Does a second verified read fetch the
-primary bytes again? How much of fresh admission goes to collecting candidate
-manifests before deciding the window?
+Two questions guide this opt-in baseline. Does the frozen window fetch an
+already reconstructed primary again? How much of fresh admission goes to
+collecting candidate manifests before choosing the window? No change to a
+shipping binary, qualification workload or CI gate is involved.
 
-Run from the clean repository root on Linux with the pinned SDK, Python 3,
-Git, tar and util-linux. Use a quiet local filesystem with room for the export,
-build and temporary journals. Each invocation requires a fresh output name.
+## Reproduction and quiet-host protocol
 
-```sh
-python3 docs/validation/issue-2499/measure.py TestResults/rolling
-python3 docs/validation/issue-2499/summarize.py TestResults/rolling
-```
-
-For a quick check append `--trials 1 --cells W1-raw-5 W2-sparse-512` to the
-first command. To compare a later local commit against HEAD, add
-`--against <commit> --trials 5`. The same harness builds both exports and
-alternates AB/BA within each cell. Use one host and unchanged runtime settings.
-The summary refuses missing trials or mismatches in inputs, ordered sources,
-raw and output manifest hashes, graph, recipe, output identity or pixels.
-Recheck measurement sites if a future edit breaks an anchor.
-
-## Method
-
-* `measure.py` exports the selected Git tree into a new temporary directory.
-  Only that copy receives the manual MSTest, the in-process counter and
-  `probes.py`'s observation sites. Each edit requires exactly one source match.
-  The script builds Release with warnings as errors and verifies the assembly
-  revision in each testhost. No product binary in the checkout is instrumented.
-* Each cell uses a fresh process and durable root, five warmups and 30 measured
-  operations at concurrency one. Trials reverse cell order. The #93 pixel
-  formulas use seed 2025, Mono16 1936 × 1216 (W1) and RGGB16 3096 × 2080
-  (W2), 20 s logical exposures from 2026-02-01 03:00 UTC every 25 s. Five
-  distinct payloads cycle through offsets 0, 113, 226, 339 and 452. Capture
-  times determine source IDs. A fixed UTC clock stabilizes persisted timestamps.
-  Timing uses the monotonic stopwatch. No renderer, camera, network, exposure
-  sleep, external queue, outage or dropped work is involved.
-* **Publication** starts at `AcceptAsync`, settles raw admission, claims the
-  standard lane and includes actual handler execution, product publication and
-  lane completion. SQLite, file staging and the Silo spool use local files.
-  The repository's versioned `SiloTestStore` holds objects in memory.
-  Its full-frame copies and hashing are explicitly separated. This is a
-  warm, content-addressed fixture. Repeated content exercises existing object
-  verification. These timings include the fixture and cannot estimate installed
-  S3 latency. Outside the timer we compare every published byte against the
-  original frame or a scalar truncating mean, verify journal input positions,
-  descriptor and payload hashes, integration, ordered contributor IDs, algorithm,
-  recipe and output identities, and compare Silo evidence with journal bytes.
-* **History** restores a pristine SQLite snapshot before each admission.
-  The 5, 512 or 10,000 committed records include the new capture. Older
-  rows are W3M-style metadata with valid manifests and unique identities.
-  Every fourth predecessor matches gain in sparse cells. The immediately
-  previous gain differs, so trailing selection stops there even though older
-  matches exist. Only the new payload is staged. The operation ends when
-  `AcceptAsync` returns after held totals and lane refresh. No synthetic
-  history is submitted for processing or recovery. Setup, snapshot restoration,
-  verification and the final same-identity retry are outside that interval.
-  Startup initialization includes reconciliation on the empty root.
-* Reader time covers executing, stepping and materializing the real query.
-  Queried rows are successful reader steps, not SQLite internal visits.
-  Selection includes the reader, parsing, compatibility and projection.
-  Binding includes the separate artifact-key lookup. Lock time sums the
-  journal's existing immediate transaction acquisition samples. Acceptance
-  and lifecycle semaphore waits are separate. The retry and initialization
-  records expose which branches ran without charging them to fresh selection.
-* Report the median and range of per-process medians, pooled nearest-rank
-  p95, operations per summed timed second, mean process CPU and allocated
-  bytes per operation, timed Gen2 collections and maximum process peak RSS.
-  Process-wide allocation and CPU deltas span async continuations. RSS includes
-  setup and verification. The workload is serial and closed-loop. Publication
-  drains each standard item before the next admission. History isolates one
-  admission from an empty queue per restored database.
-* For later comparisons, require identical evidence and stable per-identity
-  operations. Compare like cells in pairs. Treat a timing gain as inconclusive
-  if the trial median ranges overlap or a slower tail or higher memory cost
-  remains unexplained. Directly measured byte counts establish work even
-  when end-to-end latency is noisy. Stage duration is not predicted savings.
-
-## Local result, 2026-12-12
-
-Measured `5762dd63e27b18e5b68bff2cfae7b2d240f11a00` with the product tree of
-`e6399c1518b6d03dd89c87430a9bdd6374950239`. The only subsequent change is
-this report. Host home-dev-01 ran Ubuntu 24.04.5, kernel 6.8.0-151-generic,
-KVM x86-64, 16 vCPUs (i9-14900K), 24,536,660 KiB RAM and ext4 on /dev/sda1.
-The testhosts ran natively, SDK 10.0.402, C# 14, Release, .NET 10.0.15,
-workstation GC. Three trials × 30 timed operations per cell yielded 1,440
-samples across 48 processes. Run the following on the measured commit.
+Use a clean Linux checkout at the measured revision, pinned SDK 10.0.402,
+Python 3.10+, Git, tar and util-linux. Use fresh output names on local
+storage. Reserve the host for this work first. Exclude other builds, tests,
+containers under load and competing benchmarks for the entire invocation.
+The commands below use the two shared locks on the measurement host.
 
 ```sh
+d=docs/validation/issue-2499
+out=TestResults/rolling
 export MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0
-flock -o /tmp/hvo-1170-heavy.lock python3 docs/validation/issue-2499/measure.py TestResults/issue-2499/trials
-python3 docs/validation/issue-2499/summarize.py TestResults/issue-2499/trials
+flock -o /tmp/hvo-heavy-gate.lock flock -o /tmp/hvo-1170-heavy.lock \
+  python3 -B "$d/measure.py" "$out" --trials 3
+python3 -B "$d/summarize.py" "$out" --details "$out-detail" > "$out-summary.json"
+python3 -B "$d/controls.py" "$out"
 ```
 
-### Raw publication
+* The runner exports the selected commit, instruments that temporary copy
+  only and builds the CameraAgent tests in Release with warnings as errors.
+  Each anchor must match exactly once. The Manual test checks the assembly
+  revision and configuration. The original product code, SQLite settings
+  and read horizon stay in place.
+* After building, measure aggregate non-idle CPU over ten seconds. Abort
+  before timing above 15%. Keep the same measure over each complete test
+  process, including its children, startup and teardown. It includes I/O
+  wait, steal and unrelated load. This is a guard against an already busy
+  host, without CPU pinning or a guarantee of isolation from the hypervisor.
+  Record all attempts, interruptions and completed cells. Do not drop slow
+  samples or combine partial campaigns. Use a new root after a failed run.
+* Use one process per cell and trial, one serial operation, five warmups and
+  30 timed samples. Reverse cell order on trial two. Retain all three trials
+  across both workloads and both publication sizes and all history cells.
+  No cache flush, exposure delay, physical camera, network store or outage.
+  A smoke subset needs `--trials 1 --cells W1-raw-5 W2-sparse-512` on
+  measurement and `--partial` on reduction. Controls need the full matrix.
+* For a future comparison add `--against <other-commit>` to measurement
+  and use at least five trials. Both exports use the same harness. Odd
+  trials run base then other per cell, even trials the reverse. The
+  summary's `paired` array gives the signed other-minus-base difference
+  for every metric per cell and trial. Require identical verified inputs,
+  output and provenance. A change in expected operations requires a reviewed
+  update to the trace specification. Treat overlapping trial ranges or
+  unexplained tail or memory regressions as inconclusive for timing. Neither
+  observed stage time nor a removed byte count predicts a speedup.
 
-**Go for a scoped duplicate-read investigation (#2500).** In every timed
-publication the same current raw artifact, descriptor and SHA-256 appeared
-in both the worker's primary reconstruction and the frozen window. Each
-read consumed a full frame and hashed it twice (Silo verification followed
-by reconstruction or frozen-input verification). The rolling step then
-copied the primary once and filtered the frozen duplicate by artifact ID.
-The second read alone transferred 4,708,352 B for W1 or 12,879,360 B for W2,
-even with one input. Each prior payload was read only once during processing.
-No duplicate rolling copy was observed. Reusing bytes safely would still
-require proving pin integrity, storage revision, lifetime and failure parity.
+### Reading and checking the evidence
 
-The following counts held for every timed publication. Multiply each entry by the
-frame size above for bytes per operation. Each row tracks one payload by
-digest and stage. With five inputs there are four distinct prior rows.
-The fixture adds its own PUT hash, two PUT copies and a copy for each GET.
+The JSON summary includes every trial, raw-file SHA-256 index, ranges,
+operational checks and measured bounds. The detail directory contains
+`rows.md`, a compact `receipt.jsonl` and one file per process. Each
+window lists artifact, digest, stage, frozen position, count per operation
+and bytes per event. Use `count × bytesEach` for the corresponding traffic.
+Each position is checked separately before reducing to common roles.
+A five-source window must read four distinct priors and its primary once
+each, in order. `controls.py` mutates only in-memory copies, including a
+duplicate prior replacing a different prior with aggregate counts unchanged.
 
-| Payload and stage | Verified GETs | Product hash passes | Explicit array copies | Staging / spool writes | Fixture PUTs | Fixture hashes | Fixture copies |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Primary, ingress + admission | 3 | 5 | 0 | 2 | 1 | 1 | 5 |
-| Primary, worker | 1 | 2 | 0 | 0 | 0 | 0 | 1 |
-| Primary, frozen | 1 | 2 | 0 | 0 | 0 | 0 | 1 |
-| Each prior, frozen | 1 | 2 | 0 | 0 | 0 | 0 | 1 |
-| Primary, rolling step | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
-| Output, mean + publication | 3 | 5 | 0 | 1 | 1 | 1 | 5 |
+Receipt hashes use SHA-256 on raw files or, for structured data, UTF-8
+Python JSON with sorted keys, no whitespace and default ASCII escaping.
+The header binds the file index and published rows. Cell records bind
+the trial metrics, window traces, ordered provenance, ownership or WAL
+observations and individual process files. A retained run can be checked
+with `--check <report.md>` on the summary command and a fresh detail path.
+New runs should reproduce identities and invariants. Timing and file digests
+vary. To check the original tables against the retained R0 inputs use
 
-The raw spool streams from staging and both PUTs stream from their spools.
-GET counts include publication readbacks. Copies exclude reads into destination
-buffers, computation of new pixels, runtime buffer growth, metadata and kernel
-copies. Ingress telemetry recorded two file flushes and two directory syncs
-per admission. These are logical operations at observed sites. Physical disk
-traffic, LOH retention and S3 request latency remain unmeasured.
+```sh
+r0=3d0add523189b90b7b081abad049bd2407bd0e96
+git show "$r0:$d/README.md" > "$out-r0.md"
+python3 -B "$d/summarize.py" TestResults/issue-2499/trials --legacy \
+  --details "$out-r0-detail" --check "$out-r0.md" > "$out-r0-summary.json"
+python3 -B "$d/controls.py" TestResults/issue-2499/trials --legacy
+python3 -B "$d/summarize.py" TestResults/issue-2499/pair-check --partial --legacy \
+  --details "$out-pair-detail" > "$out-pair-summary.json"
+```
 
-| Cell | Ingress ms | Standard lane ms | Frozen primary read + verify ms | Trial median range ms |
-| --- | ---: | ---: | ---: | ---: |
-| W1 × 1 | 19.20 | 193.46 | 7.81 | 7.07–8.36 |
-| W1 × 5 | 18.33 | 206.18 | 6.41 | 5.82–8.27 |
-| W2 × 1 | 25.90 | 315.85 | 15.50 | 13.81–17.71 |
-| W2 × 5 | 27.68 | 394.53 | 14.42 | 14.06–15.11 |
+R0 measured `5762dd63e27b18e5b68bff2cfae7b2d240f11a00`. It had no
+per-restore WAL evidence, ownership snapshots or callback counters. Its
+history totals are superseded. The two-cell pair only exercises the
+comparator. R0 files lack embedded trial and arm fields. Their names and
+environment supply those fields. Never pool them with a new run.
 
-At measured index 5, the five-source order is offsets 113, 226, 339, 452, 0
-(positions −4 through 0). Each subsequent capture rotates the order. One-input
-output equals the current raw SHA with a distinct product identity. The
-five-input mean stays invariant across rotations.
+## Fixtures and scope
 
-| SHA-256 | Slot 0 raw / one-input at index 5 | Five-input output |
-| --- | --- | --- |
-| W1 | `620361B4ACB9844971CE499D9054F1CC3CC2BBF52848AF1E55F0B6EF2228C7D8` | `FF6FE42038B8FA7A2EC5BA50B4B3D703C7035ACBCFD5F1E9797FC3CDF2FB29B8` |
-| W2 | `E830DFEE9D58741376B8021874C06071D41524E3BBF29ECB90C47E9085A4B0EF` | `A53B13601926BD3168D68C2086D48FDD260F2E6285A2DE51F96E12685E735C74` |
+Use the [#93 pixel formulas](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/93#issuecomment-4965627232)
+and [correction](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/93#issuecomment-4966523875).
+W1 is 1936 × 1216 Mono16 (4,708,352 B), W2 is 3096 × 2080 RGGB16
+(12,879,360 B, black 64, 14-bit wrap). Both are packed little-endian,
+seed 2025, 20 s exposures. Five payloads cycle through offsets 0, 113, 226,
+339 and 452 before masking. Fixture generation is outside the timers.
 
-This observation is specific to settled live raw inputs. Live calibrated
-predecessors resolve derived outputs inside the attempt. Mixed-gain processing
-freezes a normalization plan and calibration masters. Centered windows seek
-both sides and enforce required positions. Replay uses archived evidence
-without live staging fallback. These branches were excluded from timing.
+* #93's recipe workload used fixed source IDs, one-second timestamp
+  offsets from 2025-01-15 08:00 UTC, a synthetic compatibility identity
+  and variant `mean-5`. Its manifest specifies gain 150, SDK 10.0.100
+  and server GC. Here the Test module uses gain 1, −10 °C, 25 s cadence
+  from 2026-02-01 03:00 UTC, capture-derived IDs, actual graph identity
+  and variant `rolling-mean`. Persisted time uses a fixed clock one hour
+  later. W1/W2 use 5.86/2.4 μm pitch and keep the 64 × 48 lineage fixture's
+  equidistant optics (center 32,24, radius 23, zero orientation). No
+  projection or rendering is executed. These metadata differences do not
+  enter pixel generation.
+* This is a warm comparison on workstation GC. It includes one-input
+  publication, rotating five-input windows and W3M-style metadata histories
+  in addition to the five-input arithmetic. It covers no cold-start recipe
+  campaign, installer, #244 profiling or #1171 hardware qualification.
+* Publication is measured only on settled live same-gain trailing
+  `$raw → RollingCombination`. Calibrated predecessors resolve derived
+  outputs in the attempt. Centered raw windows can share the primary and
+  frozen-input paths while requiring both sides. Replay uses archived
+  evidence without live staging fallback and can also share those reads
+  (`FrameProcessingWorker.cs:418–431,776`). Mixed gain can add a first-freeze
+  read and calibration masters (`NormalizationPlanFreezer.cs:68`). None
+  of those paths has a measured count here.
 
-### Trailing selection
+## Timing and verification
 
-**Go for a bounded materialization experiment (#2501).** At 512 entries
-the reader materialized 1.18 MB, including 507 dense or 510 sparse
-manifests never parsed. Compared with five entries, allocations grew by
-1.57–1.58 MB per admission. Selection rose from 0.35–0.80 to 2.58–3.12 ms
-(about 7–10% of median ingress at 512). Within each workload and density
-the selection ranges were disjoint. W2 total ingress ranges also separated.
-W1 totals overlapped. At 10,000 entries the query still returned 512 rows.
-Selection fell to 2.14–2.59 ms while full ingress grew to 66–75 ms. The
-selector cannot explain that additional delay. These histories vary other
-work in the transaction too. They do not establish savings from a shorter
-reader or justify changing the 512-candidate horizon.
+**Publication** starts at `AcceptAsync`, settles raw admission, claims the
+standard lane, executes the handler, publishes and completes the lease
+before another admission. Local SQLite, staging and Silo spool files feed
+the in-memory versioned `SiloTestStore`. Repeated content exercises existing
+object verification. Apart from the timer, check committed input positions,
+descriptor and payload hashes, algorithm, integration, ordered source IDs,
+graph, recipe and output identities. For every timed output compare all
+bytes against the current raw or an independent scalar truncating mean,
+and Silo evidence against journal bytes. Index 5 uses offsets 113, 226, 339,
+452, 0 at positions −4 through 0. Each later capture rotates that order.
 
-D means dense and S means sparse. Each successful reader step
-materialized one manifest. The bytes column gives their combined JSON size. Read and
-select are nested, as are select and the total below. All times here are
-pooled medians in ms except the range of per-trial selection medians.
+**History** measures one fresh `AcceptAsync` through return, including
+post-commit work, with an empty initial queue. The 5, 512 or 10,000 entries
+include the incoming capture. Older rows have valid manifests and unique
+IDs, without objects. Dense predecessors match. In sparse histories every
+fourth predecessor matches, the rest have gain 2. Selection stops at the
+first mismatch. Only the new payload is staged. No synthetic history goes
+through a lane or startup recovery. The last identity is repeated separately
+to exercise keyed binding and conditional retry. Startup includes one
+empty-root reconciliation. Neither control is in fresh admission timing.
 
-| Cell | Rows | Bytes | Parsed | Used | SQLite wait | Accept wait | Lifecycle wait | Binding | Read | Select | Select range | Refresh |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1 D 5 | 5 | 11572 | 5 | 5 | 0.032 | 0.003 | 0.001 | 2.28 | 0.09 | 0.80 | 0.60–0.93 | 0.87 |
-| W1 D 512 | 512 | 1176560 | 5 | 5 | 0.029 | 0.003 | 0.000 | 2.08 | 2.43 | 3.12 | 2.59–5.02 | 0.90 |
-| W1 D 10000 | 512 | 1177181 | 5 | 5 | 0.026 | 0.003 | 0.000 | 2.02 | 2.24 | 2.59 | 2.32–2.70 | 1.49 |
-| W1 S 5 | 5 | 11572 | 2 | 1 | 0.025 | 0.002 | 0.000 | 1.99 | 0.07 | 0.39 | 0.31–0.48 | 0.73 |
-| W1 S 512 | 512 | 1176560 | 2 | 1 | 0.028 | 0.003 | 0.001 | 2.24 | 2.30 | 2.70 | 2.13–4.09 | 0.87 |
-| W1 S 10000 | 512 | 1177181 | 2 | 1 | 0.026 | 0.003 | 0.000 | 1.95 | 2.04 | 2.27 | 2.08–2.56 | 1.46 |
-| W2 D 5 | 5 | 11637 | 5 | 5 | 0.028 | 0.002 | 0.000 | 2.04 | 0.07 | 0.61 | 0.53–0.65 | 0.69 |
-| W2 D 512 | 512 | 1183216 | 5 | 5 | 0.028 | 0.003 | 0.000 | 2.03 | 2.20 | 2.85 | 2.55–3.08 | 0.76 |
-| W2 D 10000 | 512 | 1183837 | 5 | 5 | 0.024 | 0.003 | 0.000 | 1.91 | 1.93 | 2.14 | 1.94–2.46 | 1.35 |
-| W2 S 5 | 5 | 11637 | 2 | 1 | 0.026 | 0.002 | 0.000 | 1.95 | 0.07 | 0.35 | 0.30–0.39 | 0.73 |
-| W2 S 512 | 512 | 1183216 | 2 | 1 | 0.026 | 0.003 | 0.000 | 2.06 | 2.16 | 2.58 | 2.41–2.78 | 0.76 |
-| W2 S 10000 | 512 | 1183837 | 2 | 1 | 0.024 | 0.003 | 0.000 | 1.93 | 2.14 | 2.34 | 2.02–2.76 | 1.46 |
+**WAL isolation.** A pristine in-memory snapshot is copied to the same
+journal before each history operation. Keep a non-pooled observer open
+and idle during admission to avoid a last-close checkpoint. Outside timing
+record frames, backfilled frames and WAL bytes using SQLite 3.53.3
+`wal_checkpoint(NOOP)` after restore, after `wal_checkpoint(TRUNCATE)`
+and immediately after the timed measurements before verification. Require
+a successful truncate result (busy, frames, backfilled all zero) and zero
+frames, backfill and bytes at timer entry, including warmups. After admission
+require 1–999 frames, zero backfilled and exactly 32 + frames × (page size
++ 24) WAL bytes. The product uses pooled WAL connections, FULL sync and
+a 1,000-page auto-checkpoint threshold (`SqliteRawCaptureJournal.cs:2013–2074`).
 
-Fresh admissions had two SQLite lock samples, zero keyed hits, zero retry
-checks and zero reconciliations. A displayed 0.000 ms rounds a sub-microsecond
-wait. In all 36 separate repeats the keyed lookup hit once, the conditional
-retry check ran once and the selector did not run. Per-cell medians
-of retry binding spanned 1.68–2.32 ms. Initialization included one empty-root
-reconciliation (66.69–85.86 ms for initialization overall, same aggregation).
-Neither control measures startup across a populated archive.
+This excludes outstanding restore frames from timed work. The postcondition
+observes net checkpoint progress. It cannot count every checkpoint attempt
+or rule out a transient reset. Restore, truncate and verification can affect
+cache warmth. Product pools and OS caches persist within each process and
+page residency is unknown. The measurement cannot identify a cause for R0
+timing differences or isolate all transaction costs.
 
-### End-to-end comparison and noise
+**Stage boundaries.** Reader time includes executing, stepping and
+materializing the actual trailing query. Queried rows count successful
+steps, each materializing one manifest. SQLite internal visits are unknown.
+Selection includes that interval, parsing, compatibility and projection.
+Binding includes the separate keyed lookup. SQLite wait sums the journal's
+immediate transaction acquisition samples. Acceptance and lifecycle
+semaphore waits are separate. The `refresh` key covers **post-commit
+through lane refresh** from immediately before the commit success log to
+the return of `RefreshLaneStateAsync` (`RawCaptureIngress.cs:779–796`).
+It includes held totals, state and pressure updates, receipt creation,
+the fault hook and commit telemetry. Nested intervals must not be added.
 
-Raw rows end after publication and completion. D and S end at admission
-through refresh. Range gives the three process medians' extremes. CPU is ms
-per operation and summed seconds. RSS is the median sampled working set and
-the largest peak, both in MiB. Gen2 counts are totals over timed intervals.
+**Reduction.** Report the median and range of process wall medians, pooled
+nearest-rank p95, operations per summed timed second, mean process CPU and
+allocated bytes per operation, total CPU seconds and timed Gen2 collections.
+Stage and working-set values are pooled medians except explicit trial
+ranges. Peak is the largest process high-water mark. RSS includes setup
+and prior verification. Process-wide deltas span async continuations.
+The timer includes observation costs in both arms. Counters measure the
+synchronous bodies of `Record` and `End` using elapsed time and current-thread
+allocated bytes. These partial costs include list and dictionary work.
+They omit argument construction, direct field updates, some stopwatch and
+accounting costs, and indirect GC and scheduling effects. No subtraction
+or claim about uninstrumented performance. Missing stage keys fail validation.
 
-| Cell | Median ms | Range ms | p95 ms | Ops/s | CPU ms | CPU s | Allocated B/op | Gen2 | RSS | Peak |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1 × 1 | 422.67 | 346.65–431.68 | 505.75 | 2.50 | 337.60 | 30.38 | 102989671 | 94 | 533 | 630 |
-| W1 × 5 | 383.01 | 372.47–458.47 | 511.93 | 2.42 | 337.63 | 30.39 | 141113321 | 71 | 694 | 771 |
-| W1 D 5 | 27.43 | 25.05–32.98 | 37.18 | 34.18 | 24.96 | 2.25 | 787497 | 3 | 265 | 274 |
-| W1 D 512 | 30.07 | 28.92–39.02 | 46.19 | 29.75 | 33.06 | 2.98 | 2361214 | 1 | 273 | 280 |
-| W1 D 10000 | 69.57 | 67.31–78.87 | 94.36 | 13.54 | 75.28 | 6.77 | 2322769 | 2 | 332 | 344 |
-| W1 S 5 | 25.28 | 22.90–28.85 | 37.65 | 37.27 | 21.62 | 1.95 | 726250 | 3 | 267 | 271 |
-| W1 S 512 | 32.38 | 27.78–37.12 | 42.46 | 30.75 | 28.40 | 2.56 | 2300109 | 3 | 276 | 286 |
-| W1 S 10000 | 66.22 | 63.13–71.30 | 82.19 | 14.70 | 71.33 | 6.42 | 2262753 | 3 | 335 | 343 |
-| W2 × 1 | 627.03 | 615.75–720.89 | 770.92 | 1.53 | 428.65 | 38.58 | 250900632 | 84 | 1101 | 1265 |
-| W2 × 5 | 714.35 | 705.97–808.08 | 880.21 | 1.34 | 504.68 | 45.42 | 354389789 | 64 | 1512 | 1711 |
-| W2 D 5 | 35.98 | 32.26–36.15 | 42.93 | 27.84 | 30.04 | 2.70 | 787210 | 3 | 313 | 316 |
-| W2 D 512 | 40.41 | 39.17–41.09 | 49.36 | 24.60 | 36.32 | 3.27 | 2364826 | 2 | 321 | 328 |
-| W2 D 10000 | 71.90 | 71.23–79.09 | 88.05 | 13.24 | 79.19 | 7.13 | 2323216 | 2 | 381 | 394 |
-| W2 S 5 | 33.52 | 32.22–34.14 | 40.94 | 29.32 | 28.57 | 2.57 | 726024 | 3 | 312 | 318 |
-| W2 S 512 | 39.18 | 38.96–40.40 | 45.94 | 25.37 | 36.85 | 3.32 | 2304939 | 3 | 324 | 329 |
-| W2 S 10000 | 75.25 | 71.22–80.74 | 90.88 | 13.02 | 78.76 | 7.09 | 2263941 | 1 | 381 | 395 |
+## Full-frame ownership bound
 
-Going from one to five inputs increased allocations by 37% on W1 and 41%
-on W2. Publication median ranges overlapped on both workloads. Even W1's
-lower five-input median came with a higher p95 and lower throughput.
-Consequently these runs establish repeated work by identity and byte count
-without resolving an end-to-end latency change.
+For this serial publication fixture, count logically owned full-frame arrays
+of at least F bytes (one payload). Sum even mutually exclusive transients
+within one admission, including verification. A new version is conservatively
+reserved in both the persistent and temporary terms. This bounds simultaneous
+ownership. It does not measure heap residency, collection delay or native RSS.
 
-No optimization was applied. A separate paired smoke run with
-`--against e6399c1518b6d03dd89c87430a9bdd6374950239 --trials 1 --cells W1-dense-5 W1-raw-1`
-matched every identity against the base. It tests the comparator only. For each
-future decision independently, run five or more paired trials with unchanged
-fixtures, verify the same evidence and compare within-pair differences against
-the baseline ranges, tails and memory costs. Neither decision estimates a
-speedup or qualifies installed hardware.
+* **Fixture and store.** Five generated arrays and one scalar oracle live
+  for the process. Submissions alias their slot. The history list retains
+  descriptors only. Every admission including warmups snapshots all full-size
+  versions in the bucket and checks the multiset against cumulative distinct
+  raw and mean digests. Both use the Full class and content-addressed key
+  (`SiloPublisher.cs:435–436,464`). A new key retains its exact PUT array
+  until teardown. Existing keys discard the new array. Warmup means count.
+* **Processing.** For g frozen inputs, one primary and g frozen Silo reads
+  allocate destinations. Reconstruction and processing artifacts alias them
+  (`SiloObjectStore.cs:268–345`, `FrameReconstructor.cs:52–57`,
+  `CaptureProcessingPersistence.cs:479–514`). The rolling step copies the
+  current frame once and excludes its frozen duplicate by ID. Durable
+  history is nonempty, so no window is retained between operations
+  (`RollingCombinationCaptureProcessingStep.cs:91,116–140`). The mean adds
+  one array plus a row accumulator. The product, derivative and publishing
+  stream alias that array (`Linear16ArithmeticMean.cs:58`,
+  `BuiltInProcessingRecipes.cs:762–782`, `CameraAgentRecipeExecutionAdapter.cs:226`,
+  `SiloArtifactStorage.cs:43,107–112`). Reserve g + 3 until lane completion.
+* **Transfers.** Count all 7 + g GET stream clones even though each is
+  released on consumption. Each PUT also uses a growing memory stream and
+  one exact array (`SiloTestStore.cs:122–140,176`). Count both streams
+  at their observed maximum backing capacities C1 and C2. Any replaced
+  backing array was smaller than F. File staging, spooling and readback
+  verification otherwise use chunks. Outside timing the output check adds
+  one GET clone and one destination until comparison, aliasing the oracle
+  or slot. Evidence and counters keep only metadata.
+* With V retained versions, reserve E = 6 + V + (g + 3) + (7 + g) + 2 + 2
+  exact arrays and two stream backings. The bound is E + 2 buffers and
+  E × F + C1 + C2 bytes. `validate.py` checks the counters, identities,
+  capacities and version set across all 35 admissions before computing it.
+  The detail JSON preserves those snapshots. The bound excludes sub-frame
+  buffers, metadata, runtime pools, dead arrays awaiting GC and filesystem
+  caches. It applies to these successful fixture operations only.

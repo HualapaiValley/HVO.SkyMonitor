@@ -37,6 +37,8 @@ public sealed partial class RollingCombinationWindowLineageTests
         var output = Environment.GetEnvironmentVariable("HVO_ROLLING_OUTPUT");
         if (string.IsNullOrEmpty(output)) Assert.Inconclusive("Use docs/validation/issue-2499/measure.py.");
         var revision = Environment.GetEnvironmentVariable("HVO_ROLLING_REVISION")!;
+        var trial = int.Parse(Environment.GetEnvironmentVariable("HVO_ROLLING_TRIAL")!, CultureInfo.InvariantCulture);
+        var label = Environment.GetEnvironmentVariable("HVO_ROLLING_LABEL")!;
         var assembly = GetType().Assembly;
         Assert.AreEqual("Release", assembly.GetCustomAttribute<AssemblyConfigurationAttribute>()!.Configuration);
         StringAssert.Contains(assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion, revision, StringComparison.Ordinal);
@@ -89,11 +91,32 @@ public sealed partial class RollingCombinationWindowLineageTests
 
             using var process = Process.GetCurrentProcess();
             var samples = new List<object>();
+            var ownership = new List<object>();
+            var checkpoints = new List<object>();
+            var bucket = provider.GetRequiredService<SiloTestStore>();
+            var versions = new HashSet<string>(StringComparer.Ordinal);
+            var frameBytes = frames[0].PixelData.Length;
+            var pageSize = GetPageSize(journal);
             RollingProbe? retry = null;
             for (var index = 0; index < 35; index++)
             {
-                if (!publication) seed.BackupDatabase(journal);
-                await journal.CloseAsync().ConfigureAwait(false);
+                // In history mode keep one idle connection open across admission. A
+                // last-close checkpoint would otherwise destroy the postcondition.
+                WalState? restored = null;
+                int[]? truncate = null;
+                WalState? before = null;
+                if (publication)
+                {
+                    await journal.CloseAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    seed.BackupDatabase(journal);
+                    restored = ReadWal(journal);
+                    truncate = ResetWal(journal);
+                    before = ReadWal(journal);
+                    Assert.AreEqual(new WalState(0, 0, 0), before);
+                }
                 var slot = index % WindowSize;
                 var frame = frames[slot];
                 var submission = Submission(frame, index);
@@ -126,7 +149,17 @@ public sealed partial class RollingCombinationWindowLineageTests
                 flushes = telemetry.FileFlushCount - flushes;
                 syncs = telemetry.DirectorySyncCount - syncs;
                 process.Refresh();
-                RollingProbe.Current = new(0);
+                var workingSet = process.WorkingSet64;
+                var peak = process.PeakWorkingSet64;
+                var verification = RollingProbe.Current = new(frameBytes);
+                if (!publication)
+                {
+                    var after = ReadWal(journal);
+                    Assert.IsTrue(after.Frames is > 0 and < 1000);
+                    Assert.AreEqual(0, after.Backfilled);
+                    Assert.AreEqual(32L + (pageSize + 24L) * after.Frames, after.Bytes);
+                    checkpoints.Add(new { index, restored, truncate, before, after });
+                }
 
                 Assert.IsNotNull(receipt);
                 Assert.AreEqual(RawIngressOutcome.Committed, receipt.Outcome);
@@ -137,7 +170,7 @@ public sealed partial class RollingCombinationWindowLineageTests
                 Assert.IsTrue(probe.Milliseconds.ContainsKey("refresh"));
                 Assert.AreEqual(0, probe.Reconciliations + probe.RetryChecks + probe.KeyedHits);
                 var expected = history.Append(raw).TakeLast(sparse ? 1 : inputs).ToArray();
-                await journal.OpenAsync().ConfigureAwait(false);
+                if (publication) await journal.OpenAsync().ConfigureAwait(false);
                 VerifyFrozen(journal, raw, expected);
                 Assert.AreEqual(expected.Length, probe.Selected);
                 object? product = null;
@@ -148,14 +181,31 @@ public sealed partial class RollingCombinationWindowLineageTests
                         .ConfigureAwait(false);
                     Assert.IsNotNull(node);
                     Assert.AreEqual(DurableProcessingNodeStatus.Completed, node.Status);
+                    var published = node.Outputs.Single();
+                    var observed = probe.Transfers.Where(t => t.Operation == "silo.get" && t.Stage == "frozen")
+                        .Select(t => t.Sha256).ToArray();
+                    CollectionAssert.AreEqual(expected.Select(d => d.Artifact.ChecksumSha256).ToArray(), observed);
+                    Assert.AreEqual(1, probe.Transfers.Count(t => t.Stage == "primary" && t.Operation == "silo.get" &&
+                        t.Sha256 == hashes[slot]));
+                    Assert.AreEqual(1 + expected.Length, probe.DestinationArrays);
+                    versions.Add(hashes[slot]);
+                    versions.Add(published.Artifact.ChecksumSha256);
+                    var retained = bucket.FrameVersions(frameBytes);
+                    CollectionAssert.AreEquivalent(versions.ToArray(), retained);
                     if (index >= WindowSize)
                     {
-                        var observed = probe.Transfers.Where(t => t.Operation == "silo.get" && t.Stage is "primary" or "frozen");
-                        foreach (var read in observed)
-                            Assert.IsTrue(expected.Any(d => d.Artifact.ChecksumSha256 == read.Sha256));
-                        product = await CheckOutputAsync(provider, node.Outputs.Single(), expected,
+                        product = await CheckOutputAsync(provider, published, expected,
                             inputs == 1 ? frame.PixelData : average).ConfigureAwait(false);
                     }
+                    ownership.Add(new
+                    {
+                        index, retained, output = published.Artifact.ChecksumSha256, frozen = observed,
+                        probe.DestinationArrays, probe.PutCapacities,
+                        gets = probe.Transfers.Count(t => t.Operation == "fixture.get.copy"),
+                        copies = probe.Transfers.Count(t => t.Operation == "rolling.copy"),
+                        verificationGets = verification.Transfers.Count(t => t.Operation == "fixture.get.copy"),
+                        verificationDestinations = verification.DestinationArrays
+                    });
                 }
                 else if (index == 34)
                 {
@@ -171,7 +221,7 @@ public sealed partial class RollingCombinationWindowLineageTests
                     samples.Add(new
                     {
                         index, elapsedMs, ingressMs, lockMs, lockSamples, bytes, collections, cpuMs,
-                        workingSet = process.WorkingSet64, peak = process.PeakWorkingSet64,
+                        workingSet, peak,
                         flushes, syncs, receipt.CommittedManifestSha256, receipt.Manifest.CaptureGraphRevisionId,
                         primary = raw.Artifact.ArtifactId, raw.Artifact.ChecksumSha256,
                         sources = expected.Select(source => new { source.Artifact.ArtifactId, source.Artifact.ChecksumSha256 }),
@@ -180,7 +230,8 @@ public sealed partial class RollingCombinationWindowLineageTests
             }
             var result = new
             {
-                revision, cell, seed = 2025, hashes, warmups = WindowSize, startup, retry,
+                revision, cell, trial, label, seed = 2025, hashes, warmups = WindowSize, startup, retry,
+                ownership, checkpoints, pageSize, sqlite = journal.ServerVersion,
                 runtime = RuntimeInformation.FrameworkDescription, GCSettings.IsServerGC, samples
             };
             using var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write);
@@ -190,6 +241,36 @@ public sealed partial class RollingCombinationWindowLineageTests
         {
             Cleanup(root);
         }
+    }
+
+    private sealed record WalState(int Frames, int Backfilled, long Bytes);
+
+    private static int GetPageSize(SqliteConnection journal)
+    {
+        using var command = journal.CreateCommand();
+        command.CommandText = "PRAGMA page_size;";
+        return Convert.ToInt32(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private static WalState ReadWal(SqliteConnection journal)
+    {
+        using var command = journal.CreateCommand();
+        command.CommandText = "PRAGMA wal_checkpoint(NOOP);";
+        using var reader = command.ExecuteReader();
+        Assert.IsTrue(reader.Read());
+        Assert.AreEqual(0, reader.GetInt32(0));
+        return new(reader.GetInt32(1), reader.GetInt32(2), new FileInfo(journal.DataSource + "-wal").Length);
+    }
+
+    private static int[] ResetWal(SqliteConnection journal)
+    {
+        using var command = journal.CreateCommand();
+        command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+        using var reader = command.ExecuteReader();
+        Assert.IsTrue(reader.Read());
+        int[] result = [reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2)];
+        CollectionAssert.AreEqual(new[] { 0, 0, 0 }, result);
+        return result;
     }
 
     private static CameraModuleConfig RawConfiguration(string root, CameraFrame frame, int windowSize)
