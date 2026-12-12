@@ -77,7 +77,9 @@ public sealed class RawIngressSchemaInspectionTests
     }
 
     [TestMethod]
-    public void PreflightRecoversVersionOnlyInWalOnAPrivateCopy()
+    [DataRow(1, 2)]
+    [DataRow(2, 1)]
+    public void PreflightRecoversVersionOnlyInWalOnAPrivateCopy(int mainVersion, int walVersion)
     {
         var root = Directory.CreateTempSubdirectory();
         try
@@ -89,20 +91,28 @@ public sealed class RawIngressSchemaInspectionTests
                 writer.Open();
                 BaselineStateFixture.WriteRawIngress(writer);
                 using var command = writer.CreateCommand();
-                command.CommandText = "PRAGMA journal_mode=WAL; PRAGMA user_version=2;";
+                if (mainVersion == 1)
+                    command.CommandText = "PRAGMA journal_mode=WAL; PRAGMA user_version=2;";
+                else
+                    command.CommandText = "PRAGMA user_version=2; PRAGMA journal_mode=WAL; PRAGMA user_version=1;";
                 command.ExecuteNonQuery();
                 File.Copy(source, path);
                 File.Copy(source + "-wal", path + "-wal");
             }
-            Assert.AreEqual(1, BinaryPrimitives.ReadInt32BigEndian(File.ReadAllBytes(path).AsSpan(60, 4)));
+            Assert.AreEqual(mainVersion, BinaryPrimitives.ReadInt32BigEndian(File.ReadAllBytes(path).AsSpan(60, 4)));
             var finding = InspectUnchanged(path);
-            Assert.IsNotNull(finding);
-            Assert.AreEqual("raw-ingress-schema", finding.Code);
-            Assert.AreEqual("2", finding.Observed);
-            Assert.AreEqual(CameraAgentStateContract.FreshInstallRequired, finding.Remediation);
+            if (walVersion == 1)
+                Assert.IsNull(finding);
+            else
+            {
+                Assert.IsNotNull(finding);
+                Assert.AreEqual("raw-ingress-schema", finding.Code);
+                Assert.AreEqual("2", finding.Observed);
+                Assert.AreEqual(CameraAgentStateContract.FreshInstallRequired, finding.Remediation);
+            }
 
             // #727. The last writer checkpoints between copying the main file and copying the WAL.
-            // Preflight must retry from the new main file, never accept the stale version 1 copy.
+            // Preflight must retry from the new main file, never report the stale copy.
             var previous = CameraAgentStatePreflight.SnapshotCopyBarrier;
             try
             {
@@ -114,9 +124,9 @@ public sealed class RawIngressSchemaInspectionTests
                     checkpoint.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
                     Assert.AreEqual(0L, checkpoint.ExecuteScalar());
                 };
-                Assert.AreEqual(2L, CameraAgentStatePreflight.ReadRawIngressVersion(path));
+                Assert.AreEqual((long)walVersion, CameraAgentStatePreflight.ReadRawIngressVersion(path));
                 Assert.IsFalse(File.Exists(path + "-wal"));
-                Assert.AreEqual(2, BinaryPrimitives.ReadInt32BigEndian(File.ReadAllBytes(path).AsSpan(60, 4)));
+                Assert.AreEqual(walVersion, BinaryPrimitives.ReadInt32BigEndian(File.ReadAllBytes(path).AsSpan(60, 4)));
             }
             finally { CameraAgentStatePreflight.SnapshotCopyBarrier = previous; }
         }
