@@ -20,6 +20,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var token = deadline.Token;
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
+        await WarmUpCenteredCaptureAsync(token).ConfigureAwait(false);
         var fixture = new CenteredOperationsFixture();
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
             prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
@@ -131,6 +132,20 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await Assertions.Expect(page.GetByText("The selected profile uses legacy presentation.", new() { Exact = false })).ToBeVisibleAsync().ConfigureAwait(false);
         await Assertions.Expect(page.GetByRole(AriaRole.Link, new() { Name = "Processing executions", Exact = true })).ToBeVisibleAsync().ConfigureAwait(false);
         Assert.AreEqual(0, await page.GetByRole(AriaRole.Region, new() { Name = "Acquisition and buffer" }).CountAsync().ConfigureAwait(false));
+    }
+
+    // As in #1928, prime the first VirtualSky dispatch in a disposable host. Cold startup can
+    // exceed the 50 ms shutter tolerance. The measured host still has exactly five attempts
+    // and its own camera, journal and Silo, with no replacement for a late exposure.
+    private static async Task WarmUpCenteredCaptureAsync(CancellationToken token)
+    {
+        var fixture = new CenteredOperationsFixture();
+        await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
+            prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        await fixture.StartAsync(host.Root, token).ConfigureAwait(false);
+        var reader = host.Services.GetRequiredService<ICenteredExposureRuntimeReader>();
+        while ((await reader.ReadCurrentAsync(fixture.Camera, token).ConfigureAwait(false)).AcquisitionHead is null)
+            await Task.Delay(100, token).ConfigureAwait(false);
     }
 
     private static string RevisionLink(CenteredView view) => CenteredViewLinks.Revision(
