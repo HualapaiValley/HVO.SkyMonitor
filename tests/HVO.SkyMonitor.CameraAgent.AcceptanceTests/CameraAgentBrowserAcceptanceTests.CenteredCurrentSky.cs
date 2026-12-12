@@ -9,6 +9,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Settings;
@@ -65,10 +66,11 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             }));
         }).ConfigureAwait(false);
 
-        var token = CancellationToken.None;
+        var token = TestContext.CancellationToken;
         var hostOptions = host.Services.GetRequiredService<IOptions<CameraAgentHostOptions>>();
         var journal = new SqliteRawCaptureJournal(Path.Combine(host.Root, "journal", "raw-ingress.db"), 30, usesSilo: true);
-        await journal.InitializeAsync(token).ConfigureAwait(false);
+        await host.Services.GetRequiredService<IRawCaptureIngress>().InitializeAsync(token).ConfigureAwait(false);
+        var files = new RawIngressFileStore(host.Root, host.Services.GetRequiredService<IRawIngressFaultInjector>());
         var processingStore = host.Services.GetRequiredService<SqliteCaptureProcessingStore>();
         var artifactService = host.Services.GetRequiredService<ICameraAgentArtifactService>();
         var views = host.Services.GetRequiredService<SqliteCenteredViews>();
@@ -97,12 +99,29 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         }
 
         var now = DateTimeOffset.UtcNow;
-        var raw101 = await AddCenteredRawAsync(host.Root, journal, layout, pixels, now.AddSeconds(-12), token).ConfigureAwait(false);
-        var raw102 = await AddCenteredRawAsync(host.Root, journal, layout, pixels, now.AddSeconds(-10), token).ConfigureAwait(false);
-        var raw103 = await AddCenteredRawAsync(host.Root, journal, layout, pixels, now.AddSeconds(-8), token).ConfigureAwait(false);
-        var raw104 = await AddCenteredRawAsync(host.Root, journal, layout, pixels, now.AddSeconds(-6), token).ConfigureAwait(false);
-        var raw105 = await AddCenteredRawAsync(host.Root, journal, layout, pixels, now.AddSeconds(-4), token).ConfigureAwait(false);
-        var raw106 = await AddCenteredRawAsync(host.Root, journal, layout, pixels, now.AddSeconds(-2), token).ConfigureAwait(false);
+        var raw101 = await AddCenteredRawAsync(files, journal, layout, pixels, now.AddSeconds(-12), token).ConfigureAwait(false);
+        var raw102 = await AddCenteredRawAsync(files, journal, layout, pixels, now.AddSeconds(-10), token).ConfigureAwait(false);
+        var raw103 = await AddCenteredRawAsync(files, journal, layout, pixels, now.AddSeconds(-8), token).ConfigureAwait(false);
+        var raw104 = await AddCenteredRawAsync(files, journal, layout, pixels, now.AddSeconds(-6), token).ConfigureAwait(false);
+        var raw105 = await AddCenteredRawAsync(files, journal, layout, pixels, now.AddSeconds(-4), token).ConfigureAwait(false);
+        var raw106 = await AddCenteredRawAsync(files, journal, layout, pixels, now.AddSeconds(-2), token).ConfigureAwait(false);
+
+        // The controlled sequence owns the journal commits. Let the host publish and reclaim
+        // the staged pairs before verifying every retained raw through the preview's artifact reader.
+        host.Services.GetRequiredService<SiloInstalledStorage>().PublicationWakeup.Signal();
+        using (var admission = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            admission.CancelAfter(TimeSpan.FromMilliseconds(DefaultTimeoutMilliseconds));
+            foreach (var raw in new[] { raw101, raw102, raw103, raw104, raw105, raw106 })
+            {
+                while (await journal.HasPendingSiloAdmissionAsync(raw.Capture.CaptureId, admission.Token).ConfigureAwait(false))
+                    await Task.Delay(50, admission.Token).ConfigureAwait(false);
+
+                var retained = await SiloInfrastructureFixture.ReadArtifactBytesAsync(
+                    host.Services, raw.Artifact.ArtifactId, admission.Token).ConfigureAwait(false);
+                CollectionAssert.AreEqual(pixels, retained);
+            }
+        }
 
         var stream = new CenteredViewStream(new(raw101.Capture.AgentId, "camera-1"), Guid.NewGuid(), "gen-1923-browser");
         controlledLookup.Stream = stream;
@@ -553,7 +572,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 document["rig"]!["pipeline"]!["nightExposure"] = "00:00:00.2500000";
                 document["schedule"]!["setpointProfiles"]![0]!["captureInterval"] = "00:00:00.5000000";
                 document["schedule"]!["setpointProfiles"]![0]!["exposure"] = "00:00:00.2500000";
-                document["pipeline"]!["steps"] = JsonNode.Parse($$"""
+                document["pipeline"]!["steps"] = JsonNode.Parse("""
                     [
                       {
                         "id": "Calibration",
@@ -584,8 +603,6 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                         "enabled": true,
                         "dependsOn": ["$raw"],
                         "options": {
-                          "storageRoot": {{JsonSerializer.Serialize(root)}},
-                          "retentionDays": 1,
                           "updateLatestFrame": true
                         }
                       }
@@ -710,7 +727,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
     }
 
     private static async Task<ReconstructionDescriptor> AddCenteredRawAsync(
-        string root,
+        RawIngressFileStore files,
         SqliteRawCaptureJournal journal,
         FrameLayoutDescriptor layout,
         byte[] payload,
@@ -749,16 +766,12 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 ChecksumSha256 = PayloadChecksum.ComputeSha256(payload)
             }
         };
-        var relativePath = $"frames/{artifactId:N}.bin";
-        var sidecarRelativePath = $"frames/{artifactId:N}.json";
-        var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, descriptor, relativePath);
+        var paths = files.GetPaths(exposureStartedUtc, artifactId);
+        var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, descriptor, paths.PayloadRelativePath);
         var sidecar = CaptureContractJson.Serialize(manifest);
-        var payloadPath = Path.Combine(root, relativePath);
-        var sidecarPath = Path.Combine(root, sidecarRelativePath);
-        Directory.CreateDirectory(Path.GetDirectoryName(payloadPath)!);
-        await File.WriteAllBytesAsync(payloadPath, payload, token).ConfigureAwait(false);
-        await File.WriteAllBytesAsync(sidecarPath, sidecar, token).ConfigureAwait(false);
-        await journal.CommitAsync(new RawIngressJournalEntry(
+        await files.PublishPayloadAsync(paths, payload, token).ConfigureAwait(false);
+        await files.PublishSidecarAsync(paths, sidecar, token).ConfigureAwait(false);
+        var outcome = await journal.CommitAsync(new RawIngressJournalEntry(
             identity.AgentId,
             identity.CaptureSequence,
             identity.CaptureId,
@@ -767,11 +780,12 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             CaptureContractJson.ComputeManifestSha256(sidecar),
             descriptor.Artifact.ChecksumSha256,
             descriptor.Layout.ByteLength,
-            relativePath,
-            sidecarRelativePath,
+            paths.PayloadRelativePath,
+            paths.SidecarRelativePath,
             sidecar,
             descriptor.Timing.ExposureStartedUtc,
             descriptor.Timing.DurableIngressUtc), token).ConfigureAwait(false);
+        Assert.AreEqual(RawIngressOutcome.Committed, outcome);
         return descriptor;
     }
 

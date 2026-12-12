@@ -23,9 +23,10 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var fixture = new CenteredOperationsFixture();
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
             prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
-        // Surface configuration errors before browser navigation tries to read the configured graph.
-        await host.Services.GetRequiredService<CameraAgentConfigurationInitializer>().StartAsync(token).ConfigureAwait(false);
-        Assert.IsTrue(host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>().IsConfigured);
+        var accessor = host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>();
+        var configuration = await accessor.WaitForConfigurationAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(accessor.IsConfigured);
+        Assert.AreEqual(CenteredOperationsFixture.CameraId, configuration.CenteredExposure?.CameraId);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new() { BaseURL = host.BaseAddress.AbsoluteUri }).ConfigureAwait(false);
