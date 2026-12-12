@@ -114,12 +114,30 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             admission.CancelAfter(TimeSpan.FromMilliseconds(DefaultTimeoutMilliseconds));
             foreach (var raw in new[] { raw101, raw102, raw103, raw104, raw105, raw106 })
             {
-                while (await journal.HasPendingSiloAdmissionAsync(raw.Capture.CaptureId, admission.Token).ConfigureAwait(false))
-                    await Task.Delay(50, admission.Token).ConfigureAwait(false);
+                try
+                {
+                    while (await journal.HasPendingSiloAdmissionAsync(raw.Capture.CaptureId, admission.Token).ConfigureAwait(false))
+                        await Task.Delay(50, admission.Token).ConfigureAwait(false);
 
-                var retained = await SiloInfrastructureFixture.ReadArtifactBytesAsync(
-                    host.Services, raw.Artifact.ArtifactId, admission.Token).ConfigureAwait(false);
-                CollectionAssert.AreEqual(pixels, retained);
+                    // All six frames deliberately share pixels. Verify which retained manifest supplied them.
+                    var opened = await artifactService.OpenContentAsync(raw.Artifact.ArtifactId, admission.Token).ConfigureAwait(false);
+                    Assert.AreEqual(CameraAgentArtifactReadStatus.Found, opened.Status);
+                    Assert.IsNotNull(opened.Content);
+                    await using var content = opened.Content;
+                    Assert.AreEqual(raw.Artifact.ArtifactId, content.ArtifactId);
+                    Assert.AreEqual(raw.Capture.CaptureId, content.CaptureId);
+                    Assert.IsNotNull(content.Descriptor);
+                    Assert.AreEqual(CaptureContractJson.ComputeDescriptorSha256(raw),
+                        CaptureContractJson.ComputeDescriptorSha256(content.Descriptor));
+                    using var retained = new MemoryStream();
+                    await content.CopyToAsync(retained, admission.Token).ConfigureAwait(false);
+                    CollectionAssert.AreEqual(pixels, retained.ToArray());
+                }
+                catch (OperationCanceledException exception) when (admission.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        $"Waiting for Silo admission and readback of capture {raw.Capture.CaptureId}, artifact {raw.Artifact.ArtifactId}.", exception);
+                }
             }
         }
 

@@ -20,7 +20,19 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var token = deadline.Token;
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
-        await WarmUpCenteredCaptureAsync(token).ConfigureAwait(false);
+        try
+        {
+            await WarmUpCenteredCaptureAsync(token).ConfigureAwait(false);
+            // Creation and disposal have no cancellation overload. Always await cleanup and
+            // do not start a measured host if the deadline elapsed during disposal.
+            token.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException exception) when (token.IsCancellationRequested && !TestContext.CancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Waiting for the first VirtualSky acquisition and warm-up shutdown for {CenteredOperationsFixture.CameraId}.", exception);
+        }
+
         var fixture = new CenteredOperationsFixture();
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
             prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
@@ -142,6 +154,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var fixture = new CenteredOperationsFixture();
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
             prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
         await fixture.StartAsync(host.Root, token).ConfigureAwait(false);
         var reader = host.Services.GetRequiredService<ICenteredExposureRuntimeReader>();
         while ((await reader.ReadCurrentAsync(fixture.Camera, token).ConfigureAwait(false)).AcquisitionHead is null)
