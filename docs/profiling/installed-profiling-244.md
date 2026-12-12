@@ -428,9 +428,30 @@ Keep the failed and partial packet. Never use host firewall or power changes.
    Require two fresh metric exports within 65 s, fresh post-recovery
    sampled span and queue recovery within 300 s, zero further local drops.
    Insufficient sampled activity is incomplete. No flush or restart.
-2. **Scrape.** Separately withhold the private scraper's access for 150 s,
-   verify the missing-target alert while OTLP continues, restore, and
-   confirm authorized scrapes and clear. Do not disable both observers.
+2. **Scrape.** Keep the same target enrolled. Confirm an authorized scrape
+   (`up=1`) and an inactive [availability alert](../runbooks/cameraagent-production-profiling.md#collection-policy).
+   Observe the actual offsets of [scrapes and rule evaluations](../../deploy/observability/cameraagent/prometheus.yml#L1-L4).
+   The two-minute hold starts at the first evaluation that sees `up=0`.
+   An absent series cannot establish a failed scrape. Choose a start just
+   before a scrape that leaves time for the failure to register, the hold
+   to elapse and the alert to fire before restoration. If no such window
+   is available, mark the drill incomplete.
+
+   Withhold only the private scraper's access for 150 s. Keep OTLP active
+   and the independent restore watchdog armed. Restore on schedule with
+   at most 5 s total actuation margin including restoration. Never extend
+   the outage to wait for an alert. Abort and restore immediately on any
+   violation listed above.
+
+   Record timestamps for the denial, first failed scrape, first evaluation
+   seeing `up=0`, and actual firing of `CameraAgentMetricsUnavailable`
+   **before restoration** for that target.
+   Then record when access was restored, when an authorized scrape succeeded
+   (`up=1`) and when the alert cleared. Require this full sequence for
+   `alertAndRecovery`. Independently record fresh OTLP receipts throughout
+   for `pushContinued`. Any missed, late or ambiguous observation, including
+   firing after restoration, leaves the drill incomplete. Retain failed
+   and partial evidence.
 3. **Silo.** With the Collector healthy, verify the disposable Silo ID,
    mounts and writer, then gracefully stop only that service for 60 s.
    Use the qualifier's `last_committed_admission`, `spooled_admission`,

@@ -69,12 +69,15 @@ before declaring recovery.
   version separately. The [offline worksheet](../../scripts/lib/installed_profiling.py#L261-L266)
   uses a more conservative [4,000,000-byte limit](../../scripts/lib/installed_profiling.py#L32)
   and flags `scrapeBytes > 4000000`.
-- A limit failure rejects the whole scrape and sets `up=0`. After two minutes
-  of continuous failure `CameraAgentMetricsUnavailable` fires. With no
-  `up` series the [rule](../../deploy/observability/cameraagent/cameraagent.rules.yml#L8-L13)
-  stays quiet. Confirm target enrollment and fresh samples. Check the last
-  scrape error, busiest metric families, lane changes and failure outcomes
-  before changing the limit.
+- A limit failure rejects the whole scrape and sets `up=0`. An absent `up`
+  series cannot trigger [`CameraAgentMetricsUnavailable`](../../deploy/observability/cameraagent/cameraagent.rules.yml#L8-L13).
+  Its two-minute hold starts at the first rule evaluation that sees `up=0`.
+  The alert fires on an evaluation after the condition has held for at
+  least two minutes. Scrapes and evaluations can run at different offsets.
+  With a late first evaluation, the alert can fire **after** access is
+  restored, before the rule sees the next successful scrape. Confirm target
+  enrollment and fresh samples. Check the last scrape error, busiest metric
+  families, lane changes and failure outcomes before changing the limit.
 - Baseline and Enabled limit each reader to 512 streams and 64 labeled points
   per stream, plus the SDK's unlabelled and overflow points. The push bound
   is 33,792 points per reader (512 × 66) before wire encoding. For an Enabled
