@@ -60,7 +60,7 @@ public static class EnvironmentalObservationJson
         try
         {
             using var document = JsonDocument.Parse(utf8Json);
-            if (HasDuplicateProperties(document.RootElement))
+            if (OrdinalJsonProperties.HasDuplicates(document.RootElement))
             {
                 return new(null, InvalidJson());
             }
@@ -237,7 +237,7 @@ public static class EnvironmentalObservationJson
         var provenance = source.Provenance;
         if (provenance is null || provenance.Method is null ||
             !Bounded(provenance.Method.Name, MaximumIdentityLength) || !Bounded(provenance.Method.Version, 64) ||
-            provenance.Parameters.ValueKind != JsonValueKind.Object || HasDuplicateProperties(provenance.Parameters) ||
+            provenance.Parameters.ValueKind != JsonValueKind.Object || OrdinalJsonProperties.HasDuplicates(provenance.Parameters) ||
             !Sha256(provenance.ParametersSha256) ||
             !string.Equals(
                 provenance.ParametersSha256,
@@ -371,32 +371,6 @@ public static class EnvironmentalObservationJson
                 SourceIdentitySha256 = reference.SourceIdentitySha256.ToUpperInvariant()
             }).ToArray()
         };
-
-    private static bool HasDuplicateProperties(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in element.EnumerateObject())
-            {
-                if (!names.Add(property.Name) || HasDuplicateProperties(property.Value))
-                {
-                    return true;
-                }
-            }
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in element.EnumerateArray())
-            {
-                if (HasDuplicateProperties(item))
-                {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
 
     private static bool Utc(DateTimeOffset value) => value != default && value.Offset == TimeSpan.Zero;
     private static bool Bounded(string? value, int maximum) => !string.IsNullOrWhiteSpace(value) && value.Length <= maximum && value == value.Trim();
