@@ -249,7 +249,7 @@ public static class TransientCandidateDeliveryJson
         try
         {
             using var document = JsonDocument.Parse(utf8Json);
-            if (HasDuplicateProperties(document.RootElement))
+            if (OrdinalJsonProperties.HasDuplicates(document.RootElement))
             {
                 return Invalid<T>();
             }
@@ -271,32 +271,6 @@ public static class TransientCandidateDeliveryJson
         => JsonSerializer.SerializeToUtf8Bytes(value, SerializerOptions).Length <= maximum
             ? TransientContractValidationResult.Success
             : Failure(TransientContractReasonCodes.PayloadTooLarge, "$");
-
-    private static bool HasDuplicateProperties(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in element.EnumerateObject())
-            {
-                if (!names.Add(property.Name) || HasDuplicateProperties(property.Value))
-                {
-                    return true;
-                }
-            }
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in element.EnumerateArray())
-            {
-                if (HasDuplicateProperties(item))
-                {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
 
     private static bool Bounded(string? value, int maximum)
         => !string.IsNullOrWhiteSpace(value) && value.Length <= maximum && value == value.Trim();

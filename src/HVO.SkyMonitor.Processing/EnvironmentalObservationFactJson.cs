@@ -30,7 +30,7 @@ public static class EnvironmentalObservationFactJson
         try
         {
             using var document = JsonDocument.Parse(utf8Json);
-            if (HasDuplicateProperties(document.RootElement))
+            if (OrdinalJsonProperties.HasDuplicates(document.RootElement))
             {
                 return Invalid();
             }
@@ -130,32 +130,6 @@ public static class EnvironmentalObservationFactJson
                 SourceIdentitySha256 = reference.SourceIdentitySha256.ToUpperInvariant()
             }).ToArray()
         };
-
-    private static bool HasDuplicateProperties(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in element.EnumerateObject())
-            {
-                if (!names.Add(property.Name) || HasDuplicateProperties(property.Value))
-                {
-                    return true;
-                }
-            }
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in element.EnumerateArray())
-            {
-                if (HasDuplicateProperties(item))
-                {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
 
     private static EnvironmentalObservationFactParseResult Invalid()
         => new(null, Failure(EnvironmentalObservationReasonCodes.InvalidJson, "$"));
