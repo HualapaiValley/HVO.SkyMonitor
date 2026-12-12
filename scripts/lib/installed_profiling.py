@@ -7,7 +7,9 @@ import math
 import os
 from pathlib import Path
 import statistics
+import subprocess
 import sys
+import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -51,14 +53,83 @@ def fixture(workload):
     return encode(config)
 
 
-def package(args):
-    # A trusted checksum supplied separately is mandatory even for a local development package.
-    require(release.is_commit(args.commit), "expected a pinned development commit")
+# A dated comparison against independently held operator inputs. The operator
+# authenticates both channels and checks revocation. This tool cannot do so.
+MAX_CHECK_AGE = 900
+
+
+def check_ancestry(commit, tip):
+    require(release.is_commit(commit) and release.is_commit(tip), "invalid development identity")
+
+    # Use the operator's fetched checkout, never a branch or repository from the kit.
+    def git(*args):
+        try:
+            return subprocess.run(
+                ["git", "--no-replace-objects", *args], cwd=silo.REPO, timeout=15, check=True,
+                env={"PATH": os.environ["PATH"], "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+            ).stdout.strip()
+        except subprocess.SubprocessError:
+            raise QualificationError("development ancestry unavailable") from None
+
+    origin = git("config", "--get-all", "remote.origin.url").removesuffix(".git")
+    require(origin in {prefix + assets.REPOSITORY for prefix in
+                       ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}, "unexpected origin")
+    require(git("rev-parse", "--verify", "refs/remotes/origin/development/v1^{commit}") == tip and
+            git("rev-parse", "--verify", commit + "^{commit}") == commit, "development identity changed")
+    git("merge-base", "--is-ancestor", commit, tip)
+
+
+def operator_inputs(args, plan=None):
+    directory = private(canonical(args.operator_dir))
+    roots = [silo.REPO, canonical(args.release_dir)]
+    if plan is None:
+        roots.append(canonical(args.output, exists=False))
+    else:
+        roots.append(canonical(args.kit))
+        if hasattr(args, "root"):
+            roots.extend(canonical(path, exists=False) for path in (args.root, args.output))
+    require(all(not directory.is_relative_to(p) and not p.is_relative_to(directory) for p in roots),
+            "operator inputs must be separate")
+    check = release.read_json_object(private_data(directory / "operator.json"), "operator comparison")
+    fields = {"schema", "status", "branch", "developmentTip", "checkedAt", "expiresAt", "phase", "logLevel",
+              "sourceCommit", "platform", "ownerBuildRef", "checksumsSha256", "builderReceiptSha256"}
+    if plan is not None:
+        fields.update(("camera", "planSha256"))
+    require(set(check) == fields and check["schema"] == "installed-profiling-operator/1" and
+            check["status"] == "approved" and check["branch"] == "development/v1" and
+            check["platform"] in ("amd64", "arm64") and type(check["ownerBuildRef"]) is str and
+            release.SHA256.fullmatch(check["checksumsSha256"]) and release.SHA256.fullmatch(check["builderReceiptSha256"]),
+            "invalid operator comparison")
+    if plan is None:
+        require(check["phase"] == "package" and check["sourceCommit"] == args.commit and
+                check["platform"] == args.platform and check["ownerBuildRef"] == args.owner_build_ref and
+                check["checksumsSha256"] == args.expect_checksums_sha256 and check["logLevel"] == args.log_level,
+                "package outside verified scope")
+    else:
+        require(check["phase"] == "rehearse" and check["camera"] == args.camera and
+                check["planSha256"] == args.plan_sha256 and check["logLevel"] == plan["logLevel"] and
+                all(check[key] == plan["package"][key] for key in ("sourceCommit", "platform", "checksumsSha256")),
+                "rehearsal outside verified scope")
+    check_ancestry(check["sourceCommit"], check["developmentTip"])
+    builder = read_record(directory / "builder.json", check["builderReceiptSha256"])
+    now = int(time.time())
+    require(type(check["checkedAt"]) is int and type(check["expiresAt"]) is int and
+            now - MAX_CHECK_AGE <= check["checkedAt"] <= now < check["expiresAt"], "stale operator comparison")
+    return check, builder
+
+
+def checked_package(args, plan=None):
+    check, builder = operator_inputs(args, plan)
+    proof = builder.get("release")
+    require(isinstance(proof, dict) and isinstance(proof.get("verificationEvidence"), str),
+            "missing builder evidence")
+    commit, platform = check["sourceCommit"], check["platform"]
     directory = canonical(args.release_dir)
     options = assets.parser().parse_args([
-        "--commit", args.commit, "--release-dir", str(directory), "--platform", args.platform,
-        "--expect-checksums-sha256", args.expect_checksums_sha256,
-        "--owner-build-ref", args.owner_build_ref, "--verification-evidence", "build.json",
+        "--commit", commit, "--release-dir", str(directory), "--platform", platform,
+        "--expect-checksums-sha256", check["checksumsSha256"],
+        "--owner-build-ref=" + check["ownerBuildRef"], "--verification-evidence=" + proof["verificationEvidence"],
     ])
     assets.validate_arguments(options)
     receipt = {"schemaVersion": 1, "attestationsVerified": False}
@@ -71,7 +142,7 @@ def package(args):
         sums = receipt["assetChecksums"]
         silo.check_pre_beta_manifest(manifest, directory, sums)
         native = [item for item in manifest["images"]["cameraAgent"]["offlineArchives"]
-                  if item["platform"] == "linux/" + args.platform]
+                  if item["platform"] == "linux/" + platform]
         require(len(native) == 1 and native[0]["name"].endswith(".oci.tar") and
                 native[0]["sha256"] == sums.get(native[0]["name"]) and
                 all(release.IMAGE_DIGEST.fullmatch(native[0][field]) for field in ("manifestDigest", "configDigest")),
@@ -81,10 +152,17 @@ def package(args):
         assets.require_unchanged(directory, fd, snapshot)
     finally:
         os.close(fd)
-    installer = "hvo-sky-install-linux-" + ("x64" if args.platform == "amd64" else "arm64")
-    return receipt, {"platform": args.platform, "installerSha256": sums[installer],
-                     "manifestDigest": native[0]["manifestDigest"], "configDigest": native[0]["configDigest"],
-                     "sourceCommit": args.commit, "checksumsSha256": args.expect_checksums_sha256}
+    # The builder procedure may omit --platform. Always check the actual
+    # selected archive above and require an exact match if a platform is given.
+    if "installedObservations" not in builder:
+        del receipt["installedObservations"]
+    require(encode(receipt) == encode(builder), "builder receipt does not match verified assets")
+    # Hashing the assets can be slow. Reject an expired or changed comparison.
+    require(operator_inputs(args, plan) == (check, builder), "operator inputs changed")
+    installer = "hvo-sky-install-linux-" + ("x64" if platform == "amd64" else "arm64")
+    return check, {"platform": platform, "installerSha256": sums[installer],
+                   "manifestDigest": native[0]["manifestDigest"], "configDigest": native[0]["configDigest"],
+                   "sourceCommit": commit, "checksumsSha256": check["checksumsSha256"]}
 
 
 def schedule(block):
@@ -110,8 +188,10 @@ def prepare(args):
     identity = None
     if args.command == "package":
         require(not target.is_relative_to(canonical(args.release_dir)), "output intersects package")
-        receipt, identity = package(args)
-        files["build.json"] = encode(receipt)
+        check, identity = checked_package(args)
+        # Keep a binding, never a locally generated passing receipt.
+        files["build.json"] = encode({"preparedAt": int(time.time()),
+                                      "builderReceiptSha256": check["builderReceiptSha256"]})
     blocks = {key: schedule(key) for key in BLOCKS}
     plan = {"schema": "installed-profiling/1", "kind": args.command, "qualification": "incomplete",
             "package": identity, "collector": COLLECTOR, "logLevel": args.log_level, "limits": LIMITS,
@@ -128,10 +208,14 @@ def prepare(args):
                   "qualification": "incomplete"}))
 
 
-def read_record(path, expected):
+def private_data(path):
     private(path, directory=False)
     require(path.stat().st_nlink == 1 and path.stat().st_size <= 8 * MIB, "invalid evidence file")
-    data = path.read_bytes()
+    return path.read_bytes()
+
+
+def read_record(path, expected):
+    data = private_data(path)
     require(hashlib.sha256(data).hexdigest() == expected, "evidence digest mismatch")
     return release.read_json_object(data, "private evidence")
 
@@ -279,6 +363,24 @@ def load_kit(args):
     return plan
 
 
+def check_use(args):
+    plan = load_kit(args)
+    kit = Path(args.kit)
+    require(plan["qualification"] == "incomplete" and
+            set(plan["files"]) == {"W1.json", "W2.json", "collector.yaml", "build.json"} and
+            all(private_data(kit / (camera + ".json")) == fixture(camera).encode() for camera in PROFILES) and
+            private_data(kit / "collector.yaml") == (silo.REPO / "docs/profiling/collector.yaml").read_bytes(),
+            "unexpected kit configuration")
+    binding = read_record(kit / "build.json", plan["files"]["build.json"])
+    check, identity = checked_package(args, plan)
+    require(plan["package"] == identity and set(binding) == {"preparedAt", "builderReceiptSha256"} and
+            binding["builderReceiptSha256"] == check["builderReceiptSha256"] and
+            type(binding["preparedAt"]) is int and 0 < binding["preparedAt"] < check["checkedAt"],
+            "need a new independent check of this prepared build")
+    require(load_kit(args) == plan, "kit changed during comparison")
+    return plan, check
+
+
 def screen(args):
     plan = load_kit(args)
     packet = private(canonical(args.packet))
@@ -315,6 +417,11 @@ def main(argv=None):
             sub.add_argument("--release-dir", required=True)
             sub.add_argument("--expect-checksums-sha256", required=True)
             sub.add_argument("--owner-build-ref", required=True)
+            sub.add_argument("--operator-dir", required=True)
+    use = commands.add_parser("check-use", help="compare independently checked inputs before staging a receiver")
+    for parameter in ("kit", "plan-sha256", "release-dir", "operator-dir"):
+        use.add_argument("--" + parameter, required=True)
+    use.add_argument("--camera", required=True, choices=PROFILES)
     check = commands.add_parser("screen", help="check sealed inputs and arithmetic only, never issue a pass")
     for parameter in ("kit", "plan-sha256", "packet", "index-sha256"):
         check.add_argument("--" + parameter, required=True)
@@ -323,7 +430,11 @@ def main(argv=None):
         silo.check_python()
         if args.command == "screen":
             return screen(args)
-        prepare(args)
+        if args.command == "check-use":
+            check_use(args)
+            print(encode({"bindingsMatch": True, "qualification": "incomplete"}))
+        else:
+            prepare(args)
         return 0
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, QualificationError,
             assets.VerificationError) as error:

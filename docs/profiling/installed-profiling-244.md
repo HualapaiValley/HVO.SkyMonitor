@@ -73,27 +73,95 @@ parent, at least 16 GiB free for rehearsal plus any larger installer,
 image, catalog, spool, WAL, derivative and reserve needs, separate private
 evidence storage, no archive and no route to a live site. Stage all assets
 from the same approved [development build](../runbooks/cameraagent-silo-runtime.md#pinned-development-commit-trials).
-Require the trusted builder's independent checksum-list digest, authorized
-build reference and immutable commit. Do not substitute a beta tag, arbitrary
-DLL, mutable image, or `--local-build --smoke`. Never invoke the seven-day
-campaign entry point. Begin on linux/amd64, then schedule native linux/arm64
-separately with Rigel. Rebuild the worksheet for each platform.
+Do not substitute a beta tag, arbitrary DLL, mutable image, or
+`--local-build --smoke`. Never invoke the seven-day campaign entry point.
+Begin on linux/amd64, then schedule native linux/arm64 separately with
+Rigel. Rebuild the worksheet for each platform.
+
+### Independent operator checks for #2514
+
+**Before packaging and again immediately before each use**, the trusted
+operator must consult the actual owner decision and original builder
+receipt through their separate trusted channels. Check who granted
+authority, current scope (operation, target, exact build, architecture,
+profile and sensor), validity and revocation. Confirm the trusted builder
+used a clean checkout at the approved commit, and independently compare
+the builder's SHA-256 of `SHA256SUMS` and the receipt with that decision.
+Stop on missing, unclear, expired, withdrawn, superseded or conflicting
+evidence. The preparation assignment itself grants no installed permission.
+
+At both checkpoints verify the canonical HualapaiValley/HVO.SkyMonitor
+origin, refresh `origin/development/v1` on the trusted tooling checkout
+through the approved source channel and confirm the exact commit is an
+ancestor. The tools read the local Git history offline. They cannot know
+that a remote has advanced, authenticate a person, discover revocation,
+verify a clean builder workspace or establish where a supplied file came
+from. A matching digest proves consistency only. An operator who invents
+all inputs can produce consistent files. Never generate the trusted
+inputs from CLI arguments, the kit, a local verification result or the
+writable evidence packet.
+
+Use absolute canonical paths. For each checkpoint use a fresh private
+0700 directory under operator control outside the checkout, assets, kit, disposable
+state and evidence. Supply two private 0600 regular files without links.
+Keep both under the operator's control through the check and run.
+
+- `builder.json` is the original, unchanged development receipt from the
+  [trusted builder procedure](../runbooks/cameraagent-silo-runtime.md#pinned-development-commit-trials).
+  Its approval reference is an identifier. Its asset verdict does not
+  authenticate approval. Both attestation and release provenance flags
+  stay false. A receipt without `--platform` is supported. The selected
+  native archive must still match the separately checked platform.
+- `operator.json` is a strict JSON comparison record made by the operator
+  only after the external checks. Use exactly the following fields.
+
+| Field | Value verified through the independent channels |
+| --- | --- |
+| `schema`, `phase`, `status` | `installed-profiling-operator/1`, `package` or `rehearse`, and `approved` only while current |
+| `branch`, `developmentTip`, `sourceCommit` | `development/v1`, its freshly fetched full tip and the approved full commit, 40 lowercase hex digits each |
+| `ownerBuildRef`, `platform`, `logLevel` | Exact nonsecret decision reference, `amd64` or `arm64`, and `Information` or separately authorized `Warning` |
+| `checksumsSha256`, `builderReceiptSha256` | Independent SHA-256 digests of the checksum list and original receipt bytes, 64 lowercase hex digits each |
+| `checkedAt`, `expiresAt` | UTC Unix seconds as integers. Record the actual check time and an exclusive cutoff no later than the authority permits. Use a trusted clock. The tools reject future or older-than-900-second checks even if permission lasts longer. |
+| `camera`, `planSha256` | **Only for rehearse.** The authorized W1 or W2 and the independently retained digest of the reviewed plan. The new check must postdate preparation. |
+
+Under `set -euo pipefail` with `umask 077` and tracing off, package only
+after completing the first check. Pass the nonsecret values independently.
 
 ```bash
 git merge-base --is-ancestor "$RELEASE_COMMIT" origin/development/v1
 ./scripts/prepare:cameraagent-profiling package --commit "$RELEASE_COMMIT" \
-  --release-dir "$RELEASE_DIR" --platform "$ARCH" --output "$KIT" \
+  --operator-dir "$PACKAGE_CHECKS" --release-dir "$RELEASE_DIR" --platform "$ARCH" --output "$KIT" \
   --expect-checksums-sha256 "$BUILDER_SUMS_SHA256" --owner-build-ref "$APPROVAL"
 ```
 
-Use absolute canonical paths, a fresh kit and the emitted `planSha256`.
-The Wave 4 verifier checks every package file. `build.json` attests only to
-the asset check with the supplied build reference. The native installer
-must still validate the OCI contents. Check the generated full Mono16 and
+The Wave 4 verifier checks every package file. The kit's `build.json`
+records only the comparison time and original receipt digest. Regenerate
+older kits. The native installer must still validate the OCI contents.
+Check the generated full Mono16 and
 RGGB16 profiles, seed 2025, centered acquisition, 20 s MinimumStartInterval,
 250 ms exposure, gain zero, advancing sky and identical scene/preview graph.
 These full profiles differ from the small smoke profile and fixed-epoch
 in-process tests. Use per-capture producer checksums for advancing time.
+
+Review the complete plan, identities, limits and file hashes. Retain
+`planSha256` with the operator outside the kit and packet. On the second
+check retrieve that trusted value for `PLAN_SHA256` and compare it to
+the actual plan. Use the same original receipt and a fresh `rehearse`
+comparison in `USE_CHECKS`. Set `CAMERA` to the authorized W1 or W2.
+Before creating any network or receiver run
+
+```bash
+./scripts/prepare:cameraagent-profiling check-use --operator-dir "$USE_CHECKS" \
+  --camera "$CAMERA" --kit "$KIT" --plan-sha256 "$PLAN_SHA256" --release-dir "$RELEASE_DIR"
+```
+
+A match leaves qualification incomplete. The driver repeats the comparisons
+before installation. Stop if inputs or authorization change, including
+during staging. Recheck externally and replace stale comparisons. Budget
+for rehashing the full assets each time. Offline worksheet generation and
+retrospective arithmetic screening neither require nor grant permission.
+
+### Disposable receiver and installation
 
 Stage a **fresh** isolated Collector for each invocation. The operator supplies a
 unique DNS suffix with a chain already trusted by the package, a matching
@@ -104,7 +172,7 @@ with `set -euo pipefail` and `umask 077`. The image and config must match
 the independently retained plan. Keep the key outside the kit.
 Use a reserved unused private IPv4 subnet (`LAB_SUBNET`) and distinct
 free addresses in it (`RECEIVER_IP` and `APP_IP`). Keep shell tracing off.
-Set `CAMERA` to W1 or W2. Use a new random probe value on every run.
+Use a new random probe value on every run.
 It correlates the two endpoints within this private network and supplies
 no authentication. Neither endpoint should send any instance ID as a label.
 
@@ -132,6 +200,7 @@ receiver=$(docker run --detach --pull never --name "$name" --network "$network" 
   -v "$TLS_DIR/tls.crt:/run/collector/tls.crt:ro" -v "$TLS_DIR/tls.key:/run/collector/tls.key:ro" \
   -v "$KIT/collector.yaml:/config.yaml:ro" "$(jq -er .collector "$KIT/plan.json")" --config=/config.yaml)
 ./scripts/rehearse:installed-profiling --disposable-install --camera "$CAMERA" \
+  --operator-dir "$USE_CHECKS" \
   --kit "$KIT" --plan-sha256 "$PLAN_SHA256" --release-dir "$RELEASE_DIR" \
   --collector-id "$receiver" --docker-socket "$LOCAL_SOCKET" \
   --root "$WORK/$nonce" --output "$EVIDENCE/$nonce"

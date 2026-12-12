@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -27,9 +28,14 @@ class ProfilingTests(unittest.TestCase):
         self.packet.mkdir(mode=0o700)
         self.assets = self.root / "assets"
         self.assets.mkdir()
+        self.operator = self.root / "trusted"
+        self.operator.mkdir(mode=0o700)
+        self.decision = self.operator / "operator.json"
+        self.builder = self.operator / "builder.json"
         self.commit = "a" * 40
         self.options = ["package", "--commit", self.commit, "--platform", "arm64", "--owner-build-ref",
-                        "synthetic-only", "--release-dir", self.assets, "--output", self.kit]
+                        "synthetic-only", "--release-dir", self.assets, "--output", self.kit,
+                        "--operator-dir", self.operator]
 
     def run_tool(self, *args, code=0):
         out, err = io.StringIO(), io.StringIO()
@@ -60,7 +66,34 @@ class ProfilingTests(unittest.TestCase):
         (self.assets / "release.json").write_text(json.dumps(manifest))
         sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(self.assets.iterdir()))
         (self.assets / "SHA256SUMS").write_text(sums)
-        self.options.extend(["--expect-checksums-sha256", hashlib.sha256(sums.encode()).hexdigest()])
+        checksum = hashlib.sha256(sums.encode()).hexdigest()
+        self.options.extend(["--expect-checksums-sha256", checksum])
+        # Exercise the pinned builder procedure on fake, non-executable asset bytes.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, profile.assets.main([
+                "--commit", self.commit, "--release-dir", str(self.assets), "--owner-build-ref", "synthetic-only",
+                "--verification-evidence", "proof/build.json", "--output", str(self.builder)]))
+        self.now = 1_800_000_000
+        self.clock = self.enterContext(patch.object(profile.time, "time", return_value=self.now))
+        self.ancestry = self.enterContext(patch.object(profile, "check_ancestry"))
+        self.review = dict(schema="installed-profiling-operator/1", phase="package", status="approved",
+                           branch="development/v1", developmentTip="d"*40, sourceCommit=self.commit,
+                           platform="arm64", logLevel="Information", ownerBuildRef="synthetic-only",
+                           checksumsSha256=checksum, builderReceiptSha256=digest(self.builder),
+                           checkedAt=self.now, expiresAt=self.now+3600)
+        self.write_review()
+
+    def write_review(self, **changes):
+        self.decision.write_text(json.dumps({**self.review, **changes}))
+        self.decision.chmod(0o600)
+
+    def use_review(self, result):
+        self.clock.return_value = self.now+10
+        self.review.update(phase="rehearse", camera="W2", planSha256=result["planSha256"], checkedAt=self.now+10)
+        self.write_review()
+        return SimpleNamespace(kit=self.kit, plan_sha256=result["planSha256"], camera="W2",
+                               output=self.root / "result", root=self.root / "install", operator_dir=self.operator,
+                               release_dir=self.assets, docker_socket="unused", collector_id="collector")
 
     def test_rehearsal_is_private_and_cannot_be_screened(self):
         result = self.run_tool("rehearse", "--output", self.kit)
@@ -345,6 +378,168 @@ class ProfilingTests(unittest.TestCase):
         with self.assertRaises(QualificationError):
             native.check_admissions(rows[1:], rows[:2], 100)
 
+    def test_fetched_development_ancestry(self):
+        repo = self.root / "checkout"
+
+        def git(*args):
+            return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+                                  cwd=repo, input="", text=True, capture_output=True, check=True).stdout.strip()
+
+        repo.mkdir()
+        git("init", "--bare")
+        git("config", "remote.origin.url", "https://github.com/HualapaiValley/HVO.SkyMonitor.git")
+        tree = git("mktree")
+        base = git("commit-tree", tree, "-m", "base")
+        tip = git("commit-tree", tree, "-p", base, "-m", "tip")
+        other = git("commit-tree", tree, "-m", "unrelated")
+        ref = "refs/remotes/origin/development/v1"
+        git("update-ref", ref, tip)
+        with patch.object(profile.silo, "REPO", repo):
+            profile.check_ancestry(base, tip)
+            for commit, head in ((other, tip), (base, base), ("a"*40, tip), ("HEAD", tip)):
+                with self.assertRaises(QualificationError):
+                    profile.check_ancestry(commit, head)
+            git("config", "remote.origin.url", "https://example.invalid/other")
+            with self.assertRaises(QualificationError):
+                profile.check_ancestry(base, tip)
+
+    def test_package_refuses_unverified_reference_before_writing(self):
+        self.make_assets()
+        options = self.options.copy()
+        options[options.index("--owner-build-ref")+1] = "arbitrary-unverified"
+        self.run_tool(*options, code=2)
+        # Even agreement with the operator input cannot replace the builder's original receipt.
+        self.write_review(ownerBuildRef="arbitrary-unverified")
+        self.run_tool(*options, code=2)
+        for changes in ({"status": "withdrawn"}, {"checkedAt": self.now-901}, {"expiresAt": self.now},
+                        {"phase": "rehearse"}, {"sourceCommit": "c"*40}, {"platform": "amd64"},
+                        {"builderReceiptSha256": "1"*64}, {"checksumsSha256": "2"*64}, {"logLevel": "Warning"}):
+            with self.subTest(changes=changes):
+                self.write_review(**changes)
+                self.run_tool(*self.options, code=2)
+        self.decision.unlink()
+        self.run_tool(*self.options, code=2)
+        self.write_review()
+        self.builder.unlink()
+        self.run_tool(*self.options, code=2)
+        self.assertFalse(self.kit.exists())
+
+    def assert_no_effects(self, args):
+        with patch.object(native.silo, "check_root") as root, patch.object(native, "Docker") as docker, \
+                patch.object(native.silo, "install_release") as install, patch.object(native, "read_sample") as read:
+            with self.assertRaises((QualificationError, ValueError, OSError, profile.assets.VerificationError)):
+                native.rehearse(args)
+            for boundary in (root, docker, install, read):
+                boundary.assert_not_called()
+        self.assertFalse(args.root.exists())
+        self.assertFalse(args.output.exists())
+
+    def test_use_needs_current_separate_scope_and_rechecks_the_receipt(self):
+        self.make_assets()
+        result = self.run_tool(*self.options)
+        original = self.decision.read_bytes()
+        args = self.use_review(result)
+        options = ["check-use", "--camera", args.camera, "--release-dir", self.assets, "--kit", self.kit,
+                   "--plan-sha256", args.plan_sha256, "--operator-dir", self.operator]
+        self.assertEqual({"bindingsMatch": True, "qualification": "incomplete"}, self.run_tool(*options))
+        self.ancestry.assert_called_with(self.commit, self.review["developmentTip"])
+        self.decision.write_bytes(original)
+        self.run_tool(*options, code=2)
+        self.assert_no_effects(args)
+        for changes in ({"phase": "package"}, {"status": "revoked"}, {"status": "superseded"},
+                        {"checkedAt": self.now}, {"expiresAt": self.now+10}, {"checkedAt": self.now+11},
+                        {"checkedAt": True}, {"ownerBuildRef": "arbitrary-unverified"}, {"sourceCommit": "0"*40},
+                        {"ownerBuildRef": "--help"}, {"ownerBuildRef": " "}, {"checkedAt": self.now-901},
+                        {"camera": "W1"}, {"logLevel": "Warning"}, {"planSha256": "0"*64},
+                        {"platform": "amd64"}, {"branch": "main"}, {"checksumsSha256": "1"*64},
+                        {"unexpected": True}, {"builderReceiptSha256": "2"*64}):
+            with self.subTest(changes=changes):
+                self.write_review(**changes)
+                self.assert_no_effects(args)
+        self.write_review()
+        self.ancestry.side_effect = QualificationError("not an ancestor")
+        self.assert_no_effects(args)
+        self.ancestry.side_effect = None
+        self.decision.unlink()
+        self.assert_no_effects(args)
+        self.write_review()
+        self.builder.unlink()
+        self.assert_no_effects(args)
+
+    def test_verification_rejects_mid_check_expiry_and_changed_evidence(self):
+        self.make_assets()
+        args = self.use_review(self.run_tool(*self.options))
+        verify = profile.assets.verify_release
+
+        def expire(*params):
+            verify(*params)
+            self.clock.return_value = self.review["checkedAt"] + profile.MAX_CHECK_AGE + 1
+
+        def replace_kit(*params):
+            verify(*params)
+            (self.kit / "W2.json").write_text("{}")
+
+        with patch.object(profile.assets, "verify_release", side_effect=expire):
+            self.assert_no_effects(args)
+        self.clock.return_value = self.review["checkedAt"]
+        with patch.object(profile.assets, "verify_release", side_effect=replace_kit):
+            self.assert_no_effects(args)
+
+    def test_receipt_requires_matching_platform_and_no_attestation_upgrade(self):
+        self.make_assets()
+        receipt = json.loads(self.builder.read_bytes())
+        observations = {"platform": "arm64", "siloDigests": [], "cameraAgentStateContractLabel": None}
+        for changes in ({"verdict": "blocked"}, {"attestationsVerified": True},
+                        {"release": dict(receipt["release"], provenanceVerified=True)},
+                        {"installedObservations": dict(observations, platform="amd64")}):
+            self.builder.write_text(json.dumps({**receipt, **changes}))
+            self.write_review(builderReceiptSha256=digest(self.builder))
+            self.run_tool(*self.options, code=2)
+            self.assertFalse(self.kit.exists())
+        self.builder.write_text(json.dumps(dict(receipt, installedObservations=observations)))
+        self.review["builderReceiptSha256"] = digest(self.builder)
+        self.write_review()
+        args = self.use_review(self.run_tool(*self.options))
+        profile.check_use(args)
+        # Even a second valid receipt for identical bytes cannot silently replace the original.
+        self.builder.write_text(json.dumps(receipt))
+        self.write_review(builderReceiptSha256=digest(self.builder))
+        self.assert_no_effects(args)
+
+    def test_receipt_and_operator_evidence_cannot_be_taken_from_the_kit(self):
+        self.make_assets()
+        args = self.use_review(self.run_tool(*self.options))
+        binding = (self.kit / "build.json").read_bytes()
+        self.assertNotIn(b"pass", binding)
+        self.builder.write_bytes(binding)
+        self.write_review(builderReceiptSha256=digest(self.builder))
+        self.run_tool("check-use", "--camera", args.camera, "--release-dir", self.assets, "--kit", self.kit,
+                      "--plan-sha256", args.plan_sha256, "--operator-dir", self.operator, code=2)
+        self.assert_no_effects(args)
+        self.builder.unlink()
+        self.builder.symlink_to(self.kit / "build.json")
+        self.assert_no_effects(args)
+        args.operator_dir = self.kit
+        self.assert_no_effects(args)
+
+    def test_rehashed_plan_and_changed_assets_fail_before_installed_actions(self):
+        self.make_assets()
+        args = self.use_review(self.run_tool(*self.options))
+        plan_path = self.kit / "plan.json"
+        original = plan_path.read_bytes()
+        plan = json.loads(original)
+        plan["package"]["configDigest"] = "sha256:" + "0"*64
+        plan_path.write_text(profile.encode(plan))
+        args.plan_sha256 = digest(plan_path)
+        self.assert_no_effects(args)
+        self.write_review(planSha256=args.plan_sha256)
+        self.assert_no_effects(args)
+        plan_path.write_bytes(original)
+        args.plan_sha256 = digest(plan_path)
+        self.write_review()
+        (self.assets / "camera.oci.tar").write_bytes(b"changed")
+        self.assert_no_effects(args)
+
     def test_changed_package_never_reaches_installer(self):
         args = Mock(pre_beta_unattested=False, expect_checksums_sha256="a" * 64)
         with patch.object(native.silo, "verified_release", return_value=(None, None, None, {"checksumsSha256": "b" * 64})), \
@@ -366,9 +561,7 @@ class ProfilingTests(unittest.TestCase):
     def test_unrelated_receiver_traffic_cannot_satisfy_rehearsal(self):
         self.make_assets()
         plan = self.run_tool(*self.options)
-        args = SimpleNamespace(kit=self.kit, plan_sha256=plan["planSha256"], camera="W2",
-                               output=self.root / "result", root=self.root / "install",
-                               release_dir=self.assets, docker_socket="unused", collector_id="collector")
+        args = self.use_review(plan)
         docker = Mock()
         instance = native.uuid.uuid4()
         self.installed_app(docker, str(instance))
@@ -393,6 +586,7 @@ class ProfilingTests(unittest.TestCase):
     def test_rehearsal_cleanup_after_success_and_interruption(self):
         self.make_assets()
         receipt = self.run_tool(*self.options)
+        args = self.use_review(receipt)
         docker = Mock()
         docker.native_arch.return_value = "arm64"
         seen = []
@@ -411,9 +605,8 @@ class ProfilingTests(unittest.TestCase):
             return Mock(), None, None, None, None, {"source": source}, "app", None
 
         for case in ("normal", "interrupted", "loss", "restart", "instance"):
-            args = SimpleNamespace(kit=self.kit, plan_sha256=receipt["planSha256"], camera="W2",
-                                   output=self.root / case, root=self.root / ("temp-" + case),
-                                   release_dir=self.assets, docker_socket="unused", collector_id="collector")
+            args.output = self.root / case
+            args.root = self.root / ("temp-" + case)
             with patch.object(native, "Docker", return_value=docker), \
                     patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
                     patch.object(native, "receiver", return_value=self.collector), \

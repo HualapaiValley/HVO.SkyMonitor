@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installed_profiling import COLLECTOR, PROFILES, fixture, load_kit, silo
+from installed_profiling import COLLECTOR, PROFILES, check_use, load_kit, operator_inputs, silo
 from cameraagent_silo_runtime import Commands, Docker, ID, INSTANCE_LABEL, PROJECT_LABEL, canonical, create_file, private, require
 
 
@@ -251,9 +251,9 @@ def observe(agent, size, ledger, collector, verify_peer, held):
 
 def rehearse(args):
     silo.check_python()
-    plan = load_kit(args)
-    package = plan["package"]
     runner = Commands(900)
+    plan, check = check_use(args)
+    package = plan["package"]
     root = silo.check_root(args.root, runner, fresh=True)
     output = canonical(args.output, exists=False)
     private(output.parent)
@@ -261,7 +261,6 @@ def rehearse(args):
     for parent in (canonical(args.release_dir), canonical(args.kit)):
         require(not root.is_relative_to(parent) and not output.is_relative_to(parent), "overlapping roots")
     camera = Path(args.kit) / (args.camera + ".json")
-    require(camera.read_text() == fixture(args.camera), "unexpected camera profile")
     release_dir = canonical(args.release_dir)
     require(shutil.disk_usage(root.parent).free >= 16 * 2**30 + sum(p.stat().st_size for p in release_dir.iterdir()),
             "insufficient disposable capacity")
@@ -297,6 +296,8 @@ def rehearse(args):
         docker.run("network", "connect", "--ip", collector.peer, collector.network, app)
         configure(path, collector, args.camera, "Enabled", plan["logLevel"])
 
+    require(load_kit(args) == plan and operator_inputs(args, plan)[0] == check,
+            "inputs changed during preflight")
     output.mkdir(mode=0o700)
     evidence = silo.Ledger(output / "rehearsal.jsonl", labels={"qualification": "incomplete"})
     try:
@@ -344,7 +345,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-install", action="store_true", required=True)
-    for field in ("kit", "plan-sha256", "release-dir", "root", "output", "docker-socket", "collector-id"):
+    for field in ("kit", "plan-sha256", "release-dir", "operator-dir", "root", "output", "docker-socket", "collector-id"):
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--camera", required=True, choices=PROFILES)
     args = parser.parse_args()
