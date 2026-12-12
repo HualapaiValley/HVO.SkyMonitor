@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+import hashlib
 import http.client
 import ipaddress
 import os
@@ -12,13 +13,18 @@ import re
 import shutil
 import signal
 import sys
+import tarfile
 import time
 from types import SimpleNamespace
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installed_profiling import COLLECTOR, PROFILES, check_use, load_kit, operator_inputs, silo
-from cameraagent_silo_runtime import Commands, Docker, ID, INSTANCE_LABEL, PROJECT_LABEL, canonical, create_file, private, require
+from installed_profiling import (
+    COLLECTOR, PROFILES, assets, check_freshness, check_use, load_kit, operator_inputs, private_data, silo,
+)
+from cameraagent_silo_runtime import (
+    Commands, Docker, ID, INSTANCE_LABEL, PROJECT_LABEL, canonical, create_file, digest, private, require,
+)
 
 
 @dataclass(frozen=True, repr=False)
@@ -72,15 +78,86 @@ def receiver(docker, identity, kit, camera, app=None):
 
 def configure(instance, collector, camera, mode, level):
     settings = private(canonical(instance / "config/secrets"))
-    for key, value in {"Telemetry__ProductionProfiling": mode,
-                       "Logging__LogLevel__HVO.SkyMonitor.CameraAgent.Common": level,
-                       "OTEL_EXPORTER_OTLP_ENDPOINT": f"https://{collector.name}:4318",
-                       "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
-                       "OTEL_EXPORTER_OTLP_HEADERS": "x-hvo-probe=" + collector.probe,
-                       "OTEL_METRIC_EXPORT_INTERVAL": "30000",
-                       "OTEL_RESOURCE_ATTRIBUTES": "hvo.profile=" + camera,
-                       "OTEL_SERVICE_NAME": "hvo-camera"}.items():
+    expected = {"Telemetry__ProductionProfiling": mode,
+                "Logging__LogLevel__HVO.SkyMonitor.CameraAgent.Common": level,
+                "OTEL_EXPORTER_OTLP_ENDPOINT": f"https://{collector.name}:4318",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_HEADERS": "x-hvo-probe=" + collector.probe,
+                "OTEL_METRIC_EXPORT_INTERVAL": "30000",
+                "OTEL_RESOURCE_ATTRIBUTES": "hvo.profile=" + camera,
+                "OTEL_SERVICE_NAME": "hvo-camera"}
+    for key, value in expected.items():
         create_file(settings / key, value)
+    return expected
+
+
+def snapshot(directory):
+    fd = os.open(canonical(directory), assets.DIRECTORY_FLAGS)
+    try:
+        return assets.release_snapshot(fd)
+    finally:
+        os.close(fd)
+
+
+class UseGuard:
+    """Pin the original comparison through staging, held activation and first resume."""
+
+    def __init__(self, args):
+        self.args = args
+        self.snapshots = {canonical(path): snapshot(path) for path in (args.release_dir, args.kit, args.operator_dir)}
+        self.plan, self.check = check_use(args)
+        name = args.camera + ".json"
+        self.camera_bytes = private_data(Path(args.kit) / name)
+        require(hashlib.sha256(self.camera_bytes).hexdigest() == self.plan["files"][name], "camera changed")
+        self.instance = None
+        self.settings = {}
+
+    def staged(self, root, install, release, catalog, source):
+        self.verify()
+        package = self.plan["package"]
+        require(release == root / "release" and install == silo.release_installer(root, package["platform"]) and
+                catalog.parent == root / "catalog", "unexpected staged paths")
+        self.snapshots.update({release: snapshot(release), catalog: snapshot(catalog)})
+        # Recompute the full builder comparison on the actual private copies.
+        staged_args = SimpleNamespace(**{**vars(self.args), "release_dir": release})
+        require(check_use(staged_args) == (self.plan, self.check), "staged package changed")
+        _, builder = operator_inputs(self.args, self.plan)
+        require(source["sourceCommit"] == source["commit"] == package["sourceCommit"] and
+                source["imageIndexDigest"] == builder["release"]["cameraAgentImageDigest"] and
+                source["assetsSha256"] == builder["assetChecksums"] and
+                digest(install) == package["installerSha256"], "staged release identity changed")
+
+        # The installer consumes the extracted catalog, not just its verified archive.
+        archive, = (name for name in builder["assetChecksums"]
+                    if name.endswith(".bundle.tar.gz") and not name.startswith("openngc-"))
+        with tarfile.open(release / archive, "r:gz") as bundle:
+            remaining = set(self.snapshots[catalog][1])
+            for member in bundle:
+                if member.isdir():
+                    continue
+                path = Path(member.name)
+                require(member.isfile() and path.parent == Path(catalog.name) and path.name in remaining,
+                        "unexpected catalog entry")
+                with bundle.extractfile(member) as stream:
+                    require(hashlib.file_digest(stream, "sha256").hexdigest() == digest(catalog / path.name),
+                            "staged catalog changed")
+                remaining.remove(path.name)
+            require(not remaining, "unexpected staged catalog files")
+        self.verify()
+
+    def verify(self):
+        # Reuse only pinned hashes. Re-read the trusted inputs and check the
+        # private files' identities after potentially slow ancestry checks.
+        require(operator_inputs(self.args, self.plan)[0] == self.check and load_kit(self.args) == self.plan,
+                "profiling inputs changed")
+        if self.instance is not None:
+            require(private_data(canonical(self.instance / silo.FIXTURE_CAMERA_FILE)) == self.camera_bytes,
+                    "installed fixture changed")
+            for key, expected in {"CameraAgent__ConfigFilePath": silo.FIXTURE_CAMERA_PATH, **self.settings}.items():
+                require(private_data(canonical(self.instance / "config/secrets" / key)) == expected.encode(),
+                        "held settings changed")
+        require(all(snapshot(path) == pinned for path, pinned in self.snapshots.items()), "profiling files changed")
+        check_freshness(self.check)
 
 
 # The Collector derives fixed, unlabelled gauges from the two ingress sums.
@@ -252,7 +329,8 @@ def observe(agent, size, ledger, collector, verify_peer, held):
 def rehearse(args):
     silo.check_python()
     runner = Commands(900)
-    plan, check = check_use(args)
+    guard = UseGuard(args)
+    plan = guard.plan
     package = plan["package"]
     root = silo.check_root(args.root, runner, fresh=True)
     output = canonical(args.output, exists=False)
@@ -293,11 +371,13 @@ def rehearse(args):
         require(not item["State"]["Running"] and
                 source["cameraFixtureSha256"] == plan["files"][camera.name], "held instance changed")
         require(inspect_receiver() == collector, "Collector changed")
+        guard.instance = path
+        guard.verify()
         docker.run("network", "connect", "--ip", collector.peer, collector.network, app)
-        configure(path, collector, args.camera, "Enabled", plan["logLevel"])
+        guard.verify()
+        guard.settings = configure(path, collector, args.camera, "Enabled", plan["logLevel"])
 
-    require(load_kit(args) == plan and operator_inputs(args, plan)[0] == check,
-            "inputs changed during preflight")
+    guard.verify()
     output.mkdir(mode=0o700)
     evidence = silo.Ledger(output / "rehearsal.jsonl", labels={"qualification": "incomplete"})
     try:
@@ -309,7 +389,7 @@ def rehearse(args):
             signal.setitimer(signal.ITIMER_REAL, max(.001, runner.deadline - time.monotonic()))
             (root / "docker").mkdir()
             agent, _, _, _, _, state, app, _ = silo.install_release(
-                install, runner, docker, root, arch, instance, invocation, prepare_held=while_held)
+                install, runner, docker, root, arch, instance, invocation, prepare_held=while_held, profiling=guard)
             evidence.write({"kind": "installed", "source": state["source"]})
             item = inspect_app(app)
             host = item["HostConfig"]

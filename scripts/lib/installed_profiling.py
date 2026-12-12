@@ -113,10 +113,14 @@ def operator_inputs(args, plan=None):
                 "rehearsal outside verified scope")
     check_ancestry(check["sourceCommit"], check["developmentTip"])
     builder = read_record(directory / "builder.json", check["builderReceiptSha256"])
+    check_freshness(check)
+    return check, builder
+
+
+def check_freshness(check):
     now = int(time.time())
     require(type(check["checkedAt"]) is int and type(check["expiresAt"]) is int and
             now - MAX_CHECK_AGE <= check["checkedAt"] <= now < check["expiresAt"], "stale operator comparison")
-    return check, builder
 
 
 def checked_package(args, plan=None):

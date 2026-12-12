@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -49,8 +50,12 @@ class ProfilingTests(unittest.TestCase):
         image = "sha256:" + "c" * 64
         repo = profile.assets.CAMERA_REPOSITORY
         archive = "camera.oci.tar"
-        for name in ("hvo-sky-install-linux-x64", "hvo-sky-install-linux-arm64", "stars.bundle.tar.gz", archive):
+        for name in ("hvo-sky-install-linux-x64", "hvo-sky-install-linux-arm64", archive):
             (self.assets / name).write_bytes(b"not executable, test fixture only")
+        with tarfile.open(self.assets / "stars.bundle.tar.gz", "w:gz") as bundle:
+            entry = tarfile.TarInfo("stars/catalog")
+            entry.size = 4
+            bundle.addfile(entry, io.BytesIO(b"fake"))
         manifest = dict(schemaVersion=1, version="0.10.0-dev", tag="v0.10.0-dev", commit=self.commit,
                         prerelease=True, repository="https://github.com/HualapaiValley/HVO.SkyMonitor",
                         stateContracts={"cameraAgent": {"name": profile.release.STATE_CONTRACT}},
@@ -544,7 +549,8 @@ class ProfilingTests(unittest.TestCase):
         args = Mock(pre_beta_unattested=False, expect_checksums_sha256="a" * 64)
         with patch.object(native.silo, "verified_release", return_value=(None, None, None, {"checksumsSha256": "b" * 64})), \
                 patch.object(native.silo, "installer") as installer, self.assertRaises(QualificationError):
-            native.silo.install_release(args, Mock(), Mock(), self.root, "arm64", "instance", "id", prepare_held=Mock())
+            native.silo.install_release(args, Mock(), Mock(), self.root, "arm64", "instance", "id",
+                                        prepare_held=Mock(), profiling=Mock())
         installer.assert_not_called()
 
     def installed_app(self, docker, instance):
@@ -591,9 +597,9 @@ class ProfilingTests(unittest.TestCase):
         docker.native_arch.return_value = "arm64"
         seen = []
 
-        def install(args, runner, host, root, arch, instance, invocation, *, prepare_held):
+        def install(args, runner, host, root, arch, instance, invocation, *, prepare_held, profiling):
             self.installed_app(docker, instance)
-            (root / "config/secrets").mkdir(parents=True)
+            self.installed_files(root, profiling.camera_bytes)
             source = {"cameraFixtureSha256": digest(args.camera_config)}
             with patch.dict(docker.inspect.return_value["State"], Running=False):
                 prepare_held(root, "app", source)
@@ -631,6 +637,204 @@ class ProfilingTests(unittest.TestCase):
                 self.assertTrue(all(e["qualification"] == "incomplete" for e in events))
                 self.assertEqual("cleanup" if case == "normal" else "aborted", events[-1]["kind"])
         self.assertEqual(["Enabled"] * 5, seen)
+
+    def installed_files(self, instance, fixture=None):
+        silo = native.silo
+        (instance / "config/secrets").mkdir(parents=True)
+        (instance / "state/raw").mkdir(parents=True)
+        silo.create_file(instance / "config/camera-module.json", "{}")
+        silo.create_file(instance / "config/secrets/CameraAgent__ConfigFilePath",
+                         silo.INSTALLER_CAMERA_PATH if fixture is None else silo.FIXTURE_CAMERA_PATH)
+        if fixture is not None:
+            (instance / silo.FIXTURE_CAMERA_FILE).write_bytes(fixture)
+
+    def exercise_install(self, point=None, change=None, *, ordinary=False):
+        # Use the actual staging, fixture and cleanup code. No socket, credentials,
+        # installer process, container or owner service is used.
+        args = self.use_review(self.result)
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+        for key in ("release_dir", "operator_dir", "kit"):
+            setattr(args, key, native.shutil.copytree(getattr(args, key), work / key))
+        args.root, args.output = work / "work", work / "out"
+        approval = args.operator_dir / "operator.json"
+        check = self.review.copy()
+        if change == "expiry":
+            check["expiresAt"] = check["checkedAt"] + 30
+            approval.write_text(json.dumps(check))
+        silo = native.silo
+        stage, fixture = silo.verified_release, silo.installed_camera_fixture
+        docker, agent = Mock(), Mock()
+        docker.native_arch.return_value = "arm64"
+        agent.sample.return_value = None
+        agent.ready.return_value = {"inForce": True, "resumed": False}
+        instance = None
+        effects, injections = [], []
+
+        def inject(when):
+            if when != point:
+                return
+            injections.append(when)
+            if change == "expiry":
+                self.clock.return_value = check["expiresAt"]
+            elif change == "age901":
+                self.clock.return_value = check["checkedAt"] + 901
+            elif change == "withdrawn":
+                approval.write_text(json.dumps(dict(check, status="withdrawn")))
+            elif change == "replacement":
+                approval.write_text(json.dumps(dict(check, expiresAt=check["expiresAt"] + 1)))
+            elif change == "receipt":
+                (args.operator_dir / "builder.json").write_text("{}")
+            elif change == "fixture":
+                (instance / silo.FIXTURE_CAMERA_FILE).write_text("{}")
+            elif change == "settings":
+                (instance / "config/secrets/OTEL_RESOURCE_ATTRIBUTES").write_text("hvo.profile=W1")
+            elif change == "path":
+                (instance / "config/secrets/CameraAgent__ConfigFilePath").write_text(silo.INSTALLER_CAMERA_PATH)
+            else:
+                path = {"kit": args.kit / "W2.json", "plan": args.kit / "plan.json",
+                        "source": args.release_dir / "camera.oci.tar", "staged": args.root / "release/camera.oci.tar",
+                        "catalog": args.root / "catalog/stars/catalog",
+                        "sums": args.root / "release/SHA256SUMS"}[change]
+                path.write_text("{}")
+
+        def verified(*params, **kwargs):
+            result = stage(*params, **kwargs)
+            inject("stage")
+            return result
+
+        @contextlib.contextmanager
+        def empty_file(*_):
+            inject("install")
+            yield None
+
+        def install(_runner, _docker, _path, command, _log):
+            nonlocal instance
+            effects.append(command[0])
+            if command[0] == "install":
+                key = command[command.index("--instance-id") + 1]
+                self.installed_app(docker, key)
+                instance = silo.deployment_paths(args.root, key)
+                self.installed_files(instance)
+
+        def configure_fixture(*params, **kwargs):
+            result = fixture(*params, **kwargs)
+            inject("held")
+            return result
+
+        def docker_action(*command, **kwargs):
+            if command[0] == "container":
+                docker.inspect.return_value["State"]["Running"] = command[1] == "start"
+                if command[1] == "stop" and "activate" in effects:
+                    inject("restart")
+            if command[1] in ("connect", "start"):
+                effects.append(command[1])
+
+        def activate(*params, **kwargs):
+            effects.append("activate")
+            self.assertEqual(json.loads(profile.fixture("W2")), kwargs["fixture_config"])
+            if ordinary:
+                self.assertNotIn("before_change", kwargs)
+                return
+            if point == "restart":
+                kwargs["restart_host"]()
+            inject("write")
+            kwargs["before_change"]()
+            effects.append("write")
+
+        docker.run.side_effect = docker_action
+        with patch.object(native, "Docker", return_value=docker), \
+                patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
+                patch.object(native, "receiver", return_value=self.collector), \
+                patch.object(native, "read_sample", side_effect=lambda *_: inject("preflight")), \
+                patch.object(native, "observe") as observe, \
+                patch.object(silo, "cleanup_run", wraps=silo.cleanup_run) as cleanup, \
+                patch.multiple(silo, check_root=Mock(return_value=args.root), verified_release=verified,
+                               free_port=Mock(return_value=1), installer=install, BOOT_ID=Mock(),
+                               _generate_owner_password=Mock(return_value=None),
+                               _private_password_file=empty_file,
+                               installed_agent=Mock(return_value=(agent, "silo", {}, "image")),
+                               installed_application=Mock(return_value="app"), campaign_installation=Mock(return_value={}),
+                               nvme_backed=Mock(return_value=True), installed_camera_fixture=configure_fixture,
+                               wait_healthy=lambda *p: inject("resume" if "activate" in effects else "activate"),
+                               activate_camera_fixture=activate):
+            silo.BOOT_ID.read_text.return_value = "synthetic"
+            if ordinary:
+                approval.unlink()
+                args.root.mkdir()
+                plain = SimpleNamespace(release_dir=args.release_dir, release_tag=self.commit, archive_profile=None,
+                                        pre_beta_unattested=False, phase="campaign", camera_config=args.kit / "W2.json")
+                silo.install_release(plain, Mock(), docker, args.root, "arm64", str(native.uuid.uuid4()), "ordinary")
+                self.assertEqual(["install", "start", "activate", "first-resume"], effects)
+                return
+            if point is None:
+                native.rehearse(args)
+                observe.assert_called_once()
+                self.assertEqual(["install", "connect", "start", "activate", "write", "first-resume"], effects)
+            else:
+                with self.assertRaises((QualificationError, profile.assets.VerificationError)):
+                    native.rehearse(args)
+                self.assertEqual([point], injections)
+                observe.assert_not_called()
+                allowed = {"preflight": [], "stage": [], "install": [], "held": ["install"],
+                           "activate": ["install", "connect", "start"],
+                           "restart": ["install", "connect", "start", "activate"],
+                           "write": ["install", "connect", "start", "activate"],
+                           "resume": ["install", "connect", "start", "activate", "write"]}
+                self.assertEqual(allowed[point], effects)
+            self.assertFalse(args.root.exists())
+            if point == "preflight":
+                cleanup.assert_not_called()
+                self.assertFalse(args.output.exists())
+                return
+            cleanup.assert_called_once()
+            self.assertIsNotNone(cleanup.call_args.kwargs["expected_root_identity"])
+            docker.cleanup.assert_called_once()
+            events = [json.loads(line) for line in (args.output / "rehearsal.jsonl").read_text().splitlines()]
+            self.assertEqual(["start", "cleanup", "aborted"] if point else ["start", "installed", "cleanup"],
+                             [event["kind"] for event in events])
+            self.assertTrue(all(event["qualification"] == "incomplete" for event in events))
+
+    def test_late_staging_mutations_never_reach_installer(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        for point in ("preflight", "stage", "install"):
+            for change in ("expiry", "age901", "withdrawn", "kit"):
+                with self.subTest(point=point, change=change):
+                    self.exercise_install(point, change)
+        for point in ("stage", "install"):
+            for change in ("receipt", "replacement", "plan", "sums", "catalog", "source", "staged"):
+                with self.subTest(point=point, change=change):
+                    self.exercise_install(point, change)
+
+    def test_held_activation_and_first_resume_refuse_late_changes(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        for point in ("held", "activate", "write", "resume"):
+            for change in ("expiry", "withdrawn", "fixture", "kit", "receipt", "staged"):
+                with self.subTest(point=point, change=change):
+                    self.exercise_install(point, change)
+        self.exercise_install("resume", "settings")
+        self.exercise_install("activate", "path")
+        self.exercise_install("restart", "expiry")
+
+    def test_expiry_stops_activation_write_before_transport(self):
+        def auth(client, *_args, **_kwargs):
+            client.request("POST", "/unused")
+
+        guard = Mock(side_effect=QualificationError("expired"))
+        with patch.object(native.silo, "_authenticate_owner", side_effect=auth), \
+                patch.object(native.silo, "_DeadlineHTTPConnection") as transport:
+            with self.assertRaisesRegex(QualificationError, "expired"):
+                native.silo.activate_camera_fixture(1, None, None, fixture_config=json.loads(profile.fixture("W2")),
+                                                    admissions_db=None, before_change=guard)
+            guard.assert_called_once()
+            transport.assert_not_called()
+
+    def test_checked_install_and_ordinary_silo_path(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        self.exercise_install()
+        self.exercise_install(ordinary=True)
 
     def test_exact_raw_and_preview_join_rejects_corruption(self):
         agent = Mock(catalog=self.root / "catalog.db")

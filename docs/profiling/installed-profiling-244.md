@@ -155,11 +155,40 @@ Before creating any network or receiver run
   --camera "$CAMERA" --kit "$KIT" --plan-sha256 "$PLAN_SHA256" --release-dir "$RELEASE_DIR"
 ```
 
-A match leaves qualification incomplete. The driver repeats the comparisons
-before installation. Stop if inputs or authorization change, including
-during staging. Recheck externally and replace stale comparisons. Budget
-for rehashing the full assets each time. Offline worksheet generation and
+A match leaves qualification incomplete. Stop if inputs or authorization
+change, including during staging. Keep the approved input directories
+private, dedicated to this run and unchanged. Keep the original check
+through first resume. A new decision or receipt requires a fresh attempt
+after cleanup and both external checks. Offline worksheet generation and
 retrospective arithmetic screening neither require nor grant permission.
+
+The opt-in driver repeats the comparison before creating state, then
+rechecks the actual private release copy against the same plan and trusted
+receipt after staging. It compares the extracted catalog to the verified
+archive. Budget for reading the full assets again within the existing
+900 s rehearsal deadline. Immediately before calling the installer, and
+again at held setup, start, activation, operator writes, named-rig restart
+and first resume, it rereads the operator comparison, receipt and kit,
+checks local ancestry and checks the clock. The original exclusive expiry
+and 900-second age limit both apply. It checks directory entries and file
+identities, sizes, modes and change times against the verified snapshots
+to detect intervening changes without rehashing the large archives at
+every step.
+
+Fixture setup and activation consume the same verified camera bytes.
+After setup the installed file must match those bytes exactly. The
+selected configuration path and the profiling settings written while held
+must still match before start, activation and first resume. A late refusal
+can leave evidence of earlier actions. The driver attempts owned cleanup
+even on expiry. Check the private ledger for cleanup and abort records and
+reconcile any incomplete cleanup before retry.
+
+These are local checks at specific boundaries. They cannot prevent a race
+between the last check and a file open or external action, interrupt an
+already issued operation on revocation, or detect a change withheld from
+the operator. Require exclusive trusted control of the checkout, files,
+clock and daemon throughout. Continue monitoring actual authorization and
+stop the run if it changes, including after first resume.
 
 ### Disposable receiver and installation
 
