@@ -1,6 +1,9 @@
 """One authorized disposable Linux install, six exact readbacks, then teardown. Never profile a site."""
 
 import argparse
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 import http.client
 import ipaddress
 import os
@@ -15,10 +18,20 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from installed_profiling import COLLECTOR, PROFILES, fixture, load_kit, silo
-from cameraagent_silo_runtime import Commands, Docker, ID, canonical, create_file, private, require, retry
+from cameraagent_silo_runtime import Commands, Docker, ID, INSTANCE_LABEL, PROJECT_LABEL, canonical, create_file, private, require
 
 
-def receiver(docker, identity):
+@dataclass(frozen=True, repr=False)
+class Receiver:
+    name: str
+    network: str
+    address: str
+    peer: str
+    probe: str
+    started: str
+
+
+def receiver(docker, identity, kit, camera, app=None):
     require(ID.fullmatch(identity), "use a full Collector container ID")
     item = docker.inspect("container", identity)
     config = item["Config"]
@@ -28,55 +41,138 @@ def receiver(docker, identity):
             not host["Privileged"] and not host["PortBindings"] and host["ReadonlyRootfs"] and
             "ALL" in host["CapDrop"] and not host["CapAdd"] and
             re.fullmatch("[1-9][0-9]*(:[0-9]+)?", config["User"]), "unexpected Collector")
+    expected = kit / "collector.yaml"
+    mounts = [m for m in item["Mounts"] if m["Destination"] == "/config.yaml"]
+    require(config["Entrypoint"] == ["/otelcol-contrib"] and config["Cmd"] == ["--config=/config.yaml"]
+            and len(mounts) == 1 and mounts[0]["Source"] == str(expected) and not mounts[0]["RW"]
+            and expected.read_bytes() == (silo.REPO / "docs/profiling/collector.yaml").read_bytes(),
+            "unexpected Collector configuration")
+    options = [entry.split("=", 1) for entry in config["Env"] if entry.startswith("HVO244_")]
+    env = dict(options)
+    require(len(options) == len(env) == 3 and env["HVO244_CAMERA"] == camera and
+            re.fullmatch("[a-f0-9]{32}", env["HVO244_PROBE"]), "ambiguous probe settings")
     name = item["Name"].removeprefix("/")
     require(re.fullmatch(r"hvo244-[0-9a-f]{32}(?:\.[a-z0-9-]+)+", name) and len(name) <= 253,
             "use the disposable TLS name")
     edges = list(item["NetworkSettings"]["Networks"].values())
     require(len(edges) == 1, "need a dedicated private Collector network")
     network = docker.inspect("network", edges[0]["NetworkID"])
+    peers = network["Containers"]
     require(network["Internal"] and network["Driver"] == "bridge" and
-            set(network["Containers"]) == {identity}, "Collector network is shared")
+            set(peers) == ({identity, app} if app else {identity}), "unexpected receiver peers")
     address = ipaddress.IPv4Address(edges[0]["IPAddress"])
-    require(address.is_private and not address.is_loopback and not address.is_link_local and not address.is_unspecified,
-            "invalid Collector address")
-    return name, network["Id"], str(address)
+    peer = ipaddress.IPv4Address(env["HVO244_PEER"])
+    require(address != peer and all(ip.is_private and not ip.is_loopback and not ip.is_link_local
+                                    and not ip.is_unspecified for ip in (address, peer)), "invalid private address")
+    if app:
+        require(ipaddress.ip_interface(peers[app]["IPv4Address"]).ip == peer, "wrong app peer")
+    require(not item["RestartCount"] and item["State"]["StartedAt"], "Collector restarted")
+    return Receiver(name, network["Id"], str(address), str(peer), env["HVO244_PROBE"], item["State"]["StartedAt"])
 
 
-def points(address):
-    client = http.client.HTTPConnection(address, 8888, timeout=3)
+def configure(instance, collector, camera, mode, level):
+    settings = private(canonical(instance / "config/secrets"))
+    for key, value in {"Telemetry__ProductionProfiling": mode,
+                       "Logging__LogLevel__HVO.SkyMonitor.CameraAgent.Common": level,
+                       "OTEL_EXPORTER_OTLP_ENDPOINT": f"https://{collector.name}:4318",
+                       "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                       "OTEL_EXPORTER_OTLP_HEADERS": "x-hvo-probe=" + collector.probe,
+                       "OTEL_METRIC_EXPORT_INTERVAL": "30000",
+                       "OTEL_RESOURCE_ATTRIBUTES": "hvo.profile=" + camera,
+                       "OTEL_SERVICE_NAME": "hvo-camera"}.items():
+        create_file(settings / key, value)
+
+
+# The Collector derives fixed, unlabelled gauges from the two ingress sums.
+# Require one point of each type per export, including the first one. Any
+# unmatched point makes the cumulative witness counts inconsistent.
+FIELDS = {"points", "frames", "bytes", "frames_value", "bytes_value",
+          "frames_time", "bytes_time", "frames_start", "bytes_start"}
+
+
+@dataclass(frozen=True)
+class Sample:
+    exports: int
+    frames: int
+    starts: tuple
+    times: tuple
+    received: int
+
+
+def parse_sample(body, size):
+    require(len(body) <= 16384, "oversized witness")
+    values = {}
+    stamps = set()
+    for line in body.decode("ascii").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"witness_([a-z_]+) (\d+(?:\.\d+)?(?:e\+?\d{1,2})?) (\d{13})", line)
+        require(match and match[1] in FIELDS and match[1] not in values, "unexpected or duplicate series")
+        value = Decimal(match[2])
+        require(0 < value < 2**53 and value == int(value), "invalid witness value")
+        values[match[1]] = int(value)
+        stamps.add(int(match[3]))
+    if not values:
+        return None
+    require(values.keys() == FIELDS and len(stamps) == 1, "partial or mixed export")
+    require(values["frames"] == values["bytes"] and values["frames"] * 2 == values["points"],
+            "unmatched peer, metric or workload")
+    frames = values["frames_value"]
+    require(values["bytes_value"] == frames * size, "unexpected sensor or inconsistent counters")
+    starts = values["frames_start"], values["bytes_start"]
+    times = values["frames_time"], values["bytes_time"]
+    received = stamps.pop()
+    require(max(starts) <= min(times) and max(times) <= received <= min(times) + 5000,
+            "invalid export timestamps")
+    return Sample(values["frames"], frames, starts, times, received)
+
+
+def read_sample(address, size):
+    client = http.client.HTTPConnection(address, 8889, timeout=3)
     try:
         client.request("GET", "/metrics")
         response = client.getresponse()
-        body = response.read(1_048_577)
-        require(response.status == 200 and len(body) <= 1_048_576, "Collector self-metrics unavailable")
-        pattern = rb"^otelcol_receiver_accepted_metric_points(?:_total)?(?:\{[^\n]*\})? ([0-9]+)$"
-        values = re.findall(pattern, body, re.MULTILINE)
-        return sum(int(value) for value in values) if values else None
+        require(response.status == 200, "Collector witness unavailable")
+        return parse_sample(response.read(16385), size)
     finally:
         client.close()
 
 
-def configure(instance, name, mode, level):
-    settings = private(canonical(instance / "config/secrets"))
-    for key, value in {"Telemetry__ProductionProfiling": mode,
-                       "Logging__LogLevel__HVO.SkyMonitor.CameraAgent.Common": level,
-                       "OTEL_EXPORTER_OTLP_ENDPOINT": f"https://{name}:4318",
-                       "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf"}.items():
-        create_file(settings / key, value)
+def check_progress(sample, previous, now, held):
+    if sample is None:
+        require(previous is None, "lost stream")
+        return
+    require(min(sample.starts) >= held and sample.received <= now <= sample.received + 35000,
+            "stale stream")
+    if previous is None:
+        require(sample.exports == 1 and now - sample.received <= 5000, "missing initial export")
+    elif sample != previous:
+        require(sample.exports == previous.exports + 1 and sample.frames > previous.frames and
+                sample.starts == previous.starts and now - sample.received <= 5000 and
+                all(15000 <= end - start <= 35000 for start, end in zip(previous.times, sample.times)),
+                "lost, reset or replayed stream")
 
 
-def exact_pairs(agent, size, ledger):
-    deadline = time.monotonic() + 240
-    verified = set()
-    while len(verified) < 6:
-        require(time.monotonic() < deadline, "six-pair deadline elapsed")
-        for capture in silo.admissions(agent.admissions, committed_only=True)[:6]:
-            key = capture["capture"]
-            if key in verified:
-                continue
-            require(capture["length"] == size, "wrong frame size")
+def check_admissions(rows, prior, size):
+    require(len(rows) < 256 and rows[:len(prior)] == prior, "admission loss or mutation")
+    require(len({row["capture"] for row in rows}) == len(rows), "duplicate capture")
+    for i, row in enumerate(rows):
+        require(row["length"] == size and row["state"] == "committed" and
+                row["startedMs"] <= row["committedMs"], "invalid admission")
+        if i:
+            require(row["cursor"] == rows[i-1]["cursor"] + 1 and row["sequence"] == rows[i-1]["sequence"] + 1,
+                    "noncontiguous admissions")
+
+
+def exact_pairs(agent, size, ledger, captures, deadline):
+    require(len(captures) == 6 and len({c["capture"] for c in captures}) == 6, "need six independent captures")
+    seen = set()
+    for capture in captures:
+        key = capture["capture"]
+        while True:
+            require(time.monotonic() < deadline, "six-pair deadline elapsed")
             rows = silo.read_sql(agent.catalog, """
-                SELECT p.generation, p.sequence, p.record_index, m.sha256, m.length, m.role
+                SELECT p.generation, p.sequence, p.record_index, p.group_id, p.revision_id, m.sha256, m.length, m.role
                 FROM publications p JOIN publication_members m USING(group_id, revision_id)
                 WHERE p.state='visible' AND (
                     (p.group_id=? AND p.revision_id='raw-1' AND m.role='raw') OR
@@ -84,23 +180,73 @@ def exact_pairs(agent, size, ledger):
                      AND json_extract(p.manifest_json, '$.provenance.retentionCaptureId')=?))
                 """, (key, key))
             if len(rows) < 2:
+                time.sleep(1)
                 continue
             pair = {item["role"]: item for item in rows}
             require(len(rows) == 2 and set(pair) == {"raw", "Preview"} and
                     pair["raw"]["sha256"] == capture["sha256"] and pair["raw"]["length"] == size,
                     "admission or product mismatch")
+            positions = [(row["generation"], row["sequence"], row["record_index"]) for row in rows]
+            require(len(set(positions)) == 2 and not seen.intersection(positions), "duplicate publication")
+            seen.update(positions)
             for role in rows:
                 position = role["generation"], role["sequence"], role["record_index"]
                 batch = agent.sample((*position[:2], position[2] - 1))
                 require(batch and tuple(batch[0][k] for k in ("generation", "sequence", "ordinal")) == position and
+                        batch[0]["groupId"] == role["group_id"] and batch[0]["revisionId"] == role["revision_id"] and
                         any(x["sha256"] == role["sha256"] and x["length"] == role["length"]
                             for x in batch[0]["objects"][1:]), "missing exact member")
                 silo.verify_publication(agent.s3, batch[0], recovery_deadline=deadline)
+            require(time.monotonic() < deadline, "readback timeout")
             ledger.write({"kind": "readback", "sequence": capture["sequence"], "rawSha256": capture["sha256"],
                           "previewSha256": pair["Preview"]["sha256"]})
-            verified.add(key)
-        if len(verified) < 6:
-            time.sleep(2)
+            break
+
+
+def observe(agent, size, ledger, collector, verify_peer, held):
+    deadline = time.monotonic() + 65
+    baseline = previous = None
+    prior = []
+    while True:
+        require(time.monotonic() < deadline, "missing fresh ingress export or pairs")
+        sample = read_sample(collector.address, size)
+        now = time.time_ns() // 1_000_000
+        check_progress(sample, previous, now, held)
+        if sample != previous:
+            verify_peer()
+            rows = silo.admissions(agent.admissions)
+            check_admissions(rows, prior, size)
+            require(len(rows) == sample.frames and all(held <= r["startedMs"] and
+                    r["committedMs"] <= min(sample.times) for r in rows),
+                    "export does not match the journal high-water mark")
+            require(time.monotonic() < deadline, "export deadline elapsed")
+            if baseline is None:
+                baseline = sample
+                boundary = time.time_ns() // 1_000_000
+                require(now <= boundary <= sample.received + 5000, "baseline was not aligned in time")
+                deadline = time.monotonic() + 240
+                ledger.write({"kind": "baseline", "frames": baseline.frames, "bytes": baseline.frames * size,
+                              "cursor": rows[-1]["cursor"], "sequence": rows[-1]["sequence"],
+                              "observedMs": boundary, "receivedMs": baseline.received})
+            else:
+                captures = rows[baseline.frames:]
+                require(len(captures) <= 6 and all(row["startedMs"] > boundary for row in captures),
+                        "overlapping or ambiguous capture window")
+                if len(captures) == 6:
+                    exact_pairs(agent, size, ledger, captures, deadline)
+                    verify_peer()
+                    # The same receipt must still be present after exact reads. A
+                    # later export needs a new journal boundary and a fresh run.
+                    require(read_sample(collector.address, size) == sample and
+                            0 <= time.time_ns() // 1_000_000 - sample.received <= 35000 and
+                            silo.admissions(agent.admissions) == rows and time.monotonic() < deadline,
+                            "window changed during readback")
+                    ledger.write({"kind": "ingress", "framesDelta": sample.frames - baseline.frames,
+                                  "bytesDelta": len(captures) * size, "exports": sample.exports,
+                                  "receivedMs": sample.received})
+                    return
+            previous, prior = sample, rows
+        time.sleep(1)
 
 
 def rehearse(args):
@@ -125,25 +271,37 @@ def rehearse(args):
     arch = docker.native_arch()
     require(arch == package["platform"], "wrong native platform")
     docker.require_fresh()
-    name, network, address = receiver(docker, args.collector_id)
-    require(points(address) in (None, 0), "use a fresh Collector")
+    size = PROFILES[args.camera][1]
+
+    def inspect_receiver(app=None):
+        return receiver(docker, args.collector_id, Path(args.kit), args.camera, app)
+
+    collector = inspect_receiver()
+    require(read_sample(collector.address, size) is None, "use a fresh Collector")
     install = SimpleNamespace(release_dir=args.release_dir, pre_beta_unattested=False, archive_profile=None,
                               release_tag=package["sourceCommit"], expect_checksums_sha256=package["checksumsSha256"],
                               phase="campaign", camera_config=camera)
 
-    def while_held(path, app, source):
+    def inspect_app(app):
         item = docker.inspect("container", app)
-        require(docker.owns("container", item) and not item["State"]["Running"] and
+        labels = item["Config"]["Labels"]
+        require(labels.get(INSTANCE_LABEL) == instance and labels.get(PROJECT_LABEL) == docker.project and
+                labels.get("com.docker.compose.service") == "cameraagent", "unexpected installed instance")
+        return item
+
+    def while_held(path, app, source):
+        item = inspect_app(app)
+        require(not item["State"]["Running"] and
                 source["cameraFixtureSha256"] == plan["files"][camera.name], "held instance changed")
-        require(receiver(docker, args.collector_id) == (name, network, address), "Collector changed")
-        docker.run("network", "connect", network, app)
-        configure(path, name, "Enabled", plan["logLevel"])
+        require(inspect_receiver() == collector, "Collector changed")
+        docker.run("network", "connect", "--ip", collector.peer, collector.network, app)
+        configure(path, collector, args.camera, "Enabled", plan["logLevel"])
 
     output.mkdir(mode=0o700)
     evidence = silo.Ledger(output / "rehearsal.jsonl", labels={"qualification": "incomplete"})
     try:
         evidence.write({"kind": "start", "planSha256": args.plan_sha256, "camera": args.camera,
-                        "invocation": invocation, "instance": instance})
+                        "invocation": invocation})
         root.mkdir(mode=0o700)
         identity, _ = silo._capture_directory_identity(root)
         try:
@@ -152,20 +310,25 @@ def rehearse(args):
             agent, _, _, _, _, state, app, _ = silo.install_release(
                 install, runner, docker, root, arch, instance, invocation, prepare_held=while_held)
             evidence.write({"kind": "installed", "source": state["source"]})
-            item = docker.inspect("container", app)
+            item = inspect_app(app)
             host = item["HostConfig"]
-            require(docker.owns("container", item) and not host["Privileged"] and host["ReadonlyRootfs"] and
+            require(not host["Privileged"] and host["ReadonlyRootfs"] and
                     "ALL" in host["CapDrop"] and not host["CapAdd"] and
                     re.fullmatch("[1-9][0-9]*(:[0-9]+)?", item["Config"]["User"]) and
-                    network in [edge["NetworkID"] for edge in item["NetworkSettings"]["Networks"].values()],
+                    collector.network in [edge["NetworkID"] for edge in item["NetworkSettings"]["Networks"].values()],
                     "unexpected installed isolation")
-            before = retry(lambda: points(address), 65, "no Collector activity")
-            exact_pairs(agent, PROFILES[args.camera][1], evidence)
-            after = points(address)
-            require(after is not None and after > before and
-                    docker.inspect("container", args.collector_id)["State"]["Running"], "no fresh metric points")
+            started = item["State"]["StartedAt"]
+
+            def verify_peer():
+                current = inspect_app(app)
+                require(current["State"]["Running"] and
+                        current["State"]["StartedAt"] == started and not current["RestartCount"] and
+                        inspect_receiver(app) == collector, "app, Collector or network changed")
+
+            verify_peer()
+            observe(agent, size, evidence, collector, verify_peer,
+                    int(datetime.fromisoformat(started).timestamp() * 1000))
             require(agent.ready(), "lost Silo readiness")
-            evidence.write({"kind": "receiver", "acceptedMetricPointsDelta": after - before})
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             silo.cleanup_run(docker, root, instance, expected_root_identity=identity)
@@ -196,7 +359,7 @@ def main():
     except Exception as error:
         print("Installed rehearsal stopped:", type(error).__name__, file=sys.stderr)
         return 1
-    print("Six readbacks and fresh Collector metrics. Qualification incomplete.")
+    print("Six exact pairs and matching ingress counters. Qualification incomplete.")
     return 0
 
 

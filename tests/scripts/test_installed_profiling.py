@@ -230,30 +230,120 @@ class ProfilingTests(unittest.TestCase):
         with self.assertRaises(QualificationError):
             profile.read_record(link, digest(path))
 
+    collector = native.Receiver("collector.invalid", "internal", "172.20.0.2", "172.20.0.3", "d" * 32, "held")
+
     def test_held_settings_are_exclusive(self):
         keys = self.root / "config/secrets"
         keys.mkdir(parents=True)
-        native.configure(self.root, "collector.invalid", "Enabled", "Information")
+        native.configure(self.root, self.collector, "W1", "Enabled", "Information")
         self.assertEqual("Enabled", (keys / "Telemetry__ProductionProfiling").read_text())
         self.assertEqual("https://collector.invalid:4318", (keys / "OTEL_EXPORTER_OTLP_ENDPOINT").read_text())
+        self.assertEqual("http/protobuf", (keys / "OTEL_EXPORTER_OTLP_PROTOCOL").read_text())
+        self.assertEqual("hvo.profile=W1", (keys / "OTEL_RESOURCE_ATTRIBUTES").read_text())
+        self.assertEqual("x-hvo-probe=" + self.collector.probe, (keys / "OTEL_EXPORTER_OTLP_HEADERS").read_text())
         with self.assertRaises(FileExistsError):
-            native.configure(self.root, "collector.invalid", "Disabled", "Warning")
+            native.configure(self.root, self.collector, "W1", "Disabled", "Warning")
 
     def test_collector_must_be_private_and_exclusive(self):
         docker = Mock()
         identity = "a" * 64
-        config = dict(Image=profile.COLLECTOR, Labels={"io.hvo.profiling": "244-disposable"}, User="10001")
+        self.run_tool("rehearse", "--output", self.kit)
+        config = dict(Image=profile.COLLECTOR, Labels={"io.hvo.profiling": "244-disposable"}, User="10001",
+                      Entrypoint=["/otelcol-contrib"], Cmd=["--config=/config.yaml"],
+                      Env=["HVO244_CAMERA=W1", "HVO244_PEER=172.20.0.3", "HVO244_PROBE=" + self.collector.probe])
         network = dict(Internal=True, Driver="bridge", Id="b" * 64, Containers={identity: {}})
-        item = dict(State={"Running": True}, Config=config, Name="/hvo244-" + "c" * 32 + ".example.org",
+        mount = dict(Destination="/config.yaml", Source=str(self.kit / "collector.yaml"), RW=False)
+        item = dict(State={"Running": True, "StartedAt": "held"}, RestartCount=0, Mounts=[mount], Config=config,
+                    Name="/hvo244-" + "c" * 32 + ".example.org",
                     HostConfig=dict(Privileged=False, PortBindings={}, ReadonlyRootfs=True, CapDrop=["ALL"], CapAdd=[]),
                     NetworkSettings=dict(Networks={"lab": dict(NetworkID=network["Id"], IPAddress="172.20.0.2")}))
         docker.inspect.side_effect = lambda kind, _: item if kind == "container" else network
-        self.assertEqual("172.20.0.2", native.receiver(docker, identity)[2])
-        for target, change in [(network, {"Internal": False}), (config, {"User": "0"}),
+        args = (docker, identity, self.kit, "W1")
+        self.assertEqual("172.20.0.2", native.receiver(*args).address)
+        for target, change in [(network, {"Internal": False}), (config, {"User": "0"}), (mount, {"RW": True}),
+                               (config, {"Env": config["Env"] + ["HVO244_CAMERA=W2"]}), (item, {"RestartCount": 1}),
                                (network, {"Containers": {identity: {}, "foreign": {}}}),
                                (item["HostConfig"], {"PortBindings": {"4318/tcp": []}})]:
             with patch.dict(target, change), self.assertRaises(QualificationError):
-                native.receiver(docker, identity)
+                native.receiver(*args)
+        network["Containers"]["app"] = {"IPv4Address": "172.20.0.4/24"}
+        with self.assertRaises(QualificationError):
+            native.receiver(*args, "app")
+        network["Containers"]["app"]["IPv4Address"] = "172.20.0.3/24"
+        self.assertEqual(self.collector.peer, native.receiver(*args, "app").peer)
+        with self.assertRaises(QualificationError):
+            native.receiver(docker, identity, self.kit, "W2", "app")
+
+    epoch = 1797040000000
+
+    def sample(self, batch=1, count=2, **override):
+        stamp = self.epoch + 30000 * batch
+        values = dict(points=batch*2, frames=batch, bytes=batch, frames_start=self.epoch,
+                      bytes_start=self.epoch, frames_time=stamp, bytes_time=stamp,
+                      frames_value=count, bytes_value=100*count)
+        values.update(override)
+        return "".join(f"witness_{key} {value} {stamp}\n" for key, value in values.items()).encode()
+
+    def test_reject_mixed_duplicate_invalid_and_unmatched_series(self):
+        fixture = self.sample()
+        self.assertEqual(2, native.parse_sample(fixture.replace(b" 200 ", b" 2e+02 "), 100).frames)
+        for invalid in (self.sample(points=3), self.sample(bytes=2), self.sample(frames=0), self.sample(bytes_value=201),
+                        self.sample(bytes_time=self.epoch), self.sample(frames_value="NaN"),
+                        fixture + fixture, fixture.split(b"\n", 1)[1], fixture + b'x' * 16385,
+                        fixture.replace(b"witness_frames ", b'witness_frames{peer="other"} '),
+                        fixture.replace(b"30000\n", b"30001\n", 1)):
+            with self.subTest(invalid=invalid[:48]), self.assertRaises(QualificationError):
+                native.parse_sample(invalid, 100)
+
+    def test_window_rejects_reset_gap_stale_and_loss(self):
+        first = native.parse_sample(self.sample(), 100)
+        next_sample = native.parse_sample(self.sample(2, 3), 100)
+        native.check_progress(first, None, first.received, self.epoch)
+        native.check_progress(next_sample, first, next_sample.received, self.epoch)
+        for invalid in (self.sample(2, 3, frames_start=self.epoch+1), self.sample(3, 3),
+                        self.sample(2, 1), self.sample(2, 2), self.sample(2, 3, bytes_start=self.epoch+2)):
+            with self.assertRaises(QualificationError):
+                native.check_progress(native.parse_sample(invalid, 100), first, next_sample.received, self.epoch)
+        for args in [(None, first, first.received, self.epoch), (first, None, first.received, self.epoch+1),
+                     (first, first, first.received+35001, self.epoch), (next_sample, None, next_sample.received, self.epoch)]:
+            with self.assertRaises(QualificationError):
+                native.check_progress(*args)
+
+    def test_witness_timeout_and_transport_fault_close(self):
+        with patch.object(native.http.client, "HTTPConnection") as client:
+            client.return_value.getresponse.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                native.read_sample(self.collector.address, 100)
+            client.return_value.close.assert_called_once()
+        with patch.object(native.time, "monotonic", side_effect=[1, 67]), self.assertRaises(QualificationError):
+            native.observe(Mock(), 100, Mock(), self.collector, Mock(), self.epoch)
+
+    def test_high_water_and_six_new_contiguous_admissions(self):
+        rows = [dict(capture=str(i), cursor=i, sequence=i, length=100, state="committed",
+                     committedMs=self.epoch+i*20000+100, startedMs=self.epoch+i*20000) for i in range(8)]
+        for change in (None, {"sequence": 4}, {"capture": "0"}, {"cursor": 4}, {"state": "quarantined"},
+                       {"length": 99}, {"startedMs": self.epoch+30000}):
+            batch = [row.copy() for row in rows]
+            if change:
+                batch[2].update(change)
+            samples = [native.parse_sample(self.sample(i, n), 100) for i, n in enumerate((2, 3, 5, 6, 8), 1)]
+            stamps = [s.received for s in samples]
+            ledger = Mock()
+            with patch.object(native, "read_sample", side_effect=samples + samples[-1:]), \
+                    patch.object(native.silo, "admissions", side_effect=[batch[:s.frames] for s in samples] + [batch]), \
+                    patch.object(native.time, "sleep"), patch.object(native, "exact_pairs") as exact, \
+                    patch.object(native.time, "time_ns", side_effect=[ms*1_000_000 for ms in stamps[:1]+stamps+stamps[-1:]]):
+                if change:
+                    with self.assertRaises(QualificationError):
+                        native.observe(Mock(), 100, ledger, self.collector, Mock(), self.epoch)
+                    exact.assert_not_called()
+                else:
+                    native.observe(Mock(), 100, ledger, self.collector, Mock(), self.epoch)
+                    self.assertEqual(batch[2:], exact.call_args.args[3])
+                    self.assertEqual(1, ledger.write.call_args_list[0].args[0]["cursor"])
+                    self.assertEqual(600, ledger.write.call_args.args[0]["bytesDelta"])
+        with self.assertRaises(QualificationError):
+            native.check_admissions(rows[1:], rows[:2], 100)
 
     def test_changed_package_never_reaches_installer(self):
         args = Mock(pre_beta_unattested=False, expect_checksums_sha256="a" * 64)
@@ -262,47 +352,92 @@ class ProfilingTests(unittest.TestCase):
             native.silo.install_release(args, Mock(), Mock(), self.root, "arm64", "instance", "id", prepare_held=Mock())
         installer.assert_not_called()
 
+    def installed_app(self, docker, instance):
+        docker.project = "hvo-skymonitor-" + instance.replace("-", "")
+        docker.native_arch.return_value = "arm64"
+        labels = {native.INSTANCE_LABEL: instance, native.PROJECT_LABEL: docker.project,
+                  "com.docker.compose.service": "cameraagent"}
+        docker.inspect.return_value = dict(
+            State={"Running": True, "StartedAt": "2026-12-12T00:00:00Z"}, RestartCount=0,
+            HostConfig=dict(Privileged=False, ReadonlyRootfs=True, CapDrop=["ALL"], CapAdd=[]),
+            Config={"User": "1234:1234", "Labels": labels},
+            NetworkSettings={"Networks": {"fixture": {"NetworkID": "internal"}}})
+
+    def test_unrelated_receiver_traffic_cannot_satisfy_rehearsal(self):
+        self.make_assets()
+        plan = self.run_tool(*self.options)
+        args = SimpleNamespace(kit=self.kit, plan_sha256=plan["planSha256"], camera="W2",
+                               output=self.root / "result", root=self.root / "install",
+                               release_dir=self.assets, docker_socket="unused", collector_id="collector")
+        docker = Mock()
+        instance = native.uuid.uuid4()
+        self.installed_app(docker, str(instance))
+        reply = Mock(status=200)
+        reply.read.side_effect = [
+            b"", b'otelcol_receiver_accepted_metric_points_total{receiver="other"} 1\n',
+            b'otelcol_receiver_accepted_metric_points_total{receiver="other"} 2\n']
+        with patch.object(native, "Docker", return_value=docker), patch.object(native.uuid, "uuid4", return_value=instance), \
+                patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
+                patch.object(native, "receiver", return_value=self.collector), \
+                patch.object(native.http.client, "HTTPConnection") as connection, \
+                patch.object(native, "exact_pairs"), patch.object(native.silo, "check_root", return_value=args.root), \
+                patch.object(native.silo, "install_release", return_value=(
+                    Mock(), None, None, None, None, {"source": {}}, "app", None)), \
+                patch.object(native.silo, "cleanup_run") as cleanup:
+            connection.return_value.getresponse.return_value = reply
+            with self.assertRaisesRegex(QualificationError, "unexpected or duplicate series"):
+                native.rehearse(args)
+            self.assertEqual(2, reply.read.call_count)
+            cleanup.assert_called_once()
+
     def test_rehearsal_cleanup_after_success_and_interruption(self):
         self.make_assets()
         receipt = self.run_tool(*self.options)
         docker = Mock()
         docker.native_arch.return_value = "arm64"
-        docker.inspect.return_value = dict(State={"Running": True}, HostConfig=dict(
-            Privileged=False, ReadonlyRootfs=True, CapDrop=["ALL"], CapAdd=[]), Config={"User": "1234:1234"},
-            NetworkSettings={"Networks": {"fixture": {"NetworkID": "internal"}}})
         seen = []
 
         def install(args, runner, host, root, arch, instance, invocation, *, prepare_held):
+            self.installed_app(docker, instance)
             (root / "config/secrets").mkdir(parents=True)
             source = {"cameraFixtureSha256": digest(args.camera_config)}
             with patch.dict(docker.inspect.return_value["State"], Running=False):
                 prepare_held(root, "app", source)
+            if case == "restart":
+                docker.inspect.return_value["RestartCount"] = 1
+            if case == "instance":
+                docker.inspect.return_value["Config"]["Labels"][native.INSTANCE_LABEL] = "different"
             seen.append((root / "config/secrets/Telemetry__ProductionProfiling").read_text())
             return Mock(), None, None, None, None, {"source": source}, "app", None
 
-        for case in ("normal", "interrupted"):
+        for case in ("normal", "interrupted", "loss", "restart", "instance"):
             args = SimpleNamespace(kit=self.kit, plan_sha256=receipt["planSha256"], camera="W2",
                                    output=self.root / case, root=self.root / ("temp-" + case),
                                    release_dir=self.assets, docker_socket="unused", collector_id="collector")
             with patch.object(native, "Docker", return_value=docker), \
                     patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
-                    patch.object(native, "receiver", return_value=("collector.invalid", "internal", "172.20.0.2")), \
-                    patch.object(native, "points", side_effect=[None, 1, 2]), \
-                    patch.object(native, "exact_pairs") as observe, \
+                    patch.object(native, "receiver", return_value=self.collector), \
+                    patch.object(native, "read_sample", return_value=None), \
+                    patch.object(native, "observe") as observe, \
                     patch.object(native.silo, "check_root", return_value=args.root), \
                     patch.object(native.silo, "install_release", side_effect=install), \
                     patch.object(native.silo, "cleanup_run") as cleanup:
                 if case == "normal":
                     native.rehearse(args)
+                elif case in ("restart", "instance"):
+                    message = "unexpected installed instance" if case == "instance" else "app, Collector or network changed"
+                    with self.assertRaisesRegex(QualificationError, message):
+                        native.rehearse(args)
+                    observe.assert_not_called()
                 else:
-                    observe.side_effect = InterruptedError
-                    with self.assertRaises(InterruptedError):
+                    observe.side_effect = InterruptedError if case == "interrupted" else ConnectionError
+                    with self.assertRaises(observe.side_effect):
                         native.rehearse(args)
                 cleanup.assert_called_once()
                 events = [json.loads(line) for line in (args.output / "rehearsal.jsonl").read_text().splitlines()]
                 self.assertTrue(all(e["qualification"] == "incomplete" for e in events))
                 self.assertEqual("cleanup" if case == "normal" else "aborted", events[-1]["kind"])
-        self.assertEqual(["Enabled", "Enabled"], seen)
+        self.assertEqual(["Enabled"] * 5, seen)
 
     def test_exact_raw_and_preview_join_rejects_corruption(self):
         agent = Mock(catalog=self.root / "catalog.db")
@@ -315,17 +450,20 @@ class ProfilingTests(unittest.TestCase):
         for i, row in enumerate(raw):
             for role, rev, kind in (("raw", "raw-1", "raw-capture"), ("Preview", "1", "processing-products")):
                 manifest = json.dumps({"provenance": {"retentionCaptureId": str(i)}})
-                db.execute("INSERT INTO publications VALUES (?,?,'visible',?,?,1,?,0)", (str(i), rev, kind, manifest, i))
+                db.execute("INSERT INTO publications VALUES (?,?,'visible',?,?,1,?,0)",
+                           (str(i), rev, kind, manifest, i * 2 + int(role == "Preview")))
                 db.execute("INSERT INTO publication_members VALUES (?,?,?,?,100)", (str(i), rev, role, row["sha256"]))
         db.commit()
         agent.sample.side_effect = lambda pos: [dict(generation=1, sequence=pos[1], ordinal=0,
+                                                      groupId=str(pos[1] // 2),
+                                                      revisionId="1" if pos[1] % 2 else "raw-1",
                                                       objects=[{}, dict(sha256="a" * 64, length=100)])]
-        with patch.object(native.silo, "admissions", return_value=raw), patch.object(native.silo, "verify_publication") as verify:
-            native.exact_pairs(agent, 100, Mock())
+        with patch.object(native.silo, "verify_publication") as verify:
+            native.exact_pairs(agent, 100, Mock(), raw, native.time.monotonic()+2)
             self.assertEqual(12, verify.call_count)
             raw[0]["sha256"] = "b" * 64
             with self.assertRaises(QualificationError):
-                native.exact_pairs(agent, 100, Mock())
+                native.exact_pairs(agent, 100, Mock(), raw, native.time.monotonic()+2)
 
 
 if __name__ == "__main__":

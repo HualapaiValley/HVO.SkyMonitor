@@ -50,14 +50,17 @@ The offline command needs no package or Docker. The optional transport
 check needs OpenSSL with `-addext`, a local Unix socket and the two cached
 images pinned in [the probe](../../tests/scripts/rehearse_profiling_collector.py)
 and [the planner](../../scripts/lib/installed_profiling.py). It submits
-empty protobuf requests to the real receiver over verified loopback TLS,
-checks refusal and recovery, and removes its isolated non-root containers.
-No host ports, external network, application or artificial performance data.
+empty protobuf requests over verified loopback TLS, checks refusal and
+recovery, then tests the metric projection with synthetic OTLP/JSON.
+It removes its isolated non-root containers. These are transport and
+filter checks only. No application traffic or performance result.
 
 Reserve **OpenTelemetry Collector Contrib 0.157.0**,
 `otel/opentelemetry-collector-contrib@sha256:f2f01157055a9b2aab9df7118e1f1c9abf345e99b23bc7a2bc791db374a7d0f6`,
-with [collector.yaml](collector.yaml). Its nop exporter measures receipt
-only. A real downstream backend needs a separate capacity and failure check.
+with [collector.yaml](collector.yaml). Application signals end at `nop`.
+Only the nine unlabelled verification gauges are exposed on the private
+bridge at port 8889. No debug exporter, packet capture, persistent signal
+store or external sink. A downstream backend needs its own qualification.
 Keep the dedicated receiver, independent HTTPS scraper and controlled
 stall endpoint separately stoppable. App, Silo, Collector, scraper and
 observer each have separate accounting. No shared monitoring stack.
@@ -99,6 +102,11 @@ own internal bridge. No insecure certificate override. On a reserved host,
 with Docker pointed at the same local socket as the qualifier, run in Bash
 with `set -euo pipefail` and `umask 077`. The image and config must match
 the independently retained plan. Keep the key outside the kit.
+Use a reserved unused private IPv4 subnet (`LAB_SUBNET`) and distinct
+free addresses in it (`RECEIVER_IP` and `APP_IP`). Keep shell tracing off.
+Set `CAMERA` to W1 or W2. Use a new random probe value on every run.
+It correlates the two endpoints within this private network and supplies
+no authentication. Neither endpoint should send any instance ID as a label.
 
 ```bash
 [[ "$LOCAL_SOCKET" = /* && -S "$LOCAL_SOCKET" && ! -L "$LOCAL_SOCKET" ]] || exit 2
@@ -108,7 +116,7 @@ export DOCKER_HOST="unix://$LOCAL_SOCKET"
 [[ "$(sha256sum < "$KIT/collector.yaml" | cut -d' ' -f1)" = "$(jq -er '.files["collector.yaml"]' "$KIT/plan.json")" ]] || exit 2
 nonce=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
 name="hvo244-$nonce.$LAB_DNS_SUFFIX"
-network=$(docker network create --internal "hvo244-$nonce")
+network=$(docker network create --internal --subnet "$LAB_SUBNET" "hvo244-$nonce")
 receiver=
 cleanup_collector() {
   if [[ -n "$receiver" ]]; then docker container rm --force "$receiver"; fi
@@ -116,6 +124,8 @@ cleanup_collector() {
 }
 trap cleanup_collector EXIT
 receiver=$(docker run --detach --pull never --name "$name" --network "$network" \
+  --ip "$RECEIVER_IP" -e "HVO244_PEER=$APP_IP" -e "HVO244_CAMERA=$CAMERA" \
+  -e "HVO244_PROBE=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" \
   --label io.hvo.profiling=244-disposable --user "$(id -u):$(id -g)" \
   --cap-drop ALL --security-opt no-new-privileges --read-only --pids-limit 64 \
   --cpus 0.5 --memory 192m --log-driver none \
@@ -137,9 +147,32 @@ and leaves Silo private with `MINIO_FS_OSYNC=on`. Require native image
 digests, matching fixture SHA, non-root UID, read-only root and no added
 capabilities. Verify ingress and scrape authorization separately.
 
-The rehearsal seeks six exact raw/preview pairs within 240 s after the
-first positive metric receipt, more received metric points and healthy
-storage. Overall deadline 900 s plus bounded teardown. Its private JSONL
+Before activation, the driver stages the HTTPS endpoint, HTTP/protobuf
+protocol, 30 s interval, fixed service name `hvo-camera`, bounded
+`hvo.profile` (W1 or W2) and a one-use `x-hvo-probe` header in KeyPerFile.
+Require the expected singleton instance on the reserved peer IP and the
+same app and Collector start times throughout. The Collector checks
+transport peer and probe, service, profile, scope and the two cumulative
+integer sums from [RawIngressTelemetry](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/RawIngressTelemetry.cs)
+with `root=primary`. It drops identifying fields before deriving values,
+timestamps and matching-point counts. Never use the receiver-wide count
+at port 8888 to identify an agent or infer log or trace delivery.
+
+Within 65 s, record the first positive export of
+`camera_agent.ingress.committed` and `camera_agent.ingress.committed.bytes`
+and the matching committed journal cursor, sequence and observation time.
+Require a fresh, complete export every 15–35 s, one of each point, unchanged
+counter start times, no gaps, and agreement with every journal boundary.
+In the next 240 s require **six new contiguous captures** starting after
+that observation, six exact raw/preview readbacks, healthy storage and a
+counter increase of six and 28,250,112 W1 or 77,276,160 W2 bytes. Reject
+loss, restarts, duplicate or conflicting series, clock skew, stale samples
+and ambiguous boundaries, including an export overtaking exact reads.
+An inconclusive run needs a fresh installation. The observer sees only
+this bounded interval. It assumes a trusted local daemon and bridge and
+cannot authenticate a hostile host or attest the installed TLS path offline.
+
+Overall deadline 900 s plus bounded teardown. Its private JSONL
 survives errors. Inspect the final cleanup record, confirm no instance
 resources, grants or temporary mounts remain, retire the external receiver
 and destroy the test key. A kill, ambiguous cleanup or missing counter
@@ -191,10 +224,15 @@ trial plus recovery. Do not schedule a long campaign under this assignment.
   claim, restart rediscovery, completion and drain separately. Hold the same
   fixture for W3P, freeze arrival and recovery rate, verify payloads and
   queue convergence. Use the [durable lane workload](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Distribution/DurableCaptureDistributionPerformanceTests.cs)
-  as the scale and invariant reference. Its internal seeding and the
-  [archive seeder](../../scripts/silo-qualification-seed.cs) cannot substitute
-  for an accepted installed seed. No direct edits to installation databases.
-  Until this input exists, mark W3MP incomplete.
+  as the scale and invariant reference. Its #257 test inserts rows directly
+  and pins an older W2 profile digest. The [#63 transient test](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/TransientWorkerAcceptancePerformanceTests.cs)
+  measures discovery of 10,000 pending records with placeholder manifests.
+  The [#247 reservation test](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/Issue247TransientCandidateReservationPerformanceTests.cs)
+  mixes 100 real payloads with 9,900 missing-evidence rows and has stale
+  raw and lane SQL assertions. The [archive seeder](../../scripts/silo-qualification-seed.cs)
+  creates 384 payloads. None supplies a supported installed metadata loader.
+  Keep W3MP incomplete until an approved loader can reproduce the starting
+  state and evidence above. No direct edits to installation databases.
 - W4 applies to simultaneous UI, SQLite readers or Silo retrieval.
   Use [restore_selection](../../scripts/lib/cameraagent_silo_qualification.py)
   with the same verified W2 capture, raw role and local-only reads. Count
@@ -221,8 +259,13 @@ trial plus recovery. Do not schedule a long campaign under this assignment.
   acquisition completion to acknowledgement as in
   [TelemetryWorkload](../../tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/Telemetry/TelemetryWorkload.cs).
   Cadence jitter, simulated sky time, histogram buckets and millisecond
-  journal timestamps cannot resolve microsecond request latency. Obtain a
-  validated per-operation observer before using this screen. Log every
+  journal timestamps cannot resolve microsecond request latency.
+  [RawCaptureDescriptorFactory](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/RawCaptureDescriptorFactory.cs)
+  truncates exposure times to milliseconds. VirtualSky can stage a scene
+  after readout. [SqliteCaptureLaneStore](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Distribution/SqliteCaptureLaneStore.cs)
+  sets completion time before committing. Obtain a validated per-sequence
+  observer of actual call, exposure, return and post-commit acknowledgement
+  in every arm, including Disabled, before using this screen. Log every
   aborted or invalid attempt. Verify *all* committed raw and preview bytes
   against exact reopened versions and producer SHA-256, with manifest,
   segment, dependencies and sequence checks. Hold expiry through verification.
