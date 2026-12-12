@@ -7,12 +7,13 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 [TestClass]
 [TestCategory("Unit")]
 [TestProperty("Area", "Silo")]
-public sealed class SiloSchemaInspectionTests
+public sealed partial class SiloSchemaInspectionTests
 {
     private static readonly SiloSqliteFormat Format = SiloCatalogIndex.Format;
     private static readonly Dictionary<string, string> Metadata = new() { ["binding"] = "original" };
     private const string WildcardTable = "CREATE TABLE sqliteXforeign(value TEXT); INSERT INTO sqliteXforeign VALUES('keep');";
     private const string ApplicationTable = "CREATE TABLE application_data(value TEXT);";
+    private const string ApplicationWithRow = ApplicationTable + " INSERT INTO application_data VALUES('keep');";
     private const string Unversioned = "unversioned schema objects";
     private const string WrongVersion = "application_id 0x48534349, user_version 2";
 
@@ -145,8 +146,7 @@ public sealed class SiloSchemaInspectionTests
             var binding = new SiloStorageBinding("instance-0001", "local-silo", "instance-bucket");
             var token = CancellationToken.None;
             var scratch = root.CreateSubdirectory("references").FullName;
-            var foreign = table == "sqliteXforeign" ? WildcardTable :
-                "CREATE TABLE application_data(value TEXT); INSERT INTO application_data VALUES('keep');";
+            var foreign = table == "sqliteXforeign" ? WildcardTable : ApplicationWithRow;
             var input = await CreateInputAsync(scratch, foreign, sidecar).ConfigureAwait(false);
             foreach (var (suffix, bytes) in input)
                 await File.WriteAllBytesAsync(path + suffix, bytes, token).ConfigureAwait(false);
@@ -243,9 +243,15 @@ public sealed class SiloSchemaInspectionTests
         using var check = new SqliteConnection($"Data Source={path};Pooling=False");
         await check.OpenAsync(token).ConfigureAwait(false);
         await AssertSchemaAndRowAsync(check, WildcardTable, adopted: true).ConfigureAwait(false);
+        await AssertBoundCatalogAsync(check, binding, "wal").ConfigureAwait(false);
+    }
+
+    private static async Task AssertBoundCatalogAsync(SqliteConnection check, SiloStorageBinding binding, string journalMode)
+    {
+        var token = CancellationToken.None;
         Assert.AreEqual(0x48534349L, await SiloSqlite.ScalarLongAsync(check, null, "PRAGMA application_id;", token).ConfigureAwait(false));
         Assert.AreEqual(1L, await SiloSqlite.ScalarLongAsync(check, null, "PRAGMA user_version;", token).ConfigureAwait(false));
-        Assert.AreEqual("wal", await SiloSqlite.ScalarStringAsync(check, null, "PRAGMA journal_mode;", token).ConfigureAwait(false));
+        Assert.AreEqual(journalMode, await SiloSqlite.ScalarStringAsync(check, null, "PRAGMA journal_mode;", token).ConfigureAwait(false));
         Assert.AreEqual(5L, await SiloSqlite.ScalarLongAsync(check, null, "SELECT count(*) FROM silo_meta;", token).ConfigureAwait(false));
         Assert.AreEqual(5L, await SiloSqlite.ScalarLongAsync(check, null, """
             SELECT count(*) FROM silo_meta WHERE (key, value) IN (
@@ -269,12 +275,18 @@ public sealed class SiloSchemaInspectionTests
         await SiloSqlite.ExecuteAsync(expected, null, foreign, token).ConfigureAwait(false);
         if (adopted)
             await SiloSqlite.ExecuteAsync(expected, null, SiloCatalogIndex.SchemaSql, token).ConfigureAwait(false);
-        const string schema = "SELECT json_group_array(json_array(type, name, tbl_name, sql) ORDER BY type, name) FROM sqlite_schema;";
-        Assert.AreEqual(await SiloSqlite.ScalarStringAsync(expected, null, schema, token).ConfigureAwait(false),
-            await SiloSqlite.ScalarStringAsync(actual, null, schema, token).ConfigureAwait(false));
+        await AssertSameSchemaAsync(expected, actual).ConfigureAwait(false);
         var rows = foreign == WildcardTable ? "SELECT json_group_array(value) FROM sqliteXforeign;" :
             "SELECT json_group_array(value) FROM application_data;";
         Assert.AreEqual("[\"keep\"]", await SiloSqlite.ScalarStringAsync(actual, null, rows, token).ConfigureAwait(false));
+    }
+
+    private static async Task AssertSameSchemaAsync(SqliteConnection expected, SqliteConnection actual)
+    {
+        var token = CancellationToken.None;
+        const string schema = "SELECT json_group_array(json_array(type, name, tbl_name, sql) ORDER BY type, name) FROM sqlite_schema;";
+        Assert.AreEqual(await SiloSqlite.ScalarStringAsync(expected, null, schema, token).ConfigureAwait(false),
+            await SiloSqlite.ScalarStringAsync(actual, null, schema, token).ConfigureAwait(false));
     }
 
     private static async Task OpenAsync(string path)

@@ -3,9 +3,9 @@
 At `e6399c1518b6d03dd89c87430a9bdd6374950239` the three owners read
 `sqlite_schema` in type and name order. They disagree on which rows count
 and how to compare them. The candidate keeps all three production paths
-unchanged. The 31 cases at `a5354db2d03b59c14f7ff21015ad26f00db5604e`
-and six additional Silo catalog cases characterize the original code on
-disposable databases. Each versioned fixture starts with its owner's
+unchanged. The 31 cases at `a5354db2d03b59c14f7ff21015ad26f00db5604e`,
+six Silo startup cases and 20 replacement cases characterize the original
+code on disposable databases. Each versioned fixture starts with its owner's
 version 1 schema and application ID (#2179). The installer column refers
 only to the raw-ingress finding in preflight.
 
@@ -16,12 +16,16 @@ only to the raw-ingress finding in preflight.
 | Unversioned with `application_data` | Fresh install required | Inspection and startup refuse unversioned objects, including both recovery cases below | Unsupported schema 0 |
 | Unversioned with `sqliteXforeign` | Fresh install required | Inspection returns false. Startup refuses without sidecars and adopts with stray SHM or committed WAL | Unsupported schema 0 |
 | Baseline plus `application_data` | Restore checkpoint or backup | Drifted schema | Noncanonical schema 1 |
-| Baseline plus `sqliteXforeign` | Compatible | Accepts and keeps the row | Noncanonical schema 1 |
+| Baseline plus `sqliteXforeign` | Compatible despite the journal startup risk ([#2515](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2515)) | Accepts and keeps the row | Startup refuses noncanonical schema 1 |
 | Short non-SQLite bytes (`not a database`) | Unreadable, stop and rerun | Not an SQLite database | SQLite error 26 |
 | Main v1, committed v2 only in WAL | Reports v2, fresh install required | Refuses v2 | Refuses v2 |
 | Main v2, committed v1 only in WAL | Compatible | Opens v1 | Opens v1 |
 
-## Silo catalog recovery and writable startup
+The installer can report compatibility for a v1 schema the journal refuses.
+These are separate disposable tests. A same-file sequence and operator
+impact remain with #2515. No installed restart loop was observed.
+
+## Silo catalog inspection and writable startup
 
 Each of the six cases calls `SiloSqlite.InspectAsync` on the source and
 then starts two fresh `SiloCatalogIndex` instances with `InitializeAsync`.
@@ -48,6 +52,57 @@ close. Inspection then returns true. Both that inspection and a second
 startup leave the closed file byte-identical. This records existing behavior
 without endorsing adoption or changing #2179.
 
+## Silo catalog rebuild and interrupted replacement
+
+**Release risk under [#2511](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2511#issuecomment-7657364546).**
+The existing code can delete the only copy of the foreign table and its
+`keep` row in the target directory. This includes a sidecar-free file
+that ordinary startup refuses. The tests record this hazard on disposable
+inputs. The preservation contract, compatibility decision and operator
+recovery for existing files remain open before release sign-off.
+
+The twelve comparisons use the same six unversioned inputs as startup.
+`SiloCatalog.RebuildAsync` has valid empty writer evidence.
+`SiloCatalogFiles.RecoverAsync` starts with a complete, bound
+`.replacement` captured from a separate rebuild interrupted at
+`AfterReplacementReady`. Both calls ignore a false live inspection result.
+
+| Live table | Sidecar | Rebuild | Recovery with replacement | Fresh catalog open |
+| --- | --- | --- | --- | --- |
+| `application_data` | None, stray SHM or committed WAL | Refuses | Refuses, keeps replacement | Refuses |
+| `sqliteXforeign` | None | Replaces, loses row | Replaces, loses row | Opens empty v1 |
+| `sqliteXforeign` | Stray SHM | Removes SHM and replaces, loses row | Same loss | Opens empty v1 |
+| `sqliteXforeign` | Committed WAL | Removes retired main and WAL, loses row | Same loss | Opens empty v1 |
+
+- Inspection preserves the source. All ordinary-table refusals report
+  `unversioned schema objects`. The exact diagnostic, file names and
+  bytes, including sidecars and any pending replacement, survive restart.
+- At replacement readiness the original bytes are intact. At retirement
+  the same bytes are in `.retired` and, if present, `.retired-wal`.
+  Stray SHM is gone. Rebuild returns genesis to tail with no anchor,
+  prefix end, unknown interval or unproven publications.
+- Direct recovery returns with only the sealed replacement as the catalog,
+  still in DELETE mode. First open switches it to WAL. Rebuild already
+  opens it before returning. Closed bytes match independent reference
+  images at each boundary and across fresh opens. The unfiltered schema
+  contains only v1 definitions. The five metadata rows, zero cursor and
+  genesis authority match the binding. There are no journal records,
+  publications, foreign tables, retired copies or catalog sidecars.
+- Four controls move only the main to `.retired`, leaving the committed
+  WAL at the live name. With or without a replacement, `application_data`
+  in that WAL leads to refusal. For `sqliteXforeign` without a replacement,
+  recovery refuses the retired copy as `an empty or unproven catalog`.
+  With a bound replacement it discards both files and the row.
+- Four further controls verify installation over a valid catalog,
+  restoration of a bound retired copy, refusal of an empty replacement
+  and `silo.binding-mismatch` for a different instance. Refusals preserve
+  all file names and bytes through another open.
+
+The macOS ARM64 cases compare closed files and repeat root acquisition
+in one process. Directory sync is a no-op there. The independent Linux
+probe in #2511 also found loss on sidecar-free rebuild and pending
+replacement recovery. These observations do not establish crash durability.
+
 ## Why the checks stay separate
 
 `LIKE 'sqlite_%'` treats the underscore as one arbitrary character.
@@ -61,7 +116,9 @@ changes at least one decision above.
   observed version matches both the committed WAL and the checkpointed
   main file. This leaves retained WAL, generation mismatch, distinct
   outcomes across retries and retry exhaustion untested by that case.
-  It has no project reference to CameraAgent.Common.
+  [#2512](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2512)
+  tracks those cases across snapshot readers and valid-header page
+  damage at the three admission boundaries.
 - Silo's pre-open probe for a sidecar-free zero header uses GLOB.
   A recovery sidecar routes startup through `SiloSqlite.InspectAsync`
   on a private copy. Both that check and the writable creation transaction
@@ -74,12 +131,18 @@ changes at least one decision above.
   close disabled (#722). Writable startup owns its own identity recheck,
   WAL configuration and lane policy transactions.
 
-For definition scans, the two runtime stores share the column list,
-ordering and basic reader iteration. A shared reader would still need
-separate predicates, row encoders and collection semantics. It would also have to preserve both
-synchronous canonical reads and cancellable reads against an existing connection. There is no
-shared validation step to remove. Keep admission, diagnostics, connections,
-locking and recovery local to each owner.
+Silo already uses `SqliteSchemaBaseline.CheckBeforeOpen` for the
+sidecar-free probe. Reusing its literal-prefix emptiness test for private
+inspection would change the decisions above. Deployment.Cli links selected
+source files but has no project reference to CameraAgent.Common. Linking
+another file would still require an independent frozen fingerprint and
+distinct copy and retry rules.
+
+The two runtime definition scans share a column list, ordering and reader
+iteration. They need different predicates, row encoders and collection
+semantics, including synchronous canonical reads and cancellable reads on
+an existing connection. Sharing the loop would remove no validation step.
+Keep admission, diagnostics, connections, locking and recovery local.
 
 ## Reproduction
 
@@ -93,7 +156,7 @@ dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests -c Release \
   --filter 'FullyQualifiedName~SiloSchemaInspectionTests|FullyQualifiedName~SchemaInspection_'
 ```
 
-The 37 cases cover 12 installer, 17 Silo and 8 raw journal inputs.
+The 57 cases cover 12 installer, 37 Silo and 8 raw journal inputs.
 On refusal the tests compare diagnostics and durable main file and WAL
 bytes. The raw journal may create an empty WAL or update volatile shared
 memory read marks. Installer and Silo private inspection leave no new
