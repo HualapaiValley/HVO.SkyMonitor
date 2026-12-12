@@ -388,11 +388,23 @@ at idle, plus per-output file and journal events. Declare retry and UI
 rates and count actuals. Use 30 s Read-authorized HTTPS scrapes, 5 s
 timeout, no redirects, 401/403 without the key, 404 in Disabled. Check
 the [bounded dimensions and buckets](../runbooks/cameraagent-production-profiling.md#collection-policy),
-512 streams per reader, 64 labeled points per stream, expected 4,000
-samples, 12,949 incident budget and 16,000/4 MB hard caps. Check actual
-overflow, redaction and 1% parent-based roots. Record OTLP interval
+512 streams per reader, 64 labeled points per stream, actual overflow,
+redaction and 1% parent-based roots. Record OTLP interval
 15–30 s, 5 s timeout, trace queue/batch at most 2,048/512, independent
 log sink pressure and failed metric intervals. Never force sampling.
+
+Plan for about 4,000 samples per CameraAgent scrape in steady state. The
+[full-feature incident estimate](../validation/cameraagent-telemetry-overhead-244.md#prometheus-sample-budget)
+is 13,052 samples, leaving 2,948 below the 16,000-sample limit. Record
+actual counts and uncompressed body sizes separately.
+
+The [offline screen](../../scripts/lib/installed_profiling.py#L261-L266)
+flags `scrapeSamples > 16000` or `scrapeBytes > 4000000`. A body of exactly
+4,000,000 bytes meets the [worksheet limit](../../scripts/lib/installed_profiling.py#L32).
+The [scraper configuration](../../deploy/observability/cameraagent/prometheus.yml#L17-L18)
+uses `4MB`. In [upstream Prometheus 2.45.3](../runbooks/cameraagent-production-profiling.md#collection-policy)
+the scrape fails at **4,194,304 uncompressed bytes or more**, including
+gzip responses after decompression. Verify the deployed build separately.
 
 After the reachable measurement in each W1/W2 Enabled trial, run isolated
 windows on the same process/providers. Restore to measured steady state

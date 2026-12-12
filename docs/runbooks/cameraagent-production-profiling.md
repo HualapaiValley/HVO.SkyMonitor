@@ -52,18 +52,36 @@ before declaring recovery.
 
 - Scrape every 30 seconds with a 5-second timeout. Qualify a 15-second cadence
   separately. Plan for about 4,000 samples per CameraAgent scrape in steady
-  state. The full-feature incident budget is 12,949. The private target accepts
-  up to 16,000 samples and 4 MB per scrape. The optional host target has its own
-  256-sample limit. Trend `scrape_samples_post_metric_relabeling{job="cameraagent"}`
+  state. The [producer census](../validation/cameraagent-telemetry-overhead-244.md#prometheus-sample-budget)
+  estimates 13,052 samples for a full-feature incident, leaving 2,948 below
+  the 16,000-sample limit. The optional host target has its own 256-sample
+  limit. Trend `scrape_samples_post_metric_relabeling{job="cameraagent"}`
   and investigate sustained growth above 4,000 or unexpected `otel_metric_overflow`.
-  Crossing the guard rejects the whole scrape and sets `up=0`. After two minutes
-  `CameraAgentMetricsUnavailable` fires. Check the target's last scrape error,
-  busiest metric families, lane changes and failure outcomes before changing the
-  limit. [Per-producer budget](../validation/cameraagent-telemetry-overhead-244.md#prometheus-sample-budget)
+- The [private target](../../deploy/observability/cameraagent/prometheus.yml#L10-L19)
+  sets `sample_limit: 16000` and `body_size_limit: 4MB`. In upstream
+  **Prometheus 2.45.3**, the [sample check](https://github.com/prometheus/prometheus/blob/v2.45.3/scrape/target.go#L330-L336)
+  fails when `samples > 16000` [after metric relabeling](https://github.com/prometheus/prometheus/blob/v2.45.3/scrape/scrape.go#L757-L762).
+  The [body setting](https://github.com/prometheus/prometheus/blob/v2.45.3/config/config.go#L496-L501)
+  uses a [base-2 parser](https://github.com/alecthomas/units/blob/b94a6e3cc137/bytes.go#L23-L53)
+  [pinned by that release](https://github.com/prometheus/prometheus/blob/v2.45.3/go.mod#L12).
+  The [plain and gzip read paths](https://github.com/prometheus/prometheus/blob/v2.45.3/scrape/scrape.go#L832-L868)
+  fail when `uncompressed bytes >= 4194304` (4 × 1024²). Verify the deployed
+  version separately. The [offline worksheet](../../scripts/lib/installed_profiling.py#L261-L266)
+  uses a more conservative [4,000,000-byte limit](../../scripts/lib/installed_profiling.py#L32)
+  and flags `scrapeBytes > 4000000`.
+- A limit failure rejects the whole scrape and sets `up=0`. After two minutes
+  of continuous failure `CameraAgentMetricsUnavailable` fires. With no
+  `up` series the [rule](../../deploy/observability/cameraagent/cameraagent.rules.yml#L8-L13)
+  stays quiet. Confirm target enrollment and fresh samples. Check the last
+  scrape error, busiest metric families, lane changes and failure outcomes
+  before changing the limit.
 - Baseline and Enabled limit each reader to 512 streams and 64 labeled points
-  per stream, plus the SDK's unlabelled and overflow points. In Enabled, nine
-  workload operations and seven outcomes budget 63 duration label sets. Each
-  exports 11 buckets, sum and count, for up to 819 samples.
+  per stream, plus the SDK's unlabelled and overflow points. The push bound
+  is 33,792 points per reader (512 × 66) before wire encoding. For an Enabled
+  scrape, nine workload operations × seven outcomes give 63 labeled duration
+  points. Each contributes 13 samples (11 buckets, sum and count), for 819
+  labeled samples. The earlier synthetic scrape included one unlabelled
+  seed, bringing the duration total to 832 (64 × 13).
 - Explicit duration buckets in seconds are `0.001, 0.005, 0.025, 0.1, 0.25, 1,
   5, 15, 60, 300` (scaled by 1,000 for millisecond instruments). The top
   bucket groups longer operations. Compare counts and rates before interpreting
