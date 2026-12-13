@@ -375,6 +375,12 @@ public sealed partial class LocalAutomationRunnerService(
                 execution = new(LocalAutomationRunOutcome.Failed, "The task returned no valid terminal outcome.");
             }
         }
+        catch (Scripts.ScriptAttemptUnconfirmedException) when (occurrence.Definition.TaskKind == LocalAutomationTaskKind.CustomScript)
+        {
+            // The connection was lost after dispatch. Keep the claim for restart interruption reconciliation.
+            // Stop must observe a conflict until the journal has a proven terminal disposition.
+            throw;
+        }
         catch (LocalAutomationDrainedCancellationException drained) when (cancellationToken.IsCancellationRequested)
         {
             // Execution authority remains held during this bounded, cancellation-independent write.

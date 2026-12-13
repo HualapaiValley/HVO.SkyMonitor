@@ -277,12 +277,7 @@ public static class LocalAutomationDefinitionValidator
 
     /// <summary>An identifier is lower-case ASCII with digits and separators, so it is stable in a URL and a log.</summary>
     public static bool IsIdentifier(string? value, int maximumLength)
-        => !string.IsNullOrEmpty(value)
-           && value.Length <= maximumLength
-           && char.IsAsciiLetterLower(value[0])
-           && char.IsAsciiLetterOrDigit(value[^1])
-           && value.All(static character =>
-               char.IsAsciiLetterLower(character) || char.IsAsciiDigit(character) || character is '-' or '.');
+        => AutomationIdentifier.IsValid(value, maximumLength);
 
     /// <summary>Free text is trimmed, bounded, printable, and single-line.</summary>
     public static bool IsText(string? value, int maximumLength)

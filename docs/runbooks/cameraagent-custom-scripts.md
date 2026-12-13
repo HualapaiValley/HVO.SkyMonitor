@@ -6,6 +6,10 @@ run a script definition on demand and stop a specific attempt. Issue #1767 track
 the remaining #1137 work. Qualification in this runbook covers virtual devices
 in the test harness. Production and hardware qualification require separate evidence.
 
+For a new Silo installation, see the [opt-in native service](cameraagent-script-companion.md).
+The installer uses a protected, separately admitted inventory. The configuration
+example below applies to the direct native adapter and its existing test fixtures.
+
 ## Authorization and registration
 
 Only the host owner, through protected startup configuration, can enable
@@ -131,7 +135,7 @@ and **zero** `INTERP` or `DYNAMIC` segments. A foreign or dynamically linked
 BusyBox yields `script.sandbox-static-shell-required`. Missing tools yield
 `script.sandbox-tools-required`. Other Linux architectures yield
 `script.sandbox-architecture-unqualified`. macOS and Windows cannot publish or run
-registrations. Installer/runtime provisioning is tracked in #1767.
+registrations. The [installed service](cameraagent-script-companion.md) uses private copies of the approved tools.
 
 Bubblewrap creates private user, PID, mount, network, IPC, UTS and supported
 cgroup namespaces, drops capabilities and starts a new session. It disables and
@@ -358,9 +362,9 @@ recorded these results in `HVO.SkyMonitor.CameraAgent.Tests`.
 - **ARM64 on target hardware.** Run `./scripts/ci:script-sandbox --verify` and the
   sandbox Integration selection on native Linux ARM64 as the CameraAgent service
   user. Require a successful complete probe and zero test skips.
-- **Release provisioning.** Provision the sandbox prerequisites and the
-  non-root systemd service context with delegated cgroup controllers through the
-  new release's installer and runtime path.
+- **Release provisioning.** Prove the opt-in installer and non-login companion
+  with real release assets and protected budgets on both architectures.
+  Retain the [installed evidence](cameraagent-script-companion.md#qualification) separately from CI.
   [Release scope decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1767#issuecomment-7227358055)
 - **Production service qualification.** On target hardware under the service
   manager, verify service start and restart, subprocess launch and timeout,

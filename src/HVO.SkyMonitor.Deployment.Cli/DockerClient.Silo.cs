@@ -358,7 +358,11 @@ internal sealed partial class DockerClient
     /// The CameraAgent container as Docker reports it now, or null when it does not exist. Read-only; any other daemon
     /// failure fails closed.
     /// </summary>
-    public async Task<ApplicationContainerObservation?> ObserveApplicationContainerAsync(string containerName, CancellationToken cancellationToken)
+    public Task<ApplicationContainerObservation?> ObserveApplicationContainerAsync(string containerName, CancellationToken cancellationToken)
+        => ObserveApplicationContainerAsync(containerName, null, cancellationToken);
+
+    internal async Task<ApplicationContainerObservation?> ObserveApplicationContainerAsync(string containerName,
+        HVO.SkyMonitor.Deployment.Contracts.InstanceManifest? installation, CancellationToken cancellationToken)
     {
         var inspected = await RunDockerRawAsync(["container", "inspect", containerName], cancellationToken).ConfigureAwait(false);
         if (inspected.ExitCode != 0)
@@ -370,6 +374,10 @@ internal sealed partial class DockerClient
         }
         using var document = JsonDocument.Parse(inspected.StandardOutput);
         var container = document.RootElement[0];
+        if (installation is not null)
+            ScriptDeployment.Verify(container, InstallationPaths.Create(installation.ProductRoot, installation.InstanceId,
+                installation.Catalog.CatalogId), installation.ScriptCompanionSha256, installation.RuntimeUid, installation.RuntimeGid,
+                installation.DeepSkyCatalog?.InstallRoot);
         var state = container.GetProperty("State");
         var labels = new Dictionary<string, string>(StringComparer.Ordinal);
         if (container.GetProperty("Config").TryGetProperty("Labels", out var labelValues) && labelValues.ValueKind == JsonValueKind.Object)

@@ -25,7 +25,18 @@ public sealed partial class LifecycleContractTests
     public Task SiloActivationRejectsUnsupportedArchivedOwnerStateBeforeMutation()
         => VerifySiloReplacementAsync("owner-ready", beta1Result: false, unsupportedArchivedOwnerState: true);
 
-    private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false)
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public Task SiloReplacementDetachesOnlyAuthenticatedScriptsBeforeStartingCapture(bool corruptAttachment, bool staleRollback)
+        => VerifySiloReplacementAsync("owner-ready", beta1Result: false, withScripts: true,
+            corruptAttachment: corruptAttachment, staleRollback: staleRollback);
+
+    private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false,
+        bool withScripts = false, bool corruptAttachment = false, bool staleRollback = false)
     {
         using var original = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
         using var harness = new SiloHarness(original.Paths, original.InstanceId, architecture: original.Manifest.DockerDaemon.Architecture).Defaults();
@@ -73,7 +84,48 @@ public sealed partial class LifecycleContractTests
         if (unsupportedArchivedOwnerState)
             await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result with { OwnerBootstrapState = "owner-unsupported" },
                 DeploymentJsonContext.Default.InstallationResult, token);
+        // Model a protected attachment at the backup cutoff. The live scripted daemon has no such mounts,
+        // so return its independent configuration before exercising the ordinary retirement checks.
+        var composePath = Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml");
+        var prior = withScripts ? await File.ReadAllTextAsync(composePath, token) : null;
+        const string standardTemplate = "services:\n  cameraagent:\n    environment:\n      HVO_KEY_PER_FILE_DIRECTORY: /run/hvo-secrets\n" +
+            "    volumes:\n      - /fixture/catalog:/app/catalog:ro\n  silo:\n    image: fixture\n";
+        var rollbackRoot = Path.Combine(fixture.Paths.DeploymentStateRoot, "rollback");
+        var rollbackPath = Path.Combine(rollbackRoot, "previous-compose.yml");
+        var rollbackEnv = Path.Combine(rollbackRoot, "previous.env");
+        var previousCatalog = Path.Combine(fixture.Root, "catalogs", "previous-selection");
+        const string rollbackTemplate = standardTemplate + "# earlier version\n";
+        if (withScripts)
+        {
+            var digest = new string('C', 64);
+            var attached = ScriptDeployment.Attach(standardTemplate, fixture.InstanceId, digest);
+            SafeFileSystem.WriteTextAtomic(env, await File.ReadAllTextAsync(env, token));
+            SafeFileSystem.WriteTextAtomic(composePath, corruptAttachment
+                ? attached.Replace("/run/hvo-script-ipc", "/run/foreign", StringComparison.Ordinal) : attached);
+            var previous = ScriptDeployment.Attach(rollbackTemplate, fixture.InstanceId, digest);
+            SafeFileSystem.WriteTextAtomic(rollbackPath, previous);
+            SafeFileSystem.WriteTextAtomic(rollbackEnv, CameraAgentLifecycleManager.ReplaceEnvironmentValue(
+                await File.ReadAllTextAsync(env, token), "HVO_CATALOG_ROOT", previousCatalog));
+            var archived = manifest with
+            {
+                ScriptCompanionSha256 = digest,
+                ComposeModelSha256 = ComposeDeployment.ComputeSha256(attached),
+                PreviousImage = manifest.Image,
+                PreviousComposeModelSha256 = staleRollback ? new string('0', 64) : ComposeDeployment.ComputeSha256(previous)
+            };
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ManifestPath, archived,
+                DeploymentJsonContext.Default.InstanceManifest, token);
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result with { ComposeModelSha256 = archived.ComposeModelSha256 },
+                DeploymentJsonContext.Default.InstallationResult, token);
+        }
         var backup = await SealSiloFixtureAsync(fixture, vault, 50, token, rotated: true);
+        if (withScripts)
+        {
+            SafeFileSystem.WriteTextAtomic(composePath, prior!);
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result, DeploymentJsonContext.Default.InstallationResult, token);
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ManifestPath, manifest,
+                DeploymentJsonContext.Default.InstanceManifest, token);
+        }
         // Keep the unsupported state confined to the archive so retirement can verify the live installation.
         if (unsupportedArchivedOwnerState)
             await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result, DeploymentJsonContext.Default.InstallationResult, token);
@@ -133,6 +185,18 @@ public sealed partial class LifecycleContractTests
                 RetirementDirectory = retirement,
                 RetirementSha256 = (string?)retired["retirementSha256"]
             };
+            if (corruptAttachment || staleRollback)
+            {
+                var before = FileSystemActivity.Snapshot(fixture.Root);
+                var refused = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
+                Assert.IsTrue(refused.IsRefusal);
+                Assert.Contains("script attachment", refused.Message, StringComparison.Ordinal);
+                Assert.AreEqual(0, openings);
+                Assert.AreEqual(0, fencesWritten);
+                FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(fixture.Root),
+                    "A foreign attachment must leave the entire staged recovery untouched.");
+                return;
+            }
             if (unsupportedArchivedOwnerState)
             {
                 var before = FileSystemActivity.Snapshot(fixture.Root);
@@ -163,6 +227,18 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual(1, openings);
             Assert.AreEqual(1, fencesWritten);
             var completed = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+            if (withScripts)
+            {
+                Assert.IsNull(completed.ScriptCompanionSha256);
+                Assert.AreEqual(standardTemplate, await File.ReadAllTextAsync(composePath, token));
+                Assert.AreEqual(rollbackTemplate, await File.ReadAllTextAsync(rollbackPath, token));
+                Assert.Contains("HVO_CATALOG_ROOT=" + previousCatalog, await File.ReadAllTextAsync(rollbackEnv, token),
+                    StringComparison.Ordinal);
+                Assert.AreEqual(ComposeDeployment.ComputeSha256(rollbackTemplate), completed.PreviousComposeModelSha256);
+                Assert.AreEqual(manifest.Image, completed.PreviousImage);
+                Assert.DoesNotContain(new string('C', 64), await File.ReadAllTextAsync(fixture.Paths.ManifestPath, token),
+                    StringComparison.Ordinal);
+            }
             Assert.AreEqual(harness.Platform.ManifestDigest, completed.Silo!.ImageId);
             Assert.AreEqual("new-fence", completed.Silo.FenceVersionId);
             StringAssert.Contains(await File.ReadAllTextAsync(env, token), "HVO_SILO_IMAGE=" + harness.Platform.ManifestDigest, StringComparison.Ordinal);

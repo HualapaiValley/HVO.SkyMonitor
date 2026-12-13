@@ -612,11 +612,13 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         ImageInstallationIdentity imageIdentity,
         uint uid,
         uint gid,
+        string? expectedDeepSkyRoot,
         CancellationToken cancellationToken)
     {
         var result = await RunDockerAsync(["container", "inspect", compose.ContainerName], cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(result.StandardOutput);
         var container = document.RootElement[0];
+        ScriptDeployment.Verify(container, paths, compose.ScriptCompanionSha256, uid, gid, expectedDeepSkyRoot);
         var config = container.GetProperty("Config");
         var host = container.GetProperty("HostConfig");
         var mounts = container.GetProperty("Mounts").EnumerateArray().ToArray();
@@ -665,6 +667,7 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
                 ["container", "inspect", compose.ContainerName], cancellationToken).ConfigureAwait(false);
             using var document = JsonDocument.Parse(result.StandardOutput);
             var container = document.RootElement[0];
+            ScriptDeployment.Verify(container, paths, compose.ScriptCompanionSha256, uid, gid, expectedDeepSkyRoot);
             var state = container.GetProperty("State");
             var config = container.GetProperty("Config");
             var host = container.GetProperty("HostConfig");

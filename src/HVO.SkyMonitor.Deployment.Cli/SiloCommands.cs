@@ -208,7 +208,7 @@ internal static class SiloCommands
 
         var docker = DockerFactory();
         CameraAgentLifecycleManager.EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
-        var verification = await SiloInstallation.VerifyAsync(docker, paths, instanceId, silo, manifest.Image, cancellationToken).ConfigureAwait(false);
+        var verification = await SiloInstallation.VerifyAsync(docker, paths, instanceId, silo, manifest.Image, manifest, cancellationToken).ConfigureAwait(false);
         var client = ClientFactory(result.Url);
         var observed = await client.ReadAsync(token, cancellationToken).ConfigureAwait(false);
         if (observed.Id != silo.FirstBootPauseId || !observed.Seeded)

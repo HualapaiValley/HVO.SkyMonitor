@@ -91,6 +91,9 @@ internal sealed record InstallRequest
     /// </summary>
     public string? IlluminationMode { get; init; }
 
+    /// <summary>Optional digest of a separately admitted native script companion for this release and instance.</summary>
+    public string? ScriptCompanionSha256 { get; init; }
+
     /// <summary>The lighting <see cref="IlluminationMode"/> may name explicitly.</summary>
     internal static IReadOnlyList<string> IlluminationModes { get; } = ["LegacyScalarSolar", "SolarDriven", "ControlledNight"];
 
@@ -141,6 +144,10 @@ internal sealed record InstallRequest
 
     public void Validate()
     {
+        if (ScriptCompanionSha256 is { } digest && (!CameraAgent.Common.Automation.Scripts.ScriptBinding.IsHash(digest) ||
+            Release is null || InstanceId is null || InstanceId == Guid.Empty || StorageLayout != CameraAgentStorageLayout.Silo ||
+            ReplayProfile != CameraAgentReplayProfile.InProcess))
+            throw new InstallUsageException("scriptCompanionSha256 requires an uppercase SHA-256, a named instance and a Silo release installation.");
         if (IlluminationMode is not null && !IlluminationModes.Contains(IlluminationMode, StringComparer.Ordinal))
         {
             throw new InstallUsageException("--illumination-mode must be LegacyScalarSolar, SolarDriven or ControlledNight.");

@@ -15,10 +15,18 @@ internal sealed record CustomScriptSandboxResult(string Status, int? ExitCode, l
 /// </summary>
 internal static class LinuxCustomScriptSandbox
 {
+#if HVO_SCRIPT_EXECUTOR
+    // The service is a single-file release program in an administrator-owned, version-bound directory.
+    private static readonly string Bubblewrap = Path.Combine(AppContext.BaseDirectory, "tools", "bwrap");
+    private static readonly string SystemdRun = Path.Combine(AppContext.BaseDirectory, "tools", "systemd-run");
+    private static readonly string Prlimit = Path.Combine(AppContext.BaseDirectory, "tools", "prlimit");
+    private static readonly string BusyBox = Path.Combine(AppContext.BaseDirectory, "tools", "busybox");
+#else
     private const string Bubblewrap = "/usr/bin/bwrap";
     private const string SystemdRun = "/usr/bin/systemd-run";
     private const string Prlimit = "/usr/bin/prlimit";
     private const string BusyBox = "/usr/bin/busybox";
+#endif
     internal const string ScopeDescription = "HVO bounded custom script";
     // This trusted, single-threaded shell execs in place before prlimit lowers RLIMIT_NOFILE.
     // Enumerate the entire inherited table (including high-numbered fds), never only 3..63.
@@ -189,6 +197,9 @@ internal static class LinuxCustomScriptSandbox
         // Only the launcher gets the non-secret user-bus locator; Bubblewrap clears it for the script.
         info.Environment["XDG_RUNTIME_DIR"] = "/run/user/" + (RealUserId() ?? "unavailable");
         Add("--user", "--scope", "--quiet", "--collect", "--no-ask-password",
+#if HVO_SCRIPT_EXECUTOR
+            "--slice=app.slice",
+#endif
             "--unit=hvo-custom-script-" + Guid.NewGuid().ToString("N"),
             "--description=" + ScopeDescription,
             "--property=MemoryMax=67108864", "--property=MemorySwapMax=0",
@@ -285,6 +296,11 @@ internal static class LinuxCustomScriptSandbox
             var membership = File.ReadLines(FormattableString.Invariant($"/proc/{processId}/cgroup"))
                 .SingleOrDefault(static line => line.StartsWith("0::/", StringComparison.Ordinal));
             if (membership is null || !membership.EndsWith("/" + unit, StringComparison.Ordinal)) return false;
+#if HVO_SCRIPT_EXECUTOR
+            // The restart fence observes exactly this manager subtree. Never admit a scope elsewhere.
+            if (!uint.TryParse(RealUserId(), NumberStyles.None, CultureInfo.InvariantCulture, out var uid) ||
+                membership != "0::" + Deployment.ScriptIdentity.Slice(uid) + "/" + unit) return false;
+#endif
             var directory = "/sys/fs/cgroup" + membership[3..];
             var cpu = Read("cpu.max").Split(' ', StringSplitOptions.RemoveEmptyEntries);
             return Read("memory.max") == "67108864" && Read("memory.swap.max") == "0" && Read("pids.max") == "16" &&

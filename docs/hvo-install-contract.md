@@ -227,6 +227,15 @@ HVO.RoofController#127):
   its own `--version`;
 - hands its remaining arguments to the installer.
 
+### Optional CameraAgent script service
+
+A new Silo installation may name `scriptCompanionSha256` in its answers.
+The default omits the service. The [separate offline preparation command](runbooks/cameraagent-script-companion.md)
+uses the same attested installer executable for this release and native platform.
+It accepts only a fixed instance ID and a protected administrator-owned package.
+The normal installer remains unprivileged. Neither the runtime state nor a backup
+supplies the service, its secret, or a registration document.
+
 ### Command surface (`hvo-<product>-install`)
 
 | Command | Meaning |

@@ -4,6 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>HVO.SkyMonitor.Deployment.Cli</AssemblyName>
     <RootNamespace>HVO.SkyMonitor.Deployment</RootNamespace>
+    <DefineConstants>$(DefineConstants);HVO_SCRIPT_EXECUTOR</DefineConstants>
     <PublishSingleFile>true</PublishSingleFile>
     <!--
       A release ships the installer as one file, hvo-sky-install-<rid> (install contract section 4), so the native SQLite
@@ -67,6 +68,14 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.DataProtection" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <!-- The opt-in service uses the release installer in a fixed, non-administrative mode. Keep the
+         registration digest, ABI policy, filter, budget barrier and process lifetime identical to the agent. -->
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/AutomationIdentifier.cs" Link="Shared/AutomationIdentifier.cs" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/Companion/*.cs" Link="Shared/Companion/%(Filename)%(Extension)" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/CustomScriptOptions.cs" Link="Shared/CustomScriptOptions.cs" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/CustomScriptSyscallPolicy.cs" Link="Shared/CustomScriptSyscallPolicy.cs" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/CustomScriptTermination.cs" Link="Shared/CustomScriptTermination.cs" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/LinuxCustomScriptSandbox.cs" Link="Shared/LinuxCustomScriptSandbox.cs" />
     <!-- The agent owns the authenticated v1 ledger wire layout used during offline restore. -->
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/AstrometryJournalSchema.cs" Link="Shared/AstrometryJournalSchema.cs" />
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/InstallerPresentationGraph.cs" Link="Shared/InstallerPresentationGraph.cs" />

@@ -7,12 +7,21 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 public sealed class CustomScriptTaskAdapter : ILocalAutomationPeriodicTaskAdapter
 {
     private readonly Dictionary<string, CustomScriptRegistration> _scripts = new(StringComparer.Ordinal);
-    private readonly bool _available;
+    private readonly InstalledScriptClient? _installed;
+    private readonly ScriptSlot[] _direct = [];
+    private IReadOnlyList<ScriptSlot> Slots => _installed?.Slots ?? _direct;
     private readonly TimeProvider _timeProvider;
     private string? _unavailableReason;
     private static readonly Action<ILogger, string, Exception?> Unavailable = LoggerMessage.Define<string>(
         LogLevel.Information, new EventId(7430, "ScriptUnavailable"), "Custom script availability: {ReasonCode}");
     private int _executing;
+
+    internal CustomScriptTaskAdapter(InstalledScriptClient installed, TimeProvider timeProvider)
+    {
+        _installed = installed;
+        _timeProvider = timeProvider;
+        _unavailableReason = "script.companion-unavailable";
+    }
 
     public CustomScriptTaskAdapter(IOptions<CustomScriptOptions> options, TimeProvider? timeProvider = null,
         ILogger<CustomScriptTaskAdapter>? logger = null)
@@ -36,7 +45,7 @@ public sealed class CustomScriptTaskAdapter : ILocalAutomationPeriodicTaskAdapte
         var scripts = value.Scripts.Select(static script => script.Snapshot()).ToArray();
         if (LinuxCustomScriptSandbox.ProbeUnavailableReason() is { } reason) { Reject(reason); return; }
         foreach (var script in scripts) _scripts.Add(script.Target, script);
-        _available = true;
+        _direct = [.. scripts.OrderBy(static script => script.Id, StringComparer.Ordinal).Select(ScriptSlot.From)];
 
         void Reject(string reason)
         {
@@ -49,22 +58,25 @@ public sealed class CustomScriptTaskAdapter : ILocalAutomationPeriodicTaskAdapte
     public bool SupportsRunNow => true;
     public bool RunsOffSweep => true;
 
-    public LocalAutomationTaskDescriptor Describe() => new(TaskKind,
-        "Runs an owner-registered non-secret POSIX script in an isolated, bounded Linux sandbox.",
-        [LocalAutomationTriggerKind.Periodic], _available ? [.. _scripts.Keys.Order(StringComparer.Ordinal)] : [],
-        _available, _unavailableReason)
+    public LocalAutomationTaskDescriptor Describe()
     {
-        ScriptInvocations = _available ? _scripts.Values.OrderBy(static script => script.Id, StringComparer.Ordinal)
-            .Select(static script => new LocalAutomationScriptInvocation(script.Target, script.Id,
-                script.TimeoutSeconds, script.ScratchBytes, script.OutputBytes, script.Arguments.Count)).ToArray() : []
-    };
+        var slots = Slots;
+        return new(TaskKind,
+            "Runs an owner-registered non-secret POSIX script in an isolated, bounded Linux sandbox.",
+            [LocalAutomationTriggerKind.Periodic], [.. slots.Select(static slot => slot.Target).Order(StringComparer.Ordinal)],
+            slots.Count != 0, slots.Count == 0 ? _unavailableReason : null)
+        {
+            ScriptInvocations = slots.Select(static slot => new LocalAutomationScriptInvocation(slot.Target, slot.Id,
+                slot.TimeoutSeconds, slot.ScratchBytes, slot.OutputBytes, slot.ArgumentCount)).ToArray()
+        };
+    }
 
     public LocalAutomationRegistryRejection? Validate(LocalAutomationDefinition definition)
     {
         ArgumentNullException.ThrowIfNull(definition);
         if (LocalAutomationDefinitionValidator.Validate(definition) is { } invalid) return invalid;
-        return _available && definition.TaskKind == TaskKind && definition.TriggerKind == LocalAutomationTriggerKind.Periodic &&
-            definition.SourceWindow is null && _scripts.ContainsKey(definition.TaskTarget)
+        return definition.TaskKind == TaskKind && definition.TriggerKind == LocalAutomationTriggerKind.Periodic &&
+            definition.SourceWindow is null && Slots.Any(slot => slot.Target == definition.TaskTarget)
             ? null : new("automation.script-unavailable", "definition.taskTarget");
     }
 
@@ -79,13 +91,16 @@ public sealed class CustomScriptTaskAdapter : ILocalAutomationPeriodicTaskAdapte
             return new(LocalAutomationRunOutcome.Skipped, "script.busy");
         try
         {
-            var result = await LinuxCustomScriptSandbox.ExecuteAsync(_scripts[occurrence.Definition.TaskTarget], cancellationToken)
-                .ConfigureAwait(false);
+            var target = occurrence.Definition.TaskTarget;
+            var result = _installed is null
+                ? await LinuxCustomScriptSandbox.ExecuteAsync(_scripts[target], cancellationToken).ConfigureAwait(false)
+                : await _installed.RunAsync(target, cancellationToken).ConfigureAwait(false);
             // Only fixed labels and bounded numeric metadata enter durable history or operator logs.
             var execution = new LocalAutomationExecution(result.Status == "cancelled" ? LocalAutomationRunOutcome.Interrupted :
                 result.Status == "completed" && result.ExitCode == 0 ? LocalAutomationRunOutcome.Succeeded : LocalAutomationRunOutcome.Failed,
                 FormattableString.Invariant($"script.{result.Status}; exit={result.ExitCode}; stdoutBytes={result.StdoutBytes}; stderrBytes={result.StderrBytes}"));
-            if (result.Status == "cancelled")
+            // A companion service shutdown can drain the child independently of the local Stop token.
+            if (result.Status == "cancelled" && cancellationToken.IsCancellationRequested)
                 throw new LocalAutomationDrainedCancellationException(execution, _timeProvider.GetUtcNow(), cancellationToken);
             return execution;
         }

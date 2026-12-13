@@ -27,7 +27,9 @@ internal sealed partial class CameraAgentLifecycleManager
         var (receipt, archive) = await ReadAuthenticatedSiloBackupAsync(request, BackupVault.ForProductRoot(request.ProductRoot),
             cancellationToken, async (entry, directory, _, data, token) =>
             {
-                if (directory || data is null || entry is not (InstanceManifestEntry or InstallationResultEntry)) return;
+                if (directory || data is null || entry is not (InstanceManifestEntry or InstallationResultEntry or
+                    ScriptReplacement.ComposeEntry or ScriptReplacement.EnvironmentEntry or
+                    ScriptReplacement.RollbackEntry or ScriptReplacement.RollbackEnvironmentEntry)) return;
                 await CaptureArchivedRecordAsync(captured, entry, data, token).ConfigureAwait(false);
             }).ConfigureAwait(false);
         var point = receipt.Silo!;
@@ -63,6 +65,8 @@ internal sealed partial class CameraAgentLifecycleManager
             throw InstallerException.Refused("The retired source and staged Silo identities do not correlate.");
         EnsureCorrelated(InstallationPaths.Create(retainedManifest.ProductRoot, receipt.InstanceId, retainedManifest.Catalog.CatalogId),
             receipt.InstanceId, retainedManifest, retainedResult, allowTransactionalDrift: false);
+        var scriptReplacement = ScriptReplacement.Plan(captured, receipt.InstanceId, retainedManifest.ScriptCompanionSha256,
+            hasPrevious: retainedManifest.PreviousImage is not null);
         var siloImage = await docker.PrepareSiloImageAsync(daemon.Architecture, allowPull: false, archive: null, cancellationToken)
             .ConfigureAwait(false);
         var applicationImage = await docker.ResolveRecoveryImageAsync(retainedManifest.Image, cancellationToken).ConfigureAwait(false);
@@ -105,6 +109,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 throw InstallerException.Refused("Recovery activation requires an empty instance root.");
             await docker.EnsureNoInstanceReferencesAsync(receipt.InstanceId, paths.InstanceRoot, cancellationToken).ConfigureAwait(false);
             await VerifyStagedInstanceAsync(stage, stagedInstance, receipt, archive, cancellationToken).ConfigureAwait(false);
+            if (scriptReplacement is not null)
+                await ScriptReplacement.VerifyModelsAsync(docker, stagedInstance, retainedManifest, cancellationToken).ConfigureAwait(false);
             var verifyCatalog = validateCatalog ?? CatalogLifecycleManager.ValidateInstalled;
             verifyCatalog(paths, RebindCatalog(retainedManifest.Catalog));
             if (retainedManifest.DeepSkyCatalog is { } deepSky)
@@ -130,12 +136,6 @@ internal sealed partial class CameraAgentLifecycleManager
             await CompleteInstallationAsync().ConfigureAwait(false);
             return await ReadRecoveryFileAsync<JsonObject>(completePath, cancellationToken).ConfigureAwait(false);
         }
-        if (installation.Status != InstallationStatus.Running)
-        {
-            installation = installation with { Status = InstallationStatus.Running, UpdatedUtc = DateTimeOffset.UtcNow };
-            await SafeFileSystem.WriteJsonAtomicAsync(paths.StatePath, installation,
-                DeploymentJsonContext.Default.InstallationState, cancellationToken).ConfigureAwait(false);
-        }
         var dataRoot = SiloRuntimeProfile.DataRoot(paths);
         var (fileSystem, device) = SiloRuntimeProfile.AdmitRetainedDataRoot(dataRoot,
             await SiloRuntimeProfile.ReadMountInfoAsync(cancellationToken).ConfigureAwait(false),
@@ -145,6 +145,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var manifest = retainedManifest with
         {
             ProductRoot = paths.ProductRoot,
+            ScriptCompanionSha256 = null,
             ConfigRoot = paths.ConfigRoot,
             StateRoot = paths.StateRoot,
             DockerDaemon = daemon,
@@ -167,6 +168,15 @@ internal sealed partial class CameraAgentLifecycleManager
             DeepSkyCatalog = manifest.DeepSkyCatalog,
             PasswordFile = passwordFile
         };
+        // Only the replacement copies are rebound. No companion authority follows a backup.
+        var detach = scriptReplacement?.Prepare(paths.InstanceRoot, RebindEnvironment);
+        if (installation.Status != InstallationStatus.Running)
+        {
+            installation = installation with { Status = InstallationStatus.Running, UpdatedUtc = DateTimeOffset.UtcNow };
+            await SafeFileSystem.WriteJsonAtomicAsync(paths.StatePath, installation,
+                DeploymentJsonContext.Default.InstallationState, cancellationToken).ConfigureAwait(false);
+        }
+        detach?.Invoke();
         var compose = ComposeFrom(paths, manifest, result);
         var takeover = await ReadArchiveRetirementAsync(request, paths, retainedSilo, cancellationToken).ConfigureAwait(false);
         if (point.HasArchive != (takeover is not null) || old is not null && takeover != old.Archive)
@@ -177,19 +187,17 @@ internal sealed partial class CameraAgentLifecycleManager
         var openedPath = Path.Combine(stage, "opened.json");
         if (!File.Exists(openedPath) && application.Exists)
             throw InstallerException.Refused("The application already exists before the replacement writer opening.");
-        if (!application.Exists)
+        if (!application.Exists && scriptReplacement is null)
         {
             var environment = await File.ReadAllTextAsync(compose.EnvironmentFile, cancellationToken).ConfigureAwait(false);
-            foreach (var (key, value) in new (string, string)[]
-            {
-                ("HVO_CONFIG_ROOT", paths.ConfigRoot), ("HVO_STATE_ROOT", paths.StateRoot), ("HVO_CATALOG_ROOT", paths.CatalogRoot),
-                ("HVO_PASSWORD_FILE", passwordFile), ("HVO_SILO_DATA_ROOT", dataRoot),
-                ("CAMERAAGENT_IMAGE", applicationImage.ImageId), ("HVO_SILO_IMAGE", siloImage.ImageId)
-            })
-                environment = ReplaceEnvironmentValue(environment, key, value);
-            if (manifest.DeepSkyCatalog is { } deepCatalog)
-                environment = ReplaceEnvironmentValue(environment, "HVO_DEEP_SKY_CATALOG_ROOT", deepCatalog.InstallRoot);
-            SafeFileSystem.WriteTextAtomic(compose.EnvironmentFile, environment);
+            SafeFileSystem.WriteTextAtomic(compose.EnvironmentFile, RebindEnvironment(environment, false));
+        }
+        if (scriptReplacement is not null && manifest.PreviousImage is not null)
+        {
+            var rollbackFiles = ScriptReplacement.RollbackFiles(paths.InstanceRoot, compose);
+            var previousModel = await docker.ComposeAsync(rollbackFiles.ComposeFile, rollbackFiles.EnvironmentFile,
+                rollbackFiles.ProjectName, ["config"], cancellationToken).ConfigureAwait(false);
+            manifest = manifest with { PreviousComposeModelSha256 = ComposeDeployment.ComputeSha256(previousModel.StandardOutput) };
         }
         var rendered = await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["config"],
             cancellationToken).ConfigureAwait(false);
@@ -330,7 +338,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var status = await pauseClient.ReadAsync(lifecycleToken, cancellationToken).ConfigureAwait(false);
         if (status.Id != intent.PauseId || !status.InForce || status.Resumed || !status.Seeded)
             throw InstallerException.Refused("The replacement is not held by its own recovery admission pause.");
-        var verified = await SiloInstallation.VerifyAsync(docker, paths, receipt.InstanceId, replacement, manifest.Image, cancellationToken)
+        var verified = await SiloInstallation.VerifyAsync(docker, paths, receipt.InstanceId, replacement, manifest.Image, manifest, cancellationToken)
             .ConfigureAwait(false);
         if (verified.Readiness == "not-ready")
             throw InstallerException.Refused("The replacement failed Silo readiness and stays paused.");
@@ -368,6 +376,39 @@ internal sealed partial class CameraAgentLifecycleManager
         WriteRecoveryFile(completePath, report);
         await CompleteInstallationAsync().ConfigureAwait(false);
         return report;
+
+        string RebindEnvironment(string environment, bool rollback)
+        {
+            foreach (var (key, value) in new (string, string)[]
+            {
+                ("HVO_CONFIG_ROOT", paths.ConfigRoot), ("HVO_STATE_ROOT", paths.StateRoot),
+                ("HVO_PASSWORD_FILE", passwordFile), ("HVO_SILO_DATA_ROOT", dataRoot),
+                ("CAMERAAGENT_IMAGE", rollback ? retainedManifest.PreviousImage!.ImageId : applicationImage.ImageId),
+                ("HVO_SILO_IMAGE", siloImage.ImageId)
+            })
+                environment = ReplaceEnvironmentValue(environment, key, value);
+            if (rollback)
+            {
+                // A prior image can have a different catalog selection. Preserve its authenticated relative paths.
+                environment = RebindPreviousCatalog(environment, "HVO_CATALOG_ROOT", required: true);
+                return RebindPreviousCatalog(environment, "HVO_DEEP_SKY_CATALOG_ROOT", required: false);
+            }
+            environment = ReplaceEnvironmentValue(environment, "HVO_CATALOG_ROOT", paths.CatalogRoot);
+            if (manifest.DeepSkyCatalog is { } deepCatalog)
+                environment = ReplaceEnvironmentValue(environment, "HVO_DEEP_SKY_CATALOG_ROOT", deepCatalog.InstallRoot);
+            return environment;
+        }
+
+        string RebindPreviousCatalog(string environment, string key, bool required)
+        {
+            var prefix = key + "=";
+            var line = environment.Split('\n').FirstOrDefault(value => value.StartsWith(prefix, StringComparison.Ordinal));
+            if (line is null) return required ? throw ScriptDeployment.InvalidAttachment() : environment;
+            var source = line[prefix.Length..];
+            if (!Path.IsPathFullyQualified(source)) throw ScriptDeployment.InvalidAttachment();
+            var target = RebindInstancePath(source, retainedManifest.ProductRoot, paths.ProductRoot);
+            return ReplaceEnvironmentValue(environment, key, target);
+        }
 
         Task CompleteInstallationAsync() => installation.Status == InstallationStatus.Completed ? Task.CompletedTask :
             SafeFileSystem.WriteJsonAtomicAsync(paths.StatePath, installation with

@@ -174,6 +174,13 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         var docker = new DockerClient(processRunner);
         var compose = ComposeFrom(paths, manifest, result);
+        if (manifest.ScriptCompanionSha256 is { } scriptDigest &&
+            request.Operation is LifecycleOperationKind.Reinstall or LifecycleOperationKind.Rollback or LifecycleOperationKind.Upgrade)
+        {
+            ScriptReplacement.VerifyRetained(compose, manifest.InstanceId, scriptDigest);
+            if (request.Operation == LifecycleOperationKind.Rollback && manifest.PreviousImage is not null)
+                ScriptReplacement.VerifyRetained(ScriptReplacement.RollbackFiles(paths.InstanceRoot, compose), manifest.InstanceId, scriptDigest);
+        }
         // An image change, and a backup that restarts the instance, read which limits Docker enforces from the same
         // docker info read (#1357).
         var capabilities = request.Operation is LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback or LifecycleOperationKind.Backup
@@ -1221,7 +1228,7 @@ internal sealed partial class CameraAgentLifecycleManager
             if (before.Exists)
             {
                 await docker.VerifyContainerOwnershipAsync(
-                    compose, paths, manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken)
+                    compose, paths, manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, manifest.DeepSkyCatalog?.InstallRoot, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -2514,6 +2521,9 @@ internal sealed partial class CameraAgentLifecycleManager
             throw InstallerException.Refused(CameraAgentStateContract.FreshInstallRequired);
 
         var siloLayout = string.Equals(manifest.ComponentSchemaVersion, SiloRuntimeProfile.ComponentSchemaVersion, StringComparison.Ordinal);
+        if (manifest.ScriptCompanionSha256 is { } digest &&
+            (!siloLayout || !CameraAgent.Common.Automation.Scripts.ScriptBinding.IsHash(digest) || manifest.RuntimeGid == 0))
+            throw new InstallerException("The retained script companion identity is invalid.");
         if (siloLayout && !(allowSiloLayout || SiloLayoutAdmitted.Value))
             throw InstallerException.Refused(SiloLayoutUnsupported);
         if (siloLayout ? !IsCanonicalSilo(manifest) : manifest.Silo is not null)
@@ -2710,7 +2720,8 @@ internal sealed partial class CameraAgentLifecycleManager
             manifest.ScheduleState,
             manifest.ReplayProfile == HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner
                 ? $"hvo-skymonitor-{compact}-replay"
-                : null);
+                : null,
+            manifest.ScriptCompanionSha256);
     }
 
     internal static string ReplaceEnvironmentValue(string environment, string key, string value)

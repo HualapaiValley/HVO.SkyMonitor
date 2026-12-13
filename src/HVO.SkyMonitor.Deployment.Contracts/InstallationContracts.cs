@@ -220,7 +220,8 @@ public sealed record InstanceManifest(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CatalogInstallationIdentity? DeepSkyCatalog = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CatalogInstallationIdentity? PreviousDeepSkyCatalog = null,
     bool HasPreviousDeepSkySelection = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SiloInstallationIdentity? Silo = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SiloInstallationIdentity? Silo = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ScriptCompanionSha256 = null);
 
 /// <summary>
 /// The stock Silo runtime a Silo-layout CameraAgent instance was installed with (#1966; CameraAgent Silo cutover

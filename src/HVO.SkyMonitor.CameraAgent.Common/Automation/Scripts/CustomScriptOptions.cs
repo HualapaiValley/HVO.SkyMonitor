@@ -4,6 +4,7 @@ using HVO.SkyMonitor.AgentCore;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 
+#if !HVO_SCRIPT_EXECUTOR
 /// <summary>Owner-controlled startup registration, never writable through automation commands.</summary>
 public sealed class CustomScriptOptions
 {
@@ -11,13 +12,31 @@ public sealed class CustomScriptOptions
     public bool OwnerAuthorized { get; set; }
     public IReadOnlyList<CustomScriptRegistration> Scripts { get; set; } = [];
 }
+#endif
 
 /// <summary>The only qualified interpreter; executable paths and shebang selection are not inputs.</summary>
-public enum CustomScriptInterpreter { PosixShell }
-public enum CustomScriptArgumentKind { Text, WholeNumber, Boolean }
+#if HVO_SCRIPT_EXECUTOR
+internal
+#else
+public
+#endif
+enum CustomScriptInterpreter
+{ PosixShell }
+#if HVO_SCRIPT_EXECUTOR
+internal
+#else
+public
+#endif
+enum CustomScriptArgumentKind
+{ Text, WholeNumber, Boolean }
 
 /// <summary>Non-secret positional data, passed as one argv entry without interpolation.</summary>
-public sealed record CustomScriptArgument(CustomScriptArgumentKind Kind, string Value)
+#if HVO_SCRIPT_EXECUTOR
+internal
+#else
+public
+#endif
+sealed record CustomScriptArgument(CustomScriptArgumentKind Kind, string Value)
 {
     internal bool IsValid() => Value is not null && Value.Length <= 256 && !Value.Any(char.IsControl) && Kind switch
     {
@@ -30,7 +49,12 @@ public sealed record CustomScriptArgument(CustomScriptArgumentKind Kind, string 
 }
 
 /// <summary>Content, typed arguments and all execution limits form one immutable registered target.</summary>
-public sealed class CustomScriptRegistration
+#if HVO_SCRIPT_EXECUTOR
+internal
+#else
+public
+#endif
+sealed class CustomScriptRegistration
 {
     public string Id { get; set; } = string.Empty;
     public CustomScriptInterpreter Interpreter { get; set; }
@@ -44,7 +68,7 @@ public sealed class CustomScriptRegistration
     /// </summary>
     public int OutputBytes { get; set; } = 65_536;
 
-    internal bool IsValid() => LocalAutomationDefinitionValidator.IsIdentifier(Id, 48) &&
+    internal bool IsValid() => AutomationIdentifier.IsValid(Id, 48) &&
         Interpreter == CustomScriptInterpreter.PosixShell && !string.IsNullOrWhiteSpace(Content) &&
         !Content.Contains('\0', StringComparison.Ordinal) && Encoding.UTF8.GetByteCount(Content) <= 65_536 &&
         Arguments is { Count: <= 16 } && Arguments.All(static argument => argument is not null && argument.IsValid()) &&
