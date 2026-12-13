@@ -17,8 +17,8 @@ public sealed class AutomationScriptControlsTests
 {
     [TestMethod]
     [DataRow("script.sandbox-tools-required", "Custom scripts require sandbox tools that are not installed on this host.")]
-    [DataRow("script.companion-unavailable", "The custom script sandbox is unavailable. Ask the host owner to check its prerequisites and availability diagnostics.")]
     [DataRow("script.disabled", "Custom scripts are disabled in this CameraAgent's startup configuration.")]
+    [DataRow("script.companion-unavailable", "The custom script sandbox is unavailable. Ask the host owner to check its prerequisites and availability diagnostics.")]
     public void UnavailableScriptBannerUsesAnOperatorSentence(string code, string sentence)
     {
         var state = LocalAutomationOperatorState.Empty with

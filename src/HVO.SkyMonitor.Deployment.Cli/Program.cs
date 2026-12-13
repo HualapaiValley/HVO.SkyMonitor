@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Runtime.InteropServices;
+using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 using HVO.SkyMonitor.Deployment.Contracts;
 using HVO.SkyMonitor.Deployment.Wizard;
 
@@ -65,20 +66,26 @@ internal static class Program
             cancellation.Cancel();
         });
         if (args is ["prepare-script-companion" or "internal-script-companion", ..])
-            return await ScriptCommandAsync(args, cancellation.Token).ConfigureAwait(false);
+            return await ScriptCommandAsync(args, ScriptProvisioning.Prepare, ScriptExecutor.RunAsync,
+                cancellation.Token).ConfigureAwait(false);
         return await RunAsync(args, ProgramServices.Production, cancellation.Token).ConfigureAwait(false);
     }
 
-    private static async Task<int> ScriptCommandAsync(string[] args, CancellationToken cancellationToken)
+    internal static async Task<int> ScriptCommandAsync(string[] args, Func<Guid, string> prepare,
+        Func<Guid, string, CancellationToken, Task> execute, CancellationToken cancellationToken)
     {
         try
         {
             if (args.Length < 2 || !Guid.TryParseExact(args[1], "N", out var instance) || instance == Guid.Empty)
                 return (int)InstallerExitCode.Usage;
             if (args is ["prepare-script-companion", _])
-                Console.WriteLine(ScriptProvisioning.Prepare(instance));
+            {
+                var bindingDigest = prepare(instance);
+                if (!ScriptBinding.IsHash(bindingDigest)) throw new InvalidDataException();
+                Console.WriteLine(bindingDigest);
+            }
             else if (args is ["internal-script-companion", _, var digest])
-                await ScriptExecutor.RunAsync(instance, digest, cancellationToken).ConfigureAwait(false);
+                await execute(instance, digest, cancellationToken).ConfigureAwait(false);
             else
                 return (int)InstallerExitCode.Usage;
             return (int)InstallerExitCode.Done;
