@@ -71,7 +71,8 @@
     <!-- The opt-in service uses the release installer in a fixed, non-administrative mode. Keep the
          registration digest, ABI policy, filter, budget barrier and process lifetime identical to the agent. -->
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/AutomationIdentifier.cs" Link="Shared/AutomationIdentifier.cs" />
-    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/Companion/*.cs" Link="Shared/Companion/%(Filename)%(Extension)" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/Companion/ScriptBinding.cs" Link="Shared/Companion/ScriptBinding.cs" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/Companion/ScriptChannel.cs" Link="Shared/Companion/ScriptChannel.cs" />
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/CustomScriptOptions.cs" Link="Shared/CustomScriptOptions.cs" />
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/CustomScriptSyscallPolicy.cs" Link="Shared/CustomScriptSyscallPolicy.cs" />
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/CustomScriptTermination.cs" Link="Shared/CustomScriptTermination.cs" />
