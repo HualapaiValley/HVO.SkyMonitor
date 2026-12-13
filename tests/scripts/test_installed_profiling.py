@@ -4,7 +4,10 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -312,10 +315,10 @@ class ProfilingTests(unittest.TestCase):
         with self.assertRaises(QualificationError):
             native.receiver(docker, identity, self.kit, "W2", "app")
 
-    epoch = 1797040000000
+    epoch = 1797033600000  # installed_app's synthetic StartedAt
 
-    def sample(self, batch=1, count=2, **override):
-        stamp = self.epoch + 30000 * batch
+    def sample(self, batch=1, count=2, *, stamp=None, **override):
+        stamp = stamp if stamp is not None else self.epoch + 30000 * batch
         values = dict(points=batch*2, frames=batch, bytes=batch, frames_start=self.epoch,
                       bytes_start=self.epoch, frames_time=stamp, bytes_time=stamp,
                       frames_value=count, bytes_value=100*count)
@@ -645,10 +648,24 @@ class ProfilingTests(unittest.TestCase):
         silo.create_file(instance / "config/camera-module.json", "{}")
         silo.create_file(instance / "config/secrets/CameraAgent__ConfigFilePath",
                          silo.INSTALLER_CAMERA_PATH if fixture is None else silo.FIXTURE_CAMERA_PATH)
+        # Independently mirror fresh, post-bootstrap installer output. Only
+        # setting names come from product source. All values here are dummies.
+        cli = silo.REPO / "src/HVO.SkyMonitor.Deployment.Cli"
+        defaults = (cli / "ComposeDeployment.cs").read_text().split(
+            "var settings = new Dictionary<string, string>(StringComparer.Ordinal)", 1)[1].split(
+            "if (passwordAuthorityEnabled)", 1)[0]
+        keys = set(re.findall(r'\["(\w+)"\]', defaults))
+        keys.update(re.findall(r'public const string \w+Setting = "(CameraAgent__Silo__\w+)"',
+                               (cli / "SiloRuntime.cs").read_text()))
+        keys.remove("CameraAgent__Silo__WriterAuthoritySha256")
+        keys.add("CameraAgent__FirstBootPause__Id")
+        self.assertEqual(34, len(keys))
+        for key in keys - {"CameraAgent__ConfigFilePath"}:
+            (instance / "config/secrets" / key).write_text("private-fixture-only")
         if fixture is not None:
             (instance / silo.FIXTURE_CAMERA_FILE).write_bytes(fixture)
 
-    def exercise_install(self, point=None, change=None, *, ordinary=False):
+    def exercise_install(self, point=None, change=None, *, ordinary=False, stop_at=None):
         # Use the actual staging, fixture and cleanup code. No socket, credentials,
         # installer process, container or owner service is used.
         args = self.use_review(self.result)
@@ -661,6 +678,10 @@ class ProfilingTests(unittest.TestCase):
         if change == "expiry":
             check["expiresAt"] = check["checkedAt"] + 30
             approval.write_text(json.dumps(check))
+        if change == "last-second":
+            check["expiresAt"] = check["checkedAt"] + 901
+            approval.write_text(json.dumps(check))
+            self.clock.return_value = check["checkedAt"] + 900
         silo = native.silo
         stage, fixture = silo.verified_release, silo.installed_camera_fixture
         docker, agent = Mock(), Mock()
@@ -669,6 +690,71 @@ class ProfilingTests(unittest.TestCase):
         agent.ready.return_value = {"inForce": True, "resumed": False}
         instance = None
         effects, injections = [], []
+        attempts, scrubs = [], []
+        failed_cleanup = stop_at in ("cleanup-error", "replaced")
+        set_timer = signal.setitimer
+        configure = native.configure
+        remove = silo.remove_tree
+        identity = silo._capture_directory_identity
+
+        def interrupt(site, signum):
+            if stop_at != site:
+                return
+            attempts.append(site)
+            if len(attempts) > 1:
+                return  # a swallowed signal must fail the attempt count without hanging this test
+            remaining = signal.getitimer(signal.ITIMER_REAL)[0]
+            if site == "scrub":
+                self.assertEqual(0, remaining)
+            else:
+                self.assertTrue(0 < remaining <= 900)
+            if site == "alarm":
+                # Expire the already armed outer timer inside retry(agent.ready).
+                set_timer(signal.ITIMER_REAL, 0.005)
+                native.time.sleep(0.1)
+            else:
+                signal.raise_signal(signum)
+
+        def bind(path):
+            if path == args.root and not attempts:
+                interrupt("bind", signal.SIGTERM)
+            return identity(path)
+
+        def scrub(path, root, **kwargs):
+            if instance and path == instance / "config":
+                scrubs.append(kwargs["expected_root_identity"])
+                interrupt("scrub", signal.SIGHUP)
+                if stop_at == "ready":
+                    signal.raise_signal(signal.SIGTERM)  # repeat during teardown
+            return remove(path, root, **kwargs)
+
+        def ready():
+            if "activate" not in effects:
+                interrupt("ready", signal.SIGINT)
+                interrupt("alarm", signal.SIGALRM)
+                if stop_at == "replaced":
+                    args.root.rename(work / "original")
+                    args.root.mkdir()
+                    (args.root / "foreign").write_text("untouched")
+                    interrupt("replaced", signal.SIGTERM)
+                if stop_at == "cleanup-error":
+                    docker.cleanup.side_effect = QualificationError("private-failure-detail")
+                    interrupt("cleanup-error", signal.SIGHUP)
+            return agent.ready.return_value
+
+        def wait(*params):
+            inject("resume" if "activate" in effects else "activate")
+            original = docker.inspect
+
+            def inspect(*args, **kwargs):
+                interrupt("resume" if "activate" in effects else "inspect", signal.SIGTERM)
+                return original(*args, **kwargs)
+
+            with patch.object(docker, "inspect", inspect):
+                wait_healthy(*params)
+
+        agent.ready.side_effect = ready
+        wait_healthy = silo.wait_healthy
 
         def inject(when):
             if when != point:
@@ -690,6 +776,30 @@ class ProfilingTests(unittest.TestCase):
                 (instance / "config/secrets/OTEL_RESOURCE_ATTRIBUTES").write_text("hvo.profile=W1")
             elif change == "path":
                 (instance / "config/secrets/CameraAgent__ConfigFilePath").write_text(silo.INSTALLER_CAMERA_PATH)
+            elif change.startswith("inventory:"):
+                settings = instance / "config/secrets"
+                key = change.split(":", 1)[1]
+                existing = settings / "CameraAgent__Silo__SecretKey"
+                if key == "missing":
+                    existing.unlink()
+                elif key == "mutate":
+                    existing.write_text("mutated-private-value")
+                elif key in ("symlink", "directory", "hardlink", "mode"):
+                    existing.unlink()
+                    if key == "symlink":
+                        existing.symlink_to(approval)
+                    elif key == "directory":
+                        existing.mkdir()
+                    elif key == "hardlink":
+                        existing.hardlink_to(approval)
+                    else:
+                        existing.write_text("fixture")
+                        existing.chmod(0o644)
+                elif key == "alias":
+                    name = "CameraAgent__ConfigFilePath" if when == "held" else "OTEL_EXPORTER_OTLP_ENDPOINT"
+                    (settings / name).rename(settings / name.lower())
+                else:
+                    (settings / key).write_text("foreign-private-value")
             else:
                 path = {"kit": args.kit / "W2.json", "plan": args.kit / "plan.json",
                         "source": args.release_dir / "camera.oci.tar", "staged": args.root / "release/camera.oci.tar",
@@ -721,6 +831,11 @@ class ProfilingTests(unittest.TestCase):
             inject("held")
             return result
 
+        def configure_held(*params):
+            settings = configure(*params)
+            inject("start")
+            return settings
+
         def docker_action(*command, **kwargs):
             if command[0] == "container":
                 docker.inspect.return_value["State"]["Running"] = command[1] == "start"
@@ -735,7 +850,7 @@ class ProfilingTests(unittest.TestCase):
             if ordinary:
                 self.assertNotIn("before_change", kwargs)
                 return
-            if point == "restart":
+            if point == "restart" or change == "restart-ok":
                 kwargs["restart_host"]()
             inject("write")
             kwargs["before_change"]()
@@ -746,6 +861,7 @@ class ProfilingTests(unittest.TestCase):
                 patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
                 patch.object(native, "receiver", return_value=self.collector), \
                 patch.object(native, "read_sample", side_effect=lambda *_: inject("preflight")), \
+                patch.object(native, "configure", configure_held), \
                 patch.object(native, "observe") as observe, \
                 patch.object(silo, "cleanup_run", wraps=silo.cleanup_run) as cleanup, \
                 patch.multiple(silo, check_root=Mock(return_value=args.root), verified_release=verified,
@@ -755,7 +871,7 @@ class ProfilingTests(unittest.TestCase):
                                installed_agent=Mock(return_value=(agent, "silo", {}, "image")),
                                installed_application=Mock(return_value="app"), campaign_installation=Mock(return_value={}),
                                nvme_backed=Mock(return_value=True), installed_camera_fixture=configure_fixture,
-                               wait_healthy=lambda *p: inject("resume" if "activate" in effects else "activate"),
+                               wait_healthy=wait, remove_tree=scrub, _capture_directory_identity=bind,
                                activate_camera_fixture=activate):
             silo.BOOT_ID.read_text.return_value = "synthetic"
             if ordinary:
@@ -766,22 +882,53 @@ class ProfilingTests(unittest.TestCase):
                 silo.install_release(plain, Mock(), docker, args.root, "arm64", str(native.uuid.uuid4()), "ordinary")
                 self.assertEqual(["install", "start", "activate", "first-resume"], effects)
                 return
-            if point is None:
+            if stop_at:
+                argv = ["rehearse", "--disposable-install"]
+                for name, value in vars(args).items():
+                    argv.extend(["--" + name.replace("_", "-"), str(value)])
+                out, err = io.StringIO(), io.StringIO()
+                self.addCleanup(os.umask, os.umask(0o077))
+                previous = {sig: signal.getsignal(sig) for sig in
+                            (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM)}
+                with patch.object(sys, "argv", argv), patch.object(signal, "setitimer", wraps=set_timer) as timer, \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(1, native.main())
+                self.assertEqual([stop_at], attempts)
+                self.assertEqual([(signal.ITIMER_REAL, 900), (signal.ITIMER_REAL, 0)],
+                                 [call.args for call in timer.call_args_list])
+                self.assertEqual(previous, {sig: signal.getsignal(sig) for sig in previous})
+                self.assertEqual("", out.getvalue())
+                reason = "QualificationError" if failed_cleanup else "RehearsalStopped"
+                self.assertEqual(f"Installed rehearsal stopped: {reason}\n", err.getvalue())
+                permitted = ["install", "connect", "start", "activate", "write", "first-resume"]
+                limit = {"bind": 0, "ready": 3, "alarm": 3, "inspect": 3, "resume": 5, "scrub": 6,
+                         "cleanup-error": 3, "replaced": 3}
+                self.assertEqual(permitted[:limit[stop_at]], effects)
+                self.assertEqual(int(stop_at == "scrub"), observe.call_count)
+            elif point is None:
                 native.rehearse(args)
                 observe.assert_called_once()
-                self.assertEqual(["install", "connect", "start", "activate", "write", "first-resume"], effects)
+                restart = ["start"] if change == "restart-ok" else []
+                self.assertEqual(["install", "connect", "start", "activate", *restart, "write", "first-resume"], effects)
             else:
                 with self.assertRaises((QualificationError, profile.assets.VerificationError)):
                     native.rehearse(args)
                 self.assertEqual([point], injections)
                 observe.assert_not_called()
                 allowed = {"preflight": [], "stage": [], "install": [], "held": ["install"],
+                           "start": ["install", "connect"],
                            "activate": ["install", "connect", "start"],
                            "restart": ["install", "connect", "start", "activate"],
                            "write": ["install", "connect", "start", "activate"],
                            "resume": ["install", "connect", "start", "activate", "write"]}
                 self.assertEqual(allowed[point], effects)
-            self.assertFalse(args.root.exists())
+            if stop_at == "replaced":
+                self.assertEqual("untouched", (args.root / "foreign").read_text())
+            elif stop_at == "cleanup-error":
+                self.assertTrue(args.root.exists())
+                self.assertFalse((instance / "config").exists())
+            else:
+                self.assertFalse(args.root.exists())
             if point == "preflight":
                 cleanup.assert_not_called()
                 self.assertFalse(args.output.exists())
@@ -790,9 +937,28 @@ class ProfilingTests(unittest.TestCase):
             self.assertIsNotNone(cleanup.call_args.kwargs["expected_root_identity"])
             docker.cleanup.assert_called_once()
             events = [json.loads(line) for line in (args.output / "rehearsal.jsonl").read_text().splitlines()]
-            self.assertEqual(["start", "cleanup", "aborted"] if point else ["start", "installed", "cleanup"],
-                             [event["kind"] for event in events])
+            expected = ["start"]
+            if not point and stop_at in (None, "scrub"):
+                expected.append("installed")
+            if not failed_cleanup:
+                expected.append("cleanup")
+            if point or stop_at:
+                expected.append("aborted")
+            if stop_at:
+                self.assertEqual(reason, events[-1]["type"])
+                if instance:
+                    self.assertEqual([cleanup.call_args.kwargs["expected_root_identity"]], scrubs)
+                self.assertTrue(approval.exists())
+            self.assertEqual(expected, [event["kind"] for event in events])
             self.assertTrue(all(event["qualification"] == "incomplete" for event in events))
+            self.assertNotIn("private-", json.dumps(events))
+
+    def test_cli_stop_escapes_both_retries_and_finishes_owned_scrub(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        for site in ("bind", "ready", "inspect", "alarm", "resume", "scrub", "cleanup-error", "replaced"):
+            with self.subTest(site=site):
+                self.exercise_install(stop_at=site)
 
     def test_late_staging_mutations_never_reach_installer(self):
         self.make_assets()
@@ -817,6 +983,37 @@ class ProfilingTests(unittest.TestCase):
         self.exercise_install("activate", "path")
         self.exercise_install("restart", "expiry")
 
+    def test_exact_held_inventory_persists_through_activation_and_resume(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        for point in ("held", "start", "activate", "write", "resume"):
+            for key in ("OTEL_EXPORTER_OTLP_CERTIFICATE", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                        "otel_exporter_otlp_traces_headers", "OTEL_EXPORTER_OTLP_LOGS_INSECURE",
+                        "otel_exporter_otlp_endpoint", "SSL_CERT_FILE", "LocalIdentity__AdminPasswordFile", "unrelated",
+                        "alias", "missing", "symlink", "hardlink", "directory", "mode"):
+                with self.subTest(point=point, key=key):
+                    self.exercise_install(point, "inventory:" + key)
+        for point in ("activate", "restart", "resume"):
+            with self.subTest(point=point):
+                self.exercise_install(point, "inventory:mutate")
+
+    def test_operator_age_and_expiry_edges(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        args = self.use_review(self.result)
+        checked = self.review["checkedAt"]
+        for age, life, allowed in ((900, 3600, True), (901, 3600, False), (0, 1, True),
+                                   (1, 1, False), (-1, 1, False)):
+            with self.subTest(age=age, life=life):
+                self.write_review(expiresAt=checked + life)
+                self.clock.return_value = checked + age
+                if allowed:
+                    profile.check_use(args)
+                else:
+                    with self.assertRaisesRegex(QualificationError, "stale operator comparison"):
+                        profile.check_use(args)
+        self.exercise_install(change="last-second")
+
     def test_expiry_stops_activation_write_before_transport(self):
         def auth(client, *_args, **_kwargs):
             client.request("POST", "/unused")
@@ -834,6 +1031,7 @@ class ProfilingTests(unittest.TestCase):
         self.make_assets()
         self.result = self.run_tool(*self.options)
         self.exercise_install()
+        self.exercise_install(change="restart-ok")
         self.exercise_install(ordinary=True)
 
     def test_exact_raw_and_preview_join_rejects_corruption(self):
@@ -861,6 +1059,354 @@ class ProfilingTests(unittest.TestCase):
             raw[0]["sha256"] = "b" * 64
             with self.assertRaises(QualificationError):
                 native.exact_pairs(agent, 100, Mock(), raw, native.time.monotonic()+2)
+
+
+    def exercise_window(self, case, error=None, pairs=0, *, camera="W2", final=()):
+        args = self.use_review(self.result)
+        args.camera = camera
+        self.write_review(camera=camera)
+        size = profile.PROFILES[camera][1]
+        docker = Mock()
+        docker.native_arch.return_value = "arm64"
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+        args.root, args.output = work / "owned", work / "private"
+        path = work / "synthetic.db"
+        db = self.enterContext(contextlib.closing(sqlite3.connect(path)))
+        window = ReadbackWindow(self, db, path, case, size)
+        agent = Mock(catalog=path, admissions=path, sample=window.sample, s3=window.s3)
+        agent.ready.return_value = True
+        ownership = []
+
+        def install(params, runner, host, root, arch, instance, invocation, **hooks):
+            self.installed_app(docker, instance)
+            ownership.append((host, root, instance, native.silo._capture_directory_identity(root)[0]))
+            return agent, None, None, None, None, {"source": {}}, "app", None
+
+        def receiver(*args):
+            if case == "changed-peer" and len(window.members) == 12:
+                return None
+            return self.collector
+
+        with patch.object(native, "Docker", return_value=docker), \
+                patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
+                patch.object(native, "receiver", receiver), \
+                patch.object(native, "time", window), patch.object(native, "read_sample", window.poll), \
+                patch.object(native.silo, "admissions", window.journal), \
+                patch.object(native.silo, "check_root", return_value=args.root), \
+                patch.object(native.silo, "install_release", install), \
+                patch.object(native.silo, "cleanup_run", wraps=native.silo.cleanup_run) as cleanup:
+            if error:
+                with self.assertRaisesRegex(QualificationError, "^" + re.escape(error) + "$"):
+                    native.rehearse(args)
+                agent.ready.assert_not_called()
+            else:
+                native.rehearse(args)
+                agent.ready.assert_called_once()
+        ((host, root, instance, identity),) = ownership
+        self.assertIsNotNone(identity)
+        cleanup.assert_called_once_with(host, root, instance, expected_root_identity=identity)
+        docker.cleanup.assert_called_once()
+        self.assertFalse(root.exists())
+        self.assertTrue(path.is_file())
+        self.assertEqual(list(final), window.final_checks)
+        events = [json.loads(line) for line in (args.output / "rehearsal.jsonl").read_text().splitlines()]
+        self.assertTrue(all(e["qualification"] == "incomplete" for e in events))
+        expected = ["start", "installed"]
+        if case not in ("no-export", "first-at", "late-baseline", "high-water", "late-commit", "before-start",
+                        "missing-initial", "stale-initial"):
+            expected.append("baseline")
+            self.assertEqual((2, 2, 2*size), tuple(events[2][k] for k in ("cursor", "frames", "bytes")))
+        expected += ["readback"] * pairs
+        expected += ["cleanup", "aborted"] if error else ["ingress", "cleanup"]
+        self.assertEqual(expected, [e["kind"] for e in events])
+        reads = [e for e in events if e["kind"] == "readback"]
+        self.assertEqual([(i, f"{i*2:064x}", f"{i*2+1:064x}") for i in range(3, 3 + pairs)],
+                         [(e["sequence"], e["rawSha256"], e["previewSha256"]) for e in reads])
+        if error:
+            self.assertEqual("QualificationError", events[-1]["type"])
+            self.assertNotIn("ingress", [e["kind"] for e in events])
+            if case == "overrun":
+                self.assertEqual((7, 9), window.counts[window.polls-3:window.polls-1])
+                self.assertEqual([], window.members)
+            if case in ("cutoff-wait", "cutoff-export", "member-at", "cutoff-at", "cutoff-read"):
+                self.assertEqual(240000, window.ms - window.baseline)
+            if case in ("first-at", "no-export"):
+                self.assertEqual(65000, window.ms)
+        else:
+            self.assertCountEqual([f"p/{i}" for i in range(6, 18)], window.members)
+            self.assertEqual((6, 6*size, len(window.counts)),
+                             tuple(events[-2][k] for k in ("framesDelta", "bytesDelta", "exports")))
+            if case in ("cutoff-before", "member-before"):
+                self.assertEqual(239999, window.ms - window.baseline)
+
+    def test_end_to_end_synthetic_readback_window_and_deadlines(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        for case in ("normal", "first-before", "fresh-limit", "member-before", "cutoff-before"):
+            with self.subTest(case=case):
+                self.exercise_window(case, pairs=6, camera="W1" if case == "normal" else "W2",
+                                     final=("export", "journal"))
+        cases = {
+            "missing fresh ingress export or pairs": ("no-export", "cutoff-wait"),
+            "export deadline elapsed": ("first-at", "cutoff-export"),
+            "baseline was not aligned in time": ("late-baseline",),
+            "export does not match the journal high-water mark": ("high-water", "late-commit", "before-start"),
+            "overlapping or ambiguous capture window": ("overlap", "overrun"),
+            "missing initial export": ("missing-initial",),
+            "lost stream": ("lost",),
+            "stale stream": ("stale-initial",),
+            "lost, reset or replayed stream": ("reset",),
+            "admission loss or mutation": ("changed-prefix",),
+            "duplicate capture": ("duplicate-capture",),
+            "invalid admission": ("uncommitted",),
+            "noncontiguous admissions": ("gap",),
+        }
+        for error, variants in cases.items():
+            for case in variants:
+                with self.subTest(case=case):
+                    self.exercise_window(case, error)
+
+    def test_pair_refusals_abort_before_ingress(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        cases = {
+            "six-pair deadline elapsed": ("member-missing", "member-at", "member-late"),
+            "admission or product mismatch": ("third-role", "same-role", "raw-length", "raw-hash"),
+            "duplicate publication": ("duplicate", "reused"),
+            "missing exact member": ("no-batch", "ordinal", "groupId", "revisionId", "no-object", "sha256", "length"),
+            "synthetic exact read failed": ("failed-read",),
+            "readback timeout": ("cutoff-read", "cutoff-late"),
+        }
+        for error, variants in cases.items():
+            for case in variants:
+                with self.subTest(case=case):
+                    self.exercise_window(case, error, 5)
+        # observe rejects these before dispatching to exact_pairs.
+        rows = [{"capture": i} for i in range(6)]
+        for invalid in (rows[:5], rows[:5] + rows[:1]):
+            with self.assertRaisesRegex(QualificationError, "need six independent captures"):
+                native.exact_pairs(Mock(), 100, Mock(), invalid, 0)
+
+    def test_every_post_read_fence_aborts_without_ingress(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        self.exercise_window("changed-peer", "app, Collector or network changed", 6)
+        for case in ("new-final", "lost-final", "stale-final", "future-final"):
+            with self.subTest(case=case):
+                self.exercise_window(case, "window changed during readback", 6, final=("export",))
+        for case in ("extra-final", "changed-final", "lost-row", "cutoff-at", "cutoff-after"):
+            with self.subTest(case=case):
+                self.exercise_window(case, "window changed during readback", 6, final=("export", "journal"))
+
+
+class ReadbackWindow:
+    """Synthetic exports and S3 responses, real SQLite joins, locators and ledger. No installed evidence."""
+
+    def __init__(self, test, db, path, case, size):
+        self.test, self.case, self.db, self.size = test, case, db, size
+        self.catalog = self.publisher = self.admissions = path
+        self.read_admissions = native.silo.admissions
+        self.s3 = SimpleNamespace(bucket="synthetic", verify=self.verify)
+        self.objects, self.members, self.final_checks = {}, [], []
+        self.ms, self.polls, self.frames, self.wall_offset = 0, 0, 0, 0
+        self.baseline = 64999 if case == "first-before" else 30000
+        self.cutoff = self.baseline + 240000
+        self.counts = (2, 3, 5, 6, 8)
+        self.times = [self.baseline + i * 30000 for i in range(5)]
+        if case == "overrun":
+            self.counts, self.times = (2, 3, 5, 7, 9), [30000, 60000, 91000, 126000, 161000]
+        if case.startswith(("cutoff-", "member-")):
+            self.counts, self.times = tuple(range(2, 9)), [30000 + i * 35000 for i in range(7)]
+        db.executescript("""
+            CREATE TABLE raw_captures(raw_capture_row_id, capture_id, capture_sequence, payload_sha256,
+                                      payload_length, state, committed_unix_ms, exposure_started_unix_ms);
+            CREATE TABLE publications(group_id, revision_id, state, group_kind, manifest_json,
+                                      generation, sequence, record_index);
+            CREATE TABLE publication_members(group_id, revision_id, role, sha256, length);
+            CREATE TABLE journal_records(generation, sequence, record_index, record_type, rejection, record_json);
+            CREATE TABLE journal_operations(generation, sequence, sha256, version_id);
+        """)
+
+    def monotonic(self):
+        return self.ms / 1000
+
+    def time_ns(self):
+        return (self.test.epoch + self.ms + self.wall_offset) * 1_000_000
+
+    def sleep(self, seconds):
+        self.ms += int(seconds * 1000)
+        if self.case == "cutoff-wait":
+            self.ms = self.cutoff
+        if self.frames == 8 and self.case.startswith("member-"):
+            self.test.assertEqual(10, len(self.members))
+            if self.case != "member-missing":
+                self.ms = self.cutoff + {"member-before": -1, "member-at": 0, "member-late": 1}[self.case]
+                self.db.execute("UPDATE publications SET state='visible'")
+                self.db.commit()
+
+    def publish(self, number, role, length):
+        raw = role == "raw"
+        seq = number * 2 + int(not raw)
+        group = f"{number:032x}" if raw else f"product-{number}"
+        rev, kind = ("raw-1", "raw-capture") if raw else ("1", "processing-products")
+        identity = dict(groupId=group, revisionId=rev, groupKind=kind)
+        manifest = dict(identity, provenance={"retentionCaptureId": f"{number:032x}"})
+        sha = f"{seq:064x}"
+
+        def locator(key, size):
+            return dict(required=True, locator=dict(bucket="synthetic", key=key, versionId=f"v{seq}"),
+                        sha256=sha, length=size)
+
+        record = dict(identity, type="publish", manifest=locator(f"m/{seq}", 100),
+                      members=[locator(f"p/{seq}", length)])
+        self.objects[f"j/g000001/{seq:012}.json"] = (200, dict(generation=1, sequence=seq, records=[record]))
+        self.objects[f"m/{seq}"] = (100, manifest)
+        self.objects[f"p/{seq}"] = (length, None)
+        waiting = number == 8 and not raw and self.case.startswith("member-")
+        self.db.execute("INSERT INTO publications VALUES (?,?,?,?,?,1,?,0)",
+                        (group, rev, "pending" if waiting else "visible", kind, json.dumps(manifest), seq))
+        self.db.execute("INSERT INTO publication_members VALUES (?,?,?,?,?)", (group, rev, role, sha, length))
+        self.db.execute("INSERT INTO journal_records VALUES (1,?,0,'publish',NULL,?)", (seq, json.dumps(record)))
+        self.db.execute("INSERT INTO journal_operations VALUES (1,?,?,?)", (seq, sha, f"j{seq}"))
+        return sha
+
+    def admit(self, number):
+        started = self.test.epoch + (number - 1) * 20000
+        if number > 2:
+            started += self.baseline - 30000
+            if len(self.counts) == 7:
+                started += (number - 3) * 15000
+        sha = self.publish(number, "raw", self.size)
+        self.publish(number, "Preview", 4096)
+        self.db.execute("INSERT INTO raw_captures VALUES (?,?,?,?,?,'committed',?,?)",
+                        (number, f"{number:032x}", number, sha, self.size, started + 100, started))
+
+    def poll(self, address, size):
+        self.test.assertEqual((self.test.collector.address, self.size), (address, size))
+        case = self.case
+        self.polls += 1
+        if self.polls == 1:  # empty before installation
+            return None
+        if case == "no-export":
+            return None
+        index = self.polls - 2
+        if index == len(self.counts):
+            self.test.assertEqual(12, len(self.members))
+            self.final_checks.append("export")
+            if case == "lost-final":
+                return None
+            if case == "new-final":
+                later = self.last.received + 30000
+                self.ms += 30000
+                return native.Sample(self.last.exports+1, 9, self.last.starts, (later, later), later)
+            if case in ("fresh-limit", "stale-final"):
+                self.ms += 35000 if case == "fresh-limit" else 35001
+            if case == "future-final":
+                self.wall_offset = -1
+            if case == "extra-final":
+                self.ms += 11000
+                self.admit(9)
+            elif case == "changed-final":
+                self.db.execute("UPDATE raw_captures SET payload_sha256=? WHERE raw_capture_row_id=3", ("b"*64,))
+            elif case == "lost-row":
+                self.db.execute("DELETE FROM raw_captures WHERE raw_capture_row_id=8")
+            self.db.commit()
+            return self.last
+        self.ms = self.times[index]
+        count = self.counts[index]
+        for number in range(self.frames + 1, count + 1):
+            self.admit(number)
+        self.frames = count
+        stamp = self.test.epoch + self.ms
+        if index == 0:
+            if case == "missing-initial":
+                self.ms += 5001
+            if case == "stale-initial":
+                self.ms += 35001
+            if case == "high-water":
+                self.db.execute("DELETE FROM raw_captures WHERE raw_capture_row_id=2")
+            if case == "before-start":
+                self.db.execute("UPDATE raw_captures SET exposure_started_unix_ms=? WHERE raw_capture_row_id=1",
+                                (self.test.epoch-1,))
+            if case == "late-commit":
+                self.db.execute("UPDATE raw_captures SET committed_unix_ms=? WHERE raw_capture_row_id=2", (stamp+1,))
+        if index == 1:
+            if case == "lost":
+                return None
+            if case == "reset":
+                count = 1
+            if case == "changed-prefix":
+                self.db.execute("UPDATE raw_captures SET payload_sha256=? WHERE raw_capture_row_id=1", ("a"*64,))
+            if case == "overlap":
+                self.db.execute("UPDATE raw_captures SET exposure_started_unix_ms=? WHERE raw_capture_row_id=3",
+                                (self.test.epoch + self.baseline,))
+            if case == "duplicate-capture":
+                self.db.execute("UPDATE raw_captures SET capture_id=? WHERE raw_capture_row_id=3", (f"{1:032x}",))
+            if case == "gap":
+                self.db.execute("UPDATE raw_captures SET capture_sequence=4 WHERE raw_capture_row_id=3")
+            if case == "uncommitted":
+                self.db.execute("UPDATE raw_captures SET state='pending' WHERE raw_capture_row_id=3")
+        self.db.commit()
+        self.last = native.parse_sample(self.test.sample(index+1, count, stamp=stamp, bytes_value=count*size), size)
+        return self.last
+
+    def journal(self, path):
+        rows = self.read_admissions(path)
+        if self.final_checks:
+            self.final_checks.append("journal")
+            if self.case in ("cutoff-before", "cutoff-at", "cutoff-after"):
+                self.ms = self.cutoff + {"cutoff-before": -1, "cutoff-at": 0, "cutoff-after": 1}[self.case]
+        elif self.frames == 2:
+            if self.case == "first-at":
+                self.ms = 65000
+            if self.case == "late-baseline":
+                self.ms += 5001
+        elif self.case == "cutoff-export" and self.frames == 8:
+            self.ms = self.cutoff
+        return rows
+
+    def sample(self, cursor):
+        batch = native.silo.Agent.sample(self, cursor)
+        if len(self.members) == 11:
+            if self.case == "no-batch":
+                return []
+            if self.case == "no-object":
+                batch[0]["objects"].pop()
+            if self.case in ("ordinal", "groupId", "revisionId"):
+                batch[0][self.case] = 42
+            if self.case in ("sha256", "length"):
+                batch[0]["objects"][1][self.case] = 42
+        return batch
+
+    def verify(self, locator, *, document, recovery_deadline):
+        self.test.assertEqual(self.cutoff / 1000, recovery_deadline)
+        key = locator["key"]
+        result = self.objects[key]
+        self.test.assertEqual(document, result[1] is not None)
+        if not document:
+            self.members.append(key)
+            if len(self.members) == 10:
+                if self.case in ("duplicate", "reused"):
+                    seq = 16 if self.case == "duplicate" else 14
+                    self.db.execute("UPDATE publications SET sequence=? WHERE sequence=17", (seq,))
+                if self.case == "third-role":
+                    self.db.execute("INSERT INTO publication_members SELECT * FROM publication_members "
+                                    "WHERE group_id='product-8'")
+                if self.case == "same-role":
+                    self.db.execute("DELETE FROM publication_members WHERE group_id='product-8'")
+                    self.db.execute("INSERT INTO publication_members SELECT * FROM publication_members "
+                                    "WHERE group_id=?", (f"{8:032x}",))
+                if self.case == "raw-length":
+                    self.db.execute("UPDATE publication_members SET length=1 WHERE group_id=?", (f"{8:032x}",))
+                if self.case == "raw-hash":
+                    self.db.execute("UPDATE publication_members SET sha256=? WHERE group_id=?", ("a"*64, f"{8:032x}"))
+                self.db.commit()
+            if len(self.members) == 12:
+                if self.case in ("cutoff-read", "cutoff-late"):
+                    self.ms = self.cutoff + int(self.case == "cutoff-late")
+                if self.case == "failed-read":
+                    raise QualificationError("synthetic exact read failed")
+        return result
 
 
 if __name__ == "__main__":

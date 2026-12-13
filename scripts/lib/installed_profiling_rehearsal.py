@@ -1,6 +1,7 @@
 """One authorized disposable Linux install, six exact readbacks, then teardown. Never profile a site."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import sys
 import tarfile
 import time
@@ -76,6 +78,50 @@ def receiver(docker, identity, kit, camera, app=None):
     return Receiver(name, network["Id"], str(address), str(peer), env["HVO244_PROBE"], item["State"]["StartedAt"])
 
 
+# Fresh Silo install after owner bootstrap (ComposeDeployment.Render,
+# SiloRuntimeProfile.CameraAgentSettings and SiloInstallation). No archive,
+# retained catalog selection, password file or external replay runner.
+INSTALLER_KEYS = frozenset({
+    "CameraAgent__ConfigFilePath", "CameraAgent__RawIngressRoot", "CameraAgent__InstallerNightlyDefaults",
+    "CameraAgent__Observatory__LatitudeDegrees", "CameraAgent__Observatory__LongitudeDegrees",
+    "CameraAgent__Observatory__ElevationMeters", "CameraAgent__Observatory__TimeZoneId",
+    "CameraAgent__DeploymentLocation__LocationId", "CameraAgent__DeploymentLocation__Source",
+    "CameraAgent__DeploymentLocation__SourceKind", "CameraAgent__DeploymentLocation__EffectiveFromUtc",
+    "CameraAgent__ProcessingGraphs__ReplayProfile", "CameraAgent__ProcessingGraphs__LocalRunner__SocketPath",
+    "CameraAgent__ProcessingGraphs__LocalRunner__AuthorizationKeyFile",
+    "Catalog__Root", "Catalog__RequiredCatalogId", "Catalog__RequiredPackageKind", "Catalog__RequiredPackageVersion",
+    "LocalIdentity__AdminEmail", "LocalIdentity__CookieName", "LocalIdentity__DatabasePath",
+    "LocalIdentity__AllowMissingAdminPassword", "InstallationVerification__Token", "LifecycleControl__Token",
+    "DeviceProvisioning__StateDirectory", "CameraAgent__FirstBootPause__Id",
+    "CameraAgent__Silo__StateContract", "CameraAgent__Silo__Endpoint", "CameraAgent__Silo__Bucket",
+    "CameraAgent__Silo__StoreId", "CameraAgent__Silo__StorageBindingId", "CameraAgent__Silo__WriterGeneration",
+    "CameraAgent__Silo__AccessKey", "CameraAgent__Silo__SecretKey",
+})
+
+
+def installer_inventory(instance, additions):
+    # Compare exact directory entries before opening any setting. Case aliases
+    # can change .NET configuration even on a case-sensitive filesystem.
+    directory = private(canonical(instance / "config/secrets"))
+    fd = os.open(directory, assets.DIRECTORY_FLAGS)
+    try:
+        before = assets.fingerprint(os.fstat(fd))
+        expected = INSTALLER_KEYS.union(additions)
+        require(set(os.listdir(fd)) == expected, "unexpected held settings inventory")
+        generated = {}
+        for name in expected:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                    and not info.st_mode & 0o077, "unsafe held setting")
+            if name in INSTALLER_KEYS:
+                # Pin metadata only. Never copy installer credentials into evidence.
+                generated[name] = assets.fingerprint(info)
+        require(assets.fingerprint(directory.lstat()) == before, "held settings directory changed")
+        return before[:2], generated
+    finally:
+        os.close(fd)
+
+
 def configure(instance, collector, camera, mode, level):
     settings = private(canonical(instance / "config/secrets"))
     expected = {"Telemetry__ProductionProfiling": mode,
@@ -111,6 +157,18 @@ class UseGuard:
         require(hashlib.sha256(self.camera_bytes).hexdigest() == self.plan["files"][name], "camera changed")
         self.instance = None
         self.settings = {}
+
+    def hold(self, instance):
+        self.instance = instance
+        self.generated = installer_inventory(instance, ())
+        self.verify()
+
+    def configure_held(self, collector):
+        self.verify()
+        self.settings = configure(self.instance, collector, self.args.camera, "Enabled", self.plan["logLevel"])
+        self.verify()
+        directory = self.instance / "config/secrets"
+        self.snapshots[directory] = snapshot(directory)
 
     def staged(self, root, install, release, catalog, source):
         self.verify()
@@ -151,6 +209,8 @@ class UseGuard:
         require(operator_inputs(self.args, self.plan)[0] == self.check and load_kit(self.args) == self.plan,
                 "profiling inputs changed")
         if self.instance is not None:
+            require(installer_inventory(self.instance, self.settings) == self.generated,
+                    "installer settings changed")
             require(private_data(canonical(self.instance / silo.FIXTURE_CAMERA_FILE)) == self.camera_bytes,
                     "installed fixture changed")
             for key, expected in {"CameraAgent__ConfigFilePath": silo.FIXTURE_CAMERA_PATH, **self.settings}.items():
@@ -326,9 +386,47 @@ def observe(agent, size, ledger, collector, verify_peer, held):
         time.sleep(1)
 
 
-def rehearse(args):
+class RehearsalStopped(BaseException):
+    """An operator stop or the outer deadline must escape transient request retries."""
+
+
+class StopHandler:
+    def __init__(self):
+        self.deferred = False
+        self.requested = False
+        self.armed = False
+
+    def __call__(self, _signum, _frame):
+        if not self.requested:
+            self.requested = True
+            if not self.deferred:
+                raise RehearsalStopped
+
+    @contextmanager
+    def defer(self):
+        # Finish binding the owned root or scrubbing it before unwinding.
+        pending = self.requested
+        self.deferred = True
+        try:
+            yield
+        finally:
+            self.deferred = False
+        if self.requested and not pending:
+            raise RehearsalStopped
+
+    def disarm(self):
+        if self.armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            self.armed = False
+
+
+COMMAND_SECONDS = 900
+
+
+def rehearse(args, stop=None):
     silo.check_python()
-    runner = Commands(900)
+    stop = stop or StopHandler()
+    runner = Commands(COMMAND_SECONDS)
     guard = UseGuard(args)
     plan = guard.plan
     package = plan["package"]
@@ -371,11 +469,9 @@ def rehearse(args):
         require(not item["State"]["Running"] and
                 source["cameraFixtureSha256"] == plan["files"][camera.name], "held instance changed")
         require(inspect_receiver() == collector, "Collector changed")
-        guard.instance = path
-        guard.verify()
+        guard.hold(path)
         docker.run("network", "connect", "--ip", collector.peer, collector.network, app)
-        guard.verify()
-        guard.settings = configure(path, collector, args.camera, "Enabled", plan["logLevel"])
+        guard.configure_held(collector)
 
     guard.verify()
     output.mkdir(mode=0o700)
@@ -383,10 +479,12 @@ def rehearse(args):
     try:
         evidence.write({"kind": "start", "planSha256": args.plan_sha256, "camera": args.camera,
                         "invocation": invocation})
-        root.mkdir(mode=0o700)
-        identity, _ = silo._capture_directory_identity(root)
+        identity = None
         try:
-            signal.setitimer(signal.ITIMER_REAL, max(.001, runner.deadline - time.monotonic()))
+            with stop.defer():
+                root.mkdir(mode=0o700)
+                identity, _ = silo._capture_directory_identity(root)
+                require(identity is not None, "missing owned root identity")
             (root / "docker").mkdir()
             agent, _, _, _, _, state, app, _ = silo.install_release(
                 install, runner, docker, root, arch, instance, invocation, prepare_held=while_held, profiling=guard)
@@ -411,9 +509,11 @@ def rehearse(args):
                     int(datetime.fromisoformat(started).timestamp() * 1000))
             require(agent.ready(), "lost Silo readiness")
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            silo.cleanup_run(docker, root, instance, expected_root_identity=identity)
-            evidence.write({"kind": "cleanup", "completed": True})
+            with stop.defer():
+                stop.disarm()
+                if identity is not None:
+                    silo.cleanup_run(docker, root, instance, expected_root_identity=identity)
+                    evidence.write({"kind": "cleanup", "completed": True})
     except BaseException as error:
         evidence.write({"kind": "aborted", "type": type(error).__name__})
         raise
@@ -430,16 +530,21 @@ def main():
     parser.add_argument("--camera", required=True, choices=PROFILES)
     args = parser.parse_args()
 
-    def stop(_signum, _frame):
-        raise InterruptedError
-
-    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
-        signal.signal(sig, stop)
+    stop = StopHandler()
+    previous = {}
     try:
-        rehearse(args)
-    except Exception as error:
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
+            previous[sig] = signal.signal(sig, stop)
+        stop.armed = True
+        signal.setitimer(signal.ITIMER_REAL, COMMAND_SECONDS)
+        rehearse(args, stop)
+    except (RehearsalStopped, Exception) as error:
         print("Installed rehearsal stopped:", type(error).__name__, file=sys.stderr)
         return 1
+    finally:
+        stop.disarm()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     print("Six exact pairs and matching ingress counters. Qualification incomplete.")
     return 0
 

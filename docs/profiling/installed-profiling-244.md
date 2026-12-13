@@ -176,12 +176,16 @@ to detect intervening changes without rehashing the large archives at
 every step.
 
 Fixture setup and activation consume the same verified camera bytes.
-After setup the installed file must match those bytes exactly. The
-selected configuration path and the profiling settings written while held
-must still match before start, activation and first resume. A late refusal
-can leave evidence of earlier actions. The driver attempts owned cleanup
-even on expiry. Check the private ledger for cleanup and abort records and
-reconcile any incomplete cleanup before retry.
+After setup the installed file must match those bytes exactly. While
+stopped, the driver requires the exact 34 KeyPerFile entries generated
+for a fresh, post-bootstrap Silo install with in-process replay. It pins
+the files by identity and metadata without recording their contents. Only
+eight additions are allowed for profiling and logging, OTLP transport,
+export interval and resource identity. Before start, activation, operator
+writes, restart and first resume it checks the inventory, the selected
+configuration path and all eight values. Extra settings, case aliases,
+per-signal endpoints and TLS overrides fail the run. Stop and reconcile a
+different installer layout before proceeding.
 
 These are local checks at specific boundaries. They cannot prevent a race
 between the last check and a file open or external action, interrupt an
@@ -270,12 +274,24 @@ An inconclusive run needs a fresh installation. The observer sees only
 this bounded interval. It assumes a trusted local daemon and bridge and
 cannot authenticate a hostile host or attest the installed TLS path offline.
 
-Overall deadline 900 s plus bounded teardown. Its private JSONL
-survives errors. Inspect the final cleanup record, confirm no instance
-resources, grants or temporary mounts remain, retire the external receiver
-and destroy the test key. A kill, ambiguous cleanup or missing counter
-requires reconciliation by invocation ID before retry. **No overhead
-percentile, outage clearance or physical approval follows from these six.**
+The 900 s command deadline covers preflight through observation. SIGINT,
+SIGHUP, SIGTERM and the deadline interrupt readiness and health retries.
+If a stop arrives while recording the disposable root's identity or
+scrubbing owned files, the driver finishes that step before reporting
+failure. Teardown has its own budget. A late refusal can leave evidence
+of earlier actions. Inspect the private JSONL for cleanup and abort
+records. A kill, ambiguous cleanup or missing counter requires
+reconciliation by invocation ID before retry.
+
+After **each invocation**, including failures, retire its receiver and
+bridge, revoke its grants, discard the probe and remove temporary key
+copies and mounts. Confirm no instance resources remain. Keep the test
+key under owner control outside the kit and evidence. Destroy it at
+the end of the approved disposable lab window or sooner on revocation.
+Each invocation still needs independent approval, a fresh receiver, a
+matching certificate and normal package trust.
+**No overhead percentile, outage clearance or physical approval follows
+from these six.**
 
 ## Phase 3 — smallest meaningful installed comparisons
 
