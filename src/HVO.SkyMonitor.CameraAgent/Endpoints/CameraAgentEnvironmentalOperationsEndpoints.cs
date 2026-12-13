@@ -191,6 +191,10 @@ internal static class CameraAgentEnvironmentalOperationsEndpoints
         {
             return Results.Problem(statusCode: StatusCodes.Status403Forbidden, title: "The acquisition command is not authorized.");
         }
+        if (!CameraAgentCredentialAccess.IsForgeryProtected(context))
+        {
+            return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "The acquisition command is invalid.");
+        }
         try
         {
             return Results.Ok(await service.AcquireAsync(
