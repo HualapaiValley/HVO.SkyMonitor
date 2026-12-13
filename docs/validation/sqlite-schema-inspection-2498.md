@@ -2,12 +2,49 @@
 
 At `e6399c1518b6d03dd89c87430a9bdd6374950239` the three owners read
 `sqlite_schema` in type and name order. They disagree on which rows count
-and how to compare them. The candidate keeps all three production paths
-unchanged. The 31 cases at `a5354db2d03b59c14f7ff21015ad26f00db5604e`,
+and how to compare them. [#2498](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2498)
+kept all three production paths unchanged. The 31 cases at `a5354db2d03b59c14f7ff21015ad26f00db5604e`,
 six Silo startup cases and 20 replacement cases characterize the original
 code on disposable databases. Each versioned fixture starts with its owner's
 version 1 schema and application ID (#2179). The installer column refers
 only to the raw-ingress finding in preflight.
+
+## Current Silo protection (#2511)
+
+Silo checks the committed schema and binding before startup, rebuild,
+replacement and recovery. An ordinary foreign table and `sqliteXforeign`
+both cause refusal. An unversioned input reports `unversioned schema objects`.
+An extra object in a previously accepted v1 database reports `a drifted schema`.
+Neither the version nor a verified replay prefix permits replacing that file.
+The [compatibility decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2511#issuecomment-7658499068)
+requires [manual preservation of originals](../runbooks/cameraagent-silo-runtime.md#preserve-a-refused-silo-database).
+The installer and journal retain their own policies.
+
+The 37 Silo rows below keep the original inputs. Both wildcard rows in the
+admission comparison now require the same diagnostic as the ordinary name.
+All six startup, twelve rebuild or pending replacement and four split retirement
+rows must refuse and retain the input through a fresh open. That includes a
+committed WAL whose table and row are invisible in the main file alone.
+The four bound, empty and mismatched controls still distinguish installation,
+restoration and refusal. A valid rebuild exercises both swap boundaries.
+
+Additional tests check installed readiness and catalog initialization with
+a pending replacement, after retirement and after installation while the
+retired copy remains. A live reader can advance SQLite WAL read marks.
+Paired read-only controls on a one-frame WAL bound that observation to
+byte 104 of live shared memory. All other bytes and names must match,
+including stale shared memory and every durable sidecar. See the
+[recovery cases](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2511#issuecomment-7664129587)
+and the [retry observations](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2511#issuecomment-7660994587).
+
+## Historical comparison before #2511
+
+The following tables record the old behavior on disposable files at
+[`f59713ebc225737b50f9969a1331f85f2c083e33`](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/f59713ebc225737b50f9969a1331f85f2c083e33/docs/validation/sqlite-schema-inspection-2498.md).
+[Linux validation of `9f0b8ca7e1f11704fa7771096da6cf6374dca3fb`](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2498#issuecomment-7663393869)
+recorded the original test identities and seven losses before
+[the merge](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2510#issuecomment-7665019531).
+The preservation requirements above supersede the old Silo adoption and loss outcomes.
 
 | Input | Installer | Silo catalog | Raw journal |
 | --- | --- | --- | --- |
@@ -25,7 +62,7 @@ The installer can report compatibility for a v1 schema the journal refuses.
 These are separate disposable tests. A same-file sequence and operator
 impact remain with #2515. No installed restart loop was observed.
 
-## Silo catalog inspection and writable startup
+### Historical Silo catalog inspection and writable startup
 
 Each of the six cases calls `SiloSqlite.InspectAsync` on the source and
 then starts two fresh `SiloCatalogIndex` instances with `InitializeAsync`.
@@ -44,28 +81,25 @@ and the table and row after WAL replay. The stray `-shm` contains only
 refusal preserve the source file set and exact bytes. Refusals report
 `SiloFormatRefusedException` with `unversioned schema objects`.
 
-Adoption is an existing hazard. Writable startup changes the main file,
-retains the foreign table and row, adds the catalog schema, stamps
-`0x48534349` and version 1, and writes the format, storage binding, zero
-cursor and genesis authority. Only the WAL-mode main file remains after
-close. Inspection then returns true. Both that inspection and a second
-startup leave the closed file byte-identical. This records existing behavior
-without endorsing adoption or changing #2179.
+On the old adoption path, writable startup changed the main file,
+retained the foreign table and row, added the catalog schema, stamped
+`0x48534349` and version 1, and wrote the format, storage binding, zero
+cursor and genesis authority. Only the WAL-mode main file remained after
+close. Inspection then returned true. Both that inspection and a second
+startup left the closed file byte-identical.
 
-## Silo catalog rebuild and interrupted replacement
+### Historical Silo catalog rebuild and interrupted replacement
 
 **Release risk under [#2511](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2511#issuecomment-7657364546).**
-The existing code can delete the only copy of the foreign table and its
-`keep` row in the target directory. This includes a sidecar-free file
-that ordinary startup refuses. The tests record this hazard on disposable
-inputs. The preservation contract, compatibility decision and operator
-recovery for existing files remain open before release sign-off.
+The original implementation deleted the only copy of the foreign table and
+its `keep` row in the target directory. This included a sidecar-free file
+that ordinary startup refused.
 
 The twelve comparisons use the same six unversioned inputs as startup.
 `SiloCatalog.RebuildAsync` has valid empty writer evidence.
 `SiloCatalogFiles.RecoverAsync` starts with a complete, bound
 `.replacement` captured from a separate rebuild interrupted at
-`AfterReplacementReady`. Both calls ignore a false live inspection result.
+`AfterReplacementReady`. Both calls ignored a false live inspection result.
 
 | Live table | Sidecar | Rebuild | Recovery with replacement | Fresh catalog open |
 | --- | --- | --- | --- | --- |
@@ -119,21 +153,20 @@ changes at least one decision above.
   [#2512](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2512)
   tracks those cases across snapshot readers and valid-header page
   damage at the three admission boundaries.
-- Silo's pre-open probe for a sidecar-free zero header uses GLOB.
-  A recovery sidecar routes startup through `SiloSqlite.InspectAsync`
-  on a private copy. Both that check and the writable creation transaction
-  use LIKE and overlook `sqliteXforeign`. A false result means the copy
-  looks empty to that check. Versioned comparisons skip null SQL, compare
-  exact delimited definitions in order and verify the metadata binding.
+- The original Silo startup used GLOB for one pre-open check and LIKE
+  for private inspection and creation. The versioned comparison also
+  skipped null SQL. Under #2511 the same Silo schema check governs
+  inspection and transactional validation. It compares the ordered
+  definitions, including implicit indexes, with SQLite's output for the
+  supported DDL and recognizes specific engine-maintained tables. An
+  arbitrary name prefix never hides a user object.
 - `SqliteRawCaptureJournal` uses GLOB throughout, normalizes the SQL,
   compares definitions by name and permits specified shared objects.
   The initial read uses one deferred read-only snapshot with checkpoint on
   close disabled (#722). Writable startup owns its own identity recheck,
   WAL configuration and lane policy transactions.
 
-Silo already uses `SqliteSchemaBaseline.CheckBeforeOpen` for the
-sidecar-free probe. Reusing its literal-prefix emptiness test for private
-inspection would change the decisions above. Deployment.Cli links selected
+A literal-prefix emptiness check alone cannot verify a v1 schema. Deployment.Cli links selected
 source files but has no project reference to CameraAgent.Common. Linking
 another file would still require an independent frozen fingerprint and
 distinct copy and retry rules.

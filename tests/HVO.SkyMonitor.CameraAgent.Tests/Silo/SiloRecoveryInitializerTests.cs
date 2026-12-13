@@ -15,6 +15,48 @@ public sealed class SiloRecoveryInitializerTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
+    [DataRow("catalog")]
+    [DataRow("publication")]
+    [DataRow("replacement")]
+    public async Task RefusedInputStopsRecoveryBeforeAnyGenerationOrWitnessWrite(string source)
+    {
+        var token = TestContext.CancellationToken;
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("silo-preserve");
+        try
+        {
+            var bucket = new SiloInfrastructureFixture.Bucket();
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration).Build();
+            var settings = SiloInstalledSettings.ReadHostConfiguration(configuration);
+            var statePath = Path.Combine(root, ".silo");
+            var witnessMount = Directory.CreateDirectory(Path.Combine(root, "witness")).FullName;
+            using (var silo = SiloStateRoot.Acquire(statePath))
+            {
+                var state = new SiloPublicationState(silo.PublicationDatabasePath, settings.Binding, TimeProvider.System);
+                await state.InitializeAsync(token).ConfigureAwait(false);
+                var path = source switch
+                {
+                    "publication" => state.Path,
+                    "replacement" => SiloCatalogFiles.Replacement(silo.IndexDatabasePath),
+                    _ => silo.IndexDatabasePath
+                };
+                await SiloDatabaseOwnershipTests.ExecuteAsync(path, SiloDatabaseOwnershipTests.Foreign, token).ConfigureAwait(false);
+            }
+            var files = SiloDatabaseOwnershipTests.Capture(statePath);
+            var error = await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(() => SiloRecoveryInitializer.OpenAsync(
+                new CameraAgentHostOptions { RawIngressRoot = root }, configuration, Guid.NewGuid(), "replacement-daemon",
+                1, TimeProvider.System.GetUtcNow(), witnessMount, Path.Combine(root, "no-archive-takeover"), token,
+                new SiloInstalledStore(settings, bucket.Store, static _ => ValueTask.FromResult(true)))).ConfigureAwait(false);
+            Assert.AreEqual(source == "publication" ? "a drifted schema" : "unversioned schema objects", error.Found);
+            Assert.IsEmpty(Directory.EnumerateFileSystemEntries(witnessMount));
+            SiloDatabaseOwnershipTests.AssertUnchanged(statePath, files);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task OpenAsync_HoldsExpiryAndPreservesTheJournaledLegacyManifestRule()
     {
         var token = TestContext.CancellationToken;

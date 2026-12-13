@@ -359,6 +359,14 @@ The database baselines have two phases.
 Earlier and unrecognized database versions stop at startup with a “fresh install required”
 diagnostic. The baseline does not adopt or convert those databases. [#2179](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2179)
 
+For Silo, the application ID, version and binding alone do not establish ownership. The
+publication, catalog and archive work databases must also match their complete supported
+schemas, including indexes and triggers. Starting with 0.10.0-beta.5, a database that an
+earlier build accepted alongside foreign objects can therefore stop startup, recovery,
+rebuild or archive work even if it reports version 1. This changes acceptance without
+changing the schema version or migrating data. Preserve the entire original state before
+following the [Silo refusal procedure](runbooks/cameraagent-silo-runtime.md#preserve-a-refused-silo-database).
+
 The following table lists the CameraAgent-owned SQLite files under the instance state root. SQLite
 versions use `PRAGMA user_version` unless the table gives a different marker. Application IDs and
 binding records distinguish a baseline store from other databases with the same version number.

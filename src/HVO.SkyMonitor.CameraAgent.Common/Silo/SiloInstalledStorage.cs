@@ -27,7 +27,6 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     private readonly ISiloGenerationWitness _generationWitness;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _initialization = new(1, 1);
-    private readonly bool _publicationStateExisted;
     private bool _localInitialized;
     private bool _captureControlFloorVerified;
     private bool _bindingVerified;
@@ -56,7 +55,6 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             Binding = settings.Binding;
             _writerGeneration = settings.WriterGeneration;
             _generationWitness = SiloLocalGenerationAuthority.Read(_root.Root, Binding, _writerGeneration, settings.WriterAuthoritySha256);
-            _publicationStateExisted = File.Exists(_root.PublicationDatabasePath);
             Spool = payloadSpool ?? new SiloFilePayloadSpool(_root, settings.MaximumStagedBytes, settings.MaximumStagedFiles);
             _installed = installedStore ?? new(settings);
             State = new(_root.PublicationDatabasePath, Binding, clock);
@@ -199,8 +197,13 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             await _installed.VerifyAsync(cancellationToken).ConfigureAwait(false);
             if (!_localInitialized)
             {
-                // Do not create a replacement writer DB for a bucket that already contains a journal.
-                if (!_publicationStateExisted)
+                // Prove both owners and all pending catalog files before either initializer writes.
+                var metadata = SiloPublicationState.BindingMetadata(Binding);
+                var hasWriter = await SiloSqlite.InspectAsync(State.Path, SiloPublicationState.Format, metadata,
+                    _root.Root.Path, cancellationToken).ConfigureAwait(false);
+                await SiloCatalogFiles.PreflightAsync(Index.Path, SiloCatalogIndex.Format, metadata, cancellationToken).ConfigureAwait(false);
+                // An empty file is no more evidence of a surviving writer than a missing one.
+                if (!hasWriter)
                 {
                     await foreach (var _ in _installed.Store.ListKeysAsync(SiloObjectNamespace.JournalPrefix, null, cancellationToken)
                         .ConfigureAwait(false))
@@ -211,6 +214,14 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
                 await State.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 await Index.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 _localInitialized = true;
+            }
+            else
+            {
+                // A cached readiness flag is not proof that the file still belongs to this instance.
+                if (SiloCatalogFiles.HasRecoveryFiles(Index.Path))
+                    await SiloCatalogFiles.PreflightAsync(Index.Path, SiloCatalogIndex.Format,
+                        SiloPublicationState.BindingMetadata(Binding), cancellationToken).ConfigureAwait(false);
+                using var verified = await Index.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             }
 
             var head = await State.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
@@ -240,7 +251,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             }
             Volatile.Write(ref _bindingVerified, true);
         }
-        catch (Exception exception) when (exception is SiloConflictException or SiloDataException)
+        catch (Exception exception) when (exception is SiloConflictException or SiloDataException or IOException or SqliteException)
         {
             Volatile.Write(ref _bindingVerified, false);
             throw;

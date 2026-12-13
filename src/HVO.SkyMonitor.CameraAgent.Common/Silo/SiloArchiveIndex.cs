@@ -54,18 +54,21 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
             sha256 TEXT
         ) STRICT;
         INSERT INTO archive_prefix VALUES(1, 0, NULL);
-        """, "Silo archive work index");
+        """, "Silo archive work index") { OptionalMetadataKey = "prefixGeneration" };
+
+    private readonly SiloDatabase _database = new(path, Format, Metadata(marker));
+
+    private static Dictionary<string, string> Metadata(SiloArchiveMarker archive) => new(StringComparer.Ordinal)
+    {
+        ["sourceBinding"] = archive.SourceBindingId,
+        ["store"] = archive.StoreId,
+        ["bucket"] = archive.Bucket
+    };
 
     internal async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
-        var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["sourceBinding"] = marker.SourceBindingId,
-            ["store"] = marker.StoreId,
-            ["bucket"] = marker.Bucket
-        };
-        await CheckBeforeOpenAsync(path, Format, metadata, cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        var metadata = Metadata(marker);
+        using var connection = await OpenForInitializationAsync(path, Format, metadata, cancellationToken).ConfigureAwait(false);
         await EnsureSchemaAsync(connection, Format, metadata, cancellationToken).ConfigureAwait(false);
         // Older terminal rows have no proof that all required copies expired and any local expiry joined the prefix.
         await ExecuteAsync(connection, null, """
@@ -76,11 +79,16 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal bool Matches(SiloArchiveMarker archive) => marker == archive;
 
+    internal async ValueTask VerifyExistingAsync(CancellationToken cancellationToken)
+    {
+        using var verified = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     internal static bool IsReplicaVersionPending(string? reason) => ReplicaVersionPendingReasons.Contains(reason, StringComparer.Ordinal);
 
     internal async ValueTask ClampReplicaRetryDeadlinesAsync(DateTimeOffset deadline, CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         // A reachable receipt with attempts still recorded is waiting for a replacement to join the prefix.
         await ExecuteAsync(connection, null, """
             UPDATE archive_work SET next_ticks = $deadline
@@ -92,7 +100,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask ResumeUnavailableRetriesAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, null, """
             UPDATE archive_work SET next_ticks = $now
             WHERE state = 'blocked' AND next_ticks > $now
@@ -102,7 +110,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask DiscoverAsync(SiloCatalogIndex index, int limit, CancellationToken cancellationToken)
     {
-        using var destination = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var destination = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         (long Generation, long Sequence, int Index) after = (0, 0, 0);
         using (var cursor = CreateCommand(destination, null, """
             SELECT generation, sequence, record_index FROM archive_work ORDER BY generation DESC, sequence DESC, record_index DESC LIMIT 1;
@@ -142,7 +150,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask<IReadOnlyList<SiloArchiveWork>> ReadDueAsync(DateTimeOffset now, int limit, CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         // Bound each queue using archive_due before interleaving by rank. Either queue can fill unused slots.
         using var command = CreateCommand(connection, null, """
             WITH fresh AS (
@@ -175,7 +183,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask<bool> HasDueAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         using var command = CreateCommand(connection, null, """
             SELECT EXISTS(SELECT 1 FROM archive_work WHERE state <> 'policy-expired' AND next_ticks BETWEEN 0 AND $now);
             """, ("$now", Ticks(now)));
@@ -186,7 +194,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
         SiloCommittedSegment? receipt, DateTimeOffset verifiedUtc, bool resetAttempts, CancellationToken cancellationToken,
         SiloJournalPosition? expiryPosition = null)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         if (state == "policy-expired")
         {
             var (prefix, _) = await ReadPrefixAsync(connection, null, cancellationToken).ConfigureAwait(false);
@@ -213,7 +221,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask<(SiloJournalPosition Position, string? Sha256)> ReadPrefixAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         return await ReadPrefixAsync(connection, null, cancellationToken).ConfigureAwait(false);
     }
 
@@ -240,7 +248,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask SavePrefixAsync(SiloJournalPosition position, string sha256, CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         using var transaction = BeginImmediate(connection);
         var (previous, previousSha256) = await ReadPrefixAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (position == previous && sha256 == previousSha256)
@@ -263,7 +271,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1849", Justification = "SQLite exposes deferred read transactions through this overload.")]
     internal async ValueTask<SiloArchiveBacklog> ReadBacklogAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         using var transaction = connection.BeginTransaction(deferred: true);
         var (prefix, _) = await ReadPrefixAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         using var aggregate = CreateCommand(connection, transaction, """
@@ -305,7 +313,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask<TimeSpan> ReadOldestDueReceiptAgeAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         using var due = CreateCommand(connection, null, """
             SELECT MIN(created_ticks) FROM archive_work
             WHERE state <> 'policy-expired' AND state <> 'reachable' AND next_ticks BETWEEN 0 AND $now;
@@ -316,7 +324,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask<CameraAgentSiloArchivePublication?> FindAsync(string groupId, string revisionId, CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        using var connection = await _database.OpenExistingAsync(cancellationToken).ConfigureAwait(false);
         using var command = CreateCommand(connection, null, """
             SELECT group_id, revision_id, generation, sequence, record_index, receipt_generation, receipt_sequence, receipt_version, receipt_sha256,
                 verified_ticks, state, reason FROM archive_work WHERE group_id = $group AND revision_id = $revision;

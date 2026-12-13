@@ -3,13 +3,12 @@ using HVO.SkyMonitor.LocalFiles;
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 /// <summary>
-/// Staged replacement of the catalog file (#1965 4.6). A rebuild writes <c>.building</c>; when complete and synced it is
-/// renamed to <c>.replacement</c>, so that name exists only for a complete catalog. The live catalog is retired by
-/// rename, main file first and then its WAL, so its committed pages are never separated from it and nothing can open a
-/// half-moved pair; then the replacement is installed and the retired files are deleted. <see cref="RecoverAsync"/>
-/// runs before the catalog is opened or rebuilt: it proves every catalog it could keep, install or put back is this
-/// instance's own supported one, and only then finishes or discards each intermediate state and removes the inspection
-/// scratch a crash left. A foreign, newer or other-binding catalog is refused with every file left unchanged.
+/// A rebuild seals <c>.building</c> before publishing it as <c>.replacement</c> (#1965 4.6).
+/// Retirement moves the main first, so an interruption can leave committed pages under the live name.
+/// Before moving or deleting anything, <see cref="RecoverAsync"/> checks the entire set, including a
+/// retired copy left after installation. A valid replacement cannot authorize removal of a foreign table.
+/// Ownership includes the complete schema, even names such as <c>sqliteXforeign</c>, and the binding.
+/// Refusal preserves the durable files and recovery names. A live SQLite reader can update WAL read marks.
 /// </summary>
 internal static class SiloCatalogFiles
 {
@@ -26,45 +25,108 @@ internal static class SiloCatalogFiles
 
     public static string Retired(string target) => target + RetiredSuffix;
 
-    /// <summary>
-    /// Validate, then recover. Nothing is moved, deleted or cleaned for a catalog that is not this instance's own: the live
-    /// catalog and anything recovery would delete must not be foreign, and a replacement it would install, or a retired
-    /// catalog it would put back, must be a complete, proven catalog with this binding. An empty or otherwise unproven one
-    /// is refused, and every file is left byte for byte unchanged.
-    /// </summary>
-    public static async ValueTask RecoverAsync(
-        string target, SiloSqliteFormat format, IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken)
+    internal static SiloFiles Capture(string target, bool includeBuilder = true)
+    {
+        var sources = CatalogSources(target);
+        return SiloFiles.Capture((includeBuilder ? sources.Append(Building(target)) : sources).SelectMany(DatabaseFiles));
+    }
+
+    private static IEnumerable<string> DatabaseFiles(string path) =>
+        Sidecars.Select(suffix => path + suffix).Prepend(path);
+
+    internal static bool HasRecoveryFiles(string target) =>
+        new[] { Replacement(target), Retired(target), Building(target) }.SelectMany(DatabaseFiles)
+            .Any(path => SiloFiles.Identity(path) is not null);
+
+    // The retired main moves first during retirement and last during restoration. Until the live main
+    // exists, either durable companion can still have the other name. Never guess between two copies.
+    internal static async ValueTask PreflightAsync(string target, SiloSqliteFormat format,
+        IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var directory = Path.GetDirectoryName(target)!;
+        var files = Capture(target);
+        var retired = Retired(target);
+        var replacement = Replacement(target);
+        var building = Building(target);
+        var split = !File.Exists(target) && File.Exists(retired);
+        if (!split)
+            _ = await SiloSqlite.InspectAsync(target, format, metadata, directory, cancellationToken).ConfigureAwait(false);
+
+        if (File.Exists(retired))
+        {
+            var wal = Companion("-wal");
+            var journal = Companion("-journal");
+            var proven = await SiloSqlite.InspectAsync(retired, format, metadata, directory, cancellationToken,
+                walPath: wal, journalPath: journal).ConfigureAwait(false);
+            if (!proven && !File.Exists(replacement) && split)
+                throw new SiloFormatRefusedException(format.Subject + " retired copy", "an empty or unproven catalog", format.Format);
+        }
+        else if (Sidecars.Any(suffix => File.Exists(retired + suffix)))
+            throw Ambiguous();
+
+        // A sealed replacement is a single file. Installing only its main after judging an attached
+        // WAL or journal would publish a different database from the one just validated.
+        if (Sidecars.Any(suffix => File.Exists(replacement + suffix)))
+            throw Ambiguous();
+        if (File.Exists(replacement) &&
+            !await SiloSqlite.InspectAsync(replacement, format, metadata, directory, cancellationToken).ConfigureAwait(false))
+            throw new SiloFormatRefusedException(format.Subject + " replacement", "an empty or unproven catalog", format.Format);
+
+        // A crash can leave a partial builder before SQLite wrote a header. A database-sized
+        // builder, or a builder with recovery pages, must pass the same ownership checks as the live file.
+        if (!File.Exists(building) && Sidecars.Any(suffix => File.Exists(building + suffix)))
+            throw Ambiguous();
+        if (DatabaseFiles(building).Any(file => File.Exists(file) && new FileInfo(file).Length >= 16))
+            _ = await SiloSqlite.InspectAsync(building, format, metadata, directory, cancellationToken).ConfigureAwait(false);
+        files.RequireUnchanged();
+
+        string Companion(string suffix)
+        {
+            if (!split || !File.Exists(target + suffix)) return retired + suffix;
+            if (File.Exists(retired + suffix)) throw Ambiguous();
+            return target + suffix;
+        }
+
+        SiloFormatRefusedException Ambiguous() =>
+            new(format.Subject, "ambiguous catalog recovery files", format.Format, sqlite: true);
+    }
+
+    public static ValueTask RecoverAsync(
+        string target, SiloSqliteFormat format, IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken) =>
+        RecoverAsync(target, format, metadata, null, cancellationToken);
+
+    internal static async ValueTask RecoverAsync(
+        string target, SiloSqliteFormat format, IReadOnlyDictionary<string, string> metadata, ISiloFaults? faults,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(format);
-        var directory = Path.GetDirectoryName(target)!;
+        var files = Capture(target);
         var scratch = InspectionScratch(CatalogSources(target));
         var replacement = Replacement(target);
         var retired = Retired(target);
-        if (!File.Exists(Building(target)) && !File.Exists(replacement) && !File.Exists(retired) &&
-            !Sidecars.Any(suffix => File.Exists(retired + suffix)) && scratch.Count == 0)
+        var building = Building(target);
+        if (scratch.Count == 0 && !File.Exists(replacement) && !File.Exists(retired) && !DatabaseFiles(building).Any(File.Exists))
         {
+            await PreflightAsync(target, format, metadata, cancellationToken).ConfigureAwait(false);
+            files.RequireUnchanged();
             return;
         }
-        await SiloSqlite.InspectAsync(target, format, metadata, directory, cancellationToken).ConfigureAwait(false);
-        // A retired catalog's WAL is beside it, or still beside the target name when its retirement was interrupted.
-        var retiredWal = File.Exists(retired + "-wal") || File.Exists(target) ? retired + "-wal" : target + "-wal";
-        var retiredProven = await SiloSqlite.InspectAsync(retired, format, metadata, directory, cancellationToken, retiredWal).ConfigureAwait(false);
-        if (File.Exists(replacement))
-        {
-            if (!await SiloSqlite.InspectAsync(replacement, format, metadata, directory, cancellationToken).ConfigureAwait(false))
-            {
-                throw new SiloFormatRefusedException(format.Subject + " replacement", "an empty or unproven catalog", format.Format);
-            }
-        }
-        else if (!File.Exists(target) && File.Exists(retired) && !retiredProven)
-        {
-            throw new SiloFormatRefusedException(format.Subject + " retired copy", "an empty or unproven catalog", format.Format);
-        }
+        // Avoid even a temporary SQLite reader on a known busy recovery set. Repeat exclusion
+        // under each reservation after validation, then check the validated file identities.
+        foreach (var path in CatalogSources(target).Append(building))
+            SiloFileLease.RequireIdle(path);
+        await PreflightAsync(target, format, metadata, cancellationToken).ConfigureAwait(false);
+        using var liveLock = SiloFileLease.Replace(target);
+        using var retiredLock = SiloFileLease.Replace(retired);
+        using var replacementLock = SiloFileLease.Replace(replacement);
+        using var buildingLock = SiloFileLease.Replace(building);
+        files.RequireUnchanged();
+        cancellationToken.ThrowIfCancellationRequested();
         foreach (var file in scratch)
-        {
             DeleteIfPresent(file);
-        }
-        Recover(target);
+        files.RequireUnchanged();
+        Recover(target, faults);
     }
 
     /// <summary>The files the catalog's recovery inspects: the catalog, its replacement and its retired copy.</summary>
@@ -142,7 +204,7 @@ internal static class SiloCatalogFiles
     }
 
     /// <summary>Finish or discard an interrupted replacement; only after <see cref="RecoverAsync"/> has validated it.</summary>
-    public static void Recover(string target)
+    private static void Recover(string target, ISiloFaults? faults)
     {
         var directory = Path.GetDirectoryName(target)!;
         DeleteWithSidecars(Building(target));
@@ -150,6 +212,7 @@ internal static class SiloCatalogFiles
         var retired = Retired(target);
         if (File.Exists(replacement))
         {
+            var sealedFiles = SiloFiles.Capture(DatabaseFiles(replacement));
             if (File.Exists(target))
             {
                 Retire(target);
@@ -161,6 +224,13 @@ internal static class SiloCatalogFiles
                 MoveIfPresent(target + "-journal", retired + "-journal");
                 DeleteIfPresent(target + "-shm");
             }
+            if (faults is not null)
+            {
+                var retiredFiles = Capture(target);
+                faults.Hit(SiloFaultPoint.AfterTargetRetired);
+                retiredFiles.RequireUnchanged();
+            }
+            sealedFiles.RequireUnchanged();
             File.Move(replacement, target);
             DurableSync.Directory(directory);
         }
@@ -180,7 +250,7 @@ internal static class SiloCatalogFiles
     }
 
     /// <summary>Move the live catalog aside, main file first, then the WAL and rollback journal that belong to it.</summary>
-    public static void Retire(string target)
+    private static void Retire(string target)
     {
         var retired = Retired(target);
         DeleteWithSidecars(retired);
@@ -193,18 +263,18 @@ internal static class SiloCatalogFiles
 
     public static void DeleteWithSidecars(string path)
     {
-        DeleteIfPresent(path);
         foreach (var suffix in Sidecars)
         {
             DeleteIfPresent(path + suffix);
         }
+        DeleteIfPresent(path);
     }
 
     private static void MoveIfPresent(string from, string to)
     {
         if (File.Exists(from))
         {
-            File.Move(from, to, overwrite: true);
+            File.Move(from, to);
         }
     }
 
