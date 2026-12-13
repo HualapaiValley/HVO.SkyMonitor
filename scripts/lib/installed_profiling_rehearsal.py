@@ -402,17 +402,21 @@ class StopHandler:
             if not self.deferred:
                 raise RehearsalStopped
 
+    def check(self):
+        if self.requested:
+            raise RehearsalStopped
+
     @contextmanager
-    def defer(self):
-        # Finish binding the owned root or scrubbing it before unwinding.
-        pending = self.requested
-        self.deferred = True
+    def interruptible(self):
+        # The caller's finally must already be in force when we switch back.
+        # A first stop can interrupt this very transition. It latches before
+        # raising, so even then no repeat can interrupt the caller's teardown.
         try:
+            self.deferred = False
+            self.check()
             yield
         finally:
-            self.deferred = False
-        if self.requested and not pending:
-            raise RehearsalStopped
+            self.deferred = True
 
     def disarm(self):
         if self.armed:
@@ -481,39 +485,42 @@ def rehearse(args, stop=None):
                         "invocation": invocation})
         identity = None
         try:
-            with stop.defer():
-                root.mkdir(mode=0o700)
-                identity, _ = silo._capture_directory_identity(root)
-                require(identity is not None, "missing owned root identity")
-            (root / "docker").mkdir()
-            agent, _, _, _, _, state, app, _ = silo.install_release(
-                install, runner, docker, root, arch, instance, invocation, prepare_held=while_held, profiling=guard)
-            evidence.write({"kind": "installed", "source": state["source"]})
-            item = inspect_app(app)
-            host = item["HostConfig"]
-            require(not host["Privileged"] and host["ReadonlyRootfs"] and
-                    "ALL" in host["CapDrop"] and not host["CapAdd"] and
-                    re.fullmatch("[1-9][0-9]*(:[0-9]+)?", item["Config"]["User"]) and
-                    collector.network in [edge["NetworkID"] for edge in item["NetworkSettings"]["Networks"].values()],
-                    "unexpected installed isolation")
-            started = item["State"]["StartedAt"]
+            stop.deferred = True
+            root.mkdir(mode=0o700)
+            identity, _ = silo._capture_directory_identity(root)
+            require(identity is not None, "missing owned root identity")
+            with stop.interruptible():
+                (root / "docker").mkdir()
+                agent, _, _, _, _, state, app, _ = silo.install_release(
+                    install, runner, docker, root, arch, instance, invocation, prepare_held=while_held, profiling=guard)
+                evidence.write({"kind": "installed", "source": state["source"]})
+                item = inspect_app(app)
+                host = item["HostConfig"]
+                require(not host["Privileged"] and host["ReadonlyRootfs"] and
+                        "ALL" in host["CapDrop"] and not host["CapAdd"] and
+                        re.fullmatch("[1-9][0-9]*(:[0-9]+)?", item["Config"]["User"]) and
+                        collector.network in [edge["NetworkID"] for edge in item["NetworkSettings"]["Networks"].values()],
+                        "unexpected installed isolation")
+                started = item["State"]["StartedAt"]
 
-            def verify_peer():
-                current = inspect_app(app)
-                require(current["State"]["Running"] and
-                        current["State"]["StartedAt"] == started and not current["RestartCount"] and
-                        inspect_receiver(app) == collector, "app, Collector or network changed")
+                def verify_peer():
+                    current = inspect_app(app)
+                    require(current["State"]["Running"] and
+                            current["State"]["StartedAt"] == started and not current["RestartCount"] and
+                            inspect_receiver(app) == collector, "app, Collector or network changed")
 
-            verify_peer()
-            observe(agent, size, evidence, collector, verify_peer,
-                    int(datetime.fromisoformat(started).timestamp() * 1000))
-            require(agent.ready(), "lost Silo readiness")
+                verify_peer()
+                observe(agent, size, evidence, collector, verify_peer,
+                        int(datetime.fromisoformat(started).timestamp() * 1000))
+                require(agent.ready(), "lost Silo readiness")
         finally:
-            with stop.defer():
+            try:
                 stop.disarm()
+            finally:
                 if identity is not None:
                     silo.cleanup_run(docker, root, instance, expected_root_identity=identity)
                     evidence.write({"kind": "cleanup", "completed": True})
+        stop.check()
     except BaseException as error:
         evidence.write({"kind": "aborted", "type": type(error).__name__})
         raise
@@ -531,20 +538,26 @@ def main():
     args = parser.parse_args()
 
     stop = StopHandler()
+    stop.deferred = True
     previous = {}
     try:
-        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
-            previous[sig] = signal.signal(sig, stop)
-        stop.armed = True
-        signal.setitimer(signal.ITIMER_REAL, COMMAND_SECONDS)
-        rehearse(args, stop)
+        try:
+            for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
+                previous[sig] = signal.signal(sig, stop)
+            stop.armed = True
+            signal.setitimer(signal.ITIMER_REAL, COMMAND_SECONDS)
+            with stop.interruptible():
+                rehearse(args, stop)
+        finally:
+            try:
+                stop.disarm()
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+        stop.check()
     except (RehearsalStopped, Exception) as error:
         print("Installed rehearsal stopped:", type(error).__name__, file=sys.stderr)
         return 1
-    finally:
-        stop.disarm()
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
     print("Six exact pairs and matching ingress counters. Qualification incomplete.")
     return 0
 

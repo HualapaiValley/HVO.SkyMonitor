@@ -2,6 +2,7 @@
 
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -665,7 +666,7 @@ class ProfilingTests(unittest.TestCase):
         if fixture is not None:
             (instance / silo.FIXTURE_CAMERA_FILE).write_bytes(fixture)
 
-    def exercise_install(self, point=None, change=None, *, ordinary=False, stop_at=None):
+    def exercise_install(self, point=None, change=None, *, ordinary=False, stop_at=None, cli=False):
         # Use the actual staging, fixture and cleanup code. No socket, credentials,
         # installer process, container or owner service is used.
         args = self.use_review(self.result)
@@ -690,9 +691,13 @@ class ProfilingTests(unittest.TestCase):
         agent.ready.return_value = {"inForce": True, "resumed": False}
         instance = None
         effects, injections = [], []
-        attempts, scrubs = [], []
+        attempts, scrubs, bindings = [], [], []
         failed_cleanup = stop_at in ("cleanup-error", "replaced")
+        late = stop_at in ("scrub", "record", "record-error", "abort-error", "closed", "restore")
+        unbound = stop_at == "unbound"
         set_timer = signal.setitimer
+        set_handler = signal.signal
+        write, close = silo.Ledger.write, silo.Ledger.close
         configure = native.configure
         remove = silo.remove_tree
         identity = silo._capture_directory_identity
@@ -704,7 +709,7 @@ class ProfilingTests(unittest.TestCase):
             if len(attempts) > 1:
                 return  # a swallowed signal must fail the attempt count without hanging this test
             remaining = signal.getitimer(signal.ITIMER_REAL)[0]
-            if site == "scrub":
+            if late or site == "unwinding":
                 self.assertEqual(0, remaining)
             else:
                 self.assertTrue(0 < remaining <= 900)
@@ -717,19 +722,49 @@ class ProfilingTests(unittest.TestCase):
 
         def bind(path):
             if path == args.root and not attempts:
+                if unbound:
+                    (path / "foreign").write_text("untouched")
+                    interrupt("unbound", signal.SIGHUP)
+                    return None, False
                 interrupt("bind", signal.SIGTERM)
-            return identity(path)
+            captured = identity(path)
+            if path == args.root:
+                bindings.append(captured[0])
+            return captured
+
+        def record(ledger, row):
+            if row["kind"] == "cleanup":
+                interrupt("record", signal.SIGALRM)
+                interrupt("record-error", signal.SIGTERM)
+                interrupt("abort-error", signal.SIGINT)
+                if stop_at == "record-error":
+                    raise OSError("private-write-error")
+            if row["kind"] == "aborted" and stop_at == "abort-error":
+                raise OSError("private-abort-error")
+            write(ledger, row)
+
+        def finish(ledger):
+            close(ledger)
+            interrupt("closed", signal.SIGHUP)
+
+        def handler(sig, action):
+            if sig == signal.SIGINT and not isinstance(action, native.StopHandler):
+                interrupt("restore", sig)
+            return set_handler(sig, action)
 
         def scrub(path, root, **kwargs):
             if instance and path == instance / "config":
                 scrubs.append(kwargs["expected_root_identity"])
                 interrupt("scrub", signal.SIGHUP)
+                interrupt("unwinding", signal.SIGTERM)
                 if stop_at == "ready":
                     signal.raise_signal(signal.SIGTERM)  # repeat during teardown
             return remove(path, root, **kwargs)
 
         def ready():
             if "activate" not in effects:
+                if stop_at == "unwinding":
+                    raise QualificationError("private-readiness-failure")
                 interrupt("ready", signal.SIGINT)
                 interrupt("alarm", signal.SIGALRM)
                 if stop_at == "replaced":
@@ -882,7 +917,7 @@ class ProfilingTests(unittest.TestCase):
                 silo.install_release(plain, Mock(), docker, args.root, "arm64", str(native.uuid.uuid4()), "ordinary")
                 self.assertEqual(["install", "start", "activate", "first-resume"], effects)
                 return
-            if stop_at:
+            if stop_at or cli:
                 argv = ["rehearse", "--disposable-install"]
                 for name, value in vars(args).items():
                     argv.extend(["--" + name.replace("_", "-"), str(value)])
@@ -891,20 +926,31 @@ class ProfilingTests(unittest.TestCase):
                 previous = {sig: signal.getsignal(sig) for sig in
                             (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM)}
                 with patch.object(sys, "argv", argv), patch.object(signal, "setitimer", wraps=set_timer) as timer, \
+                        patch.object(signal, "signal", handler), patch.multiple(silo.Ledger, write=record, close=finish), \
                         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    self.assertEqual(1, native.main())
-                self.assertEqual([stop_at], attempts)
+                    self.assertEqual(1 if stop_at else 0, native.main())
+                self.assertEqual([stop_at] if stop_at else [], attempts)
                 self.assertEqual([(signal.ITIMER_REAL, 900), (signal.ITIMER_REAL, 0)],
                                  [call.args for call in timer.call_args_list])
                 self.assertEqual(previous, {sig: signal.getsignal(sig) for sig in previous})
-                self.assertEqual("", out.getvalue())
-                reason = "QualificationError" if failed_cleanup else "RehearsalStopped"
-                self.assertEqual(f"Installed rehearsal stopped: {reason}\n", err.getvalue())
+                self.assertEqual((0, 0), signal.getitimer(signal.ITIMER_REAL))
+                if stop_at:
+                    self.assertEqual("", out.getvalue())
+                    reason = "RehearsalStopped"
+                    if failed_cleanup or unbound or stop_at == "unwinding":
+                        reason = "QualificationError"
+                    if stop_at in ("record-error", "abort-error"):
+                        reason = "OSError"
+                    self.assertEqual(f"Installed rehearsal stopped: {reason}\n", err.getvalue())
+                else:
+                    self.assertEqual("", err.getvalue())
+                    self.assertEqual("Six exact pairs and matching ingress counters. Qualification incomplete.\n",
+                                     out.getvalue())
                 permitted = ["install", "connect", "start", "activate", "write", "first-resume"]
-                limit = {"bind": 0, "ready": 3, "alarm": 3, "inspect": 3, "resume": 5, "scrub": 6,
-                         "cleanup-error": 3, "replaced": 3}
-                self.assertEqual(permitted[:limit[stop_at]], effects)
-                self.assertEqual(int(stop_at == "scrub"), observe.call_count)
+                limit = {"bind": 0, "unbound": 0, "ready": 3, "alarm": 3, "inspect": 3, "resume": 5,
+                         "cleanup-error": 3, "replaced": 3, "unwinding": 3}
+                self.assertEqual(permitted if late or not stop_at else permitted[:limit[stop_at]], effects)
+                self.assertEqual(int(late or not stop_at), observe.call_count)
             elif point is None:
                 native.rehearse(args)
                 observe.assert_called_once()
@@ -922,7 +968,7 @@ class ProfilingTests(unittest.TestCase):
                            "write": ["install", "connect", "start", "activate"],
                            "resume": ["install", "connect", "start", "activate", "write"]}
                 self.assertEqual(allowed[point], effects)
-            if stop_at == "replaced":
+            if stop_at == "replaced" or unbound:
                 self.assertEqual("untouched", (args.root / "foreign").read_text())
             elif stop_at == "cleanup-error":
                 self.assertTrue(args.root.exists())
@@ -933,19 +979,29 @@ class ProfilingTests(unittest.TestCase):
                 cleanup.assert_not_called()
                 self.assertFalse(args.output.exists())
                 return
-            cleanup.assert_called_once()
-            self.assertIsNotNone(cleanup.call_args.kwargs["expected_root_identity"])
-            docker.cleanup.assert_called_once()
+            if unbound:
+                cleanup.assert_not_called()
+                docker.cleanup.assert_not_called()
+            else:
+                cleanup.assert_called_once()
+                (binding,) = bindings
+                self.assertIsNotNone(binding)
+                self.assertEqual(binding, cleanup.call_args.kwargs["expected_root_identity"])
+                self.assertEqual((docker, args.root), cleanup.call_args.args[:2])
+                if instance:
+                    self.assertEqual(instance.name, cleanup.call_args.args[2])
+                docker.cleanup.assert_called_once()
             events = [json.loads(line) for line in (args.output / "rehearsal.jsonl").read_text().splitlines()]
             expected = ["start"]
-            if not point and stop_at in (None, "scrub"):
+            if not point and (not stop_at or late):
                 expected.append("installed")
-            if not failed_cleanup:
+            if not (unbound or failed_cleanup or stop_at == "record-error"):
                 expected.append("cleanup")
-            if point or stop_at:
+            if point or (stop_at and stop_at not in ("closed", "restore", "abort-error")):
                 expected.append("aborted")
+                if stop_at:
+                    self.assertEqual(reason, events[-1]["type"])
             if stop_at:
-                self.assertEqual(reason, events[-1]["type"])
                 if instance:
                     self.assertEqual([cleanup.call_args.kwargs["expected_root_identity"]], scrubs)
                 self.assertTrue(approval.exists())
@@ -956,9 +1012,43 @@ class ProfilingTests(unittest.TestCase):
     def test_cli_stop_escapes_both_retries_and_finishes_owned_scrub(self):
         self.make_assets()
         self.result = self.run_tool(*self.options)
-        for site in ("bind", "ready", "inspect", "alarm", "resume", "scrub", "cleanup-error", "replaced"):
+        for site in ("bind", "unbound", "ready", "inspect", "alarm", "resume", "scrub", "cleanup-error",
+                     "replaced", "unwinding", "record", "record-error", "abort-error", "closed", "restore"):
             with self.subTest(site=site):
                 self.exercise_install(stop_at=site)
+
+    def test_first_stop_across_teardown_entry_still_scrubs_once(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        # Inject before the selected statement executes, including the gap
+        # before deferral itself. Mocking only cleanup_run would miss that gap.
+        for function, statement in (
+                (native.rehearse, "require(agent.ready(),"),
+                (native.StopHandler.interruptible.__wrapped__, "self.deferred = True"),
+                (native.rehearse, "stop.disarm()"),
+                (native.rehearse, "silo.cleanup_run(")):
+            lines, first = inspect.getsourcelines(function)
+            (target,) = [i for i, line in enumerate(lines, first) if line.strip().startswith(statement)]
+            for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
+                with self.subTest(statement=statement, signal=sig):
+                    injected = []
+
+                    def inject(frame, event, arg):
+                        if frame.f_code is not function.__code__:
+                            return None
+                        if event == "line" and frame.f_lineno == target and not injected:
+                            self.assertFalse(signal.getsignal(sig).requested)
+                            injected.append(sig)
+                            signal.raise_signal(sig)
+                        return inject
+
+                    previous = sys.gettrace()
+                    try:
+                        sys.settrace(inject)
+                        self.exercise_install(stop_at="scrub")  # repeat SIGHUP while removing owned config
+                    finally:
+                        sys.settrace(previous)
+                    self.assertEqual([sig], injected)
 
     def test_late_staging_mutations_never_reach_installer(self):
         self.make_assets()
@@ -1030,7 +1120,7 @@ class ProfilingTests(unittest.TestCase):
     def test_checked_install_and_ordinary_silo_path(self):
         self.make_assets()
         self.result = self.run_tool(*self.options)
-        self.exercise_install()
+        self.exercise_install(cli=True)
         self.exercise_install(change="restart-ok")
         self.exercise_install(ordinary=True)
 

@@ -276,12 +276,19 @@ cannot authenticate a hostile host or attest the installed TLS path offline.
 
 The 900 s command deadline covers preflight through observation. SIGINT,
 SIGHUP, SIGTERM and the deadline interrupt readiness and health retries.
-If a stop arrives while recording the disposable root's identity or
-scrubbing owned files, the driver finishes that step before reporting
-failure. Teardown has its own budget. A late refusal can leave evidence
-of earlier actions. Inspect the private JSONL for cleanup and abort
-records. A kill, ambiguous cleanup or missing counter requires
-reconciliation by invocation ID before retry.
+While the CLI handlers are installed, a stop during root creation lets
+the driver finish binding the directory identity. With a bound identity
+the driver attempts teardown once, even if the first stop arrives as
+teardown begins. Further stops leave the scrub running. Docker cleanup
+has a separate 120 s command budget. An unknown or replaced root must
+remain untouched.
+
+Check the exit status, private JSONL and independent resource inventory.
+A failed scrub or record write never triggers a second teardown. A late
+stop can return failure after the ledger closes, with no abort record.
+Earlier observations or a cleanup record alone cannot establish success.
+After a kill, ambiguous cleanup, missing record or missing counter,
+reconcile by invocation ID before retry.
 
 After **each invocation**, including failures, retire its receiver and
 bridge, revoke its grants, discard the probe and remove temporary key
