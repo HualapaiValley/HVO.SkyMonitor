@@ -85,19 +85,44 @@ internal sealed class SiloFileLease : IDisposable
         }
     }
 
-    // Null means a client is already open. Use a normal SQLite read snapshot in that case.
-    internal static SiloFileLease? TryInspect(string path)
+    // An immutable open requires raw access. An ordinary inspection can instead join the
+    // SQLite clients. Reserve that choice even if the last client closes before our open.
+    internal static SiloFileLease? TryInspect(string path) => ReserveInspection(path, allowSqlite: false);
+
+    internal bool UsesSqlite => _use == Use.SQLite;
+
+    // A last close may remove WAL and SHM. Never take stamps under one mode and use them under the other.
+    internal static SiloFileLease BeginInspection(string path, string wal, string journal, out SiloFiles files)
+    {
+        var lease = ReserveInspection(path, allowSqlite: true)!;
+        try
+        {
+            files = SiloFiles.Capture(path, wal, journal, path + "-shm");
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    private static SiloFileLease? ReserveInspection(string path, bool allowSqlite)
     {
         var file = FileKey.Read(path);
         lock (Gate)
         {
+            var use = Use.Inspection;
             foreach (var other in Active)
             {
                 if (!file.Matches(other)) continue;
                 if (other._use == Use.Replacement) throw Busy();
-                if (other._use == Use.SQLite) return null;
+                if (other._use != Use.SQLite) continue;
+                if (!allowSqlite) return null;
+                use = Use.SQLite;
+                break;
             }
-            var lease = new SiloFileLease(file, Use.Inspection);
+            var lease = new SiloFileLease(file, use);
             Active.Add(lease);
             return lease;
         }

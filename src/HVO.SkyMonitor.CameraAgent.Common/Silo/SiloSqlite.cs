@@ -249,7 +249,7 @@ internal static class SiloSqlite
         cancellationToken.ThrowIfCancellationRequested();
         var wal = walPath ?? path + "-wal";
         var journal = journalPath ?? path + "-journal";
-        var files = SiloFiles.Capture(path, wal, journal, path + "-shm");
+        using var inspection = SiloFileLease.BeginInspection(path, wal, journal, out var files);
         if (!File.Exists(path))
         {
             if (File.Exists(wal) || File.Exists(journal) || File.Exists(path + "-shm"))
@@ -260,8 +260,7 @@ internal static class SiloSqlite
             new FileInfo(path).Length == 0 && (File.Exists(wal) && new FileInfo(wal).Length > 0 ||
                 File.Exists(journal) && new FileInfo(journal).Length > 0))
             throw new SiloFormatRefusedException(format.Subject, "ambiguous recovery files", format.Format, sqlite: true);
-        using var inspection = SiloFileLease.TryInspect(path);
-        if (inspection is null)
+        if (inspection.UsesSqlite)
         {
             // SQLite's own VFS coordinates descriptor lifetime with the live client. A raw header
             // read, immutable open or File.Copy here could silently unlock its transaction.
@@ -301,8 +300,9 @@ internal static class SiloSqlite
                 File.Copy(journal, copy + "-journal");
             }
             files.RequireUnchanged();
-            // No source descriptor survives the copies. Do not hold an opener up across callbacks.
-            inspection.Dispose();
+            // Keep local opens from changing the source sidecars before the final stamp check.
+            // Callbacks can reopen the source, so release before them and still check for changes.
+            if (inspect is not null || inspectCopy is not null) inspection.Dispose();
             var connection = await OpenAsync(copy, SqliteOpenMode.ReadWrite, cancellationToken).ConfigureAwait(false);
             await using (connection.ConfigureAwait(false))
             {

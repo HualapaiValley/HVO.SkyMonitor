@@ -1,5 +1,6 @@
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using Microsoft.Data.Sqlite;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 
@@ -271,6 +272,123 @@ public sealed class SiloCatalogClientTests
         Assert.ThrowsExactly<IOException>(() => SiloFileLease.Replace(path).Dispose());
         await connection.DisposeAsync().ConfigureAwait(false);
         await silo.RebuildAsync().ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task LastCloseCannotTurnALiveInspectionIntoAnImmutableRead()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        var token = deadline.Token;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var path = silo.Index.Path;
+        using var second = new SiloCatalogIndex(path, silo.Binding, silo.Clock);
+        var cursor = await second.ReadCursorAsync(token).ConfigureAwait(false);
+        Assert.IsNotNull(cursor.Position);
+        using var first = await silo.Index.OpenConnectionAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(cursor, await second.ReadCursorAsync(token).ConfigureAwait(false));
+
+        // Pause at the boundary between recording the companions and opening the SQLite snapshot.
+        using (var inspection = SiloFileLease.BeginInspection(path, path + "-wal", path + "-journal", out var files))
+        {
+            Assert.IsTrue(File.Exists(path + "-wal"));
+            Assert.IsTrue(File.Exists(path + "-shm"));
+            await first.DisposeAsync().ConfigureAwait(false);
+            Assert.IsFalse(File.Exists(path + "-wal"));
+            Assert.IsFalse(File.Exists(path + "-shm"));
+            Assert.ThrowsExactly<IOException>(files.RequireUnchanged);
+
+            Assert.IsTrue(inspection.UsesSqlite);
+            using var raw = SiloFileLease.TryInspect(path);
+            Assert.IsNull(raw);
+            Assert.ThrowsExactly<IOException>(() => SiloFileLease.Replace(path).Dispose());
+            Assert.AreEqual(cursor, await second.ReadCursorAsync(token).ConfigureAwait(false));
+        }
+        Assert.AreEqual(cursor, await second.ReadCursorAsync(token).ConfigureAwait(false));
+        using var idle = SiloFileLease.Replace(path);
+    }
+
+    [TestMethod]
+    public async Task InvalidCompanionDuringCaptureReleasesTheReservation()
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var path = silo.Index.Path;
+        var invalid = Directory.CreateDirectory(path + "-wal");
+        await Assert.ThrowsExactlyAsync<IOException>(() => silo.Index.ReadCursorAsync(TestContext.CancellationToken).AsTask())
+            .ConfigureAwait(false);
+        Assert.IsTrue(Directory.Exists(invalid.FullName));
+        using var idle = SiloFileLease.Replace(path);
+    }
+
+    [TestMethod]
+    public async Task PrivateWalValidationKeepsTheSourceReservedDuringTheBindingCheck()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var path = silo.Index.Path;
+        await LeaveCommittedWalAsync(silo.Index, token).ConfigureAwait(false);
+        var before = SiloDatabaseOwnershipTests.Capture(silo.RootPath);
+
+        // Observe admission during binding validation on the copy, without a global hook or opening a descriptor.
+        Task? waiting = null;
+        var binding = SiloPublicationState.BindingMetadata(silo.Binding);
+        var metadata = new Mock<IReadOnlyDictionary<string, string>>();
+        metadata.Setup(values => values.GetEnumerator()).Returns(() =>
+        {
+            using var opener = SiloFileLease.TryConnect(path, out var pending);
+            Assert.IsNull(opener);
+            Assert.IsFalse(pending.IsCompleted);
+            waiting = pending;
+            return binding.GetEnumerator();
+        });
+        Assert.IsTrue(await SiloSqlite.InspectAsync(path, SiloCatalogIndex.Format, metadata.Object, silo.RootPath, token)
+            .ConfigureAwait(false));
+        Assert.IsNotNull(waiting);
+        Assert.IsTrue(waiting.IsCompletedSuccessfully);
+        SiloDatabaseOwnershipTests.AssertUnchanged(silo.RootPath, before);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CopyCallbacksCanReopenTheSourceButCannotHideAChangedFileSet(bool afterClose)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        var token = deadline.Token;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var path = silo.Index.Path;
+        var metadata = SiloPublicationState.BindingMetadata(silo.Binding);
+        Assert.IsFalse(File.Exists(path + "-wal"));
+        var reopened = false;
+
+        async ValueTask ReopenAsync(CancellationToken ct)
+        {
+            await LeaveCommittedWalAsync(silo.Index, ct).ConfigureAwait(false);
+            reopened = true;
+        }
+
+        var error = await Assert.ThrowsExactlyAsync<IOException>(() => SiloSqlite.InspectAsync(
+            path, SiloCatalogIndex.Format, metadata, silo.RootPath, token,
+            inspect: afterClose ? null : (_, _, ct) => ReopenAsync(ct),
+            inspectCopy: afterClose ? (_, ct) => ReopenAsync(ct) : null).AsTask()).ConfigureAwait(false);
+        Assert.IsTrue(reopened);
+        StringAssert.Contains(error.Message, "Silo database files changed during inspection", StringComparison.Ordinal);
+        using var read = await silo.Index.OpenConnectionAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(42L, await SiloSqlite.ScalarLongAsync(read, null,
+            "SELECT evaluated_unix_ms FROM catalog_authority;", token).ConfigureAwait(false));
+    }
+
+    private static async ValueTask LeaveCommittedWalAsync(SiloCatalogIndex index, CancellationToken token)
+    {
+        using (var writer = await index.OpenConnectionAsync(token).ConfigureAwait(false))
+        {
+            SiloSqlite.SetCheckpointOnClose(writer, enabled: false);
+            await SiloSqlite.ExecuteAsync(writer, null, "UPDATE catalog_authority SET evaluated_unix_ms = 42;", token)
+                .ConfigureAwait(false);
+        }
+        Assert.IsGreaterThan(32L, new FileInfo(index.Path + "-wal").Length);
     }
 
     [TestMethod]
