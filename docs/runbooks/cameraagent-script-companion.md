@@ -50,15 +50,21 @@ replacements under `/usr/bin` are needed. A different binary requires a reviewed
 package update and requalification. Do not bypass a namespace or LSM refusal.
 
 Use a fresh nonempty instance GUID. Below, `ID` is its 32 lowercase hex digits.
-The dedicated locked account is named `hvo-sc-` followed by the first 24 digits
-of ID. Its home is `/var/lib/hvo-script/ID/home` and its shell is
-`/usr/sbin/nologin`. Use unique, private primary groups for both client and service.
-Each group must have its account's name and no other members. Check that
-no other user has that primary GID.
-Do not give the service supplementary groups, device ACLs, delegation over other
-users, or write access to application material. Keep the account and manager
-offline during staging. The manager must be supervised across boot independently
-of an interactive login. Require rootless namespaces, cgroup v2 with nsdelegate,
+Create a fresh, locked **system account** named `hvo-sc-` followed by the first
+24 digits of `ID`. On Debian use `useradd --system` with `--user-group` and
+`--no-create-home`. Let the distribution allocate the system UID and GID.
+Set the account's home field to `/var/lib/hvo-script/ID/home` and its shell to
+`/usr/sbin/nologin`. Permit no interactive login or login keys. Staging creates
+`/var/lib/hvo-script/ID` and the home. Do not create either directory in
+advance. Keep the account and its dedicated user manager offline during staging.
+
+The client and service need distinct nonzero UIDs and distinct nonzero primary
+GIDs. Give each account a private primary group of the same name. No other
+account may belong to it or use its GID as primary. Give the service no
+supplementary groups, device ACLs, delegation over other users or write access
+to application material.
+
+Require rootless namespaces, cgroup v2 with nsdelegate,
 and effective cpu, memory and pids delegation through the dedicated manager's
 app.slice. The service verifies the effective 192 MiB memory limit, zero swap,
 64 tasks and at most half a CPU in its own unit. Each script still has a separate
@@ -103,6 +109,9 @@ uppercase SHA-256 hex for the three file and machine hashes. Hash the 16 bytes
 decoded from the trimmed machine ID, never the printable line. Hash the exact
 installer and registration file bytes. Use the OCI platform manifest digest
 in lowercase and the exact product version plus 40-character Git revision.
+The four numbers below are illustrative. Replace them with the actual client
+and service UIDs and primary GIDs as unquoted integers. Read each separately.
+Never assume a fixed system ID range or that a UID equals its GID.
 
 ```json
 {
@@ -114,8 +123,8 @@ in lowercase and the exact product version plus 40-character Git revision.
   "registrationSha256": "<inventory file hash>",
   "clientUid": 1001,
   "clientGid": 1001,
-  "serviceUid": 1101,
-  "serviceGid": 1101
+  "serviceUid": 987,
+  "serviceGid": 986
 }
 ```
 
@@ -136,11 +145,29 @@ Use that SHA-256 as `scriptCompanionSha256` in the normal new-release Silo
 install answers for the same instance. The unprivileged installer checks the
 release, client identity, machine and binding before changing the instance.
 Keep the existing first-boot pause, owner bootstrap and virtual-camera procedure.
-An administrator independently activates the dedicated user manager after
-approving the generated unit. The installed service must pass a full no-op
-under the existing sandbox before advertising readiness. Never share manager
-or control sockets with a container. Never issue Stop by original occurrence
-key alone.
+
+After staging, the administrator must inspect and approve the generated
+`hvo-script.service` before enabling lingering, starting the dedicated user
+manager or activating the service. The unit is linked into `default.target.wants`.
+Supervise the manager across reboots without an interactive login.
+
+Check `/proc/PID/status` for the actual service process at startup and after
+reboot. All four `Uid` and `Gid` values (real, effective, saved and filesystem)
+must match the approved service UID and GID respectively. `Groups` must be
+empty or contain only that GID. Require `NoNewPrivs` of 1 and zero in each of
+`CapInh`, `CapPrm`, `CapEff` and `CapAmb`.
+
+In the Debian 13 prerequisite check, an inert service under a login user's
+manager showed `CAP_WAKE_ALARM` only in `CapInh`. All four masks
+were zero under the dedicated system account's manager. The probe did not
+run the companion. Installed qualification is still required.
+
+On any mismatch, keep scripts disabled and recheck the account, group and
+manager against the approval. Preserve the staged generation and correct the
+prerequisites on a fresh fixture. Never relax the checks. The installed service
+must pass a full no-op under the existing sandbox before advertising readiness.
+Never share manager or control sockets with a container. Never issue Stop by
+original occurrence key alone.
 
 The application mounts only `client` and `ipc` from the instance read-only.
 A background probe refreshes every five seconds. A failed probe withdraws the
