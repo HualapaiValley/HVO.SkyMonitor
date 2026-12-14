@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
+using Microsoft.Win32.SafeHandles;
 
 namespace HVO.SkyMonitor.Deployment;
 
@@ -64,9 +65,9 @@ internal static class ScriptProvisioning
     {
         var stage = ScriptPackage.Root + $"/.stage-{binding.Generation:N}";
         using var parent = NativeLinux.OpenDirectoryNoFollow(ScriptPackage.Root);
-        if (NativeLinux.TryGetNodeIdentity(stage) is not null) throw new InvalidDataException();
-        Directory.CreateDirectory(stage, ScriptPackage.Private);
-        try
+        PublishStage(new LinuxStage(stage, parent, binding.Instance, WriteAndFlushContents));
+
+        void WriteAndFlushContents()
         {
             var service = stage + "/service";
             var client = stage + "/client";
@@ -98,23 +99,66 @@ internal static class ScriptProvisioning
             File.CreateSymbolicLink(units + "/" + UnitName, "../" + UnitName);
             foreach (var directory in Directory.EnumerateDirectories(stage, "*", SearchOption.AllDirectories).OrderDescending(StringComparer.Ordinal))
                 NativeLinux.FlushDirectory(directory);
-            File.SetUnixFileMode(stage, ScriptPackage.Traverse);
-            NativeLinux.FlushDirectory(stage);
-            NativeLinux.RenameNodeAt(parent, Path.GetFileName(stage), binding.Instance.ToString("N"));
+        }
+    }
+
+    // All operations refer to this one unpublished generation and its already opened parent.
+    internal interface IStage
+    {
+        bool Occupied { get; }
+        void CreatePrivate();
+        void WriteAndFlushContents();
+        void AllowTraversal();
+        void FlushStage();
+        void RenameNoReplace();
+        bool StageDirectoryExists { get; }
+        void RestrictAccess();
+        bool IpcDirectoryExists { get; }
+        void RemoveEmptyIpc();
+        void RemovePrivateTree();
+        void FlushParent();
+    }
+
+    private sealed class LinuxStage(string stage, SafeFileHandle parent, Guid instance, Action writeAndFlush) : IStage
+    {
+        public bool Occupied => NativeLinux.TryGetNodeIdentity(stage) is not null;
+        public void CreatePrivate() => Directory.CreateDirectory(stage, ScriptPackage.Private);
+        public void WriteAndFlushContents() => writeAndFlush();
+        public void AllowTraversal() => File.SetUnixFileMode(stage, ScriptPackage.Traverse);
+        public void FlushStage() => NativeLinux.FlushDirectory(stage);
+        public void RenameNoReplace() => NativeLinux.RenameNodeAt(parent, Path.GetFileName(stage), instance.ToString("N"));
+        public bool StageDirectoryExists => Directory.Exists(stage);
+        public void RestrictAccess() => File.SetUnixFileMode(stage, ScriptPackage.Private);
+        public bool IpcDirectoryExists => Directory.Exists(stage + "/ipc");
+        public void RemoveEmptyIpc() => Directory.Delete(stage + "/ipc");
+        public void RemovePrivateTree() => Directory.Delete(stage, recursive: true);
+        public void FlushParent() => NativeLinux.FlushOpenDirectory(parent);
+    }
+
+    internal static void PublishStage(IStage stage)
+    {
+        if (stage.Occupied) throw new InvalidDataException();
+        stage.CreatePrivate();
+        try
+        {
+            stage.WriteAndFlushContents();
+            stage.AllowTraversal();
+            stage.FlushStage();
+            stage.RenameNoReplace();
         }
         catch
         {
             // The only writable child (ipc) must still be empty. Never recursively delete another identity's tree.
-            if (Directory.Exists(stage))
+            if (stage.StageDirectoryExists)
             {
-                File.SetUnixFileMode(stage, ScriptPackage.Private);
-                var ipc = stage + "/ipc";
-                if (Directory.Exists(ipc)) Directory.Delete(ipc);
-                Directory.Delete(stage, recursive: true);
+                stage.RestrictAccess();
+                if (stage.IpcDirectoryExists) stage.RemoveEmptyIpc();
+                stage.RemovePrivateTree();
             }
             throw;
         }
-        NativeLinux.FlushOpenDirectory(parent);
+        // A late flush failure leaves the published generation intact for inspection.
+        stage.FlushParent();
     }
 
     private static void CopyTool(string source, string service, string name, uint group)

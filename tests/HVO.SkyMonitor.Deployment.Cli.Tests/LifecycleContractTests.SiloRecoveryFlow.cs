@@ -36,10 +36,12 @@ public sealed partial class LifecycleContractTests
             corruptAttachment: corruptAttachment, staleRollback: staleRollback);
 
     private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false,
-        bool withScripts = false, bool corruptAttachment = false, bool staleRollback = false)
+        bool withScripts = false, bool corruptAttachment = false, bool staleRollback = false,
+        ScriptHistory? history = null)
     {
         using var original = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
         using var harness = new SiloHarness(original.Paths, original.InstanceId, architecture: original.Manifest.DockerDaemon.Architecture).Defaults();
+        history?.PrepareCutoff(original.Paths);
         using var witness = new RecoveryWitnessDirectory();
         using var appProcess = Process.Start("sleep", "60")!;
         using var siloProcess = Process.Start("sleep", "60")!;
@@ -167,6 +169,23 @@ public sealed partial class LifecycleContractTests
         var docker = new DockerClient(runner);
         try
         {
+            if (history is not null)
+            {
+                await history.IssueAfterCutoffAsync(fixture, vault, backup);
+                if (history.InvalidRevision)
+                {
+                    var refusal = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+                        CameraAgentLifecycleManager.RetireSiloPrimaryAsync(request, docker, token, _ => lifecycle));
+                    Assert.IsTrue(refusal.IsRefusal);
+                    Assert.AreEqual("A surviving identity counter store could not be read. The source writer stays fenced.", refusal.Message);
+                    Assert.AreEqual(1, lifecycle.PauseCount);
+                    Assert.AreEqual(0, lifecycle.ResumeCount);
+                    Assert.IsFalse(sourceExists);
+                    Assert.IsTrue(storageExists);
+                    await history.CheckStoppedRetirementAsync(fixture.Paths, backup);
+                    return;
+                }
+            }
             var retired = await CameraAgentLifecycleManager.RetireSiloPrimaryAsync(request, docker, token, _ => lifecycle);
             Assert.AreEqual("retired", (string?)retired["state"]);
             Assert.AreEqual(1L, (long?)retired["admissionsAfterCutoff"]);
@@ -185,6 +204,23 @@ public sealed partial class LifecycleContractTests
                 RetirementDirectory = retirement,
                 RetirementSha256 = (string?)retired["retirementSha256"]
             };
+            if (history is not null)
+            {
+                activation = activation with { RetirementDirectory = await history.TransferAsync(retirement, stage) };
+                if (history.DamagedTransfer)
+                {
+                    var refusal = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
+                    Assert.IsTrue(refusal.IsRefusal);
+                    Assert.AreEqual("The surviving file failed its retirement digest.", refusal.Message);
+                    Assert.IsFalse(sourceExists);
+                    Assert.AreEqual(0, openings);
+                    Assert.AreEqual(0, fencesWritten);
+                    Assert.AreEqual(0, ownerVerifications);
+                    await CheckDetachedModelsAsync();
+                    await history.CheckStoppedActivationAsync(fixture, stage);
+                    return;
+                }
+            }
             if (corruptAttachment || staleRollback)
             {
                 var before = FileSystemActivity.Snapshot(fixture.Root);
@@ -215,11 +251,21 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual(1, openings);
             Assert.AreEqual(1, fencesWritten);
             Assert.IsFalse(sourceExists);
+            if (history is not null)
+            {
+                await CheckDetachedModelsAsync();
+                await history.CheckInterruptedCarryAsync(fixture.Paths, stage);
+            }
             owner.RejectNextVerification = true;
             var failure = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
             StringAssert.Contains(failure.Message, "simulated candidate verification failure", StringComparison.Ordinal);
             Assert.IsFalse(File.Exists(Path.Combine(stage, "activation-result.json")));
             Assert.AreEqual(InstallationStatus.Running, (await CameraAgentInstaller.ReadStateAsync(fixture.Paths.StatePath, token))!.Status);
+            if (history is not null)
+            {
+                await CheckDetachedModelsAsync();
+                await history.CheckRetryAsync(fixture);
+            }
             var report = await ActivateAsync();
             Assert.AreEqual("resume-ready", (string?)report["state"]);
             Assert.IsTrue((bool)report["admissionPaused"]!);
@@ -271,6 +317,17 @@ public sealed partial class LifecycleContractTests
             const long replacementCaptureSequence = 2L << 40;
             Assert.IsFalse(await TryAdmitFromScriptedCameraAsync(), "Replacement activation must leave capture held.");
 
+            if (history is not null)
+            {
+                await history.CheckRetryAsync(fixture);
+                Assert.AreEqual(1, openings);
+                Assert.AreEqual(1, fencesWritten);
+                Assert.AreEqual(1, lifecycle.PauseCount);
+                Assert.AreEqual(0, lifecycle.ResumeCount);
+                await CheckDetachedModelsAsync();
+                var replayed = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+                Assert.IsNull(replayed.ScriptCompanionSha256);
+            }
             var (exitCode, output, error) = await FirstResumeCliAsync(fixture, docker, camera);
             Assert.AreEqual((int)InstallerExitCode.Done, exitCode, error);
             Assert.AreEqual("resumed", (string?)JsonNode.Parse(output)!["outcome"]);
@@ -285,6 +342,12 @@ public sealed partial class LifecycleContractTests
                     Assert.AreEqual(fixture.Paths.CatalogRoot, paths.CatalogRoot);
                     Assert.AreEqual(manifest.Catalog, catalog);
                 });
+
+            async Task CheckDetachedModelsAsync()
+            {
+                Assert.AreEqual(standardTemplate, await File.ReadAllTextAsync(composePath, token));
+                Assert.AreEqual(rollbackTemplate, await File.ReadAllTextAsync(rollbackPath, token));
+            }
 
             async Task<bool> TryAdmitFromScriptedCameraAsync()
             {

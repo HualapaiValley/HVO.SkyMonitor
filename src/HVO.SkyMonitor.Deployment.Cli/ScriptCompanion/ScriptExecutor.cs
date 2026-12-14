@@ -5,11 +5,9 @@ using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 namespace HVO.SkyMonitor.Deployment;
 
 /// <summary>One service per instance. Only its own dedicated user manager can launch a transient script scope.</summary>
-internal sealed class ScriptExecutor(ScriptBinding binding, string digest, ScriptChannel channel, CustomScriptRegistration[] inventory)
+internal sealed class ScriptExecutor(ScriptBinding binding, string digest, ScriptChannel channel)
 {
     private static readonly string[] ProtectedFiles = ["hvo-script", "registrations.json", "key", "binding.json"];
-    private int _running;
-    private volatile bool _fenced;
     private readonly string _root = ScriptPackage.DirectoryFor(binding.Instance);
     private readonly Dictionary<string, (UnixNodeIdentity Identity, DateTimeOffset Changed)> _verified = new(StringComparer.Ordinal);
 
@@ -41,15 +39,13 @@ internal sealed class ScriptExecutor(ScriptBinding binding, string digest, Scrip
             channel = new ScriptChannel(key, digest);
         }
         finally { CryptographicOperations.ZeroMemory(key); }
-        var service = new ScriptExecutor(binding, digest, channel, inventory);
+        var service = new ScriptExecutor(binding, digest, channel);
         for (var i = 0; i < files.Length; i++)
             service._verified.Add(files[i], beforeVerification[i]);
-        service.CheckInstallation();
-        // A scope can outlive its launcher. A restart must not silently admit a second execution.
-        if (!ScriptIdentity.NoRemainingScopes(binding.ServiceUid) || !LinuxCustomScriptSandbox.Probe())
-            throw new InvalidDataException();
-        await service.RequireDrainAsync().ConfigureAwait(false);
-        await service.ListenAsync(stopping).ConfigureAwait(false);
+        var operations = new ScriptExecutionSlot.Operations(service.CheckInstallation, ScriptIdentity.RequireAccount,
+            ScriptIdentity.NoRemainingScopes, LinuxCustomScriptSandbox.Probe, LinuxCustomScriptSandbox.ExecuteAsync, Task.Delay);
+        var execution = await ScriptExecutionSlot.StartAsync(binding, inventory, operations).ConfigureAwait(false);
+        await service.ListenAsync(execution, stopping).ConfigureAwait(false);
     }
 
     private static (UnixNodeIdentity Identity, DateTimeOffset Changed) Stamp(string path) =>
@@ -69,7 +65,7 @@ internal sealed class ScriptExecutor(ScriptBinding binding, string digest, Scrip
         ScriptPackage.VerifyTools(service + "/tools", binding.ServiceGid);
     }
 
-    private async Task ListenAsync(CancellationToken stopping)
+    private async Task ListenAsync(ScriptExecutionSlot execution, CancellationToken stopping)
     {
         var path = _root + "/ipc/service.sock";
         if (NativeLinux.TryGetNodeIdentity(path) is { } stale)
@@ -84,10 +80,11 @@ internal sealed class ScriptExecutor(ScriptBinding binding, string digest, Scrip
         listener.Listen(4);
         // Permit a readiness exchange while the single execution slot is occupied. No unbounded task fan-out.
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-        await Task.WhenAll(AcceptAsync(listener, lifetime), AcceptAsync(listener, lifetime)).ConfigureAwait(false);
+        await Task.WhenAll(AcceptAsync(listener, execution, lifetime), AcceptAsync(listener, execution, lifetime))
+            .ConfigureAwait(false);
     }
 
-    private async Task AcceptAsync(Socket listener, CancellationTokenSource lifetime)
+    private async Task AcceptAsync(Socket listener, ScriptExecutionSlot execution, CancellationTokenSource lifetime)
     {
         try
         {
@@ -97,55 +94,102 @@ internal sealed class ScriptExecutor(ScriptBinding binding, string digest, Scrip
                 try
                 {
                     ScriptChannel.RequirePeer(socket, binding.ClientUid, binding.ClientGid);
-                    await channel.ServeAsync(socket, inventory.Length, ExecuteAsync, lifetime.Token).ConfigureAwait(false);
+                    await channel.ServeAsync(socket, execution.Count, execution.ExecuteAsync, lifetime.Token)
+                        .ConfigureAwait(false);
                 }
-                catch (Exception exception) when (ScriptChannel.IsTransportFailure(exception) && !_fenced)
+                catch (Exception exception) when (ScriptChannel.IsTransportFailure(exception) && !execution.Fenced)
                 {
                     // Authentication failure, a partial frame or a departing peer carries no retry authority.
                 }
-                if (_fenced) throw new InvalidDataException();
+                if (execution.Fenced) throw new InvalidDataException();
             }
         }
         finally { await lifetime.CancelAsync().ConfigureAwait(false); }
     }
+}
 
-    private async ValueTask<CustomScriptSandboxResult> ExecuteAsync(byte slot, CancellationToken cancellationToken)
+/// <summary>Both accept loops share one slot. Only a new, fully checked service can start unfenced.</summary>
+internal sealed class ScriptExecutionSlot
+{
+    internal sealed record Operations(Action CheckInstallation, Action<ScriptBinding> RequireAccount,
+        Func<uint, bool> NoRemainingScopes, Func<bool> Probe,
+        Func<CustomScriptRegistration, CancellationToken, ValueTask<CustomScriptSandboxResult>> LaunchAsync,
+        Func<TimeSpan, CancellationToken, Task> DelayAsync);
+
+    private const int Idle = 0;
+    private const int Running = 1;
+    private const int FencedState = 2;
+
+    private readonly ScriptBinding _binding;
+    private readonly CustomScriptRegistration[] _inventory;
+    private readonly Operations _operations;
+    private int _state;
+
+    private ScriptExecutionSlot(ScriptBinding binding, CustomScriptRegistration[] inventory, Operations operations)
     {
-        if (_fenced) return ScriptChannel.Unavailable;
+        _binding = binding;
+        _inventory = inventory;
+        _operations = operations;
+    }
+
+    internal int Count => _inventory.Length;
+    internal bool Fenced => Volatile.Read(ref _state) == FencedState;
+
+    internal static async Task<ScriptExecutionSlot> StartAsync(ScriptBinding binding, CustomScriptRegistration[] inventory,
+        Operations operations)
+    {
+        operations.CheckInstallation();
+        // A scope can outlive its launcher. A restart must not silently admit a second execution.
+        if (!operations.NoRemainingScopes(binding.ServiceUid) || !operations.Probe())
+            throw new InvalidDataException();
+        var execution = new ScriptExecutionSlot(binding, inventory, operations);
+        await execution.RequireDrainAsync().ConfigureAwait(false);
+        return execution;
+    }
+
+    internal async ValueTask<CustomScriptSandboxResult> ExecuteAsync(byte slot, CancellationToken cancellationToken)
+    {
         if (slot == 0)
         {
-            CheckInstallation();
-            return Volatile.Read(ref _running) != 0 || ScriptIdentity.NoRemainingScopes(binding.ServiceUid)
-                ? ScriptChannel.Ready : ScriptChannel.Unavailable;
+            if (Fenced) return ScriptChannel.Unavailable;
+            _operations.CheckInstallation();
+            var state = Volatile.Read(ref _state);
+            if (state == Running) return ScriptChannel.Ready;
+            if (state != Idle || !_operations.NoRemainingScopes(_binding.ServiceUid)) return ScriptChannel.Unavailable;
+            // The other accept loop may have fenced the slot during the scope check.
+            return Fenced ? ScriptChannel.Unavailable : ScriptChannel.Ready;
         }
-        if (Interlocked.CompareExchange(ref _running, 1, 0) != 0) return ScriptChannel.Unavailable;
+
+        // Admission depends only on this transition, never on a prior readiness observation.
+        if (Interlocked.CompareExchange(ref _state, Running, Idle) != Idle) return ScriptChannel.Unavailable;
+        var next = FencedState;
         try
         {
-            CheckInstallation();
-            ScriptIdentity.RequireAccount(binding);
-            if (!ScriptIdentity.NoRemainingScopes(binding.ServiceUid)) throw new InvalidDataException();
-            var script = inventory[slot - 1];
-            if (ScriptSlot.From(script) != binding.Slots[slot - 1]) throw new InvalidDataException();
+            _operations.CheckInstallation();
+            _operations.RequireAccount(_binding);
+            if (!_operations.NoRemainingScopes(_binding.ServiceUid)) throw new InvalidDataException();
+            var script = _inventory[slot - 1];
+            if (ScriptSlot.From(script) != _binding.Slots[slot - 1]) throw new InvalidDataException();
             ValueTask<CustomScriptSandboxResult> execution;
-            try { execution = LinuxCustomScriptSandbox.ExecuteAsync(script, cancellationToken); }
+            try { execution = _operations.LaunchAsync(script, cancellationToken); }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 // Only the synchronous pre-launch check can settle with no process. Never infer this after dispatch.
-                return new("cancelled", null, 0, 0);
+                var cancelled = new CustomScriptSandboxResult("cancelled", null, 0, 0);
+                next = Idle;
+                return cancelled;
             }
             var result = await execution.ConfigureAwait(false);
             await RequireDrainAsync().ConfigureAwait(false);
-            if (result.Status is "isolation-unavailable" or "launch-failed" or CustomScriptTermination.KillFailed)
-                _fenced = true;
+            if (result.Status is not ("isolation-unavailable" or "launch-failed" or CustomScriptTermination.KillFailed))
+                next = Idle;
             return result;
         }
-        catch
+        finally
         {
-            // The service restarts through the empty-scope barrier and a fresh full sandbox probe.
-            _fenced = true;
-            throw;
+            // Only the owner releases Running. Faults go directly to the terminal state until service restart.
+            Volatile.Write(ref _state, next);
         }
-        finally { Volatile.Write(ref _running, 0); }
     }
 
     private async Task RequireDrainAsync()
@@ -153,8 +197,8 @@ internal sealed class ScriptExecutor(ScriptBinding binding, string digest, Scrip
         // Scope collection may follow pipe EOF. Never report a drain if the manager still has that scope.
         for (var i = 0; i < 100; i++)
         {
-            if (ScriptIdentity.NoRemainingScopes(binding.ServiceUid)) return;
-            await Task.Delay(TimeSpan.FromMilliseconds(20), CancellationToken.None).ConfigureAwait(false);
+            if (_operations.NoRemainingScopes(_binding.ServiceUid)) return;
+            await _operations.DelayAsync(TimeSpan.FromMilliseconds(20), CancellationToken.None).ConfigureAwait(false);
         }
         throw new InvalidDataException();
     }

@@ -210,14 +210,27 @@ its original bytes or its exact rebound form. Partial, conflicting and foreign
 declarations fail before attachment changes. The service key, tools and
 registration inventory live outside the instance and never travel in its backup.
 
-The replacement keeps its definitions and durable history. An unavailable
-target cannot run, including from writable owner settings. Previously queued
-work is skipped when evaluated and ambiguous prior work is reconciled as
-interrupted. Predefined work stays independent. A fresh explicit, approved
-installation is required to enable a companion. Use `silo-verify` to verify
-the replacement. The original request hash is retained for history and
-cannot reauthorize an old attachment. No in-place attachment,
-credential migration, or automatic script replay is supported.
+If the backup contains the automation database, recovery restores the
+script definitions and run history from that backup. When the retirement
+record shows a newer version, recovery advances the restored definition’s
+version number beyond it. If a definition appears in the retirement record
+but is missing from the backup, recovery records it as removed.
+
+If the backup contains no automation database and retirement provides a
+verified copy, recovery uses that entire copy. Its definitions and run
+history can include changes made after the backup.
+
+After confirmed primary loss, there is no retirement record. Recovery
+cannot carry forward later script versions or mark later definitions as
+removed. Review the recovered definitions before enabling a companion.
+
+An unavailable target cannot run, including from writable owner settings.
+Previously queued work is skipped when evaluated and ambiguous prior work
+is reconciled as interrupted. Predefined work stays independent. A fresh
+explicit, approved installation is required to enable a companion. Use
+`silo-verify` to verify the replacement. The original request hash is
+retained for history and cannot reauthorize an old attachment. No in-place
+attachment, credential migration, or automatic script replay is supported.
 
 ## Qualification
 
