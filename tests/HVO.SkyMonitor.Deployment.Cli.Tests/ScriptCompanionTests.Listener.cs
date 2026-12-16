@@ -17,7 +17,10 @@ public sealed partial class ScriptCompanionTests
         var host = new SlotHost();
         var binding = CompanionBinding(host.Inventory) with
         {
-            ClientUid = uid, ClientGid = gid, ServiceUid = uid, ServiceGid = gid
+            ClientUid = uid,
+            ClientGid = gid,
+            ServiceUid = uid,
+            ServiceGid = gid
         };
         var channel = new ScriptChannel(new byte[ScriptBinding.KeyBytes], Digest);
         var service = new ScriptExecutor(binding, Digest, channel);
@@ -87,7 +90,9 @@ public sealed partial class ScriptCompanionTests
     {
         var binding = CompanionBinding(new SlotHost().Inventory) with
         {
-            Instance = Guid.NewGuid(), ServiceUid = NativeLinux.getuid(), ServiceGid = NativeLinux.getgid()
+            Instance = Guid.NewGuid(),
+            ServiceUid = NativeLinux.getuid(),
+            ServiceGid = NativeLinux.getgid()
         };
 
         Assert.ThrowsExactly<InvalidDataException>(() => ScriptProvisioning.Prepare(Guid.Empty));
