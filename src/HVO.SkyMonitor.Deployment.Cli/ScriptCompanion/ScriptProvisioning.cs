@@ -119,7 +119,7 @@ internal static class ScriptProvisioning
         void FlushParent();
     }
 
-    private sealed class LinuxStage(string stage, SafeFileHandle parent, Guid instance, Action writeAndFlush) : IStage
+    internal sealed class LinuxStage(string stage, SafeFileHandle parent, Guid instance, Action writeAndFlush) : IStage
     {
         public bool Occupied => NativeLinux.TryGetNodeIdentity(stage) is not null;
         public void CreatePrivate() => Directory.CreateDirectory(stage, ScriptPackage.Private);

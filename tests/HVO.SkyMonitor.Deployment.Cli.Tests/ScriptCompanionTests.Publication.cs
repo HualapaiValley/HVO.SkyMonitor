@@ -2,6 +2,40 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
 public sealed partial class ScriptCompanionTests
 {
+    [TestMethod]
+    public void CompanionPublicationUsesOnePrivateStageAndPreservesAnExistingGeneration()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        var final = Path.Combine(root.FullName, Instance.ToString("N"));
+        try
+        {
+            using var parent = NativeLinux.OpenDirectoryNoFollow(root.FullName);
+            var stage = Path.Combine(root.FullName, "stage");
+            var content = "approved fixture";
+
+            ScriptProvisioning.PublishStage(new ScriptProvisioning.LinuxStage(stage, parent, Instance, () =>
+            {
+                Assert.AreEqual(ScriptPackage.Private, File.GetUnixFileMode(stage));
+                File.WriteAllText(Path.Combine(stage, "binding.json"), content);
+            }));
+            Assert.IsFalse(Directory.Exists(stage));
+            Assert.AreEqual(ScriptPackage.Traverse, File.GetUnixFileMode(final));
+            Assert.AreEqual(content, File.ReadAllText(Path.Combine(final, "binding.json")));
+
+            Assert.ThrowsExactly<InstallerException>(() =>
+                ScriptProvisioning.PublishStage(new ScriptProvisioning.LinuxStage(stage, parent, Instance, () =>
+                    Directory.CreateDirectory(Path.Combine(stage, "ipc")))));
+            Assert.IsFalse(Directory.Exists(stage));
+            Assert.AreEqual(content, File.ReadAllText(Path.Combine(final, "binding.json")));
+        }
+        finally
+        {
+            if (Directory.Exists(final))
+                File.SetUnixFileMode(final, ScriptPackage.Private);
+            root.Delete(recursive: true);
+        }
+    }
+
     private const string PublicationSequence = "inspect,create,contents,traverse,flush-stage,rename,flush-parent";
 
     [TestMethod]

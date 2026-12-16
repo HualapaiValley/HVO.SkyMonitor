@@ -45,7 +45,7 @@ internal sealed class ScriptExecutor(ScriptBinding binding, string digest, Scrip
         var operations = new ScriptExecutionSlot.Operations(service.CheckInstallation, ScriptIdentity.RequireAccount,
             ScriptIdentity.NoRemainingScopes, LinuxCustomScriptSandbox.Probe, LinuxCustomScriptSandbox.ExecuteAsync, Task.Delay);
         var execution = await ScriptExecutionSlot.StartAsync(binding, inventory, operations).ConfigureAwait(false);
-        await service.ListenAsync(execution, stopping).ConfigureAwait(false);
+        await service.ListenAsync(root + "/ipc/service.sock", execution, stopping).ConfigureAwait(false);
     }
 
     private static (UnixNodeIdentity Identity, DateTimeOffset Changed) Stamp(string path) =>
@@ -65,9 +65,9 @@ internal sealed class ScriptExecutor(ScriptBinding binding, string digest, Scrip
         ScriptPackage.VerifyTools(service + "/tools", binding.ServiceGid);
     }
 
-    private async Task ListenAsync(ScriptExecutionSlot execution, CancellationToken stopping)
+    internal async Task ListenAsync(string path, ScriptExecutionSlot execution, CancellationToken stopping)
     {
-        var path = _root + "/ipc/service.sock";
+        // Replace only a stale socket that belongs to this installation.
         if (NativeLinux.TryGetNodeIdentity(path) is { } stale)
         {
             if (stale.Type != NativeLinux.SocketNodeType || stale.Uid != binding.ServiceUid ||
