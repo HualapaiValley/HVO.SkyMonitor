@@ -46,7 +46,9 @@ umask 077
 python3 -I -B tests/scripts/rehearse_profiling_collector.py --docker-socket "$LOCAL_SOCKET"
 ```
 
-The offline command needs no package or Docker. The optional transport
+The offline command needs no package or Docker. The runtime commands
+require Linux 5.4 or newer and Python support for `os.pidfd_open`,
+`os.P_PIDFD` and `signal.pidfd_send_signal`. The optional transport
 check needs OpenSSL with `-addext`, a local Unix socket and the two cached
 images pinned in [the probe](../../tests/scripts/rehearse_profiling_collector.py)
 and [the planner](../../scripts/lib/installed_profiling.py). It submits
@@ -277,10 +279,12 @@ cannot authenticate a hostile host or attest the installed TLS path offline.
 The 900 s command deadline covers preflight through observation. SIGINT,
 SIGHUP, SIGTERM and the deadline interrupt readiness and health retries.
 Each subprocess budget covers launch and communication. A stop during
-launch interrupts the exec handshake. The driver signals both the process
-group and the child directly. It waits for the child to exit, signals the
-group again to cover helpers started during launch, then reaps the child
-before teardown.
+launch interrupts the exec handshake. The driver signals the process
+group and uses the pidfd to signal a live leader directly. It observes the
+exit status with `waitid(WNOWAIT)`, which leaves the leader unreaped so
+its group can still be signaled safely, even if the leader had already
+exited. The driver reaps the leader, records its status and closes the
+pidfd before teardown.
 While the CLI handlers are installed, a stop during root creation lets
 the driver finish binding the directory identity. With a bound identity
 the driver attempts teardown once, even if the first stop arrives as

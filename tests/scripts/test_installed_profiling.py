@@ -1,6 +1,8 @@
 """Offline negative controls for the installed profiling worksheet. All package bytes and numbers here are synthetic."""
 
 import contextlib
+import ctypes
+import dis
 import hashlib
 import inspect
 import io
@@ -43,6 +45,40 @@ def pidfds():
             if os.readlink(path) == "anon_inode:[pidfd]":
                 descriptors.add(path.name)
     return descriptors
+
+
+@contextlib.contextmanager
+def unblocked_bystander():
+    ready, done = threading.Event(), threading.Event()
+
+    def wait():
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+        ready.set()
+        done.wait()
+
+    thread = threading.Thread(target=wait, name="qualification-silo-memory")
+    thread.start()
+    try:
+        if not ready.wait(1):
+            raise AssertionError("signal bystander did not start")
+        yield
+    finally:
+        done.set()
+        thread.join()
+
+
+@contextlib.contextmanager
+def adopt_orphaned_helpers():
+    # The fixture must be able to wait for the leader's orphan and read its status.
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    previous = ctypes.c_int()
+    if prctl(37, ctypes.byref(previous), 0, 0, 0) or prctl(36, 1, 0, 0, 0):
+        raise OSError(ctypes.get_errno(), "setting child subreaper")
+    try:
+        yield
+    finally:
+        if prctl(36, previous.value, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "restoring child subreaper")
 
 
 @contextlib.contextmanager
@@ -1480,119 +1516,98 @@ class ProfilingTests(unittest.TestCase):
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
     def exercise_threaded_reap_signal(self, signum, *, delivery="kill", count=1, site="after reap"):
-        class DeadlineElapsed(QualificationError):
-            pass
-
-        ready, finish = threading.Event(), threading.Event()
-        delivered = []
-        exception = KeyboardInterrupt if signum == signal.SIGINT else DeadlineElapsed
-        try_wait = runtime._CommandProcess._try_wait
+        exception = KeyboardInterrupt if signum == signal.SIGINT else QualificationError
         waitid, waitpid = os.waitid, os.waitpid
         kill, sigmask = os.kill, signal.pthread_sigmask
         parent = os.getpid()
-
-        def bystander():
-            sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
-            ready.set()
-            finish.wait()
+        delivered = []
 
         def receive(received, _frame):
             delivered.append(received)
             raise exception()
 
-        def send():
-            if delivery == "timer":
-                signal.setitimer(signal.ITIMER_REAL, 0.001)
-            else:
-                kill(parent, signum)
-            # When main is masked by a regression, the real sibling receives
-            # the signal and CPython runs the raising handler on main.
-            end = time.monotonic() + 1
-            while time.monotonic() < end:
-                time.sleep(0.001)
-            self.fail("process-directed signal did not reach the Python handler")
-
-        thread = threading.Thread(target=bystander, name="qualification-silo-memory")
         previous = signal.signal(signum, receive)
         previous_mask = sigmask(signal.SIG_SETMASK, set())
-        thread.start()
         try:
-            self.assertTrue(ready.wait(1))
-            for mask in (set(), {signal.SIGUSR1}):
-                with self.subTest(mask=mask, delivery=delivery, count=count, site=site):
-                    sigmask(signal.SIG_SETMASK, mask)
-                    delivered.clear()
-                    reaped = False
-                    before = pidfds()
+            with unblocked_bystander():
+                for mask in (set(), {signal.SIGUSR1}):
+                    with self.subTest(mask=mask, delivery=delivery, count=count, site=site):
+                        sigmask(signal.SIG_SETMASK, mask)
+                        delivered.clear()
+                        before = pidfds()
+                        sent = False
+                        group_signals = []
 
-                    def before_reap():
-                        if site == "before reap" and not delivered:
-                            send()
+                        def send():
+                            nonlocal sent
+                            sent = True
+                            for _ in range(count):
+                                if delivery == "timer":
+                                    signal.setitimer(signal.ITIMER_REAL, 0.001)
+                                    time.sleep(0.02)
+                                else:
+                                    kill(parent, signum)
 
-                    def after_reap():
-                        nonlocal reaped
-                        reaped = True
-                        if site == "after reap" and not delivered:
-                            send()
+                        def wait_by_fd(idtype, ident, flags):
+                            destructive = not flags & os.WNOWAIT
+                            if destructive and site == "before reap" and not sent:
+                                send()
+                            info = waitid(idtype, ident, flags)
+                            if destructive and info is not None and site == "after reap" and not sent:
+                                send()
+                            return info
 
-                    def wait_by_fd(idtype, ident, flags):
-                        destructive = not flags & os.WNOWAIT
-                        if destructive:
-                            before_reap()
-                        info = waitid(idtype, ident, flags)
-                        if destructive and info is not None:
-                            after_reap()
-                        return info
+                        def wait_by_pid(pid, flags):
+                            # Also exercises the same boundary on R5's waitpid.
+                            if flags == os.WNOHANG and site == "before reap" and not sent:
+                                send()
+                            result = waitpid(pid, flags)
+                            if result[0] and site == "after reap" and not sent:
+                                send()
+                            return result
 
-                    def wait_by_pid(pid, flags):
-                        # Also exercises the same boundary on R5's waitpid.
-                        if flags == os.WNOHANG:
-                            before_reap()
-                        result = waitpid(pid, flags)
-                        if result[0]:
-                            after_reap()
-                        return result
+                        def check_mask(how, signals):
+                            result = sigmask(how, signals)
+                            if site == "mask acquisition" and how == signal.SIG_BLOCK and signals and not sent:
+                                send()
+                            return result
 
-                    def retry_wait(child, flags):
-                        if reaped and site == "after reap" and len(delivered) < count:
-                            send()
-                        return try_wait(child, flags)
+                        def check_group_ownership(pid, received):
+                            # ECHILD here indicates a stale numeric signal target.
+                            waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                            group_signals.append(received)
 
-                    def check_mask(how, signals):
-                        result = sigmask(how, signals)
-                        if site == "mask acquisition" and how == signal.SIG_BLOCK and signals and not delivered:
-                            send()
-                        return result
-
-                    runner = native.Commands(10)
-                    with track_children(lambda: None) as children, patch.object(os, "waitid", wait_by_fd), \
-                            patch.object(os, "waitpid", wait_by_pid), \
-                            patch.object(runtime._CommandProcess, "_try_wait", retry_wait), \
-                            patch.object(signal, "pthread_sigmask", check_mask), \
-                            patch.object(os, "killpg") as kill_group, patch.object(os, "kill") as kill_child, \
-                            patch.object(signal, "pidfd_send_signal") as kill_pidfd:
-                        expected = (QualificationError, exception) if site == "mask acquisition" else exception
-                        with self.assertRaises(expected):
-                            runner.run(["/bin/sh", "-c", "exit 7"])
-                        (child,) = children
-                        self.assertEqual(mask, sigmask(signal.SIG_BLOCK, set()))
-                        expected_signals = [] if site == "mask acquisition" else [signum] * count
-                        self.assertEqual(expected_signals, delivered)
-                        self.assertEqual((7, 0, 0, 0), (child.returncode, kill_group.call_count,
-                                                        kill_child.call_count, kill_pidfd.call_count))
-                        with self.assertRaises(ChildProcessError):
-                            waitpid(child.pid, os.WNOHANG)
+                        runner = native.Commands(10)
+                        with track_children(lambda: None) as children, patch.object(os, "waitid", wait_by_fd), \
+                                patch.object(os, "waitpid", wait_by_pid), \
+                                patch.object(signal, "pthread_sigmask", check_mask), \
+                                patch.object(os, "killpg", check_group_ownership), \
+                                patch.object(os, "kill") as kill_child, \
+                                patch.object(signal, "pidfd_send_signal") as kill_pidfd:
+                            expected = (QualificationError, exception) if site == "mask acquisition" else exception
+                            with self.assertRaises(expected):
+                                runner.run(["/bin/sh", "-c", "exit 7"])
+                            (child,) = children
+                            self.assertEqual(mask, sigmask(signal.SIG_BLOCK, set()))
+                            expected_signals = [] if site == "mask acquisition" else [signum] * count
+                            self.assertEqual(expected_signals, delivered)
+                            self.assertIs(signal.getsignal(signum), receive)
+                            self.assertEqual(7, child.returncode)
+                            if site != "before reap":
+                                self.assertEqual([], group_signals)
+                            kill_child.assert_not_called()
+                            kill_pidfd.assert_not_called()
+                            with self.assertRaises(ChildProcessError):
+                                waitpid(child.pid, os.WNOHANG)
+                            self.assertEqual(before, pidfds())
+                        if signum == signal.SIGINT:
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                runner.run(["/bin/sleep", "10"], seconds=0.05)
+                        self.assertEqual("ready\n", runner.run(["/bin/echo", "ready"]))
                         self.assertEqual(before, pidfds())
-                    if signum == signal.SIGINT:
-                        with self.assertRaises(subprocess.TimeoutExpired):
-                            runner.run(["/bin/sleep", "10"], seconds=0.05)
-                    self.assertEqual("ready\n", runner.run(["/bin/echo", "ready"]))
-                    self.assertEqual(before, pidfds())
         finally:
             if delivery == "timer":
                 signal.setitimer(signal.ITIMER_REAL, 0)
-            finish.set()
-            thread.join()
             sigmask(signal.SIG_SETMASK, previous_mask)
             signal.signal(signum, previous)
 
@@ -1609,6 +1624,369 @@ class ProfilingTests(unittest.TestCase):
 
     def test_threaded_reap_never_acquires_a_signal_mask(self):
         self.exercise_threaded_reap_signal(signal.SIGINT, site="mask acquisition")
+
+    def test_exited_leader_group_cleanup(self):
+        waitid = os.waitid
+        communicate = runtime._CommandProcess._communicate
+        for scoped in (False, True):
+            for signum in (None, signal.SIGINT, signal.SIGALRM):
+                with self.subTest(scoped=scoped, signal=signum), adopt_orphaned_helpers():
+                    identity = self.root / "helper-pid"
+                    marker = self.root / "helper-ran"
+                    identity.unlink(missing_ok=True)
+                    marker.unlink(missing_ok=True)
+                    program = (
+                        "import os, time\nfrom pathlib import Path\n"
+                        "helper = os.fork()\n"
+                        "if helper == 0:\n"
+                        "    time.sleep(1.5)\n"
+                        f"    Path({str(marker)!r}).touch()\n"
+                        "    os._exit(0)\n"
+                        f"Path({str(identity)!r}).write_text(str(helper))\n"
+                        "os._exit(7)\n"
+                    )
+                    stop = native.StopHandler()
+                    scope = stop.command_scope if scoped else None
+                    helper_fd = helper_pid = None
+                    dead_before_reap = []
+                    caught = KeyboardInterrupt
+
+                    def alarm(_signum, _frame):
+                        raise QualificationError("exit deadline")
+
+                    if signum == signal.SIGALRM:
+                        handler, caught = alarm, QualificationError
+                    elif scoped and signum == signal.SIGINT:
+                        handler, caught = stop, native.RehearsalStopped
+                    else:
+                        handler = signal.default_int_handler
+
+                    def wait_after_exit(child, *args, **kwargs):
+                        nonlocal helper_fd, helper_pid
+                        info = waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                        self.assertEqual(7, info.si_status)
+                        helper_pid = int(identity.read_text())
+                        self.assertEqual(child.pid, os.getpgid(helper_pid))
+                        helper_fd = os.pidfd_open(helper_pid)
+                        self.assertFalse(select.select([helper_fd], [], [], 0)[0])
+                        if signum is not None:
+                            os.kill(os.getpid(), signum)
+                        return communicate(child, *args, **kwargs)
+
+                    def check_reap(idtype, ident, flags):
+                        if not flags & os.WNOWAIT:
+                            dead_before_reap.append(bool(select.select([helper_fd], [], [], 0.25)[0]))
+                        return waitid(idtype, ident, flags)
+
+                    previous = signal.signal(signum, handler) if signum is not None else None
+                    try:
+                        with track_children(lambda: None) as children, patch.object(os, "waitid", check_reap), \
+                                patch.object(runtime._CommandProcess, "_communicate", wait_after_exit):
+                            with self.assertRaises(caught if signum is not None else subprocess.TimeoutExpired):
+                                native.Commands(10, command_scope=scope).run(
+                                    [sys.executable, "-c", program], seconds=0.35)
+                            (child,) = children
+                            self.assertEqual(7, child.returncode)
+                            self.assert_pid_reaped(child.pid, self.root / "unused")
+                        self.assertTrue(select.select([helper_fd], [], [], 2)[0])
+                        _, status = os.waitpid(helper_pid, 0)
+                        helper_pid = None
+                        self.assertEqual(([True], -9, False),
+                                         (dead_before_reap, os.waitstatus_to_exitcode(status), marker.exists()))
+                    finally:
+                        if signum is not None:
+                            signal.signal(signum, previous)
+                        if helper_fd is not None:
+                            if helper_pid is not None:
+                                with contextlib.suppress(ProcessLookupError):
+                                    signal.pidfd_send_signal(helper_fd, signal.SIGKILL)
+                            os.close(helper_fd)
+                        if helper_pid is not None:
+                            os.waitpid(helper_pid, 0)
+
+    def test_interrupted_registration_owns_pid_and_pidfd(self):
+        fork_exec, open_pidfd = subprocess._fork_exec, os.pidfd_open
+        for scoped in (False, True):
+            for site in ("pid store", "pidfd return"):
+                for signum in (signal.SIGINT, signal.SIGALRM):
+                    with self.subTest(scoped=scoped, site=site, signal=signum), unblocked_bystander():
+                        child_pid = fd = None
+                        triggered = []
+                        stop = native.StopHandler()
+                        scope = stop.command_scope if scoped else None
+                        failure = KeyboardInterrupt() if signum == signal.SIGINT else QualificationError("launch alarm")
+
+                        def receive(_signum, _frame):
+                            raise failure
+
+                        def fork(*args):
+                            nonlocal child_pid
+                            child_pid = fork_exec(*args)
+                            return child_pid
+
+                        def open_and_signal(*args):
+                            nonlocal fd
+                            fd = open_pidfd(*args)
+                            if site == "pidfd return":
+                                triggered.append(site)
+                                os.kill(os.getpid(), signum)
+                            return fd
+
+                        execute = runtime._CommandProcess._execute_child.__code__
+                        store_pid, = (op.offset for op in dis.get_instructions(execute)
+                                      if op.opname == "STORE_ATTR" and op.argval == "pid")
+
+                        def trace(frame, event, _arg):
+                            if frame.f_code is not execute:
+                                return None
+                            frame.f_trace_opcodes = True
+                            if event == "opcode" and frame.f_lasti == store_pid:
+                                triggered.append(site)
+                                os.kill(os.getpid(), signum)
+                            return trace
+
+                        before = pidfds()
+                        saved_handler = signal.signal(signum, receive)
+                        saved_trace = sys.gettrace()
+                        try:
+                            with patch.object(subprocess, "_fork_exec", fork), patch.object(os, "pidfd_open", open_and_signal):
+                                if site == "pid store":
+                                    sys.settrace(trace)
+                                try:
+                                    with self.assertRaises(type(failure)) as caught:
+                                        native.Commands(10, command_scope=scope).run(["/bin/sleep", "10"])
+                                finally:
+                                    sys.settrace(saved_trace)
+                            self.assertIs(failure, caught.exception)
+                            self.assertEqual([site], triggered)
+                            self.assertIs(signal.getsignal(signum), receive)
+                            self.assertEqual(before, pidfds())
+                            self.assert_pid_reaped(child_pid, self.root / "unused")
+                        finally:
+                            signal.signal(signum, saved_handler)
+                            if child_pid is not None:
+                                with contextlib.suppress(ChildProcessError):
+                                    if os.waitpid(child_pid, os.WNOHANG)[0] == 0:
+                                        os.kill(child_pid, signal.SIGKILL)
+                                        os.waitpid(child_pid, 0)
+                            if fd is not None and str(fd) in pidfds():
+                                os.close(fd)
+
+    def test_repeated_alarms_during_finalization_preserve_first_failure(self):
+        waitid, send_signal = os.waitid, os.kill
+        mask = signal.pthread_sigmask
+        saved_mask = mask(signal.SIG_BLOCK, set())
+        try:
+            for caller_mask in (set(), {signal.SIGUSR1}):
+                for site in ("before reap", "after reap"):
+                    with self.subTest(mask=caller_mask, site=site), unblocked_bystander():
+                        mask(signal.SIG_SETMASK, caller_mask)
+                        failure = QualificationError("original alarm")
+                        delivered = []
+                        emitted = 0
+                        reaped = False
+                        signals_to_group = []
+
+                        def receive(_signum, _frame):
+                            delivered.append(signal.SIGALRM)
+                            if len(delivered) == 1:
+                                raise failure
+                            raise QualificationError("cleanup alarm")
+
+                        def interrupt_communication(child, *_args, **_kwargs):
+                            waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                            send_signal(os.getpid(), signal.SIGALRM)
+                            self.fail("the communication alarm did not interrupt")
+
+                        def alarms():
+                            nonlocal emitted
+                            while emitted < 3:
+                                emitted += 1
+                                send_signal(os.getpid(), signal.SIGALRM)
+
+                        def wait_with_alarms(idtype, ident, flags):
+                            nonlocal reaped
+                            destructive = not flags & os.WNOWAIT
+                            if (site == "before reap" and destructive) or (site == "after reap" and reaped):
+                                alarms()
+                            info = waitid(idtype, ident, flags)
+                            if destructive and info is not None:
+                                reaped = True
+                                if site == "after reap":
+                                    alarms()
+                            return info
+
+                        def checked_group(pid, _signum):
+                            waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                            signals_to_group.append(pid)
+
+                        before = pidfds()
+                        saved = signal.signal(signal.SIGALRM, receive)
+                        handlers = [signal.getsignal(sig) for sig in STOP_SIGNALS]
+                        try:
+                            with track_children(lambda: None) as children, patch.object(os, "waitid", wait_with_alarms), \
+                                    patch.object(runtime._CommandProcess, "communicate", interrupt_communication), \
+                                    patch.object(os, "killpg", checked_group), patch.object(os, "kill") as kill_child, \
+                                    patch.object(signal, "pidfd_send_signal") as kill_pidfd:
+                                with self.assertRaises(QualificationError) as caught:
+                                    native.Commands(10).run(["/bin/sh", "-c", "exit 7"])
+                                (child,) = children
+                                self.assertIs(failure, caught.exception)
+                                self.assertEqual([signal.SIGALRM] * 4, delivered)
+                                self.assertEqual([child.pid], signals_to_group)
+                                self.assertEqual(7, child.returncode)
+                                self.assertTrue(child._pidfd.closed)
+                                self.assert_pid_reaped(child.pid, self.root / "unused")
+                                kill_child.assert_not_called()
+                                kill_pidfd.assert_not_called()
+                            self.assertEqual(caller_mask, mask(signal.SIG_BLOCK, set()))
+                            self.assertEqual(handlers, [signal.getsignal(sig) for sig in STOP_SIGNALS])
+                            self.assertEqual(before, pidfds())
+                        finally:
+                            signal.signal(signal.SIGALRM, saved)
+        finally:
+            mask(signal.SIG_SETMASK, saved_mask)
+
+    def test_interrupt_before_popen_initialization_preserves_original_failure(self):
+        for signum, failure in ((signal.SIGINT, KeyboardInterrupt()), (signal.SIGALRM, QualificationError("alarm"))):
+            with self.subTest(signal=signum):
+                def receive(_signum, _frame):
+                    raise failure
+
+                def interrupt_init(*_args, **_kwargs):
+                    os.kill(os.getpid(), signum)
+
+                previous = signal.signal(signum, receive)
+                try:
+                    with patch.object(subprocess.Popen, "__init__", interrupt_init):
+                        with self.assertRaises(type(failure)) as caught:
+                            native.Commands(10).run(["/bin/false"])
+                    self.assertIs(failure, caught.exception)
+                finally:
+                    signal.signal(signum, previous)
+
+    def test_signal_after_wait_lock_acquisition_releases_lock(self):
+        for scoped in (False, True):
+            for method in ("poll", "wait"):
+                with self.subTest(scoped=scoped, method=method):
+                    stop = native.StopHandler()
+                    scope = stop.command_scope if scoped else None
+                    previous = signal.signal(signal.SIGINT, stop if scoped else signal.default_int_handler)
+                    injected = []
+                    timed_out = []
+
+                    class InterruptAfterAcquire:
+                        def __init__(self, lock):
+                            self.lock = lock
+
+                        def acquire(self, blocking):
+                            acquired = self.lock.acquire(blocking)
+                            if acquired and not injected:
+                                injected.append(True)
+                                signal.raise_signal(signal.SIGINT)
+                            return acquired
+
+                        def release(self):
+                            self.lock.release()
+
+                        def __enter__(self):
+                            if not self.lock.acquire(timeout=0.25):
+                                timed_out.append(True)
+                                self.lock.release()  # Reclaim the fixture lock so a failing control can clean up.
+                                raise AssertionError("interrupted acquisition left _waitpid_lock locked")
+
+                        def __exit__(self, *_exc):
+                            self.release()
+
+                    def interrupt_wait(child, *_args, **_kwargs):
+                        child._waitpid_lock = InterruptAfterAcquire(child._waitpid_lock)
+                        if method == "poll":
+                            child.poll()
+                        else:
+                            child.wait(timeout=1)
+                        self.fail("the wait lock signal did not interrupt")
+
+                    before = pidfds()
+                    try:
+                        with track_children(lambda: None) as children, \
+                                patch.object(runtime._CommandProcess, "communicate", interrupt_wait):
+                            with self.assertRaises(native.RehearsalStopped if scoped else KeyboardInterrupt):
+                                native.Commands(10, command_scope=scope).run(["/bin/sleep", "10"])
+                            (child,) = children
+                            self.assertEqual([True], injected)
+                            self.assertEqual([], timed_out)
+                            self.assertEqual(-9, child.returncode)
+                            self.assert_pid_reaped(child.pid, self.root / "unused")
+                        self.assertEqual(before, pidfds())
+                    finally:
+                        signal.signal(signal.SIGINT, previous)
+
+    def test_signal_deferral_restores_handlers_after_interrupted_install_and_restore(self):
+        set_handler = signal.signal
+        previous = {sig: signal.getsignal(sig) for sig in STOP_SIGNALS}
+        failure = QualificationError("during handler replacement")
+        deliveries = []
+
+        def receive(signum, _frame):
+            deliveries.append(signum)
+            raise failure
+
+        try:
+            for signum in STOP_SIGNALS:
+                set_handler(signum, receive)
+            for site in ("install", "restore", "between restores"):
+                with self.subTest(site=site):
+                    attempts = []
+
+                    def replace(signum, handler):
+                        replaced = set_handler(signum, handler)
+                        if site == "install" and not attempts:
+                            attempts.append(signum)
+                            signal.raise_signal(signal.SIGALRM)  # This handler is still the original.
+                        if site == "restore" and handler is receive and len(attempts) < 3:
+                            attempts.append(signum)
+                            signal.raise_signal(signum)  # The original handler was just restored.
+                        return replaced
+
+                    def trace(frame, event, _arg):
+                        if frame.f_code is not restore_code:
+                            return None
+                        frame.f_trace_opcodes = True
+                        if (event == "opcode" and frame.f_lasti in backedges and not attempts and
+                                frame.f_locals.get("saved") and
+                                signal.getsignal(signal.SIGALRM) is receive and
+                                signal.getsignal(signal.SIGINT) is not receive):
+                            attempts.append(signal.SIGALRM)
+                            signal.raise_signal(signal.SIGALRM)
+                        return trace
+
+                    saved_trace = sys.gettrace()
+                    try:
+                        with patch.object(signal, "signal", replace):
+                            if site == "between restores":
+                                restore_code = runtime._restore_python_handlers.__code__
+                                backedges = {op.offset for op in dis.get_instructions(restore_code)
+                                             if "JUMP_BACKWARD" in op.opname}
+                                sys.settrace(trace)
+                            with self.assertRaises(QualificationError) as caught:
+                                with runtime._defer_python_signals():
+                                    with runtime._defer_python_signals():
+                                        signal.raise_signal(signal.SIGINT)
+                                        self.assertEqual([], deliveries)
+                    finally:
+                        sys.settrace(saved_trace)
+                    self.assertIs(failure, caught.exception)
+                    count = 3 if site == "restore" else 1
+                    self.assertEqual(count, len(attempts))
+                    self.assertEqual([receive] * 4, [signal.getsignal(sig) for sig in STOP_SIGNALS])
+                    expected = [signal.SIGALRM] * count
+                    if site != "install":
+                        expected.append(signal.SIGINT)
+                    self.assertEqual(expected, deliveries)
+                    deliveries.clear()
+        finally:
+            for signum, handler in previous.items():
+                set_handler(signum, handler)
 
     def test_second_raising_signal_during_termination_retries_owned_group_cleanup(self):
         marker = self.root / "late-helper"
@@ -1628,10 +2006,10 @@ class ProfilingTests(unittest.TestCase):
                             os.kill(os.getpid(), signal.SIGINT)
                         return info
 
-                    with stalled_launch(marker, stopped=True, group="race") as child, \
+                    with stalled_launch(marker, stopped=True, signum=signal.SIGINT, group="race") as child, \
                             patch.object(os, "waitid", interrupt_exit_wait):
                         with self.assertRaises(KeyboardInterrupt):
-                            native.Commands(10).run(["/bin/false"], seconds=0.1)
+                            native.Commands(10).run(["/bin/false"], seconds=1)
                         self.assertTrue(interrupted)
                         self.assert_pid_reaped(child.pid, marker)
                         self.assert_helper_exited(child, marker, missed_group=True)
@@ -1684,9 +2062,11 @@ class ProfilingTests(unittest.TestCase):
 
                         with patch.object(os, "waitid", side_effect=check_wait_mask) as observed:
                             self.assertEqual(7, child.wait())
-                        self.assertEqual(
-                            [(os.P_PIDFD, os.WEXITED | os.WNOWAIT), (os.P_PIDFD, os.WEXITED | os.WNOHANG)],
-                            [(call.args[0], call.args[2]) for call in observed.call_args_list])
+                        probes = [(call.args[0], call.args[2]) for call in observed.call_args_list]
+                        self.assertGreaterEqual(len(probes), 2)
+                        self.assertEqual([(os.P_PIDFD, os.WEXITED | os.WNOWAIT | os.WNOHANG)] * (len(probes) - 1),
+                                         probes[:-1])
+                        self.assertEqual((os.P_PIDFD, os.WEXITED | os.WNOHANG), probes[-1])
                     else:
                         self.assertEqual(("ready\n", None), child.communicate(timeout=10))
                     self.assertEqual(7, child.returncode)
