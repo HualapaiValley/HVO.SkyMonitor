@@ -51,8 +51,7 @@ public sealed class SiloCatalogClientTests
                 "PRAGMA journal_mode;", token).ConfigureAwait(false));
             committed = await ReadPublicationAsync(live, transaction, token).ConfigureAwait(false);
             Assert.IsNotNull(committed);
-            var locks = LockCount(identity.Value.Inode);
-            Assert.IsGreaterThan(0, locks);
+            var heldLock = observer.ReadTransactionLock(target);
             var before = observer.Capture();
             for (var attempt = 0; attempt < 4; attempt++)
             {
@@ -60,7 +59,7 @@ public sealed class SiloCatalogClientTests
                 if (recovery) CollectionAssert.AreEqual(sealedImage, observer.Capture()[replacement]);
                 var error = await Assert.ThrowsExactlyAsync<IOException>(AttemptAsync).ConfigureAwait(false);
                 StringAssert.Contains(error.Message, "busy Silo catalog", StringComparison.Ordinal);
-                Assert.AreEqual(locks, LockCount(identity.Value.Inode));
+                Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
                 Assert.AreEqual(identity, SiloFiles.Identity(target));
                 Assert.AreSame(live, transaction.Connection);
                 Assert.AreEqual(recovery, File.Exists(replacement));
@@ -144,14 +143,13 @@ public sealed class SiloCatalogClientTests
         {
             committed = await ReadPublicationAsync(client, writer, token).ConfigureAwait(false);
             Assert.IsNotNull(committed);
-            var locks = LockCount(identity.Inode);
-            Assert.IsGreaterThan(0, locks);
+            var heldLock = observer.ReadTransactionLock(companion);
             var files = observer.Capture();
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 var error = await Assert.ThrowsExactlyAsync<IOException>(RecoverAsync).ConfigureAwait(false);
                 StringAssert.Contains(error.Message, "busy Silo catalog", StringComparison.Ordinal);
-                Assert.AreEqual(locks, LockCount(identity.Inode));
+                Assert.AreEqual(heldLock, observer.ReadTransactionLock(companion));
                 Assert.AreEqual(identity, SiloFiles.Identity(companion));
                 Assert.AreEqual(committed, await ReadPublicationAsync(client, writer, token).ConfigureAwait(false));
                 SiloDatabaseOwnershipTests.AssertFiles(files, observer.Capture());
@@ -179,26 +177,25 @@ public sealed class SiloCatalogClientTests
         var metadata = SiloPublicationState.BindingMetadata(silo.Binding);
         if (!wal) await silo.Index.SealForReplacementAsync(token).ConfigureAwait(false);
         using var second = new SiloCatalogIndex(target, silo.Binding, silo.Clock);
+        using var observer = new SiloLiveFileObserver(silo.RootPath);
         using var live = await silo.Index.OpenConnectionAsync(token).ConfigureAwait(false);
         using var transaction = SiloSqlite.BeginImmediate(live);
-        var inode = SiloFiles.Identity(target)!.Value.Inode;
-        var locks = LockCount(inode);
-        Assert.IsGreaterThan(0, locks);
+        var heldLock = observer.ReadTransactionLock(target);
         var cursor = await second.ReadCursorAsync(token).ConfigureAwait(false);
         Assert.IsNotNull(cursor.Position);
-        Assert.AreEqual(locks, LockCount(inode));
+        Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
         await SiloSqlite.CheckBeforeOpenAsync(target, SiloCatalogIndex.Format, metadata, token).ConfigureAwait(false);
-        Assert.AreEqual(locks, LockCount(inode));
+        Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
         await SiloCatalogFiles.PreflightAsync(target, SiloCatalogIndex.Format, metadata, token).ConfigureAwait(false);
-        Assert.AreEqual(locks, LockCount(inode));
+        Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
         await Assert.ThrowsExactlyAsync<IOException>(() => SiloSqlite.InspectAsync(target, SiloCatalogIndex.Format, metadata,
             silo.RootPath, token, inspectCopy: static (_, _) => throw new AssertFailedException("A live file was copied.")).AsTask())
             .ConfigureAwait(false);
-        Assert.AreEqual(locks, LockCount(inode));
+        Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
         var other = new SiloStorageBinding("wrong-instance", silo.Binding.StoreId, silo.Binding.Bucket);
         using var stale = new SiloCatalogIndex(target, other, silo.Clock);
         await Assert.ThrowsExactlyAsync<SiloConflictException>(() => stale.InitializeAsync(token).AsTask()).ConfigureAwait(false);
-        Assert.AreEqual(locks, LockCount(inode));
+        Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
         Assert.AreEqual(cursor, await second.ReadCursorAsync(token).ConfigureAwait(false));
     }
 
@@ -222,17 +219,16 @@ public sealed class SiloCatalogClientTests
                 using var refused = SiloFileLease.TryInspect(other);
                 Assert.IsNull(refused);
             }
+            using (var observer = new SiloLiveFileObserver(silo.RootPath))
             using (var client = await SiloSqlite.OpenAsync(other, token).ConfigureAwait(false))
             using (var writer = SiloSqlite.BeginImmediate(client))
             {
-                var inode = SiloFiles.Identity(target)!.Value.Inode;
-                var locks = LockCount(inode);
-                Assert.IsGreaterThan(0, locks);
+                var heldLock = observer.ReadTransactionLock(target);
                 await Assert.ThrowsExactlyAsync<IOException>(() => silo.RebuildAsync()).ConfigureAwait(false);
                 Assert.IsNotNull((await silo.Index.ReadCursorAsync(token).ConfigureAwait(false)).Position);
-                Assert.AreEqual(locks, LockCount(inode));
+                Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
                 await Assert.ThrowsExactlyAsync<IOException>(() => silo.RebuildAsync()).ConfigureAwait(false);
-                Assert.AreEqual(locks, LockCount(inode));
+                Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
             }
             using (var reserved = SiloFileLease.Replace(target))
             {
@@ -430,13 +426,4 @@ public sealed class SiloCatalogClientTests
             SELECT json_array(group_id,revision_id,manifest_sha256,state) FROM publications
             WHERE group_id=$group AND revision_id='r1' AND state='visible';
             """, token, ("$group", SiloDrafts.CaptureGroup(1))).AsTask();
-
-    // Evidence only. The product never polls /proc to decide whether a file is safe.
-    private static int LockCount(ulong inode)
-    {
-        var pid = FormattableString.Invariant($" {Environment.ProcessId} ");
-        var file = FormattableString.Invariant($":{inode} ");
-        return File.ReadLines("/proc/locks").Count(line => line.Contains(pid, StringComparison.Ordinal) &&
-            line.Contains(file, StringComparison.Ordinal) && line.Contains(" POSIX ", StringComparison.Ordinal));
-    }
 }
