@@ -38,7 +38,10 @@ public sealed class ReleaseAcquirerTests
             image.Image.ImageIds!.ToArray());
         Assert.AreEqual(new ReleaseImageSelection(
             $"v{release.Version}", release.Version, ReleaseFixture.Commit, ReleaseFixture.Created, HostPlatform, release.DigestReference,
-            image.Image.ImageIds), image.Image);
+            image.Image.ImageIds)
+        {
+            NativeManifestDigest = release.ManifestDigest(HostPlatform)
+        }, image.Image);
         Assert.AreEqual(release.Version, image.Release.Version);
         Assert.AreEqual(Sha256(Path.Combine(release.Folder, "release.json")), image.VerifiedRelease.ManifestSha256);
         Assert.AreEqual(Sha256(Path.Combine(release.Folder, "SHA256SUMS")), image.VerifiedRelease.ChecksumsSha256);

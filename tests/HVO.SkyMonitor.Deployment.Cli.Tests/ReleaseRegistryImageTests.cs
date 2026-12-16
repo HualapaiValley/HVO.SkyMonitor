@@ -25,6 +25,7 @@ public sealed class ReleaseRegistryImageTests
         Assert.AreEqual("CameraAgent", image.Component);
         Assert.AreEqual(release.ConfigDigest(Platform), image.ImageId);
         Assert.AreEqual("registry", image.Source);
+        Assert.AreEqual(release.ManifestDigest(Platform), selection.NativeManifestDigest);
         CollectionAssert.AreEqual(
             new[] { release.Digest, release.ManifestDigest(Platform), release.ConfigDigest(Platform) }, selection.ImageIds!.ToArray());
         Assert.AreEqual(3, registry.Reads);
@@ -43,6 +44,7 @@ public sealed class ReleaseRegistryImageTests
         Assert.AreEqual(3, selection.ImageIds!.Count);
         Assert.AreEqual(release.Digest, selection.ImageIds[0]);
         Assert.AreEqual(manifest, selection.ImageIds[1]);
+        Assert.AreEqual(manifest, selection.NativeManifestDigest);
     }
 
     [TestMethod]
@@ -73,6 +75,7 @@ public sealed class ReleaseRegistryImageTests
 
         Assert.AreEqual(release.ConfigDigest(Platform), image.ImageId);
         CollectionAssert.AreEqual(new[] { release.Digest, release.ConfigDigest(Platform) }, selection.ImageIds!.ToArray());
+        Assert.AreEqual(release.Digest, selection.NativeManifestDigest);
         Assert.AreEqual(2, registry.Reads, "a one-platform release has no index to read");
     }
 

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment;
 
@@ -51,6 +52,54 @@ internal static class ScriptDeployment
             uid != binding.ClientUid || gid != binding.ClientGid || machineSha256 != binding.MachineSha256)
             throw new InvalidDataException();
     }
+
+    internal static byte[] ReadInstalledBinding(Guid instance, uint gid)
+    {
+        ScriptPackage.RequireRoot();
+        var root = ScriptPackage.DirectoryFor(instance);
+        ScriptPackage.RequireDirectory(root, 0, 0, ScriptPackage.Traverse);
+        ScriptPackage.RequireDirectory(root + "/client", 0, gid, ScriptPackage.Executable);
+        return ScriptPackage.Read(root + "/client/binding.json", gid, ScriptBinding.MaximumBytes);
+    }
+
+    internal static void VerifyImageChange(LifecycleRequest request, InstanceManifest manifest,
+        LifecycleOperationState? operation, AcquiredImage? release, Func<Guid, uint, byte[]> readBinding)
+    {
+        // Both the candidate and the predecessor that recovery can restart must keep the same Docker image.
+        var imageId = manifest.Image.ImageId;
+        if ((operation is { MutationStarted: true } &&
+             (operation.OriginalImage?.ImageId != imageId || operation.CandidateImage?.ImageId != imageId)) ||
+            (request.Operation == LifecycleOperationKind.Rollback &&
+             manifest.PreviousImage is { } previous && previous.ImageId != imageId))
+            throw ImageChangeRefused();
+
+        if (request.Operation == LifecycleOperationKind.Rollback) return;
+
+        ScriptBinding binding;
+        try
+        {
+            // The retained binding belongs to the installed image, which can predate this lifecycle executable.
+            binding = ScriptBinding.Parse(readBinding(manifest.InstanceId, manifest.RuntimeGid), manifest.InstanceId,
+                manifest.ScriptCompanionSha256!, requireCurrentBuild: false);
+            if (binding.ClientUid != manifest.RuntimeUid || binding.ClientGid != manifest.RuntimeGid)
+                throw new InvalidDataException();
+        }
+        catch (Exception exception) when (exception is InstallerException or IOException or InvalidDataException or
+            JsonException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            throw InstallerException.Refused("The admitted script companion binding could not be verified.");
+        }
+
+        if (release is null
+            ? request.ImageArchive is not null || request.ImageReference != binding.ImageDigest || imageId != binding.ImageDigest
+            : release.Image.NativeManifestDigest != binding.ImageDigest ||
+              release.Image.ImageIds?.Contains(imageId, StringComparer.Ordinal) != true)
+            throw ImageChangeRefused();
+    }
+
+    private static InstallerException ImageChangeRefused() => InstallerException.Refused(
+        "Script companion authority is bound to the originally admitted image digest and cannot transfer to a different image. " +
+        "Use the original release to reapply the admitted image.");
 
     private const string EnvironmentAnchor = "      HVO_KEY_PER_FILE_DIRECTORY: /run/hvo-secrets\n";
     private const string VolumesAnchor = "    volumes:\n";

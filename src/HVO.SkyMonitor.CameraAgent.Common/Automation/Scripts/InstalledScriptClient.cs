@@ -7,10 +7,12 @@ using Microsoft.Extensions.Logging;
 namespace HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 
 /// <summary>Only the installer-supplied process environment selects this transport. Never bind it via appsettings.</summary>
-internal sealed class InstalledScriptClient(string selector, TimeProvider clock, ILogger<InstalledScriptClient> logger)
+internal sealed class InstalledScriptClient(string selector, TimeProvider clock, ILogger<InstalledScriptClient> logger,
+    Func<InstalledScriptClient.Lease>? load = null,
+    Func<InstalledScriptClient.Lease, byte, CancellationToken, Task<CustomScriptSandboxResult>>? exchange = null)
     : BackgroundService
 {
-    private sealed record Lease(ScriptBinding Binding, ScriptChannel Channel, long Timestamp);
+    internal sealed record Lease(ScriptBinding Binding, ScriptChannel Channel, long Timestamp);
     private static readonly Action<ILogger, bool, Exception?> Availability = LoggerMessage.Define<bool>(
         LogLevel.Information, new EventId(7432, "ScriptCompanionAvailability"), "Script companion available: {Available}");
 
@@ -25,27 +27,36 @@ internal sealed class InstalledScriptClient(string selector, TimeProvider clock,
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         bool? available = null;
-        while (!stoppingToken.IsCancellationRequested && !_unconfirmed)
+        try
         {
-            Lease? next = null;
-            try
+            while (!stoppingToken.IsCancellationRequested && !_unconfirmed)
             {
-                var candidate = Load();
-                var result = await ExchangeAsync(candidate, 0, stoppingToken).ConfigureAwait(false);
-                if (result == ScriptChannel.Ready) next = candidate;
+                Lease? next = null;
+                try
+                {
+                    var candidate = load?.Invoke() ?? Load();
+                    var result = await (exchange ?? ExchangeAsync)(candidate, 0, stoppingToken).ConfigureAwait(false);
+                    if (result == ScriptChannel.Ready) next = candidate;
+                }
+                catch (Exception exception) when (ScriptChannel.IsTransportFailure(exception) ||
+                    exception is JsonException or UnauthorizedAccessException or PlatformNotSupportedException)
+                {
+                    // A missing or invalid opt-in must never stop capture or publish exception text.
+                }
+                Volatile.Write(ref _lease, next);
+                var nextAvailable = Current is not null;
+                if (available != nextAvailable)
+                {
+                    available = nextAvailable;
+                    Availability(logger, nextAvailable, null);
+                }
+                if (!_unconfirmed)
+                    await Task.Delay(TimeSpan.FromSeconds(5), clock, stoppingToken).ConfigureAwait(false);
             }
-            catch (Exception exception) when (ScriptChannel.IsTransportFailure(exception) ||
-                exception is JsonException or UnauthorizedAccessException or PlatformNotSupportedException)
-            {
-                // A missing or invalid opt-in must never stop capture or publish exception text.
-            }
-            Volatile.Write(ref _lease, next);
-            if (available != (Current is not null))
-            {
-                available = Current is not null;
-                Availability(logger, available.Value, null);
-            }
-            await Task.Delay(TimeSpan.FromSeconds(5), clock, stoppingToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_unconfirmed && available != false) Availability(logger, false, null);
         }
     }
 
@@ -82,10 +93,10 @@ internal sealed class InstalledScriptClient(string selector, TimeProvider clock,
         try
         {
             // Read the protected bytes again on the off-sweep worker. Never dispatch using a removed key.
-            var lease = Load();
+            var lease = load?.Invoke() ?? Load();
             var index = Array.FindIndex(lease.Binding.Slots, slot => slot.Target == target);
             if (index < 0) return ScriptChannel.Unavailable;
-            var result = await ExchangeAsync(lease, checked((byte)(index + 1)), cancellationToken).ConfigureAwait(false);
+            var result = await (exchange ?? ExchangeAsync)(lease, checked((byte)(index + 1)), cancellationToken).ConfigureAwait(false);
             if (result == ScriptChannel.Unavailable) Volatile.Write(ref _lease, null);
             return result;
         }

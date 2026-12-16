@@ -352,22 +352,10 @@ public sealed class OwnerRecoveryManagerTests
 
         internal static async Task<RecoveryFixture> CreateAsync(bool silo = false)
         {
-            // Keep the real instance and socket layout while staying within Linux's
-            // 107-byte pathname limit under the private test scratch directory.
-            var temporary = Directory.CreateTempSubdirectory("hvo-or-");
-            var parent = temporary.Parent!.FullName;
-            var shortName = temporary.Name[^5..];
-            try
-            {
-                using var directory = NativeLinux.OpenDirectoryNoFollow(parent);
-                NativeLinux.RenameNodeAt(directory, temporary.Name, shortName);
-            }
-            catch
-            {
-                temporary.Delete();
-                throw;
-            }
-            var root = Path.Combine(parent, shortName);
+            // The full socket path includes a UUID and the production directory layout.
+            // Use a short absolute root so TMPDIR cannot exceed Linux's 107-byte limit.
+            var root = Path.Combine("/tmp", Path.GetRandomFileName());
+            Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             var instanceId = Guid.NewGuid();
             var paths = InstallationPaths.Create(root, instanceId, HygV44.CatalogId);
             foreach (var directory in new[]

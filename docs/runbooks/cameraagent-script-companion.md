@@ -191,11 +191,14 @@ after drain. Never replay an ambiguous attempt.
 
 A repeated install must match its saved request, including the selected digest.
 Reinstall, upgrade and rollback check the exact retained selector and both
-generated mounts before modifying an opted-in instance. Only a matching
-application build and verified generation can use the service. A mismatched
-build cannot publish the targets or run saved work. Returning to the original
-matching build still requires a fresh authenticated readiness check. The
-installer never rewrites a live service or carries an execution across builds.
+generated mounts before modifying an opted-in instance. An upgrade can
+reapply the admitted image from its original release when its native
+manifest digest and the installed Docker image identity both match.
+An image change is refused before the installer touches the instance,
+even when the candidate has the same version and revision. Rollback can
+restore configuration for the same image. The restarted application has
+to match the admitted build and complete a fresh authenticated readiness
+check for the verified generation before scripts become available.
 
 A replacement Silo machine has no authority to use the old service. During
 normal machine rebinding, the installer authenticates the original backup

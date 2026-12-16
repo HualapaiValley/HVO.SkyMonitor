@@ -42,11 +42,13 @@ internal sealed partial class CameraAgentLifecycleManager
         CancellationToken cancellationToken,
         TextWriter? output = null,
         TextWriter? error = null,
-        Func<string?, ReleaseImageSource?, string, CancellationToken, Task<AcquiredImage?>>? acquireReleaseImage = null)
+        Func<string?, ReleaseImageSource?, string, CancellationToken, Task<AcquiredImage?>>? acquireReleaseImage = null,
+        Func<Guid, uint, byte[]>? readScriptBinding = null)
     {
         SiloLayoutAdmitted.Value = AdmitsSiloLayout(request.Operation);
         var result = await ExecuteCoreAsync(request, processRunner, lifecycleClientFactory, ownerClientFactory,
-            uid, gid, output, error, acquireReleaseImage ?? ReleaseAcquirer.AcquireImageAsync, cancellationToken).ConfigureAwait(false);
+            uid, gid, output, error, acquireReleaseImage ?? ReleaseAcquirer.AcquireImageAsync,
+            readScriptBinding ?? ScriptDeployment.ReadInstalledBinding, cancellationToken).ConfigureAwait(false);
         if (result.Plan is null || request.InstanceId is not { } id ||
             request.Operation is not (LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback or
                 LifecycleOperationKind.Uninstall or LifecycleOperationKind.Reinstall or LifecycleOperationKind.Purge)) return result;
@@ -63,6 +65,7 @@ internal sealed partial class CameraAgentLifecycleManager
         Func<Uri, ICameraAgentLifecycleClient>? lifecycleClientFactory, Func<Uri, IOwnerBootstrapClient>? ownerClientFactory,
         uint uid, uint gid, TextWriter? output, TextWriter? error,
         Func<string?, ReleaseImageSource?, string, CancellationToken, Task<AcquiredImage?>> acquireReleaseImage,
+        Func<Guid, uint, byte[]> readScriptBinding,
         CancellationToken cancellationToken)
     {
         request.Validate();
@@ -174,13 +177,7 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         var docker = new DockerClient(processRunner);
         var compose = ComposeFrom(paths, manifest, result);
-        if (manifest.ScriptCompanionSha256 is { } scriptDigest &&
-            request.Operation is LifecycleOperationKind.Reinstall or LifecycleOperationKind.Rollback or LifecycleOperationKind.Upgrade)
-        {
-            ScriptReplacement.VerifyRetained(compose, manifest.InstanceId, scriptDigest);
-            if (request.Operation == LifecycleOperationKind.Rollback && manifest.PreviousImage is not null)
-                ScriptReplacement.VerifyRetained(ScriptReplacement.RollbackFiles(paths.InstanceRoot, compose), manifest.InstanceId, scriptDigest);
-        }
+        VerifyRetainedCompanion();
         // An image change, and a backup that restarts the instance, read which limits Docker enforces from the same
         // docker info read (#1357).
         var capabilities = request.Operation is LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback or LifecycleOperationKind.Backup
@@ -197,7 +194,8 @@ internal sealed partial class CameraAgentLifecycleManager
         // Every refusal that can be decided before the first write is decided here, for the command and its plan alike,
         // so a refusal says truthfully that nothing changed (#1315).
         (signedImage, var imported, var hostLimits, var candidateAlreadyActive) = await AdmitBeforeWritingAsync(
-                request, paths, manifest, compose, docker, capabilities, signedImage, processRunner, uid, gid, error, cancellationToken)
+                request, paths, manifest, compose, docker, capabilities, signedImage, processRunner, uid, gid, error,
+                readScriptBinding, cancellationToken)
             .ConfigureAwait(false);
         var written = ReadWrittenState(paths);
         try
@@ -251,6 +249,15 @@ internal sealed partial class CameraAgentLifecycleManager
                 installationVerificationToken = await ReadInstallationVerificationTokenAsync(paths, manifest, cancellationToken)
                     .ConfigureAwait(false);
             }
+            if (request.Operation is LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback)
+            {
+                if (manifest.ScriptCompanionSha256 != compose.ScriptCompanionSha256)
+                    throw ScriptDeployment.InvalidAttachment();
+                VerifyRetainedCompanion();
+                if (manifest.ScriptCompanionSha256 is not null)
+                    ScriptDeployment.VerifyImageChange(request, manifest, request.Resume ? retainedOperation : null,
+                        signedImage, readScriptBinding);
+            }
             return request.Operation switch
             {
                 LifecycleOperationKind.Upgrade => await ChangeImageAsync(
@@ -289,6 +296,16 @@ internal sealed partial class CameraAgentLifecycleManager
                     ? OperationLock.AcquireExisting(path, cancellationToken: cancellationToken)
                     : OperationLock.Acquire(path, cancellationToken: cancellationToken);
             }
+        }
+
+        void VerifyRetainedCompanion()
+        {
+            if (manifest.ScriptCompanionSha256 is not { } digest ||
+                request.Operation is not (LifecycleOperationKind.Reinstall or LifecycleOperationKind.Rollback or LifecycleOperationKind.Upgrade))
+                return;
+            ScriptReplacement.VerifyRetained(compose, manifest.InstanceId, digest);
+            if (request.Operation == LifecycleOperationKind.Rollback && manifest.PreviousImage is not null)
+                ScriptReplacement.VerifyRetained(ScriptReplacement.RollbackFiles(paths.InstanceRoot, compose), manifest.InstanceId, digest);
         }
     }
 

@@ -1,8 +1,11 @@
+using System.Collections.Concurrent;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -14,6 +17,68 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Automation;
 [DoNotParallelize]
 public sealed class InstalledScriptAvailabilityTests
 {
+    [TestMethod]
+    public async Task UnconfirmedDispatchPublishesUnavailableOnce()
+    {
+        var clock = TimeProvider.System;
+        var slot = new ScriptSlot("fixture", "fixture." + new string('A', 64), 10, 65_536, 256, 0);
+        var binding = new ScriptBinding(Guid.NewGuid(), Guid.NewGuid(), "fixture", "sha256:" + new string('a', 64),
+            "fixture", new string('B', 64), new string('C', 64), 1001, 1001, 1002, 1002, new string('D', 64), [slot]);
+        var channel = new ScriptChannel(new byte[ScriptBinding.KeyBytes], new string('E', 64));
+        var logger = new AvailabilityLogger();
+        var dispatches = 0;
+        using var client = new InstalledScriptClient("fixture", clock, logger,
+            () => new(binding, channel, clock.GetTimestamp()), (_, index, _) =>
+            {
+                if (index == 0) return Task.FromResult(ScriptChannel.Ready);
+                dispatches++;
+                return Task.FromException<CustomScriptSandboxResult>(new ScriptAttemptUnconfirmedException());
+            });
+        var ct = CancellationToken.None;
+        await client.StartAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await logger.Ready.Task.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            Assert.HasCount(1, client.Slots);
+
+            await Assert.ThrowsExactlyAsync<ScriptAttemptUnconfirmedException>(() => client.RunAsync(slot.Target, ct)).ConfigureAwait(false);
+            Assert.IsEmpty(client.Slots);
+            Assert.AreEqual(ScriptChannel.Unavailable, await client.RunAsync(slot.Target, ct).ConfigureAwait(false));
+            Assert.AreEqual(1, dispatches);
+            await logger.Unavailable.Task.WaitAsync(TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            await client.StopAsync(ct).ConfigureAwait(false);
+        }
+
+        var transitions = logger.Events.ToArray();
+        Assert.HasCount(2, transitions);
+        Assert.IsTrue(transitions[0]);
+        Assert.IsFalse(transitions[1]);
+    }
+
+    private sealed class AvailabilityLogger : ILogger<InstalledScriptClient>
+    {
+        internal ConcurrentQueue<bool> Events { get; } = new();
+        internal TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Unavailable { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (eventId.Id != 7432) return;
+            Assert.AreEqual("ScriptCompanionAvailability", eventId.Name);
+            var fields = (IReadOnlyList<KeyValuePair<string, object?>>)state!;
+            var available = (bool)fields.Single(field => field.Key == "Available").Value!;
+            Events.Enqueue(available);
+            if (available) Ready.TrySetResult();
+            else Unavailable.TrySetResult();
+        }
+    }
+
     [TestMethod]
     [DataRow(null)]
     [DataRow("invalid")]

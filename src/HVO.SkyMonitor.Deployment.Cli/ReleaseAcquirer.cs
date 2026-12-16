@@ -107,7 +107,10 @@ internal static class ReleaseAcquirer
         var selection = new ReleaseImageSelection(
             manifest.Tag, manifest.Version, manifest.Commit, ReleaseManifest.FormatCreated(manifest.Created), platform,
             image.DigestReference,
-            archive is null ? null : [image.Digest, archive.ManifestDigest, archive.ConfigDigest]);
+            archive is null ? null : [image.Digest, archive.ManifestDigest, archive.ConfigDigest])
+        {
+            NativeManifestDigest = archive?.ManifestDigest
+        };
         if (source == ReleaseImageSource.Registry)
         {
             return new AcquiredImage(release, selection, source, image.DigestReference, null, null);
@@ -296,7 +299,10 @@ internal sealed record ReleaseImageSelection(
     string Created,
     string Platform,
     string DigestReference,
-    IReadOnlyList<string>? ImageIds);
+    IReadOnlyList<string>? ImageIds)
+{
+    public string? NativeManifestDigest { get; init; }
+}
 
 /// <summary>A release's CameraAgent image selected for one platform, and how it reaches Docker.</summary>
 internal sealed record AcquiredImage(

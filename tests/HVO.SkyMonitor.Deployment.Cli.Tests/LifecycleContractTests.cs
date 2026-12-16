@@ -2461,6 +2461,8 @@ public sealed partial class LifecycleContractTests
         /// <summary>The Compose model each <c>restart</c> was given, in order.</summary>
         public List<string> RestartedModels { get; } = [];
 
+        public string? ScriptCompanionSha256 { get; set; }
+
         /// <summary>Adds a line to <c>image ls</c> that is not an image this installer reads.</summary>
         public bool MalformedImageListing { get; set; }
 
@@ -2776,14 +2778,23 @@ public sealed partial class LifecycleContractTests
                 }
                 var mounts = new List<object>
                 {
-                    new { Source = Path.Combine(paths.ConfigRoot, "camera-module.json"), Destination = "/app/cameraagent.deploy.json", RW = false },
-                    new { Source = MountedCatalogRoot(paths), Destination = "/app/catalog", RW = false },
-                    new { Source = Path.Combine(paths.StateRoot, "identity"), Destination = "/app/App_Data", RW = true }
+                    new { Type = "bind", Source = Path.Combine(paths.ConfigRoot, "camera-module.json"), Destination = "/app/cameraagent.deploy.json", RW = false },
+                    new { Type = "bind", Source = MountedCatalogRoot(paths), Destination = "/app/catalog", RW = false },
+                    new { Type = "bind", Source = Path.Combine(paths.StateRoot, "identity"), Destination = "/app/App_Data", RW = true }
                 };
-                mounts.Add(new { Source = Path.Combine(paths.ConfigRoot, "secrets"), Destination = "/run/hvo-secrets", RW = false });
+                mounts.Add(new { Type = "bind", Source = Path.Combine(paths.ConfigRoot, "secrets"), Destination = "/run/hvo-secrets", RW = false });
                 foreach (var source in CameraAgentStateLayout.WritableBindSources(paths.StateRoot, HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.InProcess)
                              .Where(static source => !source.ContainerPath.Equals("/app/App_Data", StringComparison.Ordinal)))
-                    mounts.Add(new { Source = source.HostPath, Destination = source.ContainerPath, RW = true });
+                    mounts.Add(new { Type = "bind", Source = source.HostPath, Destination = source.ContainerPath, RW = true });
+                string[] environment = [];
+                if (ScriptCompanionSha256 is { } scriptDigest)
+                {
+                    var instance = Guid.Parse(Path.GetFileName(paths.InstanceRoot));
+                    var root = ScriptPackage.DirectoryFor(instance);
+                    environment = [$"HVO_SCRIPT_COMPANION={instance:N}/{scriptDigest}"];
+                    mounts.Add(new { Type = "bind", Source = root + "/client", Destination = "/run/hvo-script-client", RW = false });
+                    mounts.Add(new { Type = "bind", Source = root + "/ipc", Destination = "/run/hvo-script-ipc", RW = false });
+                }
                 if (localRunner)
                 {
                     mounts.Add(new
@@ -2800,10 +2811,11 @@ public sealed partial class LifecycleContractTests
                         Id = ContainerId,
                         State = new { Running = running, Health = new { Status = Unhealthy ? "unhealthy" : "healthy" } },
                         Image = activeImageId,
-                        Config = new { User = $"{uid}:{gid}", Labels = labels },
+                        Config = new { User = $"{uid}:{gid}", Labels = labels, Env = environment },
                         HostConfig = new
                         {
                             ReadonlyRootfs = true, Privileged = false,
+                            CapAdd = Array.Empty<string>(), Devices = Array.Empty<object>(), GroupAdd = Array.Empty<string>(),
                             NanoCpus = (long)((RuntimeLimits?.Cpus ?? 0) * 1_000_000_000m),
                             Memory = RuntimeLimits?.MemoryBytes ?? 8L * 1024 * 1024 * 1024,
                             PidsLimit = RuntimeLimits?.PidsLimit ?? 0,

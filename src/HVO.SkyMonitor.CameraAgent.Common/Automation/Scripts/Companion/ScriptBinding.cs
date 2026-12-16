@@ -41,21 +41,22 @@ internal sealed record ScriptBinding(Guid Instance, Guid Generation, string Buil
 
     internal static bool IsHash(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitUpper);
 
-    internal static ScriptBinding Parse(ReadOnlySpan<byte> bytes, Guid instance, string digest)
+    internal static ScriptBinding Parse(ReadOnlySpan<byte> bytes, Guid instance, string digest, bool requireCurrentBuild = true)
     {
         if (bytes.Length is 0 or > MaximumBytes || digest != Hash(bytes) ||
             !OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != RuntimeInformation.OSArchitecture ||
             !BitConverter.IsLittleEndian ||
-            JsonSerializer.Deserialize<ScriptBinding>(bytes, Strict) is not { } binding || !binding.Valid(instance))
+            JsonSerializer.Deserialize<ScriptBinding>(bytes, Strict) is not { } binding || !binding.Valid(instance, requireCurrentBuild))
             throw new InvalidDataException();
         return binding;
     }
 
-    private bool Valid(Guid instance)
+    private bool Valid(Guid instance, bool requireCurrentBuild)
     {
         var plus = Build.IndexOf('+', StringComparison.Ordinal);
         return Instance == instance && Instance != Guid.Empty && Generation != Guid.Empty &&
-            Build == CurrentBuild && plus > 0 && Build.Length == plus + 41 && Build[(plus + 1)..].All(char.IsAsciiHexDigitLower) &&
+            (!requireCurrentBuild || Build == CurrentBuild) && plus > 0 && Build.Length == plus + 41 &&
+            Build[(plus + 1)..].All(char.IsAsciiHexDigitLower) &&
             ImageDigest.Length == 71 && ImageDigest.StartsWith("sha256:", StringComparison.Ordinal) &&
             ImageDigest[7..].All(char.IsAsciiHexDigitLower) && Policy == CustomScriptSyscallPolicy.Native.Identity &&
             IsHash(PackageSha256) && IsHash(MachineSha256) && IsHash(KeySha256) &&
