@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import sqlite3
 import stat
@@ -56,22 +57,40 @@ def track_children(after_spawn):
 
 
 @contextlib.contextmanager
-def stalled_launch(marker, *, stopped, signum=None, set_timer=signal.setitimer):
+def stalled_launch(marker, *, stopped, signum=None, set_timer=signal.setitimer, group=None):
     """Stall a real fork before setsid, then inject a stop during the exec wait."""
     fork_exec = subprocess._fork_exec
-    select = runtime.selectors.PollSelector.select
+    poll = runtime.selectors.PollSelector.select
+    killpg = os.killpg
     read_ready, write_ready = os.pipe()
     main_thread = threading.get_ident()
-    pids = []
+    child = SimpleNamespace(pid=None, helper=None, missed_group=False)
     timers = []
-    entered = False
+    watchdog = None
+
+    def spawn_helper():
+        os.setsid()
+        helper = os.fork()
+        if helper == 0:
+            try:
+                time.sleep(1)
+                marker.touch()
+            finally:
+                os._exit(0)
+        os.write(write_ready, f"{helper}\n".encode())
 
     def preexec():
         os.write(write_ready, b"1")
+        if group == "established":
+            spawn_helper()
         if stopped:
             os.kill(os.getpid(), signal.SIGSTOP)
         else:
             time.sleep(0.45)
+        if group == "race":
+            spawn_helper()
+            while True:
+                signal.pause()
         fd = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
         os.close(fd)
 
@@ -81,45 +100,75 @@ def stalled_launch(marker, *, stopped, signum=None, set_timer=signal.setitimer):
         options[11] = False
         options[17] = preexec
         keep_fds = tuple(sorted((*keep_fds, write_ready)))
-        pid = fork_exec(args, search, close_fds, keep_fds, *options)
-        pids.append(pid)
-        return pid
+        child.pid = fork_exec(args, search, close_fds, keep_fds, *options)
+        return child.pid
+
+    def register_helper():
+        if not select.select([read_ready], [], [], 1)[0]:
+            raise AssertionError("pre-exec helper did not start")
+        helper = int(os.read(read_ready, 32))
+        child.helper = os.pidfd_open(helper)
+        if os.getpgid(helper) != child.pid:
+            raise AssertionError("helper is outside the leader's process group")
+
+    def kill_group(pid, signum):
+        if child.missed_group:
+            exit_info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            if exit_info is None or exit_info.si_status != signal.SIGKILL:
+                raise AssertionError("second group kill must hold the exited leader unreaped")
+        try:
+            killpg(pid, signum)
+        except ProcessLookupError:
+            if group == "race" and not child.missed_group:
+                child.missed_group = True
+                os.kill(pid, signal.SIGCONT)
+                register_helper()
+            raise
 
     def select_after_stall(selector, timeout):
-        nonlocal entered
-        if not entered:
-            entered = True
-            if os.read(read_ready, 1) != b"1":
+        nonlocal watchdog
+        if watchdog is None:
+            watchdog = time.monotonic() + 3
+            if not select.select([read_ready], [], [], 1)[0] or os.read(read_ready, 1) != b"1":
                 raise AssertionError("child did not enter the pre-exec hook")
             if stopped:
-                _, status = os.waitpid(pids[0], os.WUNTRACED)
+                _, status = os.waitpid(child.pid, os.WUNTRACED)
                 if not os.WIFSTOPPED(status):
                     raise AssertionError("pre-exec child did not stop")
+            if group == "established":
+                register_helper()
             if signum == signal.SIGALRM:
                 set_timer(signal.ITIMER_REAL, 0.025)
             elif signum is not None:
                 timer = threading.Timer(0.025, signal.pthread_kill, (main_thread, signum))
                 timers.append(timer)
                 timer.start()
-        return select(selector, timeout)
+        remaining = watchdog - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("pre-exec handshake watchdog expired")
+        return poll(selector, min(remaining, timeout))
 
     try:
         with patch.object(subprocess, "_fork_exec", fork), \
-                patch.object(runtime.selectors.PollSelector, "select", select_after_stall):
-            yield pids
+                patch.object(runtime.selectors.PollSelector, "select", select_after_stall), \
+                patch.object(os, "killpg", kill_group):
+            yield child
     finally:
         for timer in timers:
             timer.cancel()
             timer.join()
         os.close(read_ready)
         os.close(write_ready)
-        for pid in pids:
-            # Rescue the fixture on assertion failure only. Leave the status
-            # available to the tests until the context exits.
+        if child.helper is not None:
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(child.helper, signal.SIGKILL)
+            os.close(child.helper)
+        if child.pid is not None:
+            # Rescue the fixture on assertion failure only.
             try:
-                if os.waitpid(pid, os.WNOHANG)[0] == 0:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
+                if os.waitpid(child.pid, os.WNOHANG)[0] == 0:
+                    os.kill(child.pid, signal.SIGKILL)
+                    os.waitpid(child.pid, 0)
             except ChildProcessError:
                 pass
 
@@ -775,8 +824,15 @@ class ProfilingTests(unittest.TestCase):
             os.waitpid(pid, os.WNOHANG)
         self.assertFalse(marker.exists())
 
+    def assert_helper_exited(self, child, marker, *, missed_group):
+        self.assertEqual(missed_group, child.missed_group)
+        self.assertIsNotNone(child.helper)
+        self.assertTrue(select.select([child.helper], [], [], 0.35)[0], "same-group helper survived")
+        time.sleep(1.05)
+        self.assertFalse(marker.exists())
+
     def exercise_install(self, point=None, change=None, *, ordinary=False, stop_at=None, cli=False,
-                         launch_signal=None):
+                         launch_signal=None, launch_group=None):
         # Use the actual staging, fixture and cleanup code without a socket,
         # credentials, containers or an owner service.
         args = self.use_review(self.result)
@@ -1016,15 +1072,16 @@ class ProfilingTests(unittest.TestCase):
 
         def clean(*params, **kwargs):
             if launch_signal is not None:
-                (pid,) = children
-                self.assert_pid_reaped(pid, marker)
+                self.assert_pid_reaped(children.pid, marker)
+                if launch_group is not None:
+                    self.assert_helper_exited(children, marker, missed_group=launch_group == "race")
             elif stop_at == "launch":
                 self.assert_child_reaped(children, marker)
             return cleanup_run(*params, **kwargs)
 
         launch = contextlib.nullcontext()
         if launch_signal is not None:
-            launch = stalled_launch(marker, stopped=True, signum=launch_signal, set_timer=set_timer)
+            launch = stalled_launch(marker, stopped=True, signum=launch_signal, set_timer=set_timer, group=launch_group)
         elif stop_at == "launch":
             launch = track_children(lambda: interrupt("launch", signal.SIGTERM))
         docker.run.side_effect = docker_action
@@ -1165,12 +1222,73 @@ class ProfilingTests(unittest.TestCase):
             with self.subTest(signal=signum):
                 self.exercise_install(stop_at="launch", launch_signal=signum)
 
+    def test_cli_kills_late_process_group_before_owned_cleanup(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        self.exercise_install(stop_at="launch", launch_signal=signal.SIGTERM, launch_group="race")
+
+    def test_stop_kills_established_and_late_process_groups_before_reap(self):
+        for group in ("established", "race"):
+            with self.subTest(group=group):
+                marker = self.root / "late-helper"
+                stop = native.StopHandler()
+                previous = signal.signal(signal.SIGTERM, stop)
+                try:
+                    with stalled_launch(marker, stopped=True, signum=signal.SIGTERM, group=group) as child:
+                        with self.assertRaises(native.RehearsalStopped):
+                            native.Commands(30, command_scope=stop.command_scope).run([sys.executable, "-c", "pass"])
+                        self.assert_pid_reaped(child.pid, marker)
+                        self.assert_helper_exited(child, marker, missed_group=group == "race")
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
+
+    def test_stop_after_fork_before_pid_registration_reaps_child(self):
+        marker = self.root / "late-child"
+        stop = native.StopHandler()
+        fork_exec = subprocess._fork_exec
+        pid = None
+
+        def fork_and_stop(*args):
+            nonlocal pid
+            pid = fork_exec(*args)
+            signal.raise_signal(signal.SIGTERM)
+            return pid
+
+        previous = signal.signal(signal.SIGTERM, stop)
+        try:
+            with patch.object(subprocess, "_fork_exec", fork_and_stop):
+                with self.assertRaises(native.RehearsalStopped):
+                    native.Commands(10, command_scope=stop.command_scope).run(
+                        [sys.executable, "-c", delayed_marker(marker)])
+            self.assertIsNotNone(pid)
+            self.assert_pid_reaped(pid, marker)
+            time.sleep(2.05)
+            self.assertFalse(marker.exists())
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+            if pid is not None:
+                with contextlib.suppress(ChildProcessError):
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+
+    def test_command_disables_vfork_without_a_preexec_hook(self):
+        with patch.object(subprocess, "_fork_exec", wraps=subprocess._fork_exec) as fork:
+            self.assertEqual("ready\n", native.Commands(10).run([sys.executable, "-c", "print('ready')"]))
+        fork.assert_called_once()
+        args = fork.call_args.args
+        self.assertIsNone(args[21])  # preexec_fn
+        if sys.version_info < (3, 14):
+            self.assertIs(args[22], False)  # allow_vfork
+        else:
+            self.assertNotEqual(-1, args[17])  # gid
+
     def test_stop_during_command_launch_reaps_child(self):
         lines, first = inspect.getsourcelines(native.Commands.run)
         (after_launch,) = [i for i, line in enumerate(lines, first) if line.strip() == "with interruptible():"]
         reap = runtime._CommandProcess.terminate_and_reap
         lines, first = inspect.getsourcelines(reap)
-        (before_wait,) = [i for i, line in enumerate(lines, first) if "os.waitpid(" in line]
+        (before_wait,) = [i for i, line in enumerate(lines, first) if "self._wait_for_exit()" in line]
 
         for signum in STOP_SIGNALS:
             for site in ("spawn", "before try", "direct handler"):
@@ -1239,14 +1357,13 @@ class ProfilingTests(unittest.TestCase):
                     stop = native.StopHandler()
                     previous = signal.signal(signum, stop)
                     try:
-                        with stalled_launch(marker, stopped=stopped, signum=signum) as pids:
+                        with stalled_launch(marker, stopped=stopped, signum=signum) as child:
                             start = time.monotonic()
                             with self.assertRaises(native.RehearsalStopped):
-                                native.Commands(10, command_scope=stop.command_scope).run(
-                                    [sys.executable, "-c", delayed_marker(marker)], seconds=0.1)
+                                native.Commands(30, command_scope=stop.command_scope).run(
+                                    [sys.executable, "-c", delayed_marker(marker)], seconds=30)
                             self.assertLess(time.monotonic() - start, 0.35)
-                            (pid,) = pids
-                            self.assert_pid_reaped(pid, marker)
+                            self.assert_pid_reaped(child.pid, marker)
                     finally:
                         if signum == signal.SIGALRM:
                             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1263,15 +1380,14 @@ class ProfilingTests(unittest.TestCase):
                 previous = signal.signal(signal.SIGTERM, stop)
                 try:
                     with stalled_launch(marker, stopped=deferred,
-                                        signum=signal.SIGTERM if deferred else None) as pids:
+                                        signum=signal.SIGTERM if deferred else None) as child:
                         start = time.monotonic()
                         command = [sys.executable, "-c", delayed_marker(marker)]
                         with self.assertRaises(subprocess.TimeoutExpired) as expired:
                             runner.run(command, seconds=0.1)
                         self.assertEqual((command, 0.1), (expired.exception.cmd, expired.exception.timeout))
                         self.assertLess(time.monotonic() - start, 0.35)
-                        (pid,) = pids
-                        self.assert_pid_reaped(pid, marker)
+                        self.assert_pid_reaped(child.pid, marker)
                 finally:
                     signal.signal(signal.SIGTERM, previous)
                 self.assertEqual(deferred, stop.deferred)
@@ -1306,6 +1422,84 @@ class ProfilingTests(unittest.TestCase):
             self.assert_pid_reaped(child.pid, self.root / "unused")
             kill_group.assert_not_called()
             kill_child.assert_not_called()
+
+    def test_unscoped_sigint_at_reap_keeps_pid_out_of_signal_targets(self):
+        waitpid = os.waitpid
+        try_wait = runtime._CommandProcess._try_wait
+        runner = native.Commands(10)
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+        previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            expected_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT}) - {signal.SIGINT}
+            for site in ("waitpid", "_try_wait"):
+                with self.subTest(site=site):
+                    injected = []
+
+                    def interrupt(pid):
+                        injected.append(pid)
+                        signal.raise_signal(signal.SIGINT)
+
+                    def reap_then_interrupt(pid, flags):
+                        self.assertEqual(os.WNOHANG, flags)
+                        result = waitpid(pid, flags)
+                        if site == "waitpid" and result[0]:
+                            interrupt(pid)
+                        return result
+
+                    def wait_then_interrupt(child, flags):
+                        result = try_wait(child, flags)
+                        if site == "_try_wait" and result[0]:
+                            interrupt(child.pid)
+                        return result
+
+                    with track_children(lambda: None) as children, patch.object(os, "waitpid", reap_then_interrupt), \
+                            patch.object(runtime._CommandProcess, "_try_wait", wait_then_interrupt), \
+                            patch.object(os, "killpg") as kill_group, patch.object(os, "kill") as kill_child:
+                        with self.assertRaises(KeyboardInterrupt):
+                            runner.run([sys.executable, "-c", "raise SystemExit(7)"])
+                        (child,) = children
+                        self.assertEqual([child.pid], injected)
+                        self.assertEqual(7, child.returncode)
+                        with self.assertRaises(ChildProcessError):
+                            waitpid(child.pid, os.WNOHANG)
+                        kill_group.assert_not_called()
+                        kill_child.assert_not_called()
+                        self.assertEqual(expected_mask, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+                    self.assertEqual("ready\n", runner.run([sys.executable, "-c", "print('ready')"]))
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+    def test_command_process_poll_wait_and_communicate_publish_exit_status(self):
+        for method in ("poll", "wait", "communicate"):
+            with self.subTest(method=method):
+                child = runtime._CommandProcess(time.monotonic() + 10, 10, contextlib.nullcontext,
+                                                contextlib.nullcontext)
+                try:
+                    child.launch([sys.executable, "-c", "print('ready'); raise SystemExit(7)"],
+                                 env=None, cwd=None, data=None, log=None, docker=False)
+                    if method == "poll":
+                        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                        self.assertEqual(7, child.poll())
+                    elif method == "wait":
+                        mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+                        waitid = os.waitid
+
+                        def check_wait_mask(*args):
+                            self.assertEqual(mask, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+                            return waitid(*args)
+
+                        with patch.object(os, "waitid", side_effect=check_wait_mask) as observed:
+                            self.assertEqual(7, child.wait())
+                        observed.assert_called_once_with(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                    else:
+                        self.assertEqual(("ready\n", None), child.communicate(timeout=10))
+                    self.assertEqual(7, child.returncode)
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(child.pid, os.WNOHANG)
+                finally:
+                    child.terminate_and_reap()
+                    child.close_pipes()
 
     def test_first_stop_across_teardown_entry_still_scrubs_once(self):
         self.make_assets()

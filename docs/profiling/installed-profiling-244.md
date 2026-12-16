@@ -278,7 +278,9 @@ The 900 s command deadline covers preflight through observation. SIGINT,
 SIGHUP, SIGTERM and the deadline interrupt readiness and health retries.
 Each subprocess budget covers launch and communication. A stop during
 launch interrupts the exec handshake. The driver signals both the process
-group and the child directly, then reaps the child before teardown.
+group and the child directly. It waits for the child to exit, signals the
+group again to cover helpers started during launch, then reaps the child
+before teardown.
 While the CLI handlers are installed, a stop during root creation lets
 the driver finish binding the directory identity. With a bound identity
 the driver attempts teardown once, even if the first stop arrives as

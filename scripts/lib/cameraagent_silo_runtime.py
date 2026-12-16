@@ -39,6 +39,7 @@ SILO_MEMORY_LIMIT = 2**30
 DOCKER_RESOURCES = {"container", "network", "image", "volume", "compose"}
 DOCKER_VERBS = {"create", "events", "exec", "info", "inspect", "kill", "load", "logs", "ls", "ps", "pull",
                 "restart", "rm", "run", "start", "stop", "up", "version"}
+_REAP_SIGNALS = frozenset({signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM})
 _SENSITIVE_LINE = re.compile(
     r"(?i)\b(?:[\w-]*(?:password|passwd|secret|token|credential|access[_-]?key|root[_-]?user|authorization)[\w-]*"
     r"|bearer|basic)[\"']?\s*(?:[=:]|\s)"
@@ -222,36 +223,77 @@ class _CommandProcess(subprocess.Popen):
             raise ValueError(os.fsdecode(stage))
         raise subprocess.SubprocessError(os.fsdecode(stage))
 
-    def _try_wait(self, wait_flags):
-        # Publish the exit status before a stop can unwind a successful reap.
-        # communicate uses WNOHANG with its timeout and waits interruptibly
-        # between those probes.
-        with self.defer():
-            pid, status = super()._try_wait(wait_flags)
-            if pid == self.pid:
-                self._handle_exitstatus(status)
-        return pid, status
-
-    def terminate_and_reap(self):
-        if self.pid is None or self.returncode is not None:
-            return
-        # A child stalled before setsid has no group with its PID. Keep the
-        # PID owned until both kills have been attempted.
-        for kill in (os.killpg, os.kill):
-            try:
-                kill(self.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+    def _wait_for_exit(self):
         while True:
             try:
-                _, status = os.waitpid(self.pid, 0)
+                os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
             except InterruptedError:
                 continue
             except ChildProcessError:
-                self.returncode = sys.maxsize
-            else:
-                self._handle_exitstatus(status)
+                return False
+            return True
+
+    def _reap_nonblocking(self, deadstate=0):
+        # The caller holds _waitpid_lock. Publish the exit status before
+        # unmasking signals that could unwind the caller after a successful reap.
+        with self.defer():
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _REAP_SIGNALS)
+            try:
+                try:
+                    pid, status = os.waitpid(self.pid, os.WNOHANG)
+                except ChildProcessError:
+                    self.returncode = deadstate
+                    return self.pid, 0
+                if pid == self.pid:
+                    self._handle_exitstatus(status)
+                return pid, status
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+    def _try_wait(self, wait_flags):
+        # Popen holds _waitpid_lock and reapplies the same status after this
+        # returns. The first publication must happen inside the masked reap.
+        if not wait_flags and not self._wait_for_exit():
+            self.returncode = 0
+            return self.pid, 0
+        return self._reap_nonblocking()
+
+    def _internal_poll(self, _deadstate=None):
+        # Popen.poll and Popen.__del__ bypass _try_wait by default.
+        if self.returncode is None and self._waitpid_lock.acquire(False):
+            try:
+                if self.returncode is None:
+                    self._reap_nonblocking(0 if _deadstate is None else _deadstate)
+            except OSError:
+                if _deadstate is not None:
+                    self.returncode = _deadstate
+            finally:
+                self._waitpid_lock.release()
+        return self.returncode
+
+    def terminate_and_reap(self):
+        if self.pid is None:
             return
+        with self._waitpid_lock, self.defer():
+            if self.returncode is not None:
+                return
+
+            def kill_owned(kill):
+                try:
+                    kill(self.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+            kill_owned(os.killpg)
+            kill_owned(os.kill)
+            if not self._wait_for_exit():
+                self.returncode = sys.maxsize
+                return
+            # The leader could have called setsid and forked between the
+            # two kills. Signal its group again while its unreaped PID
+            # still pins the process group ID and the leader cannot fork.
+            kill_owned(os.killpg)
+            self._reap_nonblocking(sys.maxsize)
 
     def close_pipes(self):
         for stream in (self.stdin, self.stdout, self.stderr):
