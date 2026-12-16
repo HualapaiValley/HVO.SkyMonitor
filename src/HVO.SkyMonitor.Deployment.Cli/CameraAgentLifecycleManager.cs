@@ -725,7 +725,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var hadRollbackEnvironment = File.Exists(priorRollbackEnvironment);
         var hadRollbackCompose = File.Exists(priorRollbackCompose);
         var candidateEnvironment = rollback
-            ? ReplaceEnvironmentValue(await File.ReadAllTextAsync(rollbackSource.EnvironmentFile, cancellationToken).ConfigureAwait(false), "CAMERAAGENT_IMAGE", candidate.ImageId)
+            ? await File.ReadAllTextAsync(rollbackSource.EnvironmentFile, cancellationToken).ConfigureAwait(false)
             : ReplaceEnvironmentValue(originalEnvironment, "CAMERAAGENT_IMAGE", candidate.ImageId);
         var stagedEnvironment = Path.Combine(operationRoot, "candidate.env");
         var stagedCompose = Path.Combine(operationRoot, "candidate-compose.yml");
@@ -733,7 +733,7 @@ internal sealed partial class CameraAgentLifecycleManager
             ? await File.ReadAllTextAsync(rollbackSource.ComposeFile, cancellationToken).ConfigureAwait(false)
             : originalCompose;
         // Upgrade replay authenticates this durable file while the predecessor still runs. Stage the final upgrade limits
-        // in one write. Rollback must first authenticate its retained Compose model before applying the current limits.
+        // in one write. Rollback authenticates the unmodified saved pair before applying the current limits.
         var candidateResources = rollback ? manifest.Resources : CameraAgentContainerResources.UpgradeTarget(manifest.Resources);
         var preparedCompose = rollback ? sourceCompose : CameraAgentContainerResources.WithLimits(
             sourceCompose, candidateResources!, manifest.Resources ?? CameraAgentContainerResources.Legacy);
@@ -748,6 +748,17 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             if (candidateComposeSha256 != manifest.PreviousComposeModelSha256)
                 throw new InstallerException("The retained rollback Compose model differs from its authenticated identity.");
+            var savedImage = candidateEnvironment.Split('\n')
+                .Where(line => line.StartsWith("CAMERAAGENT_IMAGE=", StringComparison.Ordinal))
+                .Select(line => line.TrimEnd('\r'));
+            var renderedImage = await docker.ComposeAsync(
+                candidateCompose.ComposeFile, candidateCompose.EnvironmentFile, candidateCompose.ProjectName,
+                ["config", "--images", "cameraagent"], cancellationToken).ConfigureAwait(false);
+            if (!savedImage.SequenceEqual([$"CAMERAAGENT_IMAGE={candidate.ImageId}"], StringComparer.Ordinal) ||
+                renderedImage.StandardOutput.Trim() != candidate.ImageId)
+            {
+                throw new InstallerException("The retained rollback Compose image differs from the admitted predecessor image.");
+            }
             var limitedCompose = CameraAgentContainerResources.WithLimits(
                 sourceCompose, candidateResources ?? CameraAgentContainerResources.Legacy, recorded: null);
             if (!string.Equals(limitedCompose, sourceCompose, StringComparison.Ordinal))

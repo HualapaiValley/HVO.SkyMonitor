@@ -174,11 +174,13 @@ public sealed partial class LifecycleContractTests
     [DataRow(false, "valid")]
     [DataRow(false, "corrupt-binding")]
     [DataRow(false, "missing-binding")]
+    [DataRow(false, "changed-rollback-image")]
     [DataRow(true, "valid")]
     [DataRow(true, "corrupt-binding")]
     [DataRow(true, "missing-binding")]
     [DataRow(true, "corrupt-prior-compose")]
     [DataRow(true, "missing-prior-environment")]
+    [DataRow(true, "changed-rollback-image")]
     public async Task SiloScriptCompanionRollbackAuthenticatesBindingAndPreservedTarget(bool resume, string damage)
     {
         ArgumentNullException.ThrowIfNull(damage);
@@ -258,15 +260,21 @@ public sealed partial class LifecycleContractTests
             {
                 "corrupt-prior-compose" => Path.Combine(operationRoot, "prior-rollback-compose.yml"),
                 "missing-prior-environment" => Path.Combine(operationRoot, "prior-rollback.env"),
+                "changed-rollback-image" => resume ? Path.Combine(operationRoot, "prior-rollback.env") : sharedEnvironment,
                 _ => bindingPath
             };
             var originalBytes = await File.ReadAllBytesAsync(damagedPath, ct);
             if (damage.StartsWith("missing-", StringComparison.Ordinal))
                 File.Delete(damagedPath);
             else
-                SafeFileSystem.WriteTextAtomic(damagedPath, damage == "corrupt-binding"
-                    ? System.Text.Encoding.UTF8.GetString(binding).Replace(nativeDigest, "sha256:" + new string('7', 64), StringComparison.Ordinal)
-                    : targetCompose.Replace("pids_limit: 256", "pids_limit: 257", StringComparison.Ordinal));
+                SafeFileSystem.WriteTextAtomic(damagedPath, damage switch
+                {
+                    "corrupt-binding" => System.Text.Encoding.UTF8.GetString(binding)
+                        .Replace(nativeDigest, "sha256:" + new string('7', 64), StringComparison.Ordinal),
+                    "changed-rollback-image" => CameraAgentLifecycleManager.ReplaceEnvironmentValue(
+                        targetEnvironment, "CAMERAAGENT_IMAGE", "sha256:" + new string('7', 64)),
+                    _ => targetCompose.Replace("pids_limit: 256", "pids_limit: 257", StringComparison.Ordinal)
+                });
 
             var liveFiles = new[] { liveCompose, liveEnvironment, configuration, paths.ManifestPath, paths.ResultPath, sharedCompose, sharedEnvironment };
             var before = await Task.WhenAll(liveFiles.Select(path => File.ReadAllBytesAsync(path, ct)));
@@ -281,6 +289,7 @@ public sealed partial class LifecycleContractTests
             {
                 "corrupt-prior-compose" => "differs from its authenticated identity",
                 "missing-prior-environment" => "missing its exact Compose configuration",
+                "changed-rollback-image" => "differs from the admitted predecessor image",
                 _ => "The admitted script companion binding could not be verified."
             }, StringComparison.Ordinal);
             if (damagedPath == bindingPath)
@@ -299,6 +308,12 @@ public sealed partial class LifecycleContractTests
                 Assert.AreEqual(interrupted!.OperationId, after!.OperationId);
                 Assert.AreEqual(LifecycleOperationPhase.CandidateVerified, after.Phase);
                 Assert.IsTrue(after.MutationStarted);
+            }
+            else if (damage == "changed-rollback-image")
+            {
+                var after = await CameraAgentLifecycleManager.ReadOperationAsync(paths.LifecycleStatePath, ct);
+                Assert.IsNotNull(after);
+                Assert.IsTrue(CameraAgentLifecycleManager.IsRefused(after));
             }
             SafeFileSystem.WriteTextAtomic(damagedPath, System.Text.Encoding.UTF8.GetString(originalBytes));
         }
