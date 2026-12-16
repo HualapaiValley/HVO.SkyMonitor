@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -22,6 +24,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
 import installed_profiling as profile
 import installed_profiling_rehearsal as native
+import cameraagent_silo_runtime as runtime
 from cameraagent_silo_runtime import CHILDREN, PIN, QualificationError, digest
 
 
@@ -35,7 +38,7 @@ def delayed_marker(path):
 @contextlib.contextmanager
 def track_children(after_spawn):
     children = []
-    execute = subprocess.Popen._execute_child
+    execute = runtime._CommandProcess._execute_child
 
     def spawn(child, *args, **kwargs):
         execute(child, *args, **kwargs)
@@ -43,13 +46,82 @@ def track_children(after_spawn):
         after_spawn()
 
     try:
-        with patch.object(subprocess.Popen, "_execute_child", spawn):
+        with patch.object(runtime._CommandProcess, "_execute_child", spawn):
             yield children
     finally:
         for child in children:
             if child.returncode is None:
                 child.kill()
                 child.wait()
+
+
+@contextlib.contextmanager
+def stalled_launch(marker, *, stopped, signum=None, set_timer=signal.setitimer):
+    """Stall a real fork before setsid, then inject a stop during the exec wait."""
+    fork_exec = subprocess._fork_exec
+    select = runtime.selectors.PollSelector.select
+    read_ready, write_ready = os.pipe()
+    main_thread = threading.get_ident()
+    pids = []
+    timers = []
+    entered = False
+
+    def preexec():
+        os.write(write_ready, b"1")
+        if stopped:
+            os.kill(os.getpid(), signal.SIGSTOP)
+        else:
+            time.sleep(0.45)
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+
+    def fork(args, search, close_fds, keep_fds, *options):
+        # Disable start_new_session so the test child has no group of its own.
+        options = list(options)
+        options[11] = False
+        options[17] = preexec
+        keep_fds = tuple(sorted((*keep_fds, write_ready)))
+        pid = fork_exec(args, search, close_fds, keep_fds, *options)
+        pids.append(pid)
+        return pid
+
+    def select_after_stall(selector, timeout):
+        nonlocal entered
+        if not entered:
+            entered = True
+            if os.read(read_ready, 1) != b"1":
+                raise AssertionError("child did not enter the pre-exec hook")
+            if stopped:
+                _, status = os.waitpid(pids[0], os.WUNTRACED)
+                if not os.WIFSTOPPED(status):
+                    raise AssertionError("pre-exec child did not stop")
+            if signum == signal.SIGALRM:
+                set_timer(signal.ITIMER_REAL, 0.025)
+            elif signum is not None:
+                timer = threading.Timer(0.025, signal.pthread_kill, (main_thread, signum))
+                timers.append(timer)
+                timer.start()
+        return select(selector, timeout)
+
+    try:
+        with patch.object(subprocess, "_fork_exec", fork), \
+                patch.object(runtime.selectors.PollSelector, "select", select_after_stall):
+            yield pids
+    finally:
+        for timer in timers:
+            timer.cancel()
+            timer.join()
+        os.close(read_ready)
+        os.close(write_ready)
+        for pid in pids:
+            # Rescue the fixture on assertion failure only. Leave the status
+            # available to the tests until the context exits.
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
 
 
 class ProfilingTests(unittest.TestCase):
@@ -696,11 +768,15 @@ class ProfilingTests(unittest.TestCase):
     def assert_child_reaped(self, children, marker):
         (child,) = children
         self.assertEqual(-signal.SIGKILL, child.returncode)
+        self.assert_pid_reaped(child.pid, marker)
+
+    def assert_pid_reaped(self, pid, marker):
         with self.assertRaises(ChildProcessError):
-            os.waitpid(child.pid, os.WNOHANG)
+            os.waitpid(pid, os.WNOHANG)
         self.assertFalse(marker.exists())
 
-    def exercise_install(self, point=None, change=None, *, ordinary=False, stop_at=None, cli=False):
+    def exercise_install(self, point=None, change=None, *, ordinary=False, stop_at=None, cli=False,
+                         launch_signal=None):
         # Use the actual staging, fixture and cleanup code without a socket,
         # credentials, containers or an owner service.
         args = self.use_review(self.result)
@@ -896,7 +972,12 @@ class ProfilingTests(unittest.TestCase):
                 stub.write_text(f"#!{sys.executable}\n" + delayed_marker(marker))
                 stub.chmod(0o700)
                 docker.env = {}
-                return installer(_runner, _docker, stub, command, _log)
+                started = time.monotonic()
+                try:
+                    return installer(_runner, _docker, stub, command, _log)
+                finally:
+                    if launch_signal is not None:
+                        self.assertLess(time.monotonic() - started, 0.35)
             if command[0] == "install":
                 key = command[command.index("--instance-id") + 1]
                 self.installed_app(docker, key)
@@ -934,12 +1015,18 @@ class ProfilingTests(unittest.TestCase):
             effects.append("write")
 
         def clean(*params, **kwargs):
-            if stop_at == "launch":
+            if launch_signal is not None:
+                (pid,) = children
+                self.assert_pid_reaped(pid, marker)
+            elif stop_at == "launch":
                 self.assert_child_reaped(children, marker)
             return cleanup_run(*params, **kwargs)
 
-        launch = (track_children(lambda: interrupt("launch", signal.SIGTERM))
-                  if stop_at == "launch" else contextlib.nullcontext())
+        launch = contextlib.nullcontext()
+        if launch_signal is not None:
+            launch = stalled_launch(marker, stopped=True, signum=launch_signal, set_timer=set_timer)
+        elif stop_at == "launch":
+            launch = track_children(lambda: interrupt("launch", signal.SIGTERM))
         docker.run.side_effect = docker_action
         with launch as children, patch.object(native, "Docker", return_value=docker), \
                 patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
@@ -978,7 +1065,7 @@ class ProfilingTests(unittest.TestCase):
                         patch.object(signal, "signal", handler), patch.multiple(silo.Ledger, write=record, close=finish), \
                         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     self.assertEqual(1 if stop_at else 0, native.main())
-                self.assertEqual([stop_at] if stop_at else [], attempts)
+                self.assertEqual([stop_at] if stop_at and launch_signal is None else [], attempts)
                 self.assertEqual([(signal.ITIMER_REAL, 900), (signal.ITIMER_REAL, 0)],
                                  [call.args for call in timer.call_args_list])
                 self.assertEqual(previous, {sig: signal.getsignal(sig) for sig in previous})
@@ -1071,10 +1158,19 @@ class ProfilingTests(unittest.TestCase):
         self.result = self.run_tool(*self.options)
         self.exercise_install(stop_at="launch")
 
+    def test_cli_reaps_stopped_preexec_installer_before_owned_cleanup(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        for signum in STOP_SIGNALS:
+            with self.subTest(signal=signum):
+                self.exercise_install(stop_at="launch", launch_signal=signum)
+
     def test_stop_during_command_launch_reaps_child(self):
         lines, first = inspect.getsourcelines(native.Commands.run)
-        before_try = next(i for i, line in enumerate(lines, first) if line.strip() == "try:")
-        (before_wait,) = [i for i, line in enumerate(lines, first) if line.strip() == "child.wait()"]
+        (after_launch,) = [i for i, line in enumerate(lines, first) if line.strip() == "with interruptible():"]
+        reap = runtime._CommandProcess.terminate_and_reap
+        lines, first = inspect.getsourcelines(reap)
+        (before_wait,) = [i for i, line in enumerate(lines, first) if "os.waitpid(" in line]
 
         for signum in STOP_SIGNALS:
             for site in ("spawn", "before try", "direct handler"):
@@ -1092,10 +1188,12 @@ class ProfilingTests(unittest.TestCase):
                         self.assertTrue(stop.requested)
 
                     def trace(frame, event, _arg):
-                        if frame.f_code is not native.Commands.run.__code__:
+                        if frame.f_code is native.Commands.run.__code__:
+                            if event == "line" and frame.f_lineno == after_launch and site != "spawn":
+                                send_stop()
+                            return trace
+                        if frame.f_code is not reap.__code__:
                             return None
-                        if event == "line" and frame.f_lineno == before_try and site != "spawn":
-                            send_stop()
                         if event == "line" and frame.f_lineno == before_wait:
                             delivered.append("reap")
                             signal.raise_signal(signum)
@@ -1128,10 +1226,86 @@ class ProfilingTests(unittest.TestCase):
                 runner = native.Commands(10, command_scope=scope)
                 with track_children(lambda: None) as children:
                     with self.assertRaises(subprocess.TimeoutExpired):
-                        runner.run([sys.executable, "-c", delayed_marker(marker)], seconds=0)
+                        runner.run([sys.executable, "-c", delayed_marker(marker)], seconds=0.1)
                     self.assert_child_reaped(children, marker)
                 result = runner.run([sys.executable, "-c", "print(input())"], data="ready\n")
                 self.assertEqual("ready\n", result)
+
+    def test_stop_interrupts_slow_or_stopped_preexec_child(self):
+        for stopped in (False, True):
+            for signum in STOP_SIGNALS:
+                with self.subTest(stopped=stopped, signal=signum):
+                    marker = self.root / "late-preexec"
+                    stop = native.StopHandler()
+                    previous = signal.signal(signum, stop)
+                    try:
+                        with stalled_launch(marker, stopped=stopped, signum=signum) as pids:
+                            start = time.monotonic()
+                            with self.assertRaises(native.RehearsalStopped):
+                                native.Commands(10, command_scope=stop.command_scope).run(
+                                    [sys.executable, "-c", delayed_marker(marker)], seconds=0.1)
+                            self.assertLess(time.monotonic() - start, 0.35)
+                            (pid,) = pids
+                            self.assert_pid_reaped(pid, marker)
+                    finally:
+                        if signum == signal.SIGALRM:
+                            signal.setitimer(signal.ITIMER_REAL, 0)
+                        signal.signal(signum, previous)
+
+    def test_timeout_interrupts_preexec_and_preserves_deferred_scope(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                marker = self.root / "late-preexec"
+                stop = native.StopHandler()
+                stop.deferred = deferred
+                scope = stop.command_scope if deferred else None
+                runner = native.Commands(10, command_scope=scope)
+                previous = signal.signal(signal.SIGTERM, stop)
+                try:
+                    with stalled_launch(marker, stopped=deferred,
+                                        signum=signal.SIGTERM if deferred else None) as pids:
+                        start = time.monotonic()
+                        command = [sys.executable, "-c", delayed_marker(marker)]
+                        with self.assertRaises(subprocess.TimeoutExpired) as expired:
+                            runner.run(command, seconds=0.1)
+                        self.assertEqual((command, 0.1), (expired.exception.cmd, expired.exception.timeout))
+                        self.assertLess(time.monotonic() - start, 0.35)
+                        (pid,) = pids
+                        self.assert_pid_reaped(pid, marker)
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
+                self.assertEqual(deferred, stop.deferred)
+                self.assertEqual(deferred, stop.requested)
+                self.assertEqual("ready\n", runner.run([sys.executable, "-c", "print('ready')"]))
+
+    def test_exec_errors_keep_errno_filename_and_allow_another_command(self):
+        runner = native.Commands(10)
+        missing = str(self.root / "missing")
+        for command, cwd in (([missing], None), ([sys.executable], missing)):
+            with self.subTest(cwd=cwd), self.assertRaises(FileNotFoundError) as failed:
+                runner.run(command, cwd=cwd)
+            self.assertEqual(missing, failed.exception.filename)
+        self.assertEqual("ready\n", runner.run([sys.executable, "-c", "print('ready')"]))
+
+    def test_stop_after_waitpid_keeps_reaped_pid_out_of_signal_targets(self):
+        stop = native.StopHandler()
+        waitpid = os.waitpid
+
+        def stop_after_reap(pid, flags):
+            result = waitpid(pid, flags)
+            if result[0]:
+                stop(signal.SIGTERM, None)
+            return result
+
+        with track_children(lambda: None) as children, patch.object(os, "waitpid", stop_after_reap), \
+                patch.object(os, "killpg") as kill_group, patch.object(os, "kill") as kill_child:
+            with self.assertRaises(native.RehearsalStopped):
+                native.Commands(10, command_scope=stop.command_scope).run([sys.executable, "-c", "pass"])
+            (child,) = children
+            self.assertEqual(0, child.returncode)
+            self.assert_pid_reaped(child.pid, self.root / "unused")
+            kill_group.assert_not_called()
+            kill_child.assert_not_called()
 
     def test_first_stop_across_teardown_entry_still_scrubs_once(self):
         self.make_assets()

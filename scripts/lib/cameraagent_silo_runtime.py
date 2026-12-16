@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 import datetime as dt
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -9,9 +10,11 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import stat
 import subprocess
+import sys
 import time
 from urllib.parse import quote, urlencode
 import xml.etree.ElementTree as ET
@@ -117,33 +120,172 @@ def docker_failure(args, returncode, stderr):
     return f"{message}: {detail[:4096]}" if detail else message
 
 
+class _CommandProcess(subprocess.Popen):
+    """Use Popen's pipe setup and communication with a bounded POSIX exec handshake."""
+
+    def __init__(self, deadline, timeout, interruptible, defer):
+        self.deadline = deadline
+        self.timeout = timeout
+        self.interruptible = interruptible
+        self.defer = defer
+        self.pid = None
+        self.stdin = self.stdout = self.stderr = None
+
+    def launch(self, args, *, env, cwd, data, log, docker):
+        super().__init__(
+            args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if log is None else log,
+            stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
+            text=True, start_new_session=True)
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(self.args, self.timeout)
+        return remaining
+
+    def _execute_child(self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env,
+                       startupinfo, creationflags, shell, p2cread, p2cwrite, c2pread, c2pwrite,
+                       errread, errwrite, restore_signals, gid, gids, uid, umask,
+                       start_new_session, process_group):
+        # Commands passes an argument vector and uses CPython's POSIX fork/exec
+        # primitive. Disable vfork so the parent gets the PID even if the
+        # child stalls before setsid or exec. No Python hook runs in the child.
+        sys.audit("subprocess.Popen", args[0], args, cwd, env)
+        program = os.fsencode(args[0])
+        search = ((program,) if os.path.dirname(program) else
+                  tuple(os.path.join(os.fsencode(directory), program) for directory in os.get_exec_path(env)))
+        environment = None
+        if env is not None:
+            environment = []
+            for key, value in env.items():
+                key = os.fsencode(key)
+                if b"=" in key:
+                    raise ValueError("illegal environment variable name")
+                environment.append(key + b"=" + os.fsencode(value))
+
+        # CPython 3.14 removed the explicit vfork flag. On Linux, requesting
+        # the existing group ID disables vfork without changing credentials.
+        fork_options = (False,) if sys.version_info < (3, 14) else ()
+        if not fork_options and sys.platform == "linux":
+            real, effective, saved = os.getresgid()
+            require(real == effective == saved, "bounded command launch needs matching group IDs")
+            gid = effective
+
+        error_read, error_write = os.pipe()
+        try:
+            try:
+                if error_write < 3:
+                    replacement = fcntl.fcntl(error_write, fcntl.F_DUPFD_CLOEXEC, 3)
+                    os.close(error_write)
+                    error_write = replacement
+                self.pid = subprocess._fork_exec(
+                    args, search, close_fds, (error_write,), cwd, environment,
+                    p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,
+                    error_read, error_write, restore_signals, start_new_session,
+                    process_group, gid, gids, uid, umask, None, *fork_options)
+                self._child_created = True
+            finally:
+                os.close(error_write)
+            self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
+
+            # Only fd/PID registration is deferred. EOF means exec closed the
+            # close-on-exec pipe, or the child died. A payload reports failure.
+            payload = bytearray()
+            with self.interruptible(), selectors.PollSelector() as selector:
+                selector.register(error_read, selectors.EVENT_READ)
+                while len(payload) <= 50000:
+                    if not selector.select(self.remaining()):
+                        continue
+                    chunk = os.read(error_read, 50001 - len(payload))
+                    if not chunk:
+                        break
+                    payload.extend(chunk)
+        finally:
+            os.close(error_read)
+        if payload:
+            self._raise_exec_error(payload, cwd)
+
+    def _raise_exec_error(self, payload, cwd):
+        # CPython's child reports exception name, hex errno and failure stage.
+        try:
+            kind, code, stage = payload.split(b":", 2)
+            error = int(code, 16)
+        except ValueError:
+            raise subprocess.SubprocessError("invalid child exec error") from None
+        if error:
+            path = self.args[0]
+            if stage.startswith(b"noexec"):
+                path = cwd if stage == b"noexec:chdir" else None
+            raise OSError(error, os.strerror(error), path)
+        if kind == b"ValueError":
+            raise ValueError(os.fsdecode(stage))
+        raise subprocess.SubprocessError(os.fsdecode(stage))
+
+    def _try_wait(self, wait_flags):
+        # Publish the exit status before a stop can unwind a successful reap.
+        # communicate uses WNOHANG with its timeout and waits interruptibly
+        # between those probes.
+        with self.defer():
+            pid, status = super()._try_wait(wait_flags)
+            if pid == self.pid:
+                self._handle_exitstatus(status)
+        return pid, status
+
+    def terminate_and_reap(self):
+        if self.pid is None or self.returncode is not None:
+            return
+        # A child stalled before setsid has no group with its PID. Keep the
+        # PID owned until both kills have been attempted.
+        for kill in (os.killpg, os.kill):
+            try:
+                kill(self.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        while True:
+            try:
+                _, status = os.waitpid(self.pid, 0)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                self.returncode = sys.maxsize
+            else:
+                self._handle_exitstatus(status)
+            return
+
+    def close_pipes(self):
+        for stream in (self.stdin, self.stdout, self.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+
 class Commands:
-    """Run commands with an optional scope that controls interruption during communication."""
+    """Run commands with one timeout for launch and communication."""
 
     def __init__(self, seconds, *, command_scope=None):
         self.deadline = time.monotonic() + seconds
         self.command_scope = command_scope
 
     def run(self, args, *, env=None, data=None, cwd=None, seconds=30, log=None):
-        remaining = self.deadline - time.monotonic()
-        require(remaining > 0, "command deadline elapsed")
+        start = time.monotonic()
+        require(self.deadline > start, "command deadline elapsed")
+        timeout = min(seconds, self.deadline - start)
+        deadline = start + timeout
         docker = Path(args[0]).name == "docker"
-        scope = self.command_scope() if self.command_scope is not None else nullcontext(nullcontext)
-        with scope as interruptible, subprocess.Popen(
-                args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE if log is None else log,
-                stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
-                text=True, start_new_session=True) as child:
+        scope = self.command_scope() if self.command_scope is not None else nullcontext((nullcontext, nullcontext))
+        with scope as (interruptible, defer):
+            child = _CommandProcess(deadline, timeout, interruptible, defer)
             try:
+                child.launch(args, env=env, cwd=cwd, data=data, log=log, docker=docker)
                 with interruptible():
-                    result, stderr = child.communicate(data, timeout=min(seconds, remaining))
-            except BaseException:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.wait()
+                    result, stderr = child.communicate(data, timeout=child.remaining())
+            except BaseException as error:
+                child.terminate_and_reap()
+                if isinstance(error, subprocess.TimeoutExpired):
+                    error.timeout = timeout
                 raise
+            finally:
+                child.close_pipes()
             if child.returncode:
                 raise QualificationError(docker_failure(args, child.returncode, stderr) if docker else
                                          f"{Path(args[0]).name} command failed (exit {child.returncode})")

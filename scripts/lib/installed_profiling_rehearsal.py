@@ -419,19 +419,26 @@ class StopHandler:
             self.deferred = True
 
     @contextmanager
-    def command_scope(self):
-        if self.deferred:
-            yield nullcontext
-            return
-        # Latch stops from before Popen through process registration. Only
-        # communicate is interruptible, so kill and wait can finish on unwind.
+    def defer(self):
+        previous = self.deferred
         try:
             self.deferred = True
-            self.check()
-            yield self.interruptible
+            yield
         finally:
-            self.deferred = False
+            self.deferred = previous
+            if not previous:
+                self.check()
+
+    @contextmanager
+    def command_scope(self):
+        if self.deferred:
+            yield nullcontext, nullcontext
+            return
+        # Latch stops during PID registration and cleanup. The exec handshake
+        # and communication each open an interruptible interval.
+        with self.defer():
             self.check()
+            yield self.interruptible, self.defer
 
     def disarm(self):
         if self.armed:
