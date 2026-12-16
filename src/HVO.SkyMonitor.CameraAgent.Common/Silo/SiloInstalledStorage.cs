@@ -251,8 +251,10 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             }
             Volatile.Write(ref _bindingVerified, true);
         }
-        catch (Exception exception) when (exception is SiloConflictException or SiloDataException or IOException or SqliteException)
+        catch (Exception exception) when (exception is SiloConflictException or SiloDataException or SqliteException or
+            (IOException and not SiloStoreUnavailableException))
         {
+            // An unreachable remote store leaves the verified binding intact so capture can spool locally.
             Volatile.Write(ref _bindingVerified, false);
             throw;
         }

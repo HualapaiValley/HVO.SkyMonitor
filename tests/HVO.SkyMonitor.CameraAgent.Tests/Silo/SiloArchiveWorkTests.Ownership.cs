@@ -9,6 +9,30 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 public sealed partial class SiloArchiveWorkTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RemoteOutageKeepsThePreviousBindingDecision(bool verified)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var installed = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        if (verified)
+            await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(verified, installed.BindingVerified);
+
+        store.Unreachable = true;
+        await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(() => installed.VerifyReadinessAsync(token).AsTask())
+            .ConfigureAwait(false);
+        Assert.AreEqual(verified, installed.BindingVerified);
+
+        store.Unreachable = false;
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+    }
+
+    [TestMethod]
     [DataRow(true, false)]
     [DataRow(false, false)]
     [DataRow(true, true)]
