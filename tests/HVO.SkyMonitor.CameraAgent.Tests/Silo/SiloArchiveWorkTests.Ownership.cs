@@ -78,6 +78,117 @@ public sealed partial class SiloArchiveWorkTests
     }
 
     [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(false, false)]
+    [DataRow(true, true)]
+    [DataRow(false, true)]
+    public async Task CachedReadinessRefusesDriftIntroducedDuringMarkerLookup(bool catalog, bool outage)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var installed = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+
+        var directory = installed.PhysicalState.Path;
+        var path = catalog ? installed.Index.Path : installed.State.Path;
+        var subject = catalog ? SiloCatalogIndex.Format.Subject : SiloPublicationState.Format.Subject;
+        var clean = SiloDatabaseOwnershipTests.Capture(directory);
+        var drifted = Path.Combine(silo.RootPath, "drifted.db");
+        File.Copy(path, drifted);
+        await WriteDetachedWalAsync(drifted, Foreign, token).ConfigureAwait(false);
+
+        Dictionary<string, byte[]>? injected = null;
+        store.HeadUnavailable = key =>
+        {
+            if (key != CameraAgentSiloBinding.MarkerKey)
+                return false;
+            if (injected is null)
+            {
+                File.Copy(drifted, path, overwrite: true);
+                File.Copy(drifted + "-wal", path + "-wal");
+                injected = SiloDatabaseOwnershipTests.Capture(directory);
+            }
+            return outage;
+        };
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var refusal = await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(
+                () => installed.VerifyReadinessAsync(token).AsTask()).ConfigureAwait(false);
+            Assert.AreEqual("a drifted schema", refusal.Found);
+            StringAssert.Contains(refusal.Message, subject, StringComparison.Ordinal);
+            Assert.IsFalse(installed.BindingVerified);
+            Assert.IsNotNull(injected);
+            AssertUnchanged(directory, injected);
+        }
+
+        store.HeadUnavailable = null;
+        File.Delete(path + "-wal");
+        await File.WriteAllBytesAsync(path, clean[path], token).ConfigureAwait(false);
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+        AssertUnchanged(directory, clean);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task CachedReadinessPreservesBothDetachedWalsOnRemoteFailure(bool outage)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var installed = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+        await WriteDetachedWalAsync(installed.Index.Path, "UPDATE catalog_authority SET evaluated_unix_ms = 42;", token)
+            .ConfigureAwait(false);
+        await WriteDetachedWalAsync(installed.State.Path, """
+            INSERT INTO orphan_candidates (store_id, bucket, key, version_id, sha256, length, reason, recorded_unix_ms)
+            SELECT (SELECT value FROM silo_meta WHERE key = 'store_id'), (SELECT value FROM silo_meta WHERE key = 'bucket'),
+                'test-key', 'test-version', sha256, 1, 'test', 42 FROM journal_head;
+            """, token).ConfigureAwait(false);
+        var before = SiloDatabaseOwnershipTests.Capture(installed.PhysicalState.Path);
+
+        if (outage)
+        {
+            store.Unreachable = true;
+            await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(
+                () => installed.VerifyReadinessAsync(token).AsTask()).ConfigureAwait(false);
+        }
+        else
+        {
+            store.Plant(CameraAgentSiloBinding.MarkerKey, "{}"u8.ToArray());
+            var refusal = await Assert.ThrowsExactlyAsync<SiloConflictException>(
+                () => installed.VerifyReadinessAsync(token).AsTask()).ConfigureAwait(false);
+            Assert.AreEqual("silo.installed-binding-refused", refusal.Code);
+        }
+        Assert.AreEqual(outage, installed.BindingVerified);
+        AssertUnchanged(installed.PhysicalState.Path, before);
+    }
+
+    private static async Task WriteDetachedWalAsync(string path, string sql, CancellationToken token)
+    {
+        byte[] main;
+        byte[] wal;
+        using (var writer = await SiloSqlite.OpenAsync(path, token).ConfigureAwait(false))
+        {
+            await SiloSqlite.ExecuteAsync(writer, null, "PRAGMA wal_checkpoint(TRUNCATE);", token).ConfigureAwait(false);
+            main = await File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
+            await SiloSqlite.ExecuteAsync(writer, null, sql, token).ConfigureAwait(false);
+            wal = await File.ReadAllBytesAsync(path + "-wal", token).ConfigureAwait(false);
+            Assert.IsTrue(wal.Length > 32, "The committed WAL must contain frames.");
+            CollectionAssert.AreEqual(main, await File.ReadAllBytesAsync(path, token).ConfigureAwait(false),
+                "The committed change must be in the WAL alone.");
+        }
+        await File.WriteAllBytesAsync(path, main, token).ConfigureAwait(false);
+        await File.WriteAllBytesAsync(path + "-wal", wal, token).ConfigureAwait(false);
+    }
+
+    [TestMethod]
     public async Task CachedReadinessRefusesAMissingWriterHead()
     {
         var token = TestContext.CancellationToken;

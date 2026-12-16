@@ -195,17 +195,22 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         try
         {
             var metadata = SiloPublicationState.BindingMetadata(Binding);
-            SiloJournalHead? head = null;
+            try
+            {
+                await _installed.VerifyAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (SiloStoreUnavailableException) when (_localInitialized)
+            {
+                // Preserve the cached binding decision only after revalidating current local authority.
+                await VerifyLocalOwnershipReadOnlyAsync(metadata, cancellationToken).ConfigureAwait(false);
+                throw;
+            }
+            SiloJournalHead head;
             if (_localInitialized)
             {
-                // A remote outage can preserve the cached binding only after both local owners
-                // have been checked. Neither inspection can checkpoint a detached WAL.
-                await SiloCatalogFiles.PreflightAsync(Index.Path, SiloCatalogIndex.Format, metadata, cancellationToken,
-                    requireLive: true).ConfigureAwait(false);
-                head = await InspectWriterHeadAsync(metadata, cancellationToken).ConfigureAwait(false);
+                head = await VerifyLocalOwnershipReadOnlyAsync(metadata, cancellationToken).ConfigureAwait(false);
             }
-            await _installed.VerifyAsync(cancellationToken).ConfigureAwait(false);
-            if (!_localInitialized)
+            else
             {
                 // Prove both owners and all pending catalog files before either initializer writes.
                 var hasWriter = await SiloSqlite.InspectAsync(State.Path, SiloPublicationState.Format, metadata,
@@ -223,8 +228,8 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
                 await State.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 await Index.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 _localInitialized = true;
+                head = await InspectWriterHeadAsync(metadata, cancellationToken).ConfigureAwait(false);
             }
-            head ??= await InspectWriterHeadAsync(metadata, cancellationToken).ConfigureAwait(false);
             if (head.Position is { } position)
             {
                 var key = SiloObjectNamespace.SegmentKey(position);
@@ -260,6 +265,14 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         {
             _initialization.Release();
         }
+    }
+
+    private async ValueTask<SiloJournalHead> VerifyLocalOwnershipReadOnlyAsync(
+        IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken)
+    {
+        await SiloCatalogFiles.PreflightAsync(Index.Path, SiloCatalogIndex.Format, metadata, cancellationToken,
+            requireLive: true).ConfigureAwait(false);
+        return await InspectWriterHeadAsync(metadata, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<SiloJournalHead> InspectWriterHeadAsync(
