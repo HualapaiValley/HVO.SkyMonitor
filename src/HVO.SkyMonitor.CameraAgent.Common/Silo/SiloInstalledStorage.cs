@@ -195,6 +195,10 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         try
         {
             var metadata = SiloPublicationState.BindingMetadata(Binding);
+            // Refuse existing local drift before a caller deadline can interrupt remote verification.
+            if (_localInitialized)
+                await VerifyLocalOwnershipReadOnlyAsync(metadata, cancellationToken).ConfigureAwait(false);
+
             try
             {
                 await _installed.VerifyAsync(cancellationToken).ConfigureAwait(false);
@@ -230,28 +234,38 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
                 _localInitialized = true;
                 head = await InspectWriterHeadAsync(metadata, cancellationToken).ConfigureAwait(false);
             }
-            if (head.Position is { } position)
+            try
             {
-                var key = SiloObjectNamespace.SegmentKey(position);
-                var locator = new SiloExactLocator(Binding.StoreId, Binding.Bucket, key, head.VersionId!);
-                var bytes = await SiloVerifier.ReadExactMetadataAsync(_installed.Store, locator, cancellationToken).ConfigureAwait(false);
-                if (bytes is null || SiloHash.Sha256(bytes) != head.Sha256)
-                    throw new SiloConflictException("silo.writer-head-changed", "The installed Silo store no longer contains the exact committed journal head.");
-                if (_writerGeneration > 1)
+                if (head.Position is { } position)
                 {
-                    await VerifyGenerationOpeningAsync(position, bytes, cancellationToken).ConfigureAwait(false);
-                    if (!_captureControlFloorVerified)
+                    var key = SiloObjectNamespace.SegmentKey(position);
+                    var locator = new SiloExactLocator(Binding.StoreId, Binding.Bucket, key, head.VersionId!);
+                    var bytes = await SiloVerifier.ReadExactMetadataAsync(_installed.Store, locator, cancellationToken).ConfigureAwait(false);
+                    if (bytes is null || SiloHash.Sha256(bytes) != head.Sha256)
+                        throw new SiloConflictException("silo.writer-head-changed", "The installed Silo store no longer contains the exact committed journal head.");
+                    if (_writerGeneration > 1)
                     {
-                        await VerifyCaptureControlFloorAsync(cancellationToken).ConfigureAwait(false);
-                        _captureControlFloorVerified = true;
+                        await VerifyGenerationOpeningAsync(position, bytes, cancellationToken).ConfigureAwait(false);
+                        if (!_captureControlFloorVerified)
+                        {
+                            await VerifyCaptureControlFloorAsync(cancellationToken).ConfigureAwait(false);
+                            _captureControlFloorVerified = true;
+                        }
                     }
                 }
+                else
+                {
+                    await _journal.OpenFirstGenerationAsync(InitialIdentityFloors, cancellationToken)
+                        .ConfigureAwait(false);
+                }
             }
-            else
+            catch (SiloStoreUnavailableException) when (_localInitialized)
             {
-                await _journal.OpenFirstGenerationAsync(InitialIdentityFloors, cancellationToken)
-                    .ConfigureAwait(false);
+                await VerifyLocalOwnershipReadOnlyAsync(metadata, cancellationToken).ConfigureAwait(false);
+                throw;
             }
+            // The journal reads can outlast the ownership proof used to select the head.
+            await VerifyLocalOwnershipReadOnlyAsync(metadata, cancellationToken).ConfigureAwait(false);
             Volatile.Write(ref _bindingVerified, true);
         }
         catch (Exception exception) when (exception is SiloConflictException or SiloDataException or SqliteException or InvalidDataException or
