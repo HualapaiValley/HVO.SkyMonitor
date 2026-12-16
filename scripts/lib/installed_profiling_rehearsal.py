@@ -1,7 +1,7 @@
 """One authorized disposable Linux install, six exact readbacks, then teardown. Never profile a site."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -418,6 +418,21 @@ class StopHandler:
         finally:
             self.deferred = True
 
+    @contextmanager
+    def command_scope(self):
+        if self.deferred:
+            yield nullcontext
+            return
+        # Latch stops from before Popen through process registration. Only
+        # communicate is interruptible, so kill and wait can finish on unwind.
+        try:
+            self.deferred = True
+            self.check()
+            yield self.interruptible
+        finally:
+            self.deferred = False
+            self.check()
+
     def disarm(self):
         if self.armed:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -430,7 +445,7 @@ COMMAND_SECONDS = 900
 def rehearse(args, stop=None):
     silo.check_python()
     stop = stop or StopHandler()
-    runner = Commands(COMMAND_SECONDS)
+    runner = Commands(COMMAND_SECONDS, command_scope=stop.command_scope)
     guard = UseGuard(args)
     plan = guard.plan
     package = plan["package"]

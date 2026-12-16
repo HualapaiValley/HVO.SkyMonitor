@@ -25,6 +25,33 @@ import installed_profiling_rehearsal as native
 from cameraagent_silo_runtime import CHILDREN, PIN, QualificationError, digest
 
 
+STOP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM)
+
+
+def delayed_marker(path):
+    return f"import time\nfrom pathlib import Path\ntime.sleep(2)\nPath({str(path)!r}).touch()\n"
+
+
+@contextlib.contextmanager
+def track_children(after_spawn):
+    children = []
+    execute = subprocess.Popen._execute_child
+
+    def spawn(child, *args, **kwargs):
+        execute(child, *args, **kwargs)
+        children.append(child)
+        after_spawn()
+
+    try:
+        with patch.object(subprocess.Popen, "_execute_child", spawn):
+            yield children
+    finally:
+        for child in children:
+            if child.returncode is None:
+                child.kill()
+                child.wait()
+
+
 class ProfilingTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -666,14 +693,22 @@ class ProfilingTests(unittest.TestCase):
         if fixture is not None:
             (instance / silo.FIXTURE_CAMERA_FILE).write_bytes(fixture)
 
+    def assert_child_reaped(self, children, marker):
+        (child,) = children
+        self.assertEqual(-signal.SIGKILL, child.returncode)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
+        self.assertFalse(marker.exists())
+
     def exercise_install(self, point=None, change=None, *, ordinary=False, stop_at=None, cli=False):
-        # Use the actual staging, fixture and cleanup code. No socket, credentials,
-        # installer process, container or owner service is used.
+        # Use the actual staging, fixture and cleanup code without a socket,
+        # credentials, containers or an owner service.
         args = self.use_review(self.result)
         work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
         for key in ("release_dir", "operator_dir", "kit"):
             setattr(args, key, native.shutil.copytree(getattr(args, key), work / key))
         args.root, args.output = work / "work", work / "out"
+        marker = work / "late-installer"
         approval = args.operator_dir / "operator.json"
         check = self.review.copy()
         if change == "expiry":
@@ -685,6 +720,7 @@ class ProfilingTests(unittest.TestCase):
             self.clock.return_value = check["checkedAt"] + 900
         silo = native.silo
         stage, fixture = silo.verified_release, silo.installed_camera_fixture
+        installer, cleanup_run = silo.installer, silo.cleanup_run
         docker, agent = Mock(), Mock()
         docker.native_arch.return_value = "arm64"
         agent.sample.return_value = None
@@ -855,6 +891,12 @@ class ProfilingTests(unittest.TestCase):
         def install(_runner, _docker, _path, command, _log):
             nonlocal instance
             effects.append(command[0])
+            if stop_at == "launch":
+                stub = work / "installer"
+                stub.write_text(f"#!{sys.executable}\n" + delayed_marker(marker))
+                stub.chmod(0o700)
+                docker.env = {}
+                return installer(_runner, _docker, stub, command, _log)
             if command[0] == "install":
                 key = command[command.index("--instance-id") + 1]
                 self.installed_app(docker, key)
@@ -891,14 +933,21 @@ class ProfilingTests(unittest.TestCase):
             kwargs["before_change"]()
             effects.append("write")
 
+        def clean(*params, **kwargs):
+            if stop_at == "launch":
+                self.assert_child_reaped(children, marker)
+            return cleanup_run(*params, **kwargs)
+
+        launch = (track_children(lambda: interrupt("launch", signal.SIGTERM))
+                  if stop_at == "launch" else contextlib.nullcontext())
         docker.run.side_effect = docker_action
-        with patch.object(native, "Docker", return_value=docker), \
+        with launch as children, patch.object(native, "Docker", return_value=docker), \
                 patch.object(native.shutil, "disk_usage", return_value=Mock(free=2**36)), \
                 patch.object(native, "receiver", return_value=self.collector), \
                 patch.object(native, "read_sample", side_effect=lambda *_: inject("preflight")), \
                 patch.object(native, "configure", configure_held), \
                 patch.object(native, "observe") as observe, \
-                patch.object(silo, "cleanup_run", wraps=silo.cleanup_run) as cleanup, \
+                patch.object(silo, "cleanup_run", side_effect=clean) as cleanup, \
                 patch.multiple(silo, check_root=Mock(return_value=args.root), verified_release=verified,
                                free_port=Mock(return_value=1), installer=install, BOOT_ID=Mock(),
                                _generate_owner_password=Mock(return_value=None),
@@ -947,7 +996,7 @@ class ProfilingTests(unittest.TestCase):
                     self.assertEqual("Six exact pairs and matching ingress counters. Qualification incomplete.\n",
                                      out.getvalue())
                 permitted = ["install", "connect", "start", "activate", "write", "first-resume"]
-                limit = {"bind": 0, "unbound": 0, "ready": 3, "alarm": 3, "inspect": 3, "resume": 5,
+                limit = {"bind": 0, "unbound": 0, "launch": 1, "ready": 3, "alarm": 3, "inspect": 3, "resume": 5,
                          "cleanup-error": 3, "replaced": 3, "unwinding": 3}
                 self.assertEqual(permitted if late or not stop_at else permitted[:limit[stop_at]], effects)
                 self.assertEqual(int(late or not stop_at), observe.call_count)
@@ -1016,6 +1065,73 @@ class ProfilingTests(unittest.TestCase):
                      "replaced", "unwinding", "record", "record-error", "abort-error", "closed", "restore"):
             with self.subTest(site=site):
                 self.exercise_install(stop_at=site)
+
+    def test_cli_reaps_installer_before_owned_cleanup(self):
+        self.make_assets()
+        self.result = self.run_tool(*self.options)
+        self.exercise_install(stop_at="launch")
+
+    def test_stop_during_command_launch_reaps_child(self):
+        lines, first = inspect.getsourcelines(native.Commands.run)
+        before_try = next(i for i, line in enumerate(lines, first) if line.strip() == "try:")
+        (before_wait,) = [i for i, line in enumerate(lines, first) if line.strip() == "child.wait()"]
+
+        for signum in STOP_SIGNALS:
+            for site in ("spawn", "before try", "direct handler"):
+                with self.subTest(signal=signum, site=site):
+                    marker = self.root / "late-child"
+                    stop = native.StopHandler()
+                    delivered = []
+
+                    def send_stop():
+                        delivered.append(site)
+                        if site == "direct handler":
+                            stop(signum, None)
+                        else:
+                            os.kill(os.getpid(), signum)
+                        self.assertTrue(stop.requested)
+
+                    def trace(frame, event, _arg):
+                        if frame.f_code is not native.Commands.run.__code__:
+                            return None
+                        if event == "line" and frame.f_lineno == before_try and site != "spawn":
+                            send_stop()
+                        if event == "line" and frame.f_lineno == before_wait:
+                            delivered.append("reap")
+                            signal.raise_signal(signum)
+                        return trace
+
+                    def spawned():
+                        if site == "spawn":
+                            send_stop()
+
+                    previous = signal.signal(signum, stop)
+                    previous_trace = sys.gettrace()
+                    try:
+                        with track_children(spawned) as children:
+                            sys.settrace(trace)
+                            try:
+                                with self.assertRaises(native.RehearsalStopped):
+                                    native.Commands(10, command_scope=stop.command_scope).run(
+                                        [sys.executable, "-c", delayed_marker(marker)])
+                            finally:
+                                sys.settrace(previous_trace)
+                            self.assertEqual([site, "reap"], delivered)
+                            self.assert_child_reaped(children, marker)
+                    finally:
+                        signal.signal(signum, previous)
+
+    def test_command_timeout_and_next_command_with_or_without_stop_scope(self):
+        for scope in (None, native.StopHandler().command_scope):
+            with self.subTest(guarded=scope is not None):
+                marker = self.root / "timed-out-child"
+                runner = native.Commands(10, command_scope=scope)
+                with track_children(lambda: None) as children:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        runner.run([sys.executable, "-c", delayed_marker(marker)], seconds=0)
+                    self.assert_child_reaped(children, marker)
+                result = runner.run([sys.executable, "-c", "print(input())"], data="ready\n")
+                self.assertEqual("ready\n", result)
 
     def test_first_stop_across_teardown_entry_still_scrubs_once(self):
         self.make_assets()

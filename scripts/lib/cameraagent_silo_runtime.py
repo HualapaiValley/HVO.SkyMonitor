@@ -1,5 +1,6 @@
 """Local Docker ownership and exact-version S3 reads for the disposable qualifier."""
 
+from contextlib import nullcontext
 import datetime as dt
 import hashlib
 import hmac
@@ -117,19 +118,25 @@ def docker_failure(args, returncode, stderr):
 
 
 class Commands:
-    def __init__(self, seconds):
+    """Run commands with an optional scope that controls interruption during communication."""
+
+    def __init__(self, seconds, *, command_scope=None):
         self.deadline = time.monotonic() + seconds
+        self.command_scope = command_scope
 
     def run(self, args, *, env=None, data=None, cwd=None, seconds=30, log=None):
         remaining = self.deadline - time.monotonic()
         require(remaining > 0, "command deadline elapsed")
         docker = Path(args[0]).name == "docker"
-        with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE if log is None else log,
-                              stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
-                              text=True, start_new_session=True) as child:
+        scope = self.command_scope() if self.command_scope is not None else nullcontext(nullcontext)
+        with scope as interruptible, subprocess.Popen(
+                args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if log is None else log,
+                stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
+                text=True, start_new_session=True) as child:
             try:
-                result, stderr = child.communicate(data, timeout=min(seconds, remaining))
+                with interruptible():
+                    result, stderr = child.communicate(data, timeout=min(seconds, remaining))
             except BaseException:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
