@@ -1,5 +1,6 @@
 """Local Docker ownership and exact-version S3 reads for the disposable qualifier."""
 
+from collections import deque
 from contextlib import contextmanager, nullcontext
 import datetime as dt
 import fcntl
@@ -122,65 +123,158 @@ def docker_failure(args, returncode, stderr):
     return f"{message}: {detail[:4096]}" if detail else message
 
 
-class _SignalLatch:
+_RUN_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM)
+_active_run_signal_guard = None
+
+
+class _RunSignalGuard:
     def __init__(self):
         self.handlers = {}
-        self.pending = []
+        self.pending = deque()
+        self.defer_depth = 1
+        self.active = True
+        self.install_error = None
 
     def __call__(self, signum, frame):
-        self.pending.append((self.handlers[signum], signum, frame))
+        if not self.active:
+            self.handlers[signum](signum, frame)
+        elif self.defer_depth:
+            self.pending.append((signum, frame))
+        else:
+            # Latch before calling code that can raise. Unwinding a failed
+            # handshake or communicate must already be safe from another stop.
+            self.defer_depth = 1
+            self.handlers[signum](signum, frame)
+            self.defer_depth = 0
 
-
-def _restore_python_handlers(saved):
-    while saved:
-        signum, previous = saved[-1]
-        signal.signal(signum, previous)
-        saved.pop()
-
-
-@contextmanager
-def _defer_python_signals():
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    saved = []
-    latch = _SignalLatch()
-    body_failed = False
-    try:
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
-            current = signal.getsignal(signum)
-            # Nested sections leave the outer section's handlers in place.
-            if callable(current) and not isinstance(current, _SignalLatch):
-                saved.append((signum, current))
-                latch.handlers[signum] = current
-                signal.signal(signum, latch)
-        yield
-    except BaseException:
-        body_failed = True
-        raise
-    finally:
+    def replay(self, *, draining=False):
         first_error = None
-        while True:
+        while self.pending:
+            signum, frame = self.pending.popleft()
             try:
-                # Catch interrupts even between replacements inside the loop.
-                _restore_python_handlers(saved)
-                break
+                if draining or self.defer_depth:
+                    self.handlers[signum](signum, frame)
+                else:
+                    self(signum, frame)
             except BaseException as error:
+                if not draining:
+                    raise
                 if first_error is None:
                     first_error = error
-        for handler, signum, frame in latch.pending:
+        if first_error is not None:
+            raise first_error
+
+    @contextmanager
+    def interruptible(self, scope):
+        with scope():
+            previous = self.defer_depth
             try:
-                handler(signum, frame)
-            except BaseException as error:
-                if first_error is None:
-                    first_error = error
-        latch.pending.clear()
-        if first_error is not None and not body_failed:
-            try:
-                raise first_error
+                if previous == 1:
+                    self.replay()
+                self.defer_depth = previous - 1
+                if previous == 1:
+                    # Catch a delivery latched as the first replay returned,
+                    # before the store that made the window interruptible.
+                    self.replay()
+                yield
             finally:
-                first_error = None
+                self.defer_depth = previous
+
+    @contextmanager
+    def defer(self):
+        previous = self.defer_depth
+        try:
+            self.defer_depth = previous + 1
+            yield
+        except BaseException:
+            # Keep a failing interruptible operation latched until its
+            # window closes. A nested deferred section keeps its own depth.
+            self.defer_depth = previous or 1
+            raise
+        else:
+            if previous == 0:
+                self.replay()
+            self.defer_depth = previous
+            if previous == 0:
+                self.replay()
+
+
+def _install_run_handlers(guard, action, index=0):
+    if index == len(_RUN_SIGNALS):
+        return action(guard)
+
+    signum = _RUN_SIGNALS[index]
+    previous = signal.getsignal(signum)
+    if isinstance(previous, _RunSignalGuard) and not previous.active:
+        previous = previous.handlers[signum]
+    if not callable(previous):
+        return _install_run_handlers(guard, action, index + 1)
+
+    guard.handlers[signum] = previous
+    # CPython checks pending signals before replacing a handler. Protect
+    # each attempt with its successor, including the entry to the finally.
+    # Four attempts cover up to three interruptions without a retry loop.
+    try:
+        try:
+            try:
+                try:
+                    signal.signal(signum, guard)
+                    return _install_run_handlers(guard, action, index + 1)
+                except BaseException as error:
+                    if guard.install_error is None:
+                        guard.install_error = error
+                    raise
+                finally:
+                    signal.signal(signum, previous)
+            finally:
+                if signal.getsignal(signum) is not previous:
+                    signal.signal(signum, previous)
+        finally:
+            if signal.getsignal(signum) is not previous:
+                signal.signal(signum, previous)
+    finally:
+        if signal.getsignal(signum) is not previous:
+            signal.signal(signum, previous)
+
+
+def _run_signal_guard(action):
+    global _active_run_signal_guard
+    if threading.current_thread() is not threading.main_thread():
+        return action(_RunSignalGuard())
+    if _active_run_signal_guard is not None:
+        with _active_run_signal_guard.defer():
+            return action(_active_run_signal_guard)
+
+    guard = _RunSignalGuard()
+    failure = None
+
+    def invoke(guard):
+        global _active_run_signal_guard
+        nonlocal failure
+        _active_run_signal_guard = guard
+        try:
+            return action(guard)
+        except BaseException as error:
+            failure = error
+
+    try:
+        result = _install_run_handlers(guard, invoke)
+    except BaseException as error:
+        if failure is None:
+            failure = guard.install_error if guard.install_error is not None else error
+    finally:
+        # Even after exhausting restore attempts a remaining wrapper must
+        # still deliver subsequent signals to the original handler.
+        guard.active = False
+        _active_run_signal_guard = None
+    try:
+        guard.replay(draining=True)
+    except BaseException as error:
+        if failure is None:
+            failure = error
+    if failure is not None:
+        raise failure
+    return result
 
 
 class _CommandProcess(subprocess.Popen):
@@ -243,25 +337,24 @@ class _CommandProcess(subprocess.Popen):
         self._sigint_wait_secs = -1
         error_read = None
         try:
-            with _defer_python_signals():
-                error_read, error_write = os.pipe()
-                try:
-                    if error_write < 3:
-                        replacement = fcntl.fcntl(error_write, fcntl.F_DUPFD_CLOEXEC, 3)
-                        os.close(error_write)
-                        error_write = replacement
-                    self.pid = subprocess._fork_exec(
-                        args, search, close_fds, (error_write,), cwd, environment,
-                        p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,
-                        error_read, error_write, restore_signals, start_new_session,
-                        process_group, gid, gids, uid, umask, None, *fork_options)
-                    # Finish handing the close-on-exec descriptor to FileIO
-                    # before replaying any stop.
-                    self._pidfd = io.FileIO("command pidfd", opener=lambda *_: os.pidfd_open(self.pid, 0))
-                    self._child_created = True
-                finally:
+            error_read, error_write = os.pipe()
+            try:
+                if error_write < 3:
+                    replacement = fcntl.fcntl(error_write, fcntl.F_DUPFD_CLOEXEC, 3)
                     os.close(error_write)
-                self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
+                    error_write = replacement
+                self.pid = subprocess._fork_exec(
+                    args, search, close_fds, (error_write,), cwd, environment,
+                    p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,
+                    error_read, error_write, restore_signals, start_new_session,
+                    process_group, gid, gids, uid, umask, None, *fork_options)
+                # Finish handing the close-on-exec descriptor to FileIO
+                # before replaying any stop.
+                self._pidfd = io.FileIO("command pidfd", opener=lambda *_: os.pidfd_open(self.pid, 0))
+                self._child_created = True
+            finally:
+                os.close(error_write)
+            self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
 
             # Only fd/PID registration is deferred. EOF means exec closed the
             # close-on-exec pipe, or the child died. A payload reports failure.
@@ -343,7 +436,7 @@ class _CommandProcess(subprocess.Popen):
     def _internal_poll(self, _deadstate=None):
         # Popen.poll and Popen.__del__ bypass _try_wait by default.
         if self.returncode is None:
-            with _defer_python_signals():
+            with self.defer():
                 if self._waitpid_lock.acquire(False):
                     try:
                         if self.returncode is None:
@@ -378,7 +471,7 @@ class _CommandProcess(subprocess.Popen):
     def terminate_and_reap(self):
         if self.pid is None:
             return
-        with self.defer(), _defer_python_signals(), self._waitpid_lock:
+        with self.defer(), self._waitpid_lock:
             if self.returncode is not None:
                 return
             exited = self._wait_for_exit(os.WNOHANG)
@@ -428,49 +521,51 @@ class Commands:
         deadline = start + timeout
         docker = Path(args[0]).name == "docker"
         scope = self.command_scope() if self.command_scope is not None else nullcontext((nullcontext, nullcontext))
-        with scope as (interruptible, defer):
-            child = _CommandProcess(deadline, timeout, interruptible, defer)
+
+        def execute(guard):
             failure = None
             try:
-                child.launch(args, env=env, cwd=cwd, data=data, log=log, docker=docker)
-                with interruptible():
-                    result, stderr = child.communicate(data, timeout=child.remaining())
-            except BaseException as error:
-                failure = error
-                if isinstance(error, subprocess.TimeoutExpired):
-                    error.timeout = timeout
-            finally:
-                finished = False
-                while not finished:
-                    entered = False
+                with scope as (scope_interruptible, _):
+                    def interruptible():
+                        return guard.interruptible(scope_interruptible)
+
+                    child = _CommandProcess(deadline, timeout, interruptible, guard.defer)
                     try:
-                        with _defer_python_signals():
-                            entered = True
+                        child.launch(args, env=env, cwd=cwd, data=data, log=log, docker=docker)
+                        with interruptible():
                             try:
-                                if child.pid is not None and child.returncode is None:
-                                    child.terminate_and_reap()
-                            finally:
-                                child.close_pipes()
-                            returncode = child.returncode
-                            del child
-                            finished = True
+                                result, stderr = child.communicate(data, timeout=child.remaining())
+                            except BaseException as error:
+                                # Save the operation's failure before leaving the
+                                # interruptible window and entering owned cleanup.
+                                failure = error
                     except BaseException as error:
-                        # A handler can still run while entering deferral.
-                        # Retry that handoff, preserving the original failure.
-                        if entered:
-                            if not finished or failure is None:
-                                raise
-                        elif failure is None:
+                        if failure is None:
                             failure = error
-            if failure is not None:
-                try:
-                    raise failure
-                finally:
-                    failure = None
-            if returncode:
-                raise QualificationError(docker_failure(args, returncode, stderr) if docker else
-                                         f"{Path(args[0]).name} command failed (exit {returncode})")
-            return result
+                    finally:
+                        try:
+                            if child.pid is not None and child.returncode is None:
+                                child.terminate_and_reap()
+                        finally:
+                            child.close_pipes()
+                    if failure is None:
+                        if child.returncode:
+                            raise QualificationError(docker_failure(args, child.returncode, stderr) if docker else
+                                                     f"{Path(args[0]).name} command failed (exit {child.returncode})")
+                        return result
+            except BaseException:
+                # A scoped stop can also raise as the command scope exits.
+                # Preserve the failure that already ended the operation.
+                if failure is None:
+                    raise
+            if isinstance(failure, subprocess.TimeoutExpired):
+                failure.timeout = timeout
+            try:
+                raise failure
+            finally:
+                failure = None
+
+        return _run_signal_guard(execute)
 
 
 def silo_cgroup_memory(item, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):

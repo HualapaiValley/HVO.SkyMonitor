@@ -284,7 +284,13 @@ group and uses the pidfd to signal a live leader directly. It observes the
 exit status with `waitid(WNOWAIT)`, which leaves the leader unreaped so
 its group can still be signaled safely, even if the leader had already
 exited. The driver reaps the leader, records its status and closes the
-pidfd before teardown.
+pidfd before teardown. The main-thread command guard defers stop and
+deadline handlers during PID registration and finalization. The exec
+handshake and communication can deliver a stop immediately. If a handler
+raises, later deliveries wait until child cleanup finishes. Handler
+restoration allows up to three interruptions per handler. If a wrapper
+remains installed beyond that bound, it forwards later deliveries to the
+original handler, and the next command restores that original handler.
 While the CLI handlers are installed, a stop during root creation lets
 the driver finish binding the directory identity. With a bound identity
 the driver attempts teardown once, even if the first stop arrives as

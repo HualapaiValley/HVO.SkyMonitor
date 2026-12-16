@@ -1,5 +1,6 @@
 """Offline negative controls for the installed profiling worksheet. All package bytes and numbers here are synthetic."""
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import ctypes
 import dis
@@ -1348,10 +1349,11 @@ class ProfilingTests(unittest.TestCase):
                             stop(signum, None)
                         else:
                             os.kill(os.getpid(), signum)
-                        self.assertTrue(stop.requested)
+                        if site == "direct handler":
+                            self.assertTrue(stop.requested)
 
                     def trace(frame, event, _arg):
-                        if frame.f_code is native.Commands.run.__code__:
+                        if frame.f_code.co_qualname == "Commands.run.<locals>.execute":
                             if event == "line" and frame.f_lineno == after_launch and site != "spawn":
                                 send_stop()
                             return trace
@@ -1378,6 +1380,7 @@ class ProfilingTests(unittest.TestCase):
                             finally:
                                 sys.settrace(previous_trace)
                             self.assertEqual([site, "reap"], delivered)
+                            self.assertTrue(stop.requested)
                             self.assert_child_reaped(children, marker)
                     finally:
                         signal.signal(signum, previous)
@@ -1945,15 +1948,13 @@ class ProfilingTests(unittest.TestCase):
                             signal.raise_signal(signal.SIGALRM)  # This handler is still the original.
                         if site == "restore" and handler is receive and len(attempts) < 3:
                             attempts.append(signum)
-                            signal.raise_signal(signum)  # The original handler was just restored.
+                            signal.raise_signal(signal.SIGALRM)  # Its original handler was restored first.
                         return replaced
 
                     def trace(frame, event, _arg):
                         if frame.f_code is not restore_code:
                             return None
-                        frame.f_trace_opcodes = True
-                        if (event == "opcode" and frame.f_lasti in backedges and not attempts and
-                                frame.f_locals.get("saved") and
+                        if (event == "line" and frame.f_lineno == restore_line and not attempts and
                                 signal.getsignal(signal.SIGALRM) is receive and
                                 signal.getsignal(signal.SIGINT) is not receive):
                             attempts.append(signal.SIGALRM)
@@ -1964,15 +1965,18 @@ class ProfilingTests(unittest.TestCase):
                     try:
                         with patch.object(signal, "signal", replace):
                             if site == "between restores":
-                                restore_code = runtime._restore_python_handlers.__code__
-                                backedges = {op.offset for op in dis.get_instructions(restore_code)
-                                             if "JUMP_BACKWARD" in op.opname}
+                                install = runtime._install_run_handlers
+                                restore_code = install.__code__
+                                lines, first = inspect.getsourcelines(install)
+                                restore_line = next(i for i, line in enumerate(lines, first)
+                                                    if line.strip() == "signal.signal(signum, previous)")
                                 sys.settrace(trace)
+                            def nested(_guard):
+                                signal.raise_signal(signal.SIGINT)
+                                self.assertEqual([], deliveries)
+
                             with self.assertRaises(QualificationError) as caught:
-                                with runtime._defer_python_signals():
-                                    with runtime._defer_python_signals():
-                                        signal.raise_signal(signal.SIGINT)
-                                        self.assertEqual([], deliveries)
+                                runtime._run_signal_guard(lambda _: runtime._run_signal_guard(nested))
                     finally:
                         sys.settrace(saved_trace)
                     self.assertIs(failure, caught.exception)
@@ -1988,7 +1992,306 @@ class ProfilingTests(unittest.TestCase):
             for signum, handler in previous.items():
                 set_handler(signum, handler)
 
-    def test_second_raising_signal_during_termination_retries_owned_group_cleanup(self):
+    def test_raising_delivery_at_each_owned_finalization_transition(self):
+        run = runtime.Commands.run
+        lines, first = inspect.getsourcelines(run)
+        start = next(i for i, line in enumerate(lines, first) if line == "                    finally:\n")
+        end = next(i for i, line in enumerate(lines, first) if line == "                    if failure is None:\n"
+                   and i > start)
+        execute, = (code for code in run.__code__.co_consts
+                    if inspect.iscode(code) and code.co_name == "execute")
+        backedges = {op.offset for op in dis.get_instructions(execute)
+                     if "JUMP_BACKWARD" in op.opname and start <= (op.positions.lineno or 0) < end}
+        self.assertEqual(set(), backedges)
+        window = runtime._RunSignalGuard.interruptible.__wrapped__
+        window_lines, window_start = inspect.getsourcelines(window)
+        window_exit = next(i for i, line in enumerate(window_lines, window_start)
+                           if line.strip() == "self.defer_depth = previous")
+        before_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        before_handlers = {sig: signal.getsignal(sig) for sig in STOP_SIGNALS}
+        send_group = os.killpg
+
+        for exited in (False, True):
+            for initial, second in ((signal.SIGINT, signal.SIGALRM),
+                                    (signal.SIGALRM, signal.SIGALRM),
+                                    (None, signal.SIGALRM), (None, signal.SIGINT), (None, signal.SIGTERM)):
+                sites = set()
+                target = None
+                with self.subTest(exited=exited, initial=initial, second=second), adopt_orphaned_helpers():
+                    # Discover reachable cleanup lines with the same kind of
+                    # failure, then repeat with delivery at each line. A
+                    # back-edge must also be exercised if the runtime has one.
+                    def exercise():
+                        original = (KeyboardInterrupt("initial stop") if initial == signal.SIGINT else
+                                    QualificationError("initial deadline") if initial == signal.SIGALRM else
+                                    subprocess.TimeoutExpired("owned command", 2))
+                        subsequent = QualificationError("second delivery")
+                        identity = self.root / "finalization-helper"
+                        marker = self.root / "late-finalization-helper"
+                        identity.unlink(missing_ok=True)
+                        marker.unlink(missing_ok=True)
+                        delivered = []
+                        injected = []
+                        group_targets = []
+                        helper_pid = None
+                        before_fds = pidfds()
+                        program = (
+                            "import os, time\nfrom pathlib import Path\n"
+                            "helper = os.fork()\n"
+                            "if helper == 0:\n"
+                            "    time.sleep(1)\n"
+                            f"    Path({str(marker)!r}).touch()\n"
+                            "    os._exit(0)\n"
+                            f"Path({str(identity)!r}).write_text(str(helper))\n"
+                            + ("os._exit(7)\n" if exited else "time.sleep(5)\n")
+                        )
+
+                        def receive(signum, _frame):
+                            delivered.append(signum)
+                            raise original if initial is not None and len(delivered) == 1 else subsequent
+
+                        def communicate(child, *_args, **_kwargs):
+                            nonlocal helper_pid
+                            if exited:
+                                self.assertEqual(7, os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT).si_status)
+                            else:
+                                deadline = time.monotonic() + 1
+                                while time.monotonic() < deadline:
+                                    if identity.exists() and identity.stat().st_size:
+                                        break
+                                    time.sleep(0.001)
+                            helper_pid = int(identity.read_text())
+                            self.assertEqual(child.pid, os.getpgid(helper_pid))
+                            if initial is not None:
+                                signal.raise_signal(initial)
+                            raise original
+
+                        def kill_group(pid, signum):
+                            # WNOWAIT fails with ECHILD for an already reaped
+                            # leader. That identity must never be signaled.
+                            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                            group_targets.append(pid)
+                            send_group(pid, signum)
+
+                        def trace(frame, event, _arg):
+                            if frame.f_code is window.__code__:
+                                if (target == "window exit" and event == "line" and
+                                        frame.f_lineno == window_exit and helper_pid is not None and not injected):
+                                    injected.append(target)
+                                    signal.raise_signal(second)
+                                return trace
+                            if frame.f_code is not execute:
+                                return None
+                            if event == "line" and start < frame.f_lineno < end:
+                                site = frame.f_lineno
+                                sites.add(site)
+                                if not injected and site == target:
+                                    injected.append(site)
+                                    signal.raise_signal(second)
+                            return trace
+
+                        saved_trace = sys.gettrace()
+                        for signum in STOP_SIGNALS:
+                            signal.signal(signum, receive)
+                        try:
+                            with track_children(lambda: None) as children, patch.object(os, "killpg", kill_group), \
+                                    patch.object(runtime._CommandProcess, "communicate", communicate):
+                                sys.settrace(trace)
+                                try:
+                                    with self.assertRaises(type(original)) as caught:
+                                        native.Commands(10).run([sys.executable, "-c", program], seconds=2)
+                                finally:
+                                    sys.settrace(saved_trace)
+                                (child,) = children
+                                self.assertIs(original, caught.exception)
+                                self.assertEqual(7 if exited else -signal.SIGKILL, child.returncode)
+                                self.assert_pid_reaped(child.pid, marker)
+                                self.assertTrue(child._pidfd.closed)
+                                self.assertTrue(child.stdout.closed)
+                                self.assertTrue(group_targets)
+                                self.assertEqual({child.pid}, set(group_targets))
+                            _, status = os.waitpid(helper_pid, 0)
+                            helper_pid = None
+                            self.assertEqual(-signal.SIGKILL, os.waitstatus_to_exitcode(status))
+                            self.assertFalse(marker.exists())
+                            self.assertEqual(before_fds, pidfds())
+                            self.assertEqual(before_mask, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+                            self.assertEqual([receive] * 4, [signal.getsignal(sig) for sig in STOP_SIGNALS])
+                            self.assertEqual(([initial] if initial is not None else []) +
+                                             ([second] if target is not None else []), delivered)
+                            if target is not None:
+                                self.assertIn(target, injected)
+                        finally:
+                            for signum, handler in before_handlers.items():
+                                signal.signal(signum, handler)
+                            if helper_pid is not None:
+                                with contextlib.suppress(ProcessLookupError):
+                                    os.kill(helper_pid, signal.SIGKILL)
+                                os.waitpid(helper_pid, 0)
+
+                    exercise()
+                    for target in sorted(sites):
+                        with self.subTest(site=target):
+                            exercise()
+                    if initial is None:
+                        target = "window exit"
+                        with self.subTest(site=target):
+                            exercise()
+
+    def test_run_guard_handler_swap_line_opcode_and_call_boundaries(self):
+        install = runtime._install_run_handlers
+        self.assertFalse([op for op in dis.get_instructions(install) if "JUMP_BACKWARD" in op.opname])
+        set_handler = signal.signal
+        previous = {sig: signal.getsignal(sig) for sig in STOP_SIGNALS}
+        before_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        sites = set()
+        injected = []
+        count = 0
+
+        def receive(_signum, _frame):
+            raise KeyboardInterrupt
+
+        def exercise(signum, target=None, *, restore_first=False, nested=False):
+            injected.clear()
+            guards = []
+            saved_trace = sys.gettrace()
+
+            def send(site):
+                if target is None:
+                    sites.add(site)
+                elif site == target and not injected:
+                    injected.append(site)
+                    try:
+                        signal.raise_signal(signum)
+                    finally:
+                        signal.raise_signal(signum)
+
+            def trace(frame, event, _arg):
+                if frame.f_code is not install.__code__:
+                    return None
+                frame.f_trace_opcodes = True
+                if event in ("line", "opcode"):
+                    send((frame.f_locals["index"], event,
+                          frame.f_lineno if event == "line" else frame.f_lasti))
+                return trace
+
+            def swap(sig, handler):
+                is_restore = handler is receive
+                send((int(sig), "pre-restore" if is_restore else "pre-install", 0))
+                old = set_handler(sig, handler)
+                send((int(sig), "post-restore" if is_restore else "post-install", 0))
+                if restore_first and sig == signum and is_restore:
+                    signal.raise_signal(signum)
+                return old
+
+            for sig in STOP_SIGNALS:
+                set_handler(sig, receive)
+            try:
+                with patch.object(signal, "signal", swap):
+                    sys.settrace(trace)
+                    def body(guard):
+                        guards.append(guard)
+                        if nested:
+                            def nested_body(inner):
+                                self.assertIs(guard, inner)
+                                with inner.interruptible(contextlib.nullcontext):
+                                    self.assertEqual(1, inner.defer_depth)
+
+                            runtime._run_signal_guard(nested_body)
+
+                    try:
+                        if target is not None or restore_first:
+                            with self.assertRaises(KeyboardInterrupt):
+                                runtime._run_signal_guard(body)
+                        else:
+                            runtime._run_signal_guard(body)
+                    finally:
+                        sys.settrace(saved_trace)
+                if target is not None:
+                    self.assertEqual([target], injected)
+                for guard in guards:
+                    self.assertFalse(guard.active)
+                    self.assertFalse(guard.pending)
+                self.assertEqual([receive] * 4, [signal.getsignal(sig) for sig in STOP_SIGNALS])
+                self.assertEqual(before_mask, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+                with self.assertRaises(KeyboardInterrupt):
+                    os.kill(os.getpid(), signal.SIGINT)
+            finally:
+                for sig, handler in previous.items():
+                    set_handler(sig, handler)
+
+        for signum in STOP_SIGNALS:
+            for restore_first in (False, True):
+                sites.clear()
+                exercise(signum, restore_first=restore_first, nested=True)
+                for site in sorted(sites):
+                    with self.subTest(signal=signum, site=site, first_restore_delivery=restore_first):
+                        exercise(signum, site, restore_first=restore_first)
+                        count += 1
+        self.assertGreater(count, 1000)
+
+    def test_nested_commands_keep_one_guard_and_worker_thread_leaves_handlers_alone(self):
+        original = signal.getsignal(signal.SIGINT)
+        command = native.Commands(10)
+        communicate = runtime._CommandProcess.communicate
+        outer = ["/bin/echo", "outer"]
+        inner = ["/bin/echo", "inner"]
+
+        def run_nested(child, *args, **kwargs):
+            guard = signal.getsignal(signal.SIGINT)
+            if child.args == outer:
+                self.assertIsInstance(guard, runtime._RunSignalGuard)
+                self.assertEqual("inner\n", command.run(inner))
+                self.assertIs(guard, signal.getsignal(signal.SIGINT))
+                self.assertEqual(0, guard.defer_depth)
+            return communicate(child, *args, **kwargs)
+
+        with patch.object(runtime._CommandProcess, "communicate", run_nested), \
+                patch.object(signal, "signal", wraps=signal.signal) as install:
+            self.assertEqual("outer\n", command.run(outer))
+            sigint_calls = [call for call in install.call_args_list if call.args[0] == signal.SIGINT]
+            self.assertEqual(2, len(sigint_calls))
+            self.assertIs(original, signal.getsignal(signal.SIGINT))
+            install.reset_mock()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                self.assertEqual("inner\n", worker.submit(command.run, inner).result(timeout=3))
+            install.assert_not_called()
+            self.assertIs(original, signal.getsignal(signal.SIGINT))
+
+    def test_exhausted_restore_attempts_forward_stop_and_next_install_unwraps_guard(self):
+        target = signal.SIGINT
+        set_handler = signal.signal
+        previous = set_handler(target, signal.default_int_handler)
+        attempts = []
+        guards = []
+
+        def fail_before_restore(signum, handler):
+            if signum == target and handler is signal.default_int_handler:
+                attempts.append(signum)
+                raise KeyboardInterrupt
+            return set_handler(signum, handler)
+
+        try:
+            with patch.object(signal, "signal", fail_before_restore):
+                with self.assertRaises(KeyboardInterrupt):
+                    runtime._run_signal_guard(guards.append)
+            guard, = guards
+            self.assertEqual([target] * 4, attempts)
+            self.assertIs(guard, signal.getsignal(target))
+            self.assertFalse(guard.active)
+            self.assertFalse(guard.pending)
+            with self.assertRaises(KeyboardInterrupt):
+                os.kill(os.getpid(), target)
+            def check_next(next_guard):
+                self.assertIs(signal.default_int_handler, next_guard.handlers[target])
+                self.assertIs(next_guard, signal.getsignal(target))
+
+            runtime._run_signal_guard(check_next)
+            self.assertIs(signal.default_int_handler, signal.getsignal(target))
+        finally:
+            set_handler(target, previous)
+
+    def test_second_raising_signal_during_termination_preserves_owned_group_cleanup(self):
         marker = self.root / "late-helper"
         before = pidfds()
         waitid = os.waitid
