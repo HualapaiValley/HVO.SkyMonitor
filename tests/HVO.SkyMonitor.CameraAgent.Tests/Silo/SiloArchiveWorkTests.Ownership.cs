@@ -1,4 +1,6 @@
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.Deployment.Contracts;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -33,11 +35,13 @@ public sealed partial class SiloArchiveWorkTests
     }
 
     [TestMethod]
-    [DataRow(true, false)]
-    [DataRow(false, false)]
-    [DataRow(true, true)]
-    [DataRow(false, true)]
-    public async Task ReadinessChecksBothStoresBeforeJournalOrSiblingWrites(bool catalog, bool cached)
+    [DataRow(true, false, false)]
+    [DataRow(false, false, false)]
+    [DataRow(true, true, false)]
+    [DataRow(false, true, false)]
+    [DataRow(true, true, true)]
+    [DataRow(false, true, true)]
+    public async Task ReadinessChecksBothStoresBeforeJournalOrSiblingWrites(bool catalog, bool cached, bool outage)
     {
         var token = TestContext.CancellationToken;
         using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
@@ -50,17 +54,191 @@ public sealed partial class SiloArchiveWorkTests
             Assert.IsTrue(installed.BindingVerified);
         }
         var path = catalog ? installed.Index.Path : installed.State.Path;
+        var clean = cached ? await File.ReadAllBytesAsync(path, token).ConfigureAwait(false) : null;
         await ExecuteAsync(path, Foreign, token).ConfigureAwait(false);
+        store.Unreachable = outage;
         var before = SiloDatabaseOwnershipTests.Capture(installed.PhysicalState.Path);
         for (var attempt = 0; attempt < 2; attempt++)
         {
-            await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(() => installed.VerifyReadinessAsync(token).AsTask())
+            var refusal = await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(() => installed.VerifyReadinessAsync(token).AsTask())
                 .ConfigureAwait(false);
+            Assert.AreEqual(cached ? "a drifted schema" : "unversioned schema objects", refusal.Found);
             Assert.IsFalse(installed.BindingVerified);
             AssertUnchanged(installed.PhysicalState.Path, before);
         }
         if (!cached)
             Assert.IsNull(store.Current(SiloObjectNamespace.SegmentKey(new(1, 1))));
+        else
+        {
+            await File.WriteAllBytesAsync(path, clean!, token).ConfigureAwait(false);
+            store.Unreachable = false;
+            await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+            Assert.IsTrue(installed.BindingVerified);
+        }
+    }
+
+    [TestMethod]
+    public async Task CachedReadinessRefusesAMissingWriterHead()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var installed = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+        await ExecuteAsync(installed.State.Path, """
+            DROP TRIGGER journal_head_no_delete;
+            DELETE FROM journal_head;
+            CREATE TRIGGER journal_head_no_delete BEFORE DELETE ON journal_head
+            BEGIN SELECT RAISE(ABORT, 'the journal head is permanent'); END;
+            """, token).ConfigureAwait(false);
+        var before = SiloDatabaseOwnershipTests.Capture(installed.PhysicalState.Path);
+
+        var refusal = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => installed.VerifyReadinessAsync(token).AsTask())
+            .ConfigureAwait(false);
+        Assert.AreEqual("The Silo journal head is missing.", refusal.Message);
+        Assert.IsFalse(installed.BindingVerified);
+        AssertUnchanged(installed.PhysicalState.Path, before);
+    }
+
+    [TestMethod]
+    [DataRow("local-binding", "silo.binding-mismatch")]
+    [DataRow("writer-generation", "silo.writer-generation-mismatch")]
+    [DataRow("remote-binding", "silo.installed-binding-refused")]
+    public async Task CachedReadinessInvalidatesConflictingAuthority(string changed, string code)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var installed = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+        var cleanWriter = await File.ReadAllBytesAsync(installed.State.Path, token).ConfigureAwait(false);
+        switch (changed)
+        {
+            case "local-binding":
+                File.Delete(installed.State.Path);
+                var foreign = new SiloPublicationState(installed.State.Path, LocalStore().Settings.Binding, silo.Clock);
+                await foreign.InitializeAsync(token).ConfigureAwait(false);
+                break;
+            case "writer-generation":
+                await ExecuteAsync(installed.State.Path, "UPDATE journal_head SET writer_generation = 2;", token).ConfigureAwait(false);
+                break;
+            case "remote-binding":
+                store.Plant(CameraAgentSiloBinding.MarkerKey, "{}"u8.ToArray());
+                break;
+        }
+        store.Unreachable = changed != "remote-binding";
+        var before = SiloDatabaseOwnershipTests.Capture(installed.PhysicalState.Path);
+        var refusal = await Assert.ThrowsExactlyAsync<SiloConflictException>(() => installed.VerifyReadinessAsync(token).AsTask())
+            .ConfigureAwait(false);
+        Assert.AreEqual(code, refusal.Code);
+        Assert.IsFalse(installed.BindingVerified);
+        AssertUnchanged(installed.PhysicalState.Path, before);
+
+        await File.WriteAllBytesAsync(installed.State.Path, cleanWriter, token).ConfigureAwait(false);
+        InstallBinding(settings, store);
+        store.Unreachable = false;
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+    }
+
+    [TestMethod]
+    public async Task CachedReadinessInvalidatesBindingOnALocalFileRefusal()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var installed = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+        File.CreateSymbolicLink(installed.Index.Path + "-wal", installed.State.Path);
+
+        var refusal = await Assert.ThrowsExactlyAsync<IOException>(() => installed.VerifyReadinessAsync(token).AsTask())
+            .ConfigureAwait(false);
+        StringAssert.Contains(refusal.Message, "regular physical files", StringComparison.Ordinal);
+        Assert.IsFalse(installed.BindingVerified);
+    }
+
+    [TestMethod]
+    public async Task CachedReadinessInvalidatesBindingOnASqliteCorruptionError()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var installed = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(installed.BindingVerified);
+        var path = installed.Index.Path;
+        var bytes = await File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
+        bytes[100] = 0; // Keep the file header valid but corrupt the first B-tree page.
+        await File.WriteAllBytesAsync(path, bytes, token).ConfigureAwait(false);
+
+        var refusal = await Assert.ThrowsExactlyAsync<SqliteException>(() => installed.VerifyReadinessAsync(token).AsTask())
+            .ConfigureAwait(false);
+        Assert.AreEqual(SQLitePCL.raw.SQLITE_CORRUPT, refusal.SqliteErrorCode);
+        Assert.IsFalse(installed.BindingVerified);
+    }
+
+    [TestMethod]
+    public async Task RefusingADriftedWriterPreservesTheDetachedCatalogWalThroughRestart()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        var root = Path.Combine(silo.RootPath, "installed");
+        Dictionary<string, byte[]> before;
+        string catalog;
+        const string readValue = "SELECT evaluated_unix_ms FROM catalog_authority;";
+        using (var installed = OpenLocal(settings, store, root, silo.Clock, silo.Payloads))
+        {
+            await installed.VerifyReadinessAsync(token).ConfigureAwait(false);
+            Assert.IsTrue(installed.BindingVerified);
+            catalog = installed.Index.Path;
+            Dictionary<string, byte[]> image;
+            using (var observer = new SiloLiveFileObserver(installed.PhysicalState.Path))
+            using (var writer = await SiloSqlite.OpenAsync(catalog, token).ConfigureAwait(false))
+            {
+                await SiloSqlite.ExecuteAsync(writer, null, "PRAGMA wal_checkpoint(TRUNCATE);", token).ConfigureAwait(false);
+                var main = observer.Capture()[catalog];
+                await SiloSqlite.ExecuteAsync(writer, null, "UPDATE catalog_authority SET evaluated_unix_ms = 42;", token).ConfigureAwait(false);
+                image = observer.Capture();
+                CollectionAssert.AreEqual(main, image[catalog]);
+            }
+            await File.WriteAllBytesAsync(catalog, image[catalog], token).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(catalog + "-wal", image[catalog + "-wal"], token).ConfigureAwait(false);
+            await ExecuteAsync(installed.State.Path, Foreign, token).ConfigureAwait(false);
+            before = SiloDatabaseOwnershipTests.Capture(installed.PhysicalState.Path);
+            await AssertRefusalAsync(installed).ConfigureAwait(false);
+        }
+        using (var restarted = OpenLocal(settings, store, root, silo.Clock, silo.Payloads))
+        {
+            await AssertRefusalAsync(restarted).ConfigureAwait(false);
+        }
+
+        var copy = Path.Combine(silo.RootPath, "catalog-copy.db");
+        File.Copy(catalog, copy);
+        using (var mainOnly = await SiloSqlite.OpenImmutableAsync(copy, token).ConfigureAwait(false))
+            Assert.AreNotEqual(42L, await SiloSqlite.ScalarLongAsync(mainOnly, null, readValue, token).ConfigureAwait(false));
+        File.Copy(catalog + "-wal", copy + "-wal");
+        using var recovered = await SiloSqlite.OpenAsync(copy, token).ConfigureAwait(false);
+        Assert.AreEqual(42L, await SiloSqlite.ScalarLongAsync(recovered, null, readValue, token).ConfigureAwait(false));
+
+        async Task AssertRefusalAsync(SiloInstalledStorage installed)
+        {
+            var refusal = await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(() => installed.VerifyReadinessAsync(token).AsTask())
+                .ConfigureAwait(false);
+            Assert.AreEqual("a drifted schema", refusal.Found);
+            StringAssert.Contains(refusal.Message, SiloPublicationState.Format.Subject, StringComparison.Ordinal);
+            Assert.IsFalse(installed.BindingVerified);
+            AssertUnchanged(installed.PhysicalState.Path, before);
+        }
     }
 
     [TestMethod]

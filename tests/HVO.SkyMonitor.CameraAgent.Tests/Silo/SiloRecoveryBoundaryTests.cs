@@ -28,7 +28,7 @@ public sealed class SiloRecoveryBoundaryTests
         await silo.PublishAsync(SiloDrafts.Capture(silo.Payloads, 1)).ConfigureAwait(false);
         var interrupted = () => silo.RebuildAsync(faults: new SiloTestFaults { Armed = SiloFaultPoint.AfterReplacementReady });
         await interrupted.Should().ThrowAsync<InvalidOperationException>().WithMessage("simulated crash*").ConfigureAwait(false);
-        File.WriteAllBytes(Path.Combine(silo.RootPath, SiloStateRoot.IndexDatabaseFileName + SiloCatalogFiles.BuildingSuffix), [1, 2, 3]);
+        File.WriteAllBytes(Path.Combine(silo.RootPath, SiloStateRoot.IndexDatabaseFileName + SiloCatalogFiles.BuildingSuffix), []);
         var before = CatalogFiles(silo);
         before.Keys.Should().Contain(SiloStateRoot.IndexDatabaseFileName + SiloCatalogFiles.ReplacementSuffix);
         var other = new SiloStorageBinding("instance-0002", silo.Binding.StoreId, silo.Binding.Bucket);

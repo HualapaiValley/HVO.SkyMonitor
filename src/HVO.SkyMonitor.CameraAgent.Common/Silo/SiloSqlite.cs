@@ -237,14 +237,15 @@ internal static class SiloSqlite
     /// when there is no database or it is empty; refuses any other format or binding. SQLite never opens the original for writing. The
     /// copy is named for the file it inspects (<c>&lt;file&gt;.inspect-&lt;id&gt;</c>), so scratch a crash leaves is
     /// attributable and recovery removes it. A WAL still beside another name, as an interrupted retirement leaves it, is
-    /// named explicitly. An optional copy callback runs after the validation connection closes, so it can reopen the
-    /// scratch database with the normal catalog APIs.
+    /// named explicitly. Copy callbacks can reopen the source. A callback that only reads the supplied snapshot can
+    /// opt out of reopening to keep the reservation and read an immutable main directly when there are no sidecars.
     /// </summary>
     public static async ValueTask<bool> InspectAsync(
         string path, SiloSqliteFormat format, IReadOnlyDictionary<string, string> metadata, string scratchDirectory,
         CancellationToken cancellationToken, string? walPath = null,
         Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask>? inspect = null,
-        Func<string, CancellationToken, ValueTask>? inspectCopy = null, string? journalPath = null)
+        Func<string, CancellationToken, ValueTask>? inspectCopy = null, string? journalPath = null,
+        bool inspectMayReopenSource = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var wal = walPath ?? path + "-wal";
@@ -276,12 +277,14 @@ internal static class SiloSqlite
         if (!File.Exists(wal) && !File.Exists(journal) && !File.Exists(path + "-shm"))
         {
             CheckHeader(path, format);
-            if (inspect is null && inspectCopy is null)
+            if (inspectCopy is null && (inspect is null || !inspectMayReopenSource))
             {
-                // No recovery page can supersede the main. Avoid copying the catalog on a normal open.
+                // No recovery page can supersede the main. Read the snapshot directly.
                 using var read = await OpenImmutableAsync(path, cancellationToken).ConfigureAwait(false);
                 using var snapshot = BeginReadSnapshot(read);
                 var valid = await ValidateAsync(read, snapshot, format, metadata, cancellationToken).ConfigureAwait(false);
+                if (valid && inspect is not null)
+                    await inspect(read, snapshot, cancellationToken).ConfigureAwait(false);
                 files.RequireUnchanged();
                 return valid;
             }
@@ -302,7 +305,7 @@ internal static class SiloSqlite
             files.RequireUnchanged();
             // Keep local opens from changing the source sidecars before the final stamp check.
             // Callbacks can reopen the source, so release before them and still check for changes.
-            if (inspect is not null || inspectCopy is not null) inspection.Dispose();
+            if (inspectCopy is not null || inspect is not null && inspectMayReopenSource) inspection.Dispose();
             var connection = await OpenAsync(copy, SqliteOpenMode.ReadWrite, cancellationToken).ConfigureAwait(false);
             await using (connection.ConfigureAwait(false))
             {

@@ -159,8 +159,8 @@ internal sealed class SiloFileLease : IDisposable
         using var probe = Replace(path);
     }
 
-    internal static IOException Busy() =>
-        new("Cannot replace a busy Silo catalog. Stop all database clients and preserve the complete file set.");
+    internal static IOException Busy(Exception? cause = null) =>
+        new("Silo database files are busy. Stop all database clients and preserve the complete file set.", cause);
 
     public void Dispose()
     {

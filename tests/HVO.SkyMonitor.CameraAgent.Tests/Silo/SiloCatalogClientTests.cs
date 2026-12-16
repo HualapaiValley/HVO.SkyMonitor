@@ -58,7 +58,7 @@ public sealed class SiloCatalogClientTests
                 Assert.AreEqual(recovery, File.Exists(replacement));
                 if (recovery) CollectionAssert.AreEqual(sealedImage, observer.Capture()[replacement]);
                 var error = await Assert.ThrowsExactlyAsync<IOException>(AttemptAsync).ConfigureAwait(false);
-                StringAssert.Contains(error.Message, "busy Silo catalog", StringComparison.Ordinal);
+                StringAssert.Contains(error.Message, "Silo database files are busy", StringComparison.Ordinal);
                 Assert.AreEqual(heldLock, observer.ReadTransactionLock(target));
                 Assert.AreEqual(identity, SiloFiles.Identity(target));
                 Assert.AreSame(live, transaction.Connection);
@@ -74,7 +74,7 @@ public sealed class SiloCatalogClientTests
             if (recovery) CollectionAssert.AreEqual(sealedImage, observer.Capture()[replacement]);
             var idle = observer.Capture();
             var busy = await Assert.ThrowsExactlyAsync<IOException>(AttemptAsync).ConfigureAwait(false);
-            StringAssert.Contains(busy.Message, "busy Silo catalog", StringComparison.Ordinal);
+            StringAssert.Contains(busy.Message, "Silo database files are busy", StringComparison.Ordinal);
             SiloDatabaseOwnershipTests.AssertFiles(idle, observer.Capture());
             Assert.AreEqual(identity, SiloFiles.Identity(target));
             Assert.AreEqual(committed, await ReadPublicationAsync(live, null, token).ConfigureAwait(false));
@@ -148,7 +148,7 @@ public sealed class SiloCatalogClientTests
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 var error = await Assert.ThrowsExactlyAsync<IOException>(RecoverAsync).ConfigureAwait(false);
-                StringAssert.Contains(error.Message, "busy Silo catalog", StringComparison.Ordinal);
+                StringAssert.Contains(error.Message, "Silo database files are busy", StringComparison.Ordinal);
                 Assert.AreEqual(heldLock, observer.ReadTransactionLock(companion));
                 Assert.AreEqual(identity, SiloFiles.Identity(companion));
                 Assert.AreEqual(committed, await ReadPublicationAsync(client, writer, token).ConfigureAwait(false));

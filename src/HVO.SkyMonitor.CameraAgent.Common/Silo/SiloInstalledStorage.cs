@@ -194,11 +194,20 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         await _initialization.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var metadata = SiloPublicationState.BindingMetadata(Binding);
+            SiloJournalHead? head = null;
+            if (_localInitialized)
+            {
+                // A remote outage can preserve the cached binding only after both local owners
+                // have been checked. Neither inspection can checkpoint a detached WAL.
+                await SiloCatalogFiles.PreflightAsync(Index.Path, SiloCatalogIndex.Format, metadata, cancellationToken,
+                    requireLive: true).ConfigureAwait(false);
+                head = await InspectWriterHeadAsync(metadata, cancellationToken).ConfigureAwait(false);
+            }
             await _installed.VerifyAsync(cancellationToken).ConfigureAwait(false);
             if (!_localInitialized)
             {
                 // Prove both owners and all pending catalog files before either initializer writes.
-                var metadata = SiloPublicationState.BindingMetadata(Binding);
                 var hasWriter = await SiloSqlite.InspectAsync(State.Path, SiloPublicationState.Format, metadata,
                     _root.Root.Path, cancellationToken).ConfigureAwait(false);
                 await SiloCatalogFiles.PreflightAsync(Index.Path, SiloCatalogIndex.Format, metadata, cancellationToken).ConfigureAwait(false);
@@ -215,18 +224,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
                 await Index.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 _localInitialized = true;
             }
-            else
-            {
-                // A cached readiness flag is not proof that the file still belongs to this instance.
-                if (SiloCatalogFiles.HasRecoveryFiles(Index.Path))
-                    await SiloCatalogFiles.PreflightAsync(Index.Path, SiloCatalogIndex.Format,
-                        SiloPublicationState.BindingMetadata(Binding), cancellationToken).ConfigureAwait(false);
-                using var verified = await Index.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            var head = await State.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
-            if (head.WriterGeneration != _writerGeneration || _writerGeneration > 1 && head.Generation != _writerGeneration)
-                throw new SiloConflictException("silo.writer-generation-mismatch", "The Silo writer State belongs to a different generation.");
+            head ??= await InspectWriterHeadAsync(metadata, cancellationToken).ConfigureAwait(false);
             if (head.Position is { } position)
             {
                 var key = SiloObjectNamespace.SegmentKey(position);
@@ -251,7 +249,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             }
             Volatile.Write(ref _bindingVerified, true);
         }
-        catch (Exception exception) when (exception is SiloConflictException or SiloDataException or SqliteException or
+        catch (Exception exception) when (exception is SiloConflictException or SiloDataException or SqliteException or InvalidDataException or
             (IOException and not SiloStoreUnavailableException))
         {
             // An unreachable remote store leaves the verified binding intact so capture can spool locally.
@@ -262,6 +260,21 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         {
             _initialization.Release();
         }
+    }
+
+    private async ValueTask<SiloJournalHead> InspectWriterHeadAsync(
+        IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken)
+    {
+        SiloJournalHead? head = null;
+        if (!await SiloSqlite.InspectAsync(State.Path, SiloPublicationState.Format, metadata, _root.Root.Path, cancellationToken,
+            inspect: async (connection, transaction, token) =>
+                head = await SiloPublicationState.ReadHeadAsync(connection, transaction, token).ConfigureAwait(false),
+            inspectMayReopenSource: false).ConfigureAwait(false))
+            throw new SiloFormatRefusedException(SiloPublicationState.Format.Subject, "a missing or empty database",
+                SiloPublicationState.Format.Format, sqlite: true);
+        if (head!.WriterGeneration != _writerGeneration || _writerGeneration > 1 && head.Generation != _writerGeneration)
+            throw new SiloConflictException("silo.writer-generation-mismatch", "The Silo writer State belongs to a different generation.");
+        return head;
     }
 
     private async ValueTask VerifyCaptureControlFloorAsync(CancellationToken cancellationToken)

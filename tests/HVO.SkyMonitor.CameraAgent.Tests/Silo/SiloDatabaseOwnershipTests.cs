@@ -325,7 +325,7 @@ public sealed class SiloDatabaseOwnershipTests
         using var live = await SiloSqlite.OpenAsync(target, TestContext.CancellationToken).ConfigureAwait(false);
         using var transaction = SiloSqlite.BeginImmediate(live);
         var error = await Assert.ThrowsExactlyAsync<IOException>(() => silo.RebuildAsync()).ConfigureAwait(false);
-        StringAssert.Contains(error.Message, "busy Silo catalog", StringComparison.Ordinal);
+        StringAssert.Contains(error.Message, "Silo database files are busy", StringComparison.Ordinal);
         Assert.IsFalse(File.Exists(SiloCatalogFiles.Building(target)));
         Assert.IsFalse(File.Exists(SiloCatalogFiles.Replacement(target)));
         Assert.IsFalse(File.Exists(SiloCatalogFiles.Retired(target)));
@@ -392,15 +392,31 @@ public sealed class SiloDatabaseOwnershipTests
         await silo.Index.SealForReplacementAsync(token).ConfigureAwait(false);
         File.Copy(path, SiloCatalogFiles.Replacement(path));
         File.Copy(path, path + SiloCatalogFiles.InspectionInfix + Guid.NewGuid().ToString("N"));
+        var builderScratch = SiloCatalogFiles.Building(path) + SiloCatalogFiles.InspectionInfix + Guid.NewGuid().ToString("N");
+        File.Copy(path, builderScratch);
+        await File.WriteAllBytesAsync(builderScratch + "-wal", [1, 2, 3], token).ConfigureAwait(false);
+        var neighbor = builderScratch + "-wal.backup";
+        File.Copy(builderScratch + "-wal", neighbor);
         var before = Capture(silo.RootPath);
         using var cancelled = new CancellationTokenSource();
         await cancelled.CancelAsync().ConfigureAwait(false);
         await Assert.ThrowsAsync<OperationCanceledException>(() => silo.Index.InitializeAsync(cancelled.Token).AsTask())
             .ConfigureAwait(false);
         AssertUnchanged(silo.RootPath, before);
+
+        var replacement = SiloCatalogFiles.Replacement(path);
+        var savedReplacement = before[replacement];
+        await ExecuteAsync(replacement, Foreign, token).ConfigureAwait(false);
+        before = Capture(silo.RootPath);
+        await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(() => silo.Index.InitializeAsync(token).AsTask()).ConfigureAwait(false);
+        AssertUnchanged(silo.RootPath, before);
+
+        await File.WriteAllBytesAsync(replacement, savedReplacement, token).ConfigureAwait(false);
         await silo.Index.InitializeAsync(token).ConfigureAwait(false);
-        Assert.IsFalse(File.Exists(SiloCatalogFiles.Replacement(path)));
-        Assert.IsFalse(Directory.EnumerateFiles(silo.RootPath).Any(file => file.Contains(SiloCatalogFiles.InspectionInfix, StringComparison.Ordinal)));
+        Assert.IsFalse(File.Exists(replacement));
+        CollectionAssert.AreEqual(new[] { neighbor }, Directory.EnumerateFiles(silo.RootPath)
+            .Where(file => file.Contains(SiloCatalogFiles.InspectionInfix, StringComparison.Ordinal)).ToArray());
+        CollectionAssert.AreEqual(before[neighbor], await File.ReadAllBytesAsync(neighbor, token).ConfigureAwait(false));
     }
 
     [TestMethod]

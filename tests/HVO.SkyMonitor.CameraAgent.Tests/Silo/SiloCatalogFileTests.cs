@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using FluentAssertions;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using Microsoft.Data.Sqlite;
+using static HVO.SkyMonitor.CameraAgent.Tests.Silo.SiloDatabaseOwnershipTests;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 
@@ -20,6 +21,8 @@ public sealed class SiloCatalogFileTests
     private const string NoCheckpointSql = "PRAGMA wal_autocheckpoint = 0;";
     private const string NewerInWalSql =
         "CREATE TABLE future(x); PRAGMA application_id = 1213416265; PRAGMA user_version = 2; INSERT INTO future VALUES(1);";
+
+    public TestContext TestContext { get; set; } = null!;
 
     private static string Target(SiloHarness silo) => Path.Combine(silo.RootPath, SiloStateRoot.IndexDatabaseFileName);
 
@@ -165,19 +168,67 @@ public sealed class SiloCatalogFileTests
     }
 
     [TestMethod]
-    public async Task AnInterruptedRebuildLeavesNoResidueAfterTheNextRebuild()
+    [DataRow("zero-byte")]
+    [DataRow("empty-sqlite")]
+    [DataRow("owned")]
+    [DataRow("owned-with-wal")]
+    public async Task AProvenInterruptedBuilderLeavesNoResidueAfterTheNextRebuild(string kind)
     {
         using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
         await silo.PublishAsync(SiloDrafts.Capture(silo.Payloads, 1)).ConfigureAwait(false);
         var residue = Target(silo) + ".building";
-        await File.WriteAllBytesAsync(residue, "partial"u8.ToArray()).ConfigureAwait(false);
-        await File.WriteAllBytesAsync(residue + "-wal", "partial"u8.ToArray()).ConfigureAwait(false);
+        switch (kind)
+        {
+            case "zero-byte":
+                await File.WriteAllBytesAsync(residue, []).ConfigureAwait(false);
+                await File.WriteAllBytesAsync(residue + "-wal", []).ConfigureAwait(false);
+                break;
+            case "empty-sqlite":
+                await ExecuteAsync(residue, "CREATE TABLE t(x); DROP TABLE t;", TestContext.CancellationToken).ConfigureAwait(false);
+                break;
+            case "owned":
+                File.Copy(Target(silo), residue);
+                break;
+            case "owned-with-wal":
+                File.Copy(Target(silo), residue);
+                KeepCommittedWal(residue);
+                break;
+        }
 
         await silo.DeleteCatalogAndRebuildAsync().ConfigureAwait(false);
 
         Residue(silo).Should().BeEmpty();
         (await silo.Index.ReadPublicationAsync(SiloDrafts.CaptureGroup(1), "r1", CancellationToken.None).ConfigureAwait(false))!
             .State.Should().Be("visible");
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("-wal")]
+    [DataRow("-shm")]
+    [DataRow("-journal")]
+    public async Task TruncatedBuilderFilesSurviveStartupAndRebuildRefusals(string suffix)
+    {
+        ArgumentNullException.ThrowIfNull(suffix);
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var token = TestContext.CancellationToken;
+        var target = Target(silo);
+        await silo.Index.SealForReplacementAsync(token).ConfigureAwait(false);
+        File.Copy(target, SiloCatalogFiles.Replacement(target));
+        var builder = SiloCatalogFiles.Building(target);
+        if (suffix.Length != 0) File.Copy(target, builder);
+        await File.WriteAllBytesAsync(builder + suffix, "seeded bytes"u8.ToArray(), token).ConfigureAwait(false);
+        var before = SiloDatabaseOwnershipTests.Capture(silo.RootPath);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var startup = await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(() => silo.Index.InitializeAsync(token).AsTask())
+                .ConfigureAwait(false);
+            Assert.AreEqual("truncated SQLite files", startup.Found);
+            AssertUnchanged(silo.RootPath, before);
+            var rebuild = await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(() => silo.RebuildAsync()).ConfigureAwait(false);
+            Assert.AreEqual(startup.Message, rebuild.Message);
+            AssertUnchanged(silo.RootPath, before);
+        }
     }
 
     [TestMethod]

@@ -34,24 +34,31 @@ internal static class SiloCatalogFiles
     private static IEnumerable<string> DatabaseFiles(string path) =>
         Sidecars.Select(suffix => path + suffix).Prepend(path);
 
-    internal static bool HasRecoveryFiles(string target) =>
+    private static bool HasRecoveryFiles(string target) =>
         new[] { Replacement(target), Retired(target), Building(target) }.SelectMany(DatabaseFiles)
             .Any(path => SiloFiles.Identity(path) is not null);
 
     // The retired main moves first during retirement and last during restoration. Until the live main
     // exists, either durable companion can still have the other name. Never guess between two copies.
     internal static async ValueTask PreflightAsync(string target, SiloSqliteFormat format,
-        IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken, bool requireLive = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var directory = Path.GetDirectoryName(target)!;
+        if (requireLive && !HasRecoveryFiles(target))
+        {
+            // With just the live catalog, its SQLite snapshot can coexist with other local clients.
+            if (!await SiloSqlite.InspectAsync(target, format, metadata, directory, cancellationToken).ConfigureAwait(false))
+                throw MissingCatalog();
+            return;
+        }
         var files = Capture(target);
         var retired = Retired(target);
         var replacement = Replacement(target);
         var building = Building(target);
         var split = !File.Exists(target) && File.Exists(retired);
-        if (!split)
-            _ = await SiloSqlite.InspectAsync(target, format, metadata, directory, cancellationToken).ConfigureAwait(false);
+        var hasLive = !split &&
+            await SiloSqlite.InspectAsync(target, format, metadata, directory, cancellationToken).ConfigureAwait(false);
 
         if (File.Exists(retired))
         {
@@ -73,13 +80,29 @@ internal static class SiloCatalogFiles
             !await SiloSqlite.InspectAsync(replacement, format, metadata, directory, cancellationToken).ConfigureAwait(false))
             throw new SiloFormatRefusedException(format.Subject + " replacement", "an empty or unproven catalog", format.Format);
 
-        // A crash can leave a partial builder before SQLite wrote a header. A database-sized
-        // builder, or a builder with recovery pages, must pass the same ownership checks as the live file.
-        if (!File.Exists(building) && Sidecars.Any(suffix => File.Exists(building + suffix)))
+        // An interrupted creation can leave empty files. A nonempty recovery file may contain
+        // evidence SQLite would ignore (for example, a truncated WAL or a short SHM).
+        var mainLength = Length(building);
+        var walLength = Length(building + "-wal");
+        var shmLength = Length(building + "-shm");
+        var journalLength = Length(building + "-journal");
+        var hasBuilderEvidence = walLength > 0 || shmLength > 0 || journalLength > 0;
+        if (mainLength is null && (walLength is not null || shmLength is not null || journalLength is not null))
             throw Ambiguous();
-        if (DatabaseFiles(building).Any(file => File.Exists(file) && new FileInfo(file).Length >= 16))
-            _ = await SiloSqlite.InspectAsync(building, format, metadata, directory, cancellationToken).ConfigureAwait(false);
+        if (mainLength is > 0 and < 100 || walLength is > 0 and < 32 ||
+            shmLength is > 0 and < 32 * 1024 || journalLength is > 0 and < 28)
+            throw new SiloFormatRefusedException(format.Subject + " builder", "truncated SQLite files", format.Format, sqlite: true);
+        if (mainLength == 0 && hasBuilderEvidence)
+            throw Ambiguous();
+        if (mainLength > 0 &&
+            !await SiloSqlite.InspectAsync(building, format, metadata, directory, cancellationToken).ConfigureAwait(false) &&
+            hasBuilderEvidence)
+            throw Ambiguous();
         files.RequireUnchanged();
+        if (requireLive && !hasLive)
+            throw MissingCatalog();
+
+        static long? Length(string path) => new FileInfo(path) is { Exists: true } file ? file.Length : null;
 
         string Companion(string suffix)
         {
@@ -90,6 +113,9 @@ internal static class SiloCatalogFiles
 
         SiloFormatRefusedException Ambiguous() =>
             new(format.Subject, "ambiguous catalog recovery files", format.Format, sqlite: true);
+
+        SiloFormatRefusedException MissingCatalog() =>
+            new(format.Subject, "a missing or empty database", format.Format, sqlite: true);
     }
 
     public static ValueTask RecoverAsync(
@@ -102,7 +128,7 @@ internal static class SiloCatalogFiles
     {
         ArgumentNullException.ThrowIfNull(format);
         var files = Capture(target);
-        var scratch = InspectionScratch(CatalogSources(target));
+        var scratch = InspectionScratch([.. CatalogSources(target), Building(target)]);
         var replacement = Replacement(target);
         var retired = Retired(target);
         var building = Building(target);

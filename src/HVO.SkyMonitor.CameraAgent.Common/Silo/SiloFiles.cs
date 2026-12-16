@@ -44,17 +44,25 @@ internal sealed class SiloFiles
                 if (error == 2) return null;
                 throw new IOException("Unable to inspect Silo database files.", new Win32Exception(error));
             }
-            if ((file.Mask & required) != required || (file.Mode & 0xf000) != 0x8000 || file.Links > 1)
-                throw new IOException("Silo database and recovery files must be regular physical files.");
-            // A path lookup can race SQLite's last-close unlink and return the already unlinked inode.
-            if (file.Links == 0) return null;
+            if ((file.Mask & required) != required) throw PhysicalFileRequired();
+            if (!IsLinkedRegularFile(file.Mode, file.Links)) return null;
             return new(file.Device, file.Inode, file.Length, file.Seconds, file.Nanoseconds);
         }
         var info = new FileInfo(path);
         if (info.LinkTarget is not null || Directory.Exists(path))
-            throw new IOException("Silo database and recovery files must be regular physical files.");
+            throw PhysicalFileRequired();
         return info.Exists ? new(0, 0, info.Length, info.LastWriteTimeUtc.Ticks, 0) : null;
     }
+
+    internal static bool IsLinkedRegularFile(ushort mode, uint links)
+    {
+        if ((mode & 0xf000) != 0x8000 || links > 1) throw PhysicalFileRequired();
+        // A path lookup can race SQLite's last-close unlink and return the already unlinked inode.
+        return links != 0;
+    }
+
+    private static IOException PhysicalFileRequired() =>
+        new("Silo database and recovery files must be regular physical files.");
 
     internal static void CreateNew(string path)
     {
@@ -71,8 +79,7 @@ internal sealed class SiloFiles
         if (Fcntl(file, 37, ref request) == 0) return file; // F_OFD_SETLK
         var error = Marshal.GetLastPInvokeError();
         file.Dispose();
-        throw new IOException("Cannot replace a busy Silo catalog. Stop all database clients and preserve the complete file set.",
-            new Win32Exception(error));
+        throw SiloFileLease.Busy(new Win32Exception(error));
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 256)]
