@@ -73,8 +73,6 @@ internal static class ScriptDeployment
              manifest.PreviousImage is { } previous && previous.ImageId != imageId))
             throw ImageChangeRefused();
 
-        if (request.Operation == LifecycleOperationKind.Rollback) return;
-
         ScriptBinding binding;
         try
         {
@@ -89,6 +87,9 @@ internal static class ScriptDeployment
         {
             throw InstallerException.Refused("The admitted script companion binding could not be verified.");
         }
+
+        // Rollback retains the admitted native manifest through the authenticated binding and the same Docker image ID.
+        if (request.Operation == LifecycleOperationKind.Rollback) return;
 
         if (release is null
             ? request.ImageArchive is not null || request.ImageReference != binding.ImageDigest || imageId != binding.ImageDigest

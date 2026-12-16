@@ -304,7 +304,10 @@ internal sealed partial class CameraAgentLifecycleManager
                 request.Operation is not (LifecycleOperationKind.Reinstall or LifecycleOperationKind.Rollback or LifecycleOperationKind.Upgrade))
                 return;
             ScriptReplacement.VerifyRetained(compose, manifest.InstanceId, digest);
-            if (request.Operation == LifecycleOperationKind.Rollback && manifest.PreviousImage is not null)
+            // A pre-commit resume authenticates the operation's saved target pair during staging.
+            if (request.Operation == LifecycleOperationKind.Rollback && manifest.PreviousImage is not null &&
+                !(request.Resume && retainedOperation is
+                { Kind: LifecycleOperationKind.Rollback, MutationStarted: true, Phase: not LifecycleOperationPhase.Committed }))
                 ScriptReplacement.VerifyRetained(ScriptReplacement.RollbackFiles(paths.InstanceRoot, compose), manifest.InstanceId, digest);
         }
     }
@@ -462,7 +465,8 @@ internal sealed partial class CameraAgentLifecycleManager
             await ValidateComposeAuthorityAsync(docker, recoveryCompose, manifest, cancellationToken, projectDirectory).ConfigureAwait(false);
             originalEnvironment = await File.ReadAllTextAsync(previousEnvironmentPath, cancellationToken).ConfigureAwait(false);
             originalCompose = await File.ReadAllTextAsync(previousComposePath, cancellationToken).ConfigureAwait(false);
-            await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
+            if (!rollback)
+                await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
         }
         if (operation is { MutationStarted: true, Phase: LifecycleOperationPhase.Committed })
         {
@@ -690,14 +694,20 @@ internal sealed partial class CameraAgentLifecycleManager
         var rollbackRoot = Path.Combine(paths.DeploymentStateRoot, "rollback");
         var retainedRollbackEnvironment = Path.Combine(rollbackRoot, "previous.env");
         var retainedRollbackCompose = Path.Combine(rollbackRoot, "previous-compose.yml");
-        if (rollback && (!File.Exists(retainedRollbackEnvironment) || !File.Exists(retainedRollbackCompose)))
-            throw new InstallerException("The retained rollback image is missing its exact Compose configuration.");
-        if (rollback && !IsSha256(manifest.PreviousComposeModelSha256))
-            throw new InstallerException("The retained rollback image is missing its authenticated Compose model identity.");
         var priorRollbackEnvironment = Path.Combine(operationRoot, "prior-rollback.env");
         var priorRollbackCompose = Path.Combine(operationRoot, "prior-rollback-compose.yml");
         var absentRollbackEnvironment = Path.Combine(operationRoot, "prior-rollback.env.absent");
         var absentRollbackCompose = Path.Combine(operationRoot, "prior-rollback-compose.yml.absent");
+        // Before commit, the shared pair may already hold the rollback operation's outgoing model.
+        var rollbackSource = rollback && operation.MutationStarted
+            ? compose with { ComposeFile = priorRollbackCompose, EnvironmentFile = priorRollbackEnvironment }
+            : compose with { ComposeFile = retainedRollbackCompose, EnvironmentFile = retainedRollbackEnvironment };
+        if (rollback && (!File.Exists(rollbackSource.EnvironmentFile) || !File.Exists(rollbackSource.ComposeFile)))
+            throw new InstallerException("The retained rollback image is missing its exact Compose configuration.");
+        if (rollback && !IsSha256(manifest.PreviousComposeModelSha256))
+            throw new InstallerException("The retained rollback image is missing its authenticated Compose model identity.");
+        if (rollback && operation.MutationStarted && manifest.ScriptCompanionSha256 is { } rollbackDigest)
+            ScriptReplacement.VerifyRetained(rollbackSource, manifest.InstanceId, rollbackDigest);
         if (!File.Exists(priorRollbackEnvironment) && !File.Exists(absentRollbackEnvironment))
         {
             if (File.Exists(retainedRollbackEnvironment))
@@ -715,12 +725,12 @@ internal sealed partial class CameraAgentLifecycleManager
         var hadRollbackEnvironment = File.Exists(priorRollbackEnvironment);
         var hadRollbackCompose = File.Exists(priorRollbackCompose);
         var candidateEnvironment = rollback
-            ? ReplaceEnvironmentValue(await File.ReadAllTextAsync(retainedRollbackEnvironment, cancellationToken).ConfigureAwait(false), "CAMERAAGENT_IMAGE", candidate.ImageId)
+            ? ReplaceEnvironmentValue(await File.ReadAllTextAsync(rollbackSource.EnvironmentFile, cancellationToken).ConfigureAwait(false), "CAMERAAGENT_IMAGE", candidate.ImageId)
             : ReplaceEnvironmentValue(originalEnvironment, "CAMERAAGENT_IMAGE", candidate.ImageId);
         var stagedEnvironment = Path.Combine(operationRoot, "candidate.env");
         var stagedCompose = Path.Combine(operationRoot, "candidate-compose.yml");
         var sourceCompose = rollback
-            ? await File.ReadAllTextAsync(retainedRollbackCompose, cancellationToken).ConfigureAwait(false)
+            ? await File.ReadAllTextAsync(rollbackSource.ComposeFile, cancellationToken).ConfigureAwait(false)
             : originalCompose;
         // Upgrade replay authenticates this durable file while the predecessor still runs. Stage the final upgrade limits
         // in one write. Rollback must first authenticate its retained Compose model before applying the current limits.
@@ -754,6 +764,8 @@ internal sealed partial class CameraAgentLifecycleManager
         var candidateLifecycle = lifecycle;
         if (operation.MutationStarted)
         {
+            if (rollback)
+                await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
             SafeFileSystem.WriteTextAtomic(compose.ComposeFile, originalCompose);
             SafeFileSystem.WriteTextAtomic(compose.EnvironmentFile, originalEnvironment);
             SafeFileSystem.FlushDirectoryChain(Path.GetDirectoryName(compose.ComposeFile)!, paths.ProductRoot);

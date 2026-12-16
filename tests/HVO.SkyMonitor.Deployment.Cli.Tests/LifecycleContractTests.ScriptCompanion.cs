@@ -168,6 +168,162 @@ public sealed partial class LifecycleContractTests
             fixture.Uid, fixture.Gid, CancellationToken.None, readScriptBinding: (_, _) => binding);
     }
 
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false, "valid")]
+    [DataRow(false, "corrupt-binding")]
+    [DataRow(false, "missing-binding")]
+    [DataRow(true, "valid")]
+    [DataRow(true, "corrupt-binding")]
+    [DataRow(true, "missing-binding")]
+    [DataRow(true, "corrupt-prior-compose")]
+    [DataRow(true, "missing-prior-environment")]
+    public async Task SiloScriptCompanionRollbackAuthenticatesBindingAndPreservedTarget(bool resume, string damage)
+    {
+        ArgumentNullException.ThrowIfNull(damage);
+        var ct = CancellationToken.None;
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        using var captured = new TemporaryDirectory();
+        using var release = CandidateRelease(fixture, out var imageId);
+        fixture.Runner.CandidateLabels[CameraConfigurationDefaults.ImageLabel] = CameraConfigurationDefaultsVersion.LatestId;
+        fixture.Runner.ConfigureRuntime(fixture.Paths, imageId, imageId, imageId, imageId, fixture.Uid, fixture.Gid);
+        var image = fixture.Manifest.Image with { ImageId = imageId, ImmutableReference = imageId };
+        var nativeDigest = release.ManifestDigest($"linux/{fixture.Manifest.DockerDaemon.Architecture}");
+        var binding = await AttachScriptCompanionAsync(fixture, image, release.Version + "+" + ReleaseFixture.Commit,
+            nativeDigest, retiredConfiguration: true);
+        var bindingPath = Path.Combine(captured.Path, "binding.json");
+        await File.WriteAllBytesAsync(bindingPath, binding, ct);
+        var lifecycle = new FakeLifecycleClient();
+        var paths = fixture.Paths;
+        var liveCompose = Path.Combine(paths.ConfigRoot, "compose", "compose.yml");
+        var liveEnvironment = Path.Combine(paths.ConfigRoot, "compose", "instance.env");
+        var configuration = Path.Combine(paths.ConfigRoot, "camera-module.json");
+        var originalConfiguration = await File.ReadAllTextAsync(configuration, ct);
+        var rollbackRoot = Path.Combine(paths.DeploymentStateRoot, "rollback");
+        var sharedCompose = Path.Combine(rollbackRoot, "previous-compose.yml");
+        var sharedEnvironment = Path.Combine(rollbackRoot, "previous.env");
+
+        Assert.AreEqual("completed", (await RunAsync(fixture.Request(LifecycleOperationKind.Upgrade) with { Release = release.Folder })).Outcome);
+        // Distinguish the env copies without changing the effective Compose model.
+        await File.AppendAllTextAsync(liveEnvironment, "ROLLBACK_FIXTURE=outgoing\n", ct);
+        var outgoingCompose = await File.ReadAllTextAsync(liveCompose, ct);
+        var outgoingEnvironment = await File.ReadAllTextAsync(liveEnvironment, ct);
+        var targetCompose = await File.ReadAllTextAsync(sharedCompose, ct);
+        var targetEnvironment = await File.ReadAllTextAsync(sharedEnvironment, ct);
+        Assert.AreNotEqual(targetCompose, outgoingCompose);
+        Assert.AreNotEqual(targetEnvironment, outgoingEnvironment);
+
+        var request = fixture.Request(LifecycleOperationKind.Rollback) with { Resume = resume };
+        LifecycleOperationState? interrupted = null;
+        var operationRoot = string.Empty;
+        if (resume)
+        {
+            CrashImage? crash = null;
+            CameraAgentLifecycleManager.JournalRecorded = state =>
+            {
+                if (state is { Phase: LifecycleOperationPhase.CandidateVerified, PostMutationContinuity: not null })
+                    interrupted = state;
+                if (state.Phase != LifecycleOperationPhase.Committed) return;
+                var copy = Path.Combine(captured.Path, "before-commit");
+                CopyTree(fixture.Root, copy);
+                crash = new("before-commit", copy, fixture.Runner.ActiveImageId, fixture.Runner.Running);
+            };
+            try
+            {
+                Assert.AreEqual("completed", (await RunAsync(request with { Resume = false })).Outcome);
+            }
+            finally
+            {
+                CameraAgentLifecycleManager.JournalRecorded = static _ => { };
+            }
+            Assert.IsNotNull(crash);
+            Assert.IsNotNull(interrupted);
+            Assert.IsTrue(interrupted.MutationStarted);
+            RestoreCrashImage(fixture, crash);
+            // At commit the files have already been published. Restore the last durable pre-commit journal.
+            await SafeFileSystem.WriteJsonAtomicAsync(paths.LifecycleStatePath, interrupted,
+                DeploymentJsonContext.Default.LifecycleOperationState, ct);
+            Assert.AreEqual(outgoingCompose, await File.ReadAllTextAsync(sharedCompose, ct));
+            Assert.AreEqual(outgoingEnvironment, await File.ReadAllTextAsync(sharedEnvironment, ct));
+            operationRoot = Path.Combine(paths.OperationsRoot, "lifecycle", interrupted.OperationId.ToString("D"));
+            Assert.AreEqual(targetCompose, await File.ReadAllTextAsync(Path.Combine(operationRoot, "prior-rollback-compose.yml"), ct));
+            Assert.AreEqual(targetEnvironment, await File.ReadAllTextAsync(Path.Combine(operationRoot, "prior-rollback.env"), ct));
+            lifecycle = new FakeLifecycleClient();
+        }
+
+        if (damage != "valid")
+        {
+            var damagedPath = damage switch
+            {
+                "corrupt-prior-compose" => Path.Combine(operationRoot, "prior-rollback-compose.yml"),
+                "missing-prior-environment" => Path.Combine(operationRoot, "prior-rollback.env"),
+                _ => bindingPath
+            };
+            var originalBytes = await File.ReadAllBytesAsync(damagedPath, ct);
+            if (damage.StartsWith("missing-", StringComparison.Ordinal))
+                File.Delete(damagedPath);
+            else
+                SafeFileSystem.WriteTextAtomic(damagedPath, damage == "corrupt-binding"
+                    ? System.Text.Encoding.UTF8.GetString(binding).Replace(nativeDigest, "sha256:" + new string('7', 64), StringComparison.Ordinal)
+                    : targetCompose.Replace("pids_limit: 256", "pids_limit: 257", StringComparison.Ordinal));
+
+            var liveFiles = new[] { liveCompose, liveEnvironment, configuration, paths.ManifestPath, paths.ResultPath, sharedCompose, sharedEnvironment };
+            var before = await Task.WhenAll(liveFiles.Select(path => File.ReadAllBytesAsync(path, ct)));
+            var journal = await File.ReadAllBytesAsync(paths.LifecycleStatePath, ct);
+            var starts = fixture.Runner.ComposeUpCount;
+            var restarts = fixture.Runner.ComposeRestartCount;
+            var stops = fixture.Runner.ComposeStopCount;
+
+            var refusal = await Assert.ThrowsExactlyAsync<InstallerException>(() => RunAsync(request));
+
+            StringAssert.Contains(refusal.Message, damage switch
+            {
+                "corrupt-prior-compose" => "differs from its authenticated identity",
+                "missing-prior-environment" => "missing its exact Compose configuration",
+                _ => "The admitted script companion binding could not be verified."
+            }, StringComparison.Ordinal);
+            if (damagedPath == bindingPath)
+            {
+                Assert.IsTrue(refusal.IsRefusal);
+                CollectionAssert.AreEqual(journal, await File.ReadAllBytesAsync(paths.LifecycleStatePath, ct));
+            }
+            for (var index = 0; index < liveFiles.Length; index++)
+                CollectionAssert.AreEqual(before[index], await File.ReadAllBytesAsync(liveFiles[index], ct), liveFiles[index]);
+            Assert.AreEqual(starts, fixture.Runner.ComposeUpCount);
+            Assert.AreEqual(restarts, fixture.Runner.ComposeRestartCount);
+            Assert.AreEqual(stops, fixture.Runner.ComposeStopCount);
+            if (resume)
+            {
+                var after = await CameraAgentLifecycleManager.ReadOperationAsync(paths.LifecycleStatePath, ct);
+                Assert.AreEqual(interrupted!.OperationId, after!.OperationId);
+                Assert.AreEqual(LifecycleOperationPhase.CandidateVerified, after.Phase);
+                Assert.IsTrue(after.MutationStarted);
+            }
+            SafeFileSystem.WriteTextAtomic(damagedPath, System.Text.Encoding.UTF8.GetString(originalBytes));
+        }
+
+        var startIndex = fixture.Runner.StartedModels.Count;
+        var result = await RunAsync(request);
+        Assert.AreEqual("completed", result.Outcome);
+        Assert.AreEqual(imageId, result.Image!.ImageId);
+        if (resume)
+        {
+            Assert.AreEqual(interrupted!.OperationId, result.OperationId);
+            Assert.AreEqual(outgoingCompose, fixture.Runner.StartedModels[startIndex]);
+            Assert.AreEqual(targetCompose, await File.ReadAllTextAsync(Path.Combine(operationRoot, "prior-rollback-compose.yml"), ct));
+            Assert.AreEqual(targetEnvironment, await File.ReadAllTextAsync(Path.Combine(operationRoot, "prior-rollback.env"), ct));
+        }
+        Assert.AreEqual(targetEnvironment, await File.ReadAllTextAsync(liveEnvironment, ct));
+        Assert.AreEqual(originalConfiguration, await File.ReadAllTextAsync(configuration, ct));
+        Assert.AreEqual(outgoingCompose, await File.ReadAllTextAsync(sharedCompose, ct));
+        Assert.AreEqual(outgoingEnvironment, await File.ReadAllTextAsync(sharedEnvironment, ct));
+
+        Task<LifecycleResult> RunAsync(LifecycleRequest operation) => CameraAgentLifecycleManager.ExecuteAsync(
+            operation, fixture.Runner, _ => lifecycle, _ => new FakeOwnerClient(fixture.ApplicationIdentity),
+            fixture.Uid, fixture.Gid, ct, readScriptBinding: (_, _) => File.ReadAllBytes(bindingPath));
+    }
+
     private static async Task<byte[]> AttachScriptCompanionAsync(LifecycleFixture fixture, ImageInstallationIdentity image,
         string build, string imageDigest, bool retiredConfiguration = false)
     {
