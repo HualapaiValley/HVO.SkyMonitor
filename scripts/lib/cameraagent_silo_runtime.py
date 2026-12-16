@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -39,7 +40,6 @@ SILO_MEMORY_LIMIT = 2**30
 DOCKER_RESOURCES = {"container", "network", "image", "volume", "compose"}
 DOCKER_VERBS = {"create", "events", "exec", "info", "inspect", "kill", "load", "logs", "ls", "ps", "pull",
                 "restart", "rm", "run", "start", "stop", "up", "version"}
-_REAP_SIGNALS = frozenset({signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM})
 _SENSITIVE_LINE = re.compile(
     r"(?i)\b(?:[\w-]*(?:password|passwd|secret|token|credential|access[_-]?key|root[_-]?user|authorization)[\w-]*"
     r"|bearer|basic)[\"']?\s*(?:[=:]|\s)"
@@ -130,6 +130,9 @@ class _CommandProcess(subprocess.Popen):
         self.interruptible = interruptible
         self.defer = defer
         self.pid = None
+        self._pidfd = None
+        self._observed_returncode = None
+        self._terminating = False
         self.stdin = self.stdout = self.stderr = None
 
     def launch(self, args, *, env, cwd, data, log, docker):
@@ -185,6 +188,9 @@ class _CommandProcess(subprocess.Popen):
                     p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,
                     error_read, error_write, restore_signals, start_new_session,
                     process_group, gid, gids, uid, umask, None, *fork_options)
+                # FileIO owns the close-on-exec descriptor and closes it
+                # idempotently, including if process registration unwinds.
+                self._pidfd = io.FileIO("command pidfd", opener=lambda *_: os.pidfd_open(self.pid, 0))
                 self._child_created = True
             finally:
                 os.close(error_write)
@@ -223,79 +229,99 @@ class _CommandProcess(subprocess.Popen):
             raise ValueError(os.fsdecode(stage))
         raise subprocess.SubprocessError(os.fsdecode(stage))
 
-    def _wait_for_exit(self):
-        while True:
-            try:
-                os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
-            except InterruptedError:
-                continue
-            except ChildProcessError:
-                return False
-            return True
+    def _waitid(self, flags):
+        if self._pidfd is None:
+            # Registration failed after fork. Only a waitable child of this
+            # process may be signaled, and only while its PID is unreaped.
+            return os.waitid(os.P_PID, self.pid, os.WEXITED | flags)
+        return os.waitid(os.P_PIDFD, self._pidfd.fileno(), os.WEXITED | flags)
 
-    def _reap_nonblocking(self, deadstate=0):
-        # The caller holds _waitpid_lock. Publish the exit status before
-        # unmasking signals that could unwind the caller after a successful reap.
+    def _publish_exit(self):
+        # ECHILD after our own interrupted reap must retain the saved status.
+        # Without an observation (e.g. SIGCHLD ignored) follow Popen's default.
+        self.returncode = 0 if self._observed_returncode is None else self._observed_returncode
+        if self._pidfd is not None:
+            self._pidfd.close()
+
+    def _wait_for_exit(self, flags=0):
+        try:
+            info = self._waitid(os.WNOWAIT | flags)
+        except ChildProcessError:
+            self._publish_exit()
+            return False
+        if info is None:
+            return False
+        self._observed_returncode = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+        return True
+
+    def _reap_observed(self):
+        # Keep the observation across an exception after the kernel reaps.
         with self.defer():
-            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _REAP_SIGNALS)
             try:
-                try:
-                    pid, status = os.waitpid(self.pid, os.WNOHANG)
-                except ChildProcessError:
-                    self.returncode = deadstate
-                    return self.pid, 0
-                if pid == self.pid:
-                    self._handle_exitstatus(status)
-                return pid, status
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                self._waitid(os.WNOHANG)
+            except ChildProcessError:
+                pass
+            self._publish_exit()
 
     def _try_wait(self, wait_flags):
-        # Popen holds _waitpid_lock and reapplies the same status after this
-        # returns. The first publication must happen inside the masked reap.
-        if not wait_flags and not self._wait_for_exit():
-            self.returncode = 0
-            return self.pid, 0
-        return self._reap_nonblocking()
+        # Popen holds _waitpid_lock and expects a waitpid-format status.
+        if self.returncode is None and self._wait_for_exit(wait_flags):
+            self._reap_observed()
+        code = self.returncode
+        if code is None:
+            return 0, 0
+        return self.pid, code << 8 if code >= 0 else -code
 
     def _internal_poll(self, _deadstate=None):
         # Popen.poll and Popen.__del__ bypass _try_wait by default.
         if self.returncode is None and self._waitpid_lock.acquire(False):
             try:
                 if self.returncode is None:
-                    self._reap_nonblocking(0 if _deadstate is None else _deadstate)
+                    self._try_wait(os.WNOHANG)
             except OSError:
                 if _deadstate is not None:
-                    self.returncode = _deadstate
+                    return _deadstate
+                raise
             finally:
                 self._waitpid_lock.release()
         return self.returncode
 
-    def terminate_and_reap(self):
+    def terminate_and_reap(self, *, scoped=False):
         if self.pid is None:
             return
         with self._waitpid_lock, self.defer():
             if self.returncode is not None:
                 return
-
-            def kill_owned(kill):
-                try:
-                    kill(self.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-
-            kill_owned(os.killpg)
-            kill_owned(os.kill)
-            if not self._wait_for_exit():
-                self.returncode = sys.maxsize
+            exited = self._wait_for_exit(os.WNOHANG)
+            if self.returncode is not None:  # ECHILD, including an interrupted reap
                 return
-            # The leader could have called setsid and forked between the
-            # two kills. Signal its group again while its unreaped PID
-            # still pins the process group ID and the leader cannot fork.
-            kill_owned(os.killpg)
-            self._reap_nonblocking(sys.maxsize)
+            if not exited:
+                self._terminating = True
+                self._kill_group()
+                try:
+                    if self._pidfd is None:
+                        os.kill(self.pid, signal.SIGKILL)
+                    else:
+                        signal.pidfd_send_signal(self._pidfd.fileno(), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if not self._wait_for_exit():
+                    return
+            if scoped or self._terminating:
+                # The leader may have forked between setsid and the direct
+                # kill. Its unreaped PID pins the group until we reap it.
+                self._kill_group()
+            self._reap_observed()
+
+    def _kill_group(self):
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
     def close_pipes(self):
+        if self.returncode is not None and self._pidfd is not None:
+            self._pidfd.close()
         for stream in (self.stdin, self.stdout, self.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
@@ -322,12 +348,18 @@ class Commands:
                 with interruptible():
                     result, stderr = child.communicate(data, timeout=child.remaining())
             except BaseException as error:
-                child.terminate_and_reap()
+                child.terminate_and_reap(scoped=self.command_scope is not None)
                 if isinstance(error, subprocess.TimeoutExpired):
                     error.timeout = timeout
                 raise
             finally:
-                child.close_pipes()
+                try:
+                    # A second raising signal may have interrupted cleanup.
+                    # Retry from the current ownership state before closing.
+                    if child.pid is not None and child.returncode is None:
+                        child.terminate_and_reap(scoped=self.command_scope is not None)
+                finally:
+                    child.close_pipes()
             if child.returncode:
                 raise QualificationError(docker_failure(args, child.returncode, stderr) if docker else
                                          f"{Path(args[0]).name} command failed (exit {child.returncode})")
