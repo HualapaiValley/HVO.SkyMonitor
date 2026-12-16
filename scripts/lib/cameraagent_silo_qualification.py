@@ -1259,10 +1259,10 @@ def write_camera_path(setting, path):
     sync_directory(setting.parent)
 
 
-def installed_camera_fixture(config_path, instance_root, docker, app, *, prepare_capture=False):
+def installed_camera_fixture(config_path, instance_root, docker, app, *, prepare_capture=False, profiling=None):
     path = canonical(config_path)
     require(path.is_file(), "camera fixture must be a regular JSON file")
-    config = json.loads(path.read_text())
+    config = json.loads(path.read_text() if profiling is None else profiling.camera_bytes)
     require(config["module"]["type"] == "VirtualSky" and
             config["centeredExposure"]["executionVersion"] == "cameraagent-centered-exposure-v1",
             "release campaign requires a centered VirtualSky site fixture")
@@ -1291,7 +1291,11 @@ def installed_camera_fixture(config_path, instance_root, docker, app, *, prepare
     private(canonical(instance_root / "config/camera-module.json"), directory=False)
     setting = installed_camera_setting(instance_root, INSTALLER_CAMERA_PATH)
     require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed before configure")
+    if profiling is not None:
+        profiling.verify()
     docker.run("container", "stop", app, seconds=60)
+    if profiling is not None:
+        profiling.verify()
     destination = instance_root / FIXTURE_CAMERA_FILE
     content = encode(config)
     if os.path.lexists(destination):
@@ -1854,11 +1858,12 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
 
 
 class _OwnerOperatorClient:
-    def __init__(self, host, port, *, deadline, request_timeout=OPERATOR_REQUEST_TIMEOUT_SECONDS):
+    def __init__(self, host, port, *, deadline, request_timeout=OPERATOR_REQUEST_TIMEOUT_SECONDS, before_change=None):
         self.host = str(_parse_loopback_ip(host))
         self.port = port
         self.deadline = deadline
         self.request_timeout = request_timeout
+        self.before_change = before_change
         self._cookies = {}
 
     def _update_cookies(self, headers):
@@ -1920,6 +1925,8 @@ class _OwnerOperatorClient:
             retry_transient = method.upper() == "GET"
         per_request_timeout = self.request_timeout if timeout is None else timeout
         while True:
+            if self.before_change is not None and method.upper() != "GET":
+                self.before_change()
             now = time.monotonic()
             remaining = self.deadline - now
             require(remaining > 0, f"CameraAgent operator {step} deadline elapsed")
@@ -3271,11 +3278,12 @@ def activate_camera_fixture(
     restart_host=None,
     host="127.0.0.1",
     deadline=None,
+    before_change=None,
 ):
     expected = _extract_expected_fixture_identity(fixture_config)
     if deadline is None:
         deadline = time.monotonic() + OPERATOR_ACTIVATION_TIMEOUT_SECONDS
-    client = _OwnerOperatorClient(host, port, deadline=deadline)
+    client = _OwnerOperatorClient(host, port, deadline=deadline, before_change=before_change)
     active_password = None
     try:
         # 1. Authenticate as the site owner and complete mandatory password replacement.
@@ -3375,7 +3383,7 @@ def activate_camera_fixture(
                 client, fixture_config, expected, active, state_version, antiforgery_token,
             )
             restart_host()
-            client = _OwnerOperatorClient(host, port, deadline=deadline)
+            client = _OwnerOperatorClient(host, port, deadline=deadline, before_change=before_change)
             _authenticate_owner(
                 client, client.host, port, owner_email, active_password, allow_password_replacement=False,
             )
@@ -3457,10 +3465,14 @@ def activate_camera_fixture(
         active_password = None
 
 
-def install_release(args, runner, docker, root, arch, instance, invocation):
+def install_release(args, runner, docker, root, arch, instance, invocation, *, prepare_held=None, profiling=None):
+    require((prepare_held is None) == (profiling is None), "profiling requires both checks and held setup")
     install, release, catalog, source = verified_release(args.release_dir, runner, arch, root,
                                                          pre_beta_unattested=args.pre_beta_unattested,
                                                          release_tag=args.release_tag)
+    if prepare_held is not None:
+        require(source["checksumsSha256"] == args.expect_checksums_sha256, "profiling package changed before install")
+        profiling.staged(root, install, release, catalog, source)
     port = free_port()
     common = ["--instance-id", instance, "--product-root", str(root / "p"), "--json"]
     log = root / "installer.log"
@@ -3469,6 +3481,8 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     archive = Archive(args.archive_profile, root) if args.archive_profile else None
     temporary_password = _generate_owner_password("Q1!")
     with _private_password_file(root, temporary_password) as password_file:
+        if profiling is not None:
+            profiling.verify()
         installer(runner, docker, install, ["install", *common, "--release", str(release),
                   "--catalog-bundle", str(catalog), "--friendly-name", "Silo Qualification",
                   "--owner-email", OWNER_EMAIL, "--bind-address", "127.0.0.1",
@@ -3487,10 +3501,15 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
             source["installation"]["nvme"] = nvme_backed(root, runner)
     instance_root = root / "p" / "cameraagents" / state["instance"]
     source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app,
-                                           prepare_capture=args.phase in ("campaign", "arm")))
+                                           prepare_capture=args.phase in ("campaign", "arm"),
+                                           profiling=profiling))
+    if prepare_held is not None:
+        prepare_held(instance_root, app, source)
     if archive:
         archive.configure(instance_root)
     started = time.monotonic()
+    if profiling is not None:
+        profiling.verify()
     docker.run("container", "start", app)
     lifecycle = retry(agent.ready, 120, "installed CameraAgent did not become ready with the campaign fixture")
     if args.phase == "campaign":
@@ -3501,7 +3520,10 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     if isinstance(getattr(runner, "deadline", None), (int, float)):
         activation_deadline = min(activation_deadline, runner.deadline)
     staged_fixture_path = instance_root / FIXTURE_CAMERA_FILE
-    if staged_fixture_path.is_file():
+    if profiling is not None:
+        # Require the staged file at each use, and consume only the pinned bytes.
+        fixture_config = json.loads(profiling.camera_bytes)
+    elif staged_fixture_path.is_file():
         fixture_config = json.loads(private(canonical(staged_fixture_path), directory=False).read_text())
     elif Path(args.camera_config).is_file():
         fixture_config = json.loads(canonical(args.camera_config).read_text())
@@ -3525,9 +3547,13 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
             require(docker.owns("container", docker.inspect("container", app, seconds=inspect_budget)),
                     "CameraAgent ownership changed before named-rig restart")
 
+            if profiling is not None:
+                profiling.verify()
             stop_budget = min(60.0, _remaining_restart_budget())
             docker.run("container", "stop", "-t", str(max(0, int(stop_budget))), app, seconds=stop_budget)
 
+            if profiling is not None:
+                profiling.verify()
             start_budget = min(30.0, _remaining_restart_budget())
             docker.run("container", "start", app, seconds=start_budget)
 
@@ -3546,6 +3572,8 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
         except subprocess.TimeoutExpired:
             raise QualificationError("installed CameraAgent named-rig restart deadline elapsed") from None
 
+    if profiling is not None:
+        profiling.verify()
     activate_camera_fixture(
         port,
         OWNER_EMAIL,
@@ -3554,10 +3582,13 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
         admissions_db=agent.admissions,
         restart_host=restart_installed_agent,
         deadline=activation_deadline,
+        **({"before_change": profiling.verify} if profiling is not None else {}),
     )
     temporary_password = None
     retry(agent.ready, 30, "installed CameraAgent did not remain ready after fixture activation")
     wait_healthy(docker, app, 120, "installed CameraAgent did not remain healthy before first-resume")
+    if profiling is not None:
+        profiling.verify()
     installer(runner, docker, install, ["first-resume", *common], log)
     create_file(root / "state.json", encode(state))
     return agent, container, started, silo, image, state, app, archive

@@ -70,3 +70,7 @@ It contains no completed production measurements or production profile
 qualification. Linux cgroup/diagnostic capability, supported ARM64/Raspberry
 Pi runs, production thresholds and live Collector/Silo failure evidence
 require the corresponding qualified host.
+
+Use the [installed worksheet and bounded rehearsal](../profiling/installed-profiling-244.md)
+to prepare a private package-bound run, stage the full-frame inputs and
+screen the arithmetic. Rehearsals cannot qualify an installation.

@@ -1,0 +1,100 @@
+# The original signals terminate at nop. The separate local reader exposes
+# only fixed, derived numbers. No source labels or request metadata survive.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        include_metadata: true
+        tls:
+          cert_file: /run/collector/tls.crt
+          key_file: /run/collector/tls.key
+processors:
+  filter/ingress:
+    error_mode: propagate
+    metrics:
+      metric:
+        - 'name != "camera_agent.ingress.committed" and name != "camera_agent.ingress.committed.bytes"'
+  attributes:
+    actions:
+      - {key: matched, action: delete}
+      - {key: peer, action: delete}
+      - {key: probe, action: delete}
+      - {key: peer, from_context: client.address, action: insert}
+      - {key: probe, from_context: metadata.x-hvo-probe, action: insert}
+  transform:
+    error_mode: propagate
+    metric_statements:
+      - context: resource
+        statements:
+          - keep_keys(attributes, ["service.name", "hvo.profile", "service.instance.id"])
+      - context: datapoint
+        statements:
+          - >-
+            set(attributes["matched"], true) where
+            Len(attributes) == 3 and attributes["root"] == "primary" and
+            attributes["peer"] == "${env:HVO244_PEER}" and attributes["probe"] == "${env:HVO244_PROBE}" and
+            Len(resource.attributes) == 2 and resource.attributes["service.name"] == "hvo-camera" and
+            resource.attributes["hvo.profile"] == "${env:HVO244_CAMERA}" and
+            instrumentation_scope.name == "HVO.SkyMonitor.CameraAgent.RawIngress" and
+            metric.type == METRIC_DATA_TYPE_SUM and metric.is_monotonic == true and
+            metric.aggregation_temporality == AGGREGATION_TEMPORALITY_CUMULATIVE and
+            value_int != nil and flags == 0
+          - keep_keys(attributes, ["matched"])
+      - context: resource
+        statements:
+          - keep_keys(attributes, [])
+  deltatocumulative: {}
+connectors:
+  signal_to_metrics:
+    datapoints:
+      - name: witness_points
+        sum: {value: "1"}
+      - name: witness_frames
+        conditions: ['datapoint.attributes["matched"] == true and metric.name == "camera_agent.ingress.committed" and metric.unit == "{capture}"']
+        sum: {value: "1"}
+      - name: witness_bytes
+        conditions: ['datapoint.attributes["matched"] == true and metric.name == "camera_agent.ingress.committed.bytes" and metric.unit == "By"']
+        sum: {value: "1"}
+      - name: witness_frames_value
+        conditions: ['metric.name == "camera_agent.ingress.committed"']
+        gauge: {value: 'datapoint.value_int'}
+      - name: witness_frames_start
+        conditions: ['metric.name == "camera_agent.ingress.committed"']
+        gauge: {value: 'UnixMilli(datapoint.start_time)'}
+      - name: witness_frames_time
+        conditions: ['metric.name == "camera_agent.ingress.committed"']
+        gauge: {value: 'UnixMilli(datapoint.time)'}
+      - name: witness_bytes_value
+        conditions: ['metric.name == "camera_agent.ingress.committed.bytes"']
+        gauge: {value: 'datapoint.value_int'}
+      - name: witness_bytes_start
+        conditions: ['metric.name == "camera_agent.ingress.committed.bytes"']
+        gauge: {value: 'UnixMilli(datapoint.start_time)'}
+      - name: witness_bytes_time
+        conditions: ['metric.name == "camera_agent.ingress.committed.bytes"']
+        gauge: {value: 'UnixMilli(datapoint.time)'}
+exporters:
+  nop: {}
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    without_scope_info: true
+    translation_strategy: UnderscoreEscapingWithoutSuffixes
+    send_timestamps: true
+    metric_expiration: 45s
+service:
+  telemetry:
+    logs:
+      level: fatal
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    metrics: {receivers: [otlp], processors: [filter/ingress, attributes, transform], exporters: [nop, signal_to_metrics]}
+    metrics/witness: {receivers: [signal_to_metrics], processors: [deltatocumulative], exporters: [prometheus]}
+    traces: {receivers: [otlp], exporters: [nop]}
+    logs: {receivers: [otlp], exporters: [nop]}
