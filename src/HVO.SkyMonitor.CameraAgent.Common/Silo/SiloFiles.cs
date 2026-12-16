@@ -44,8 +44,10 @@ internal sealed class SiloFiles
                 if (error == 2) return null;
                 throw new IOException("Unable to inspect Silo database files.", new Win32Exception(error));
             }
-            if ((file.Mask & required) != required || (file.Mode & 0xf000) != 0x8000 || file.Links != 1)
+            if ((file.Mask & required) != required || (file.Mode & 0xf000) != 0x8000 || file.Links > 1)
                 throw new IOException("Silo database and recovery files must be regular physical files.");
+            // A path lookup can race SQLite's last-close unlink and return the already unlinked inode.
+            if (file.Links == 0) return null;
             return new(file.Device, file.Inode, file.Length, file.Seconds, file.Nanoseconds);
         }
         var info = new FileInfo(path);
