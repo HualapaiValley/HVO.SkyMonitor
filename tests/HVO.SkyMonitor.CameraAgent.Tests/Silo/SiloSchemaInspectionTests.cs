@@ -19,10 +19,10 @@ public sealed partial class SiloSchemaInspectionTests
 
     [TestMethod]
     [DataRow(false, null, null)]
-    [DataRow(false, WildcardTable, null)]
+    [DataRow(false, WildcardTable, Unversioned)]
     [DataRow(false, ApplicationTable, Unversioned)]
     [DataRow(true, null, null)]
-    [DataRow(true, WildcardTable, null)]
+    [DataRow(true, WildcardTable, "a drifted schema")]
     [DataRow(true, ApplicationTable, "a drifted schema")]
     [DataRow(true, "PRAGMA user_version=2;", WrongVersion)]
     [DataRow(true, "PRAGMA application_id=0;", "application_id 0x00000000, user_version 1")]
@@ -50,22 +50,28 @@ public sealed partial class SiloSchemaInspectionTests
             CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(path).ConfigureAwait(false));
             Assert.HasCount(1, root.GetFiles());
 
-            // The sidecar-free pre-open probe uses GLOB. The transaction and recovery copy use LIKE.
-            var startupRefusal = !baseline && sql == WildcardTable ? Unversioned : refusal;
-            if (startupRefusal is null)
+            if (refusal is null)
             {
                 await OpenAsync(path).ConfigureAwait(false);
                 Assert.IsTrue(await inspect().ConfigureAwait(false));
                 using var check = await SiloSqlite.OpenAsync(path, token).ConfigureAwait(false);
                 Assert.AreEqual(1L, await SiloSqlite.ScalarLongAsync(check, null, "PRAGMA user_version;", token).ConfigureAwait(false));
-                if (sql == WildcardTable)
-                    Assert.AreEqual(1L, await SiloSqlite.ScalarLongAsync(check, null,
-                        "SELECT COUNT(*) FROM sqliteXforeign WHERE value='keep';", token).ConfigureAwait(false));
                 return;
             }
-            await AssertRefusedAsync(() => OpenAsync(path), startupRefusal).ConfigureAwait(false);
-            CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(path).ConfigureAwait(false));
-            Assert.HasCount(1, root.GetFiles());
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                await AssertRefusedAsync(() => OpenAsync(path), refusal).ConfigureAwait(false);
+                CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(path).ConfigureAwait(false));
+                Assert.HasCount(1, root.GetFiles());
+            }
+            if (sql == WildcardTable)
+            {
+                var copy = Path.Combine(root.FullName, "check.db");
+                await File.WriteAllBytesAsync(copy, before, token).ConfigureAwait(false);
+                using var check = await SiloSqlite.OpenAsync(copy, token).ConfigureAwait(false);
+                await AssertSchemaAndRowAsync(check, WildcardTable, adopted: baseline).ConfigureAwait(false);
+            }
         }
         finally { root.Delete(recursive: true); }
     }
@@ -137,7 +143,7 @@ public sealed partial class SiloSchemaInspectionTests
     [DataRow("application_data", "")]
     [DataRow("application_data", "-shm")]
     [DataRow("application_data", "-wal")]
-    public async Task UnversionedCatalogAdmissionDependsOnRecoveryFiles(string table, string sidecar)
+    public async Task UnversionedCatalogRefusesForeignRowsWithOrWithoutRecoveryFiles(string table, string sidecar)
     {
         var root = Directory.CreateTempSubdirectory();
         try
@@ -153,32 +159,31 @@ public sealed partial class SiloSchemaInspectionTests
 
             var metadata = SiloPublicationState.BindingMetadata(binding);
             var inspect = () => SiloSqlite.InspectAsync(path, Format, metadata, root.FullName, token).AsTask();
-            if (table == "sqliteXforeign")
-                Assert.IsFalse(await inspect().ConfigureAwait(false));
-            else
-                await AssertRefusedAsync(inspect, Unversioned).ConfigureAwait(false);
-            AssertFiles(input);
-
-            if (table == "application_data" || string.IsNullOrEmpty(sidecar))
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                await AssertRefusedAsync(StartAsync, Unversioned).ConfigureAwait(false);
+                await AssertRefusedAsync(inspect, Unversioned).ConfigureAwait(false);
                 AssertFiles(input);
                 await AssertRefusedAsync(StartAsync, Unversioned).ConfigureAwait(false);
                 AssertFiles(input);
-                return;
+                await AssertOriginalAsync(scratch, foreign, input).ConfigureAwait(false);
             }
 
-            // Existing behavior: the recovery probe and writable check both overlook sqliteXforeign.
-            await StartAsync().ConfigureAwait(false);
-            var adopted = await File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
-            CollectionAssert.AreNotEqual(input[""], adopted);
-            var closed = new Dictionary<string, byte[]> { [""] = adopted };
-            AssertFiles(closed);
-            await AssertAdoptedAsync(scratch, adopted, binding).ConfigureAwait(false);
-            Assert.IsTrue(await inspect().ConfigureAwait(false));
-            AssertFiles(closed);
-            await StartAsync().ConfigureAwait(false);
-            AssertFiles(closed);
+            // Exercise the exact shape that earlier startup left behind, independently of the refusal above.
+            if (table == "sqliteXforeign" && sidecar is "-shm" or "-wal")
+            {
+                var previous = Path.Combine(scratch, "previous.db");
+                await InitializeAsync(previous).ConfigureAwait(false);
+                await SiloDatabaseOwnershipTests.ExecuteAsync(previous, WildcardTable, token).ConfigureAwait(false);
+                var adopted = await File.ReadAllBytesAsync(previous, token).ConfigureAwait(false);
+                await AssertAdoptedAsync(scratch, adopted, binding).ConfigureAwait(false);
+                for (var attempt = 0; attempt < 2; attempt++)
+                {
+                    await AssertRefusedAsync(() => InitializeAsync(previous), "a drifted schema").ConfigureAwait(false);
+                    CollectionAssert.AreEqual(adopted, await File.ReadAllBytesAsync(previous, token).ConfigureAwait(false));
+                    Assert.HasCount(1, Directory.GetFiles(scratch, "previous.db*"));
+                }
+                AssertFiles(input);
+            }
 
             async Task StartAsync()
             {
@@ -233,6 +238,20 @@ public sealed partial class SiloSchemaInspectionTests
         Assert.AreEqual(0L, await SiloSqlite.ScalarLongAsync(recovered, null, "PRAGMA user_version;", token).ConfigureAwait(false));
         await AssertSchemaAndRowAsync(recovered, foreign, adopted: false).ConfigureAwait(false);
         return input;
+    }
+
+    private static async Task AssertOriginalAsync(string scratch, string foreign, Dictionary<string, byte[]> input)
+    {
+        // Only observe a disposable copy. Replaying the WAL is required when the main is empty.
+        var copy = Path.Combine(scratch, Guid.NewGuid().ToString("N") + ".db");
+        await File.WriteAllBytesAsync(copy, input[""]).ConfigureAwait(false);
+        if (input.TryGetValue("-wal", out var wal))
+            await File.WriteAllBytesAsync(copy + "-wal", wal).ConfigureAwait(false);
+        using var check = new SqliteConnection($"Data Source={copy};Pooling=False");
+        await check.OpenAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(0L, await SiloSqlite.ScalarLongAsync(check, null, "PRAGMA application_id;", CancellationToken.None).ConfigureAwait(false));
+        Assert.AreEqual(0L, await SiloSqlite.ScalarLongAsync(check, null, "PRAGMA user_version;", CancellationToken.None).ConfigureAwait(false));
+        await AssertSchemaAndRowAsync(check, foreign, adopted: false).ConfigureAwait(false);
     }
 
     private static async Task AssertAdoptedAsync(string scratch, byte[] adopted, SiloStorageBinding binding)

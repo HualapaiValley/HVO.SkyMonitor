@@ -48,6 +48,13 @@ internal sealed class SiloArchiveTakeover : IDisposable
         var input = JsonSerializer.Deserialize<IntakeRequest>(
             await SiloGenerationWitnesses.ReadFileAsync(root, "input.json", cancellationToken).ConfigureAwait(false), Json)
             ?? throw new InvalidDataException("The archive takeover request is missing.");
+        if (input.LostSourceDaemonId is null &&
+            new SiloJournalPosition(input.Receipt.ReceiptGeneration, input.Receipt.ReceiptSequence) >
+                new SiloJournalPosition(input.Generation, input.Sequence))
+        {
+            // Check the sealed operation evidence before binding witnesses or changing the writer.
+            using var verified = await OpenRetiredAsync(root, settings.Binding, cancellationToken).ConfigureAwait(false);
+        }
         var admin = (await File.ReadAllLinesAsync(root.Resolve("archive-admin"), cancellationToken).ConfigureAwait(false));
         var current = configuration.GetSection("CameraAgent:SiloArchive");
         var marker = SiloArchiveStore.ReadMarker(current);
@@ -138,16 +145,11 @@ internal sealed class SiloArchiveTakeover : IDisposable
         if (end.Reason != SiloPrefixEnd.Tail || end.Last != through || end.LastSha256 != exactReceipt.Sha256 ||
             suffix.Count == 0 || suffix[^1].VersionId != exactReceipt.VersionId)
             throw new InvalidDataException("The archive does not extend the sealed cutoff through the authenticated exact receipt.");
-        using var retired = LostSourceDaemonId is not null ? null : new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = _input.Resolve("retired.db"),
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false
-        }.ToString());
+        using var retired = LostSourceDaemonId is not null ? null :
+            await OpenRetiredAsync(_input, binding, cancellationToken).ConfigureAwait(false);
         List<SiloCommittedOperation>? operations = null;
         if (retired is not null)
         {
-            await retired.OpenAsync(cancellationToken).ConfigureAwait(false);
             operations = await ReadFormerOperationsAsync(retired, through, cancellationToken).ConfigureAwait(false);
         }
         var manifests = new Dictionary<(string GroupId, string RevisionId), SiloGroupManifest>();
@@ -235,6 +237,30 @@ internal sealed class SiloArchiveTakeover : IDisposable
             if (probe.Status != SiloProbeStatus.Verified)
                 throw new InvalidDataException("An archived publication's exact bytes could not be verified.");
             await RestoreAsync(replica, length, sha).ConfigureAwait(false);
+        }
+    }
+
+    internal static async ValueTask<SqliteConnection> OpenRetiredAsync(PhysicalRoot input, SiloStorageBinding binding,
+        CancellationToken cancellationToken)
+    {
+        var path = input.Resolve("retired.db");
+        var files = SiloFiles.Capture(path, path + "-wal", path + "-journal", path + "-shm");
+        if (!File.Exists(path) || File.Exists(path + "-wal") || File.Exists(path + "-journal") || File.Exists(path + "-shm"))
+            throw new InvalidDataException("Retired Silo writer evidence must be a sealed single database.");
+        var connection = await SiloSqlite.OpenImmutableAsync(path, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var read = SiloSqlite.BeginReadSnapshot(connection);
+            if (!await SiloSqlite.ValidateAsync(connection, read, SiloPublicationState.Format,
+                SiloPublicationState.BindingMetadata(binding), cancellationToken).ConfigureAwait(false))
+                throw new InvalidDataException("Retired Silo writer evidence is empty.");
+            files.RequireUnchanged();
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
     }
 

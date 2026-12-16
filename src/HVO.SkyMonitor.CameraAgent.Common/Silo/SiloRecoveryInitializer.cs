@@ -28,6 +28,14 @@ public static class SiloRecoveryInitializer
         var binding = settings.Binding;
         using var installed = installedStore ?? new SiloInstalledStore(settings);
         var state = new SiloPublicationState(root.PublicationDatabasePath, binding, clock);
+        // This path does not run the normal startup initializers. Refuse before binding witnesses,
+        // reconciling pending work, adopting archive history or changing the writer generation.
+        var metadata = SiloPublicationState.BindingMetadata(binding);
+        if (!await SiloSqlite.InspectAsync(state.Path, SiloPublicationState.Format, metadata, root.Root.Path, cancellationToken)
+            .ConfigureAwait(false))
+            throw new InvalidDataException("The sealed Silo writer State is missing or empty.");
+        await SiloCatalogFiles.PreflightAsync(root.IndexDatabasePath, SiloCatalogIndex.Format, metadata, cancellationToken)
+            .ConfigureAwait(false);
         using var writer = new SiloJournalWriter(state, root.Spool, installed.Store, binding, clock);
         var witnessRoot = PhysicalRoot.Open(witnessMount);
         var instanceId = Guid.Parse(binding.InstanceId);

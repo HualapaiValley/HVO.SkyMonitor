@@ -140,6 +140,35 @@ public sealed class CameraAgentDatabaseBaselineTests
     }
 
     [TestMethod]
+    [DataRow(1, 0)]
+    [DataRow(2, 1)]
+    public async Task RetiredCatalogUsesTheJournalLeftBesideTheLiveName(int committed, int spilled)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        const string Store = "siloCatalog";
+        await harness.OpenStoreAsync(Store).ConfigureAwait(false);
+        var path = StoreDatabasePath(harness, Store);
+        MakeHotRollbackJournal(path, committed, spilled);
+        var retired = path + ".retired";
+        File.Move(path, retired);
+        if (committed == 1)
+        {
+            await harness.OpenStoreAsync(Store).ConfigureAwait(false);
+            Assert.IsFalse(File.Exists(retired));
+            Assert.IsFalse(File.Exists(path + "-journal"));
+            Assert.AreEqual("1", CameraAgentStateStoreHarness.ReadSchema(path)["pragma:user_version"]);
+            return;
+        }
+
+        var directory = Path.GetDirectoryName(path)!;
+        var original = Silo.SiloDatabaseOwnershipTests.Capture(directory);
+        var error = await Assert.ThrowsExactlyAsync<Common.Silo.SiloFormatRefusedException>(
+            () => harness.OpenStoreAsync(Store)).ConfigureAwait(false);
+        StringAssert.Contains(error.Message, "user_version 2", StringComparison.Ordinal);
+        Silo.SiloDatabaseOwnershipTests.AssertUnchanged(directory, original);
+    }
+
+    [TestMethod]
     [DataRow(0, false)]
     [DataRow(2, false)]
     [DataRow(0, true)]

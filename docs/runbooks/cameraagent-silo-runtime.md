@@ -402,6 +402,45 @@ authority and complete-publication cutoffs from recovery evidence when available
 in the installed release (#1972). After recovery, verify local publication and
 display, physical reserves and any archive gap before resuming capture.
 
+### Preserve a refused Silo database
+
+Treat “fresh install required” for Silo, a binding mismatch or an ambiguous catalog
+recovery set as a stop condition. A failure may surface during readiness, reconciliation,
+offline catalog rebuild or archive work. Check the underlying diagnostic and the affected
+store. Even a previously working version 1 file can contain unrelated tables, views,
+indexes or triggers that an earlier build overlooked. A name such as `sqliteXforeign`
+is a user object. SQLite's own implicit indexes and supported statistics tables are valid.
+Rebuild and interrupted replacement require the same proof of ownership as startup.
+
+The local worker can report `silo-binding-refused` during readiness or
+`silo-reconciliation-refused` during recovery. The archive worker can report
+`failed` with `archive-configuration-or-evidence-invalid`. These codes also cover
+other faults. Confirm the store name and reported format before drawing conclusions.
+“Unversioned schema objects” means the database is populated without Silo's version
+markers. “A drifted schema” means an object is extra, missing or changed. Neither
+diagnosis grants permission to remove data.
+
+1. Keep capture fenced. Stop retries and arrange a consistent offline snapshot with the
+   instance administrator. If writers are still active, coordinate a storage snapshot
+   before shutdown can checkpoint SQLite. Do not open originals in SQLite, retry with an
+   older binary, delete an index, move a sidecar, run repair or reinstall over the state.
+2. Preserve the entire instance state and its matching storage, backup and witness
+   evidence. Keep the names and relative paths under `raw/.silo/`, including
+   `publication-state.db`, `catalog-index.db`, each archive work database,
+   `.building`, `.replacement`, `.retired`, inspection files and all `-wal`, `-shm`
+   and `-journal` files. A live-name WAL or journal can still belong to a retired main.
+   Record the diagnostic, release, binding, generation, file list, lengths and checksums.
+   Verify an independent copy and retain an untouched copy before examining any files.
+3. Have the instance administrator verify a coherent same-instance backup, journal
+   prefix, generation witnesses and recovery cutoffs on separate working copies. Use the
+   [instance recovery procedure](../planning/cameraagent-silo-cutover.md#75-recovery)
+   with a separate clean destination. Never reconstruct writer state from the catalog
+   or copy one database over another. A fresh installation requires an empty destination.
+   If ownership or a recovery cutoff cannot be established, leave capture fenced and
+   escalate with the diagnostic and inventory. Retain the originals for manual recovery.
+4. Verify binding, the exact writer head and publication history, local display, archive
+   gap and available space on the recovered instance before resuming capture.
+
 ### Restore through the instance cache
 
 Use the instance lifecycle token in `X-HVO-Installation-Token` on these POST routes under

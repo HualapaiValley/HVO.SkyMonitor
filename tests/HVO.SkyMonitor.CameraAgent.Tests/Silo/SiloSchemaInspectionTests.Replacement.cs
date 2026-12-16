@@ -14,7 +14,7 @@ public sealed partial class SiloSchemaInspectionTests
     [DataRow("application_data", "")]
     [DataRow("application_data", "-shm")]
     [DataRow("application_data", "-wal")]
-    public Task RebuildOfUnversionedCatalogCanDiscardForeignRows(string table, string sidecar) =>
+    public Task RebuildOfUnversionedCatalogPreservesForeignRows(string table, string sidecar) =>
         CheckReplacementAsync(table, sidecar, recovering: false);
 
     [TestMethod]
@@ -24,7 +24,7 @@ public sealed partial class SiloSchemaInspectionTests
     [DataRow("application_data", "")]
     [DataRow("application_data", "-shm")]
     [DataRow("application_data", "-wal")]
-    public Task RecoveryOfPendingReplacementCanDiscardForeignRows(string table, string sidecar) =>
+    public Task RecoveryOfPendingReplacementPreservesForeignRows(string table, string sidecar) =>
         CheckReplacementAsync(table, sidecar, recovering: true);
 
     private static async Task CheckReplacementAsync(string table, string sidecar, bool recovering)
@@ -45,41 +45,26 @@ public sealed partial class SiloSchemaInspectionTests
                 await WriteInputAsync(target, input).ConfigureAwait(false);
                 var inspect = () => SiloSqlite.InspectAsync(target, Format, SiloPublicationState.BindingMetadata(CatalogBinding),
                     directory, token).AsTask();
-                if (table == "application_data")
+                for (var attempt = 0; attempt < 2; attempt++)
                 {
                     await AssertRefusedAsync(inspect, Unversioned).ConfigureAwait(false);
                     AssertFiles(target, input);
                     if (recovering)
                         await AssertRefusedAsync(() => RecoverAsync(target), Unversioned).ConfigureAwait(false);
                     else
-                        await AssertRefusedAsync(() => RebuildAsync(root), Unversioned).ConfigureAwait(false);
-                    AssertFiles(target, input);
-                }
-                else
-                {
-                    // #2511 hazard: both callers proceed after false. Neither protects the foreign row.
-                    Assert.IsFalse(await inspect().ConfigureAwait(false));
-                    AssertFiles(target, input);
-                    if (recovering)
                     {
-                        await RecoverAsync(target).ConfigureAwait(false);
-                        AssertOnlyCatalog(target, reference.Sealed);
+                        var faults = new SiloTestFaults { OnHit = point => Assert.Fail($"Unexpected swap boundary {point}.") };
+                        await AssertRefusedAsync(() => RebuildAsync(root, faults), Unversioned).ConfigureAwait(false);
                     }
-                    else
-                    {
-                        await ObserveRebuildAsync(root, input, reference).ConfigureAwait(false);
-                    }
+                    AssertFiles(target, input);
+                    await AssertOriginalAsync(scratch, foreign, input).ConfigureAwait(false);
                 }
             }
 
-            if (table == "application_data")
-            {
-                using var restart = SiloStateRoot.Acquire(directory);
-                await AssertRefusedAsync(() => InitializeAsync(restart.IndexDatabasePath), Unversioned).ConfigureAwait(false);
-                AssertFiles(restart.IndexDatabasePath, input);
-            }
-            else
-                await AssertRestartsAsync(directory, reference.Opened).ConfigureAwait(false);
+            using var restart = SiloStateRoot.Acquire(directory);
+            await AssertRefusedAsync(() => InitializeAsync(restart.IndexDatabasePath), Unversioned).ConfigureAwait(false);
+            AssertFiles(restart.IndexDatabasePath, input);
+            await AssertOriginalAsync(scratch, foreign, input).ConfigureAwait(false);
         }
         finally { Directory.Delete(scratch, recursive: true); }
     }
@@ -101,10 +86,9 @@ public sealed partial class SiloSchemaInspectionTests
             if (hasReplacement)
                 input[".replacement"] = reference.Sealed;
 
-            // Only the WAL exposes application_data. With a replacement, the wildcard row is lost here too.
-            var expected = table == "application_data" ? RecoveryOutcome.ForeignTable :
-                hasReplacement ? RecoveryOutcome.Installed : RecoveryOutcome.UnprovenRetired;
-            await CheckRecoveryControlAsync(scratch, input, reference, expected).ConfigureAwait(false);
+            // Both the table and its row are exclusively in the WAL at the other name.
+            await CheckRecoveryControlAsync(scratch, input, reference, RecoveryOutcome.ForeignTable).ConfigureAwait(false);
+            await AssertOriginalAsync(scratch, table == "sqliteXforeign" ? WildcardTable : ApplicationWithRow, source).ConfigureAwait(false);
         }
         finally { Directory.Delete(scratch, recursive: true); }
     }
@@ -140,6 +124,24 @@ public sealed partial class SiloSchemaInspectionTests
                 }
             }
             await CheckRecoveryControlAsync(scratch, input, reference, expected).ConfigureAwait(false);
+            if (kind == "empty")
+            {
+                var retired = new Dictionary<string, byte[]> { [".retired"] = [] };
+                await CheckRecoveryControlAsync(Path.Combine(scratch, "empty-retired"), retired, reference, RecoveryOutcome.UnprovenRetired)
+                    .ConfigureAwait(false);
+            }
+            if (kind == "replacement")
+            {
+                // Observe both swap boundaries and the complete genesis result on a proven target.
+                var directory = Path.Combine(scratch, "valid-rebuild");
+                using (var root = SiloStateRoot.Acquire(directory))
+                {
+                    var valid = new Dictionary<string, byte[]> { [""] = reference.Opened };
+                    await WriteInputAsync(root.IndexDatabasePath, valid).ConfigureAwait(false);
+                    await ObserveRebuildAsync(root, valid, reference).ConfigureAwait(false);
+                }
+                await AssertRestartsAsync(directory, reference.Opened).ConfigureAwait(false);
+            }
         }
         finally { Directory.Delete(scratch, recursive: true); }
     }
@@ -161,8 +163,11 @@ public sealed partial class SiloSchemaInspectionTests
             }
             else
             {
-                await AssertInvalidAsync(() => RecoverAsync(target)).ConfigureAwait(false);
-                AssertFiles(target, input);
+                for (var attempt = 0; attempt < 2; attempt++)
+                {
+                    await AssertInvalidAsync(() => RecoverAsync(target)).ConfigureAwait(false);
+                    AssertFiles(target, input);
+                }
             }
         }
         if (expected == RecoveryOutcome.Installed)
@@ -277,7 +282,7 @@ public sealed partial class SiloSchemaInspectionTests
         using var expected = new SqliteConnection("Data Source=:memory:");
         await expected.OpenAsync(token).ConfigureAwait(false);
         await SiloSqlite.ExecuteAsync(expected, null, SiloCatalogIndex.SchemaSql, token).ConfigureAwait(false);
-        // Unfiltered comparison includes both foreign names, even those the product's LIKE ignores.
+        // Include all schema rows, even names that matched the former LIKE wildcard.
         await AssertSameSchemaAsync(expected, check).ConfigureAwait(false);
         await AssertBoundCatalogAsync(check, CatalogBinding, journalMode).ConfigureAwait(false);
         Assert.AreEqual(0L, await SiloSqlite.ScalarLongAsync(check, null,
