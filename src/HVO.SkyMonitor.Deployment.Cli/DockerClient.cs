@@ -595,13 +595,15 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         string projectName,
         IReadOnlyList<string> command,
         CancellationToken cancellationToken,
-        string? overrideFile = null)
+        string? overrideFile = null,
+        string? projectDirectory = null)
     {
         var arguments = new List<string>
         {
             "compose", "--project-name", projectName, "--env-file", environmentFile, "--file", composeFile
         };
         if (overrideFile is not null) arguments.AddRange(["--file", overrideFile]);
+        if (projectDirectory is not null) arguments.AddRange(["--project-directory", projectDirectory]);
         arguments.AddRange(command);
         return RunDockerAsync(arguments, cancellationToken);
     }

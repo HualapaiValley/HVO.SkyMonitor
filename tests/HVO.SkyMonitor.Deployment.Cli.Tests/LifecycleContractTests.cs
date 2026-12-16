@@ -2636,6 +2636,15 @@ public sealed partial class LifecycleContractTests
             }
             if (arguments is ["compose", ..])
             {
+                string ComposeImage()
+                {
+                    const string key = "CAMERAAGENT_IMAGE=";
+                    var environmentPath = arguments[arguments.ToList().IndexOf("--env-file") + 1];
+                    return File.ReadLines(environmentPath).Single(line => line.StartsWith(key, StringComparison.Ordinal))[key.Length..];
+                }
+
+                if (arguments is [.., "config", "--images", "cameraagent"])
+                    return Task.FromResult(new ProcessResult(0, ComposeImage() + "\n", string.Empty));
                 if (arguments.Contains("config", StringComparer.Ordinal))
                 {
                     var composePath = arguments[arguments.ToList().IndexOf("--file") + 1];
@@ -2662,9 +2671,7 @@ public sealed partial class LifecycleContractTests
                         return Task.FromResult(new ProcessResult(1, string.Empty,
                             "Error response from daemon: NanoCPUs can not be set, as your kernel does not support CPU CFS scheduler or the cgroup is not mounted"));
                     }
-                    var environmentPath = arguments[arguments.ToList().IndexOf("--env-file") + 1];
-                    var image = File.ReadLines(environmentPath)
-                        .Single(line => line.StartsWith("CAMERAAGENT_IMAGE=", StringComparison.Ordinal))["CAMERAAGENT_IMAGE=".Length..];
+                    var image = ComposeImage();
                     if (RejectComposeUp?.Invoke(image) == true)
                         return Task.FromResult(new ProcessResult(1, string.Empty, "simulated Compose start failure"));
                     StartedModels.Add(model);

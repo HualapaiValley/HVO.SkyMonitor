@@ -52,8 +52,12 @@ public sealed partial class LifecycleContractTests
     [DataRow("uninterrupted")]
     [DataRow("before-commit")]
     [DataRow("after-commit")]
+    [DataRow("before-commit-image-mismatch")]
+    [DataRow("before-commit-projection-mismatch")]
+    [DataRow("before-commit-model-mismatch")]
     public async Task SiloScriptCompanionMatchingReleaseReapplyAndRollbackKeepVerifiedAttachment(string interruption)
     {
+        ArgumentNullException.ThrowIfNull(interruption);
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
         fixture.Runner.CandidateLabels[CameraConfigurationDefaults.ImageLabel] = CameraConfigurationDefaultsVersion.LatestId;
         using var release = CandidateRelease(fixture, out var imageId);
@@ -67,7 +71,7 @@ public sealed partial class LifecycleContractTests
         var originalConfiguration = await File.ReadAllTextAsync(configurationPath);
         var lifecycle = new FakeLifecycleClient();
         var upgrade = fixture.Request(LifecycleOperationKind.Upgrade) with { Release = release.Folder };
-        if (interruption == "before-commit")
+        if (interruption.StartsWith("before-commit", StringComparison.Ordinal))
         {
             using var captured = new TemporaryDirectory();
             CrashImage? crash = null;
@@ -90,6 +94,50 @@ public sealed partial class LifecycleContractTests
             RestoreCrashImage(fixture, crash);
             lifecycle = new FakeLifecycleClient();
             upgrade = upgrade with { Resume = true };
+            if (interruption != "before-commit")
+            {
+                var retained = await CameraAgentLifecycleManager.ReadOperationAsync(
+                    fixture.Paths.LifecycleStatePath, CancellationToken.None);
+                Assert.IsTrue(retained!.MutationStarted);
+                var recoveryRoot = Path.Combine(fixture.Paths.OperationsRoot, "lifecycle", retained.OperationId.ToString("D"));
+                var savedCompose = Path.Combine(recoveryRoot, "previous-compose.yml");
+                var savedEnvironment = Path.Combine(recoveryRoot, "previous.env");
+                var expected = interruption switch
+                {
+                    "before-commit-image-mismatch" => "differs from the admitted script companion image",
+                    "before-commit-projection-mismatch" => "script attachment differs",
+                    _ => "differs from the authenticated instance manifest"
+                };
+                if (interruption == "before-commit-image-mismatch")
+                {
+                    SafeFileSystem.WriteTextAtomic(savedEnvironment, CameraAgentLifecycleManager.ReplaceEnvironmentValue(
+                        await File.ReadAllTextAsync(savedEnvironment), "CAMERAAGENT_IMAGE", "sha256:" + new string('7', 64)));
+                }
+                else
+                {
+                    var original = await File.ReadAllTextAsync(savedCompose);
+                    SafeFileSystem.WriteTextAtomic(savedCompose, interruption == "before-commit-projection-mismatch"
+                        ? original.Replace("/run/hvo-script-ipc", "/run/unrelated", StringComparison.Ordinal)
+                        : original.Replace("pids_limit: 256", "pids_limit: 257", StringComparison.Ordinal));
+                }
+                var activeCompose = Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml");
+                var activeEnvironment = Path.Combine(fixture.Paths.ConfigRoot, "compose", "instance.env");
+                var originalCompose = await File.ReadAllTextAsync(activeCompose);
+                var originalEnvironment = await File.ReadAllTextAsync(activeEnvironment);
+                var starts = fixture.Runner.ComposeUpCount;
+                var restarts = fixture.Runner.ComposeRestartCount;
+                var stops = fixture.Runner.ComposeStopCount;
+
+                var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() => RunAsync(upgrade));
+
+                StringAssert.Contains(failure.Message, expected, StringComparison.Ordinal);
+                Assert.AreEqual(starts, fixture.Runner.ComposeUpCount);
+                Assert.AreEqual(restarts, fixture.Runner.ComposeRestartCount);
+                Assert.AreEqual(stops, fixture.Runner.ComposeStopCount);
+                Assert.AreEqual(originalCompose, await File.ReadAllTextAsync(activeCompose));
+                Assert.AreEqual(originalEnvironment, await File.ReadAllTextAsync(activeEnvironment));
+                return;
+            }
         }
         else if (interruption == "after-commit")
         {

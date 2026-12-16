@@ -435,10 +435,33 @@ internal sealed partial class CameraAgentLifecycleManager
         var operationRoot = Path.Combine(paths.OperationsRoot, "lifecycle", operation.OperationId.ToString("D"));
         var previousManifestPath = Path.Combine(operationRoot, "previous-instance-manifest.json");
         var previousResultPath = Path.Combine(operationRoot, "previous-installation-result.json");
+        var previousEnvironmentPath = Path.Combine(operationRoot, "previous.env");
+        var previousComposePath = Path.Combine(operationRoot, "previous-compose.yml");
+        string? originalEnvironment = null;
+        string? originalCompose = null;
         if (operation.MutationStarted && operation.Phase != LifecycleOperationPhase.Committed)
         {
             (manifest, installationResult) = await ReadRecoverySnapshotAsync(
                 paths, operation, previousManifestPath, previousResultPath, cancellationToken).ConfigureAwait(false);
+            if (!File.Exists(previousEnvironmentPath) || !File.Exists(previousComposePath))
+                throw new InstallerException("The retained image operation is missing its exact Compose recovery records.");
+            var recoveryCompose = compose with { ComposeFile = previousComposePath, EnvironmentFile = previousEnvironmentPath };
+            // Resolve relative Compose paths as they will resolve after restoring to the live directory.
+            var projectDirectory = Path.GetDirectoryName(compose.ComposeFile)!;
+            if (manifest.ScriptCompanionSha256 != compose.ScriptCompanionSha256)
+                throw ScriptDeployment.InvalidAttachment();
+            if (manifest.ScriptCompanionSha256 is { } digest)
+            {
+                ScriptReplacement.VerifyRetained(recoveryCompose, manifest.InstanceId, digest);
+                var renderedImage = await docker.ComposeAsync(previousComposePath, previousEnvironmentPath,
+                    compose.ProjectName, ["config", "--images", "cameraagent"], cancellationToken, projectDirectory: projectDirectory)
+                    .ConfigureAwait(false);
+                if (renderedImage.StandardOutput.Trim() != manifest.Image.ImageId)
+                    throw InstallerException.Refused("The retained Compose recovery image differs from the admitted script companion image.");
+            }
+            await ValidateComposeAuthorityAsync(docker, recoveryCompose, manifest, cancellationToken, projectDirectory).ConfigureAwait(false);
+            originalEnvironment = await File.ReadAllTextAsync(previousEnvironmentPath, cancellationToken).ConfigureAwait(false);
+            originalCompose = await File.ReadAllTextAsync(previousComposePath, cancellationToken).ConfigureAwait(false);
             await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
         }
         if (operation is { MutationStarted: true, Phase: LifecycleOperationPhase.Committed })
@@ -662,16 +685,8 @@ internal sealed partial class CameraAgentLifecycleManager
         operation = await RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         SafeFileSystem.CreateOwnerDirectory(Path.Combine(paths.OperationsRoot, "lifecycle"));
         SafeFileSystem.CreateOwnerDirectory(operationRoot);
-        var previousEnvironmentPath = Path.Combine(operationRoot, "previous.env");
-        var previousComposePath = Path.Combine(operationRoot, "previous-compose.yml");
-        if (operation.MutationStarted && (!File.Exists(previousEnvironmentPath) || !File.Exists(previousComposePath)))
-            throw new InstallerException("The retained image operation is missing its exact Compose recovery records.");
-        var originalEnvironment = operation.MutationStarted
-            ? await File.ReadAllTextAsync(previousEnvironmentPath, cancellationToken).ConfigureAwait(false)
-            : await File.ReadAllTextAsync(compose.EnvironmentFile, cancellationToken).ConfigureAwait(false);
-        var originalCompose = operation.MutationStarted
-            ? await File.ReadAllTextAsync(previousComposePath, cancellationToken).ConfigureAwait(false)
-            : await File.ReadAllTextAsync(compose.ComposeFile, cancellationToken).ConfigureAwait(false);
+        originalEnvironment ??= await File.ReadAllTextAsync(compose.EnvironmentFile, cancellationToken).ConfigureAwait(false);
+        originalCompose ??= await File.ReadAllTextAsync(compose.ComposeFile, cancellationToken).ConfigureAwait(false);
         var rollbackRoot = Path.Combine(paths.DeploymentStateRoot, "rollback");
         var retainedRollbackEnvironment = Path.Combine(rollbackRoot, "previous.env");
         var retainedRollbackCompose = Path.Combine(rollbackRoot, "previous-compose.yml");
@@ -2878,10 +2893,12 @@ internal sealed partial class CameraAgentLifecycleManager
         DockerClient docker,
         ComposeFiles compose,
         InstanceManifest manifest,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? projectDirectory = null)
     {
         var rendered = await docker.ComposeAsync(
-            compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["config"], cancellationToken).ConfigureAwait(false);
+            compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["config"], cancellationToken,
+            projectDirectory: projectDirectory).ConfigureAwait(false);
         if (ComposeDeployment.ComputeSha256(rendered.StandardOutput) != manifest.ComposeModelSha256)
         {
             throw new InstallerException("The retained Compose model differs from the authenticated instance manifest.");

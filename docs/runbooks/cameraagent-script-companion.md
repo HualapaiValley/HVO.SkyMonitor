@@ -195,10 +195,12 @@ generated mounts before modifying an opted-in instance. An upgrade can
 reapply the admitted image from its original release when its native
 manifest digest and the installed Docker image identity both match.
 An image change is refused before the installer touches the instance,
-even when the candidate has the same version and revision. Rollback can
-restore configuration for the same image. The restarted application has
-to match the admitted build and complete a fresh authenticated readiness
-check for the verified generation before scripts become available.
+even when the candidate has the same version and revision. Adopting a newer
+release for an opted-in instance requires a fresh, explicitly approved
+installation. Rollback can restore configuration for the same image. The
+restarted application has to match the admitted build and complete a fresh
+authenticated readiness check for the verified generation before scripts
+become available.
 
 A replacement Silo machine has no authority to use the old service. During
 normal machine rebinding, the installer authenticates the original backup

@@ -73,10 +73,9 @@ public sealed class ProcessRunnerTests
         {
             Environment.SetEnvironmentVariable("HVO_GITHUB_TOKEN", "must-not-reach-child");
 
-            var result = await new ProcessRunner().RunAsync("env", [], CancellationToken.None);
+            var result = await new ProcessRunner().RunAsync("bash", ["-c", "test -z \"${HVO_GITHUB_TOKEN+x}\""], CancellationToken.None);
 
             Assert.AreEqual(0, result.ExitCode);
-            Assert.IsFalse(result.StandardOutput.Contains("must-not-reach-child", StringComparison.Ordinal));
         }
         finally
         {
