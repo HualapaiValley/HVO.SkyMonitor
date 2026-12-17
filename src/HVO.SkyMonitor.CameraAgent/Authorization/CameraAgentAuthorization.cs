@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Data;
 using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.Common.Security;
@@ -83,7 +84,7 @@ internal sealed class CanonicalLocalUserClaimsPrincipalFactory(
 internal static class CameraAgentCredentialAccess
 {
     public static string? GetOwnerId(ClaimsPrincipal principal)
-        => CanonicalCredentialClaims.GetOwnerId(principal);
+        => CameraAgentOidcAuthentication.GetActor(principal) ?? CanonicalCredentialClaims.GetOwnerId(principal);
 
     /// <summary>True when the request authenticated with one of the owner's API keys rather than the session.</summary>
     public static bool IsApiKey(ClaimsPrincipal principal)
@@ -100,7 +101,7 @@ internal static class CameraAgentCredentialAccess
     public static bool IsForgeryProtected(HttpContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        return IsApiKey(context.User) ||
+        return IsApiKey(context.User) || CameraAgentOidcAuthentication.IsBearer(context.User) ||
                context.Features.Get<IAntiforgeryValidationFeature>()?.IsValid == true;
     }
 }
@@ -128,7 +129,7 @@ internal sealed class CredentialRequirement : IAuthorizationRequirement
 
 /// <summary>
 /// Accepts the site owner's browser session for every policy, and an API key only where the policy names an access
-/// level the key holds. Any other credential, such as a bearer token, is refused.
+/// level the key holds. Federated credentials are evaluated by the Keycloak handler.
 /// </summary>
 internal sealed class CredentialAuthorizationHandler : AuthorizationHandler<CredentialRequirement>
 {
@@ -180,7 +181,7 @@ internal sealed class SiteOwnerAuthorizationHandler(
         AuthorizationHandlerContext context,
         SiteOwnerRequirement requirement)
     {
-        var ownerId = CameraAgentCredentialAccess.GetOwnerId(context.User);
+        var ownerId = CanonicalCredentialClaims.GetOwnerId(context.User);
         if (ownerId is null)
         {
             return;

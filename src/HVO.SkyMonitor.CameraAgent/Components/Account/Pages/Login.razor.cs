@@ -1,7 +1,11 @@
 using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Threading.Tasks;
+using HVO.SkyMonitor.CameraAgent.Authentication;
+using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Data;
+using HVO.SkyMonitor.CameraAgent.Endpoints;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.AspNetCore.Identity;
@@ -37,6 +41,12 @@ public sealed partial class Login : ComponentBase
     [Inject]
     private IdentityRedirectManager RedirectManager { get; set; } = default!;
 
+    [Inject]
+    private IServiceProvider Services { get; set; } = default!;
+
+    private bool OidcEnabled => Services.GetService<OidcSettings>()?.BrowserEnabled == true;
+    private string OidcLoginUrl => CameraAgentOidcEndpoints.LoginUrl(ReturnUrl);
+
     protected override Task OnInitializedAsync()
     {
         Input ??= new();
@@ -64,6 +74,9 @@ public sealed partial class Login : ComponentBase
 
         if (result.Succeeded)
         {
+            if (OidcEnabled)
+                await SignInManager.Context.SignOutAsync(CameraAgentOidcAuthentication.CookieScheme);
+
             Logger.LogInformation("User logged in.");
             if (user.IsSiteOwner && user.PasswordChangeRequired)
             {

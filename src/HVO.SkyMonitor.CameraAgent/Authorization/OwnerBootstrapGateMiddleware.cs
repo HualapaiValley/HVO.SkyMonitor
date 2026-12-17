@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Data;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
@@ -22,7 +23,8 @@ internal sealed class OwnerBootstrapGateMiddleware(
         UserManager<ApplicationUser> userManager,
         IOptions<IdentityOptions> identityOptions)
     {
-        if (context.User.Identity?.IsAuthenticated != true)
+        if (context.User.Identity?.IsAuthenticated != true || CameraAgentOidcAuthentication.IsBrowser(context.User)
+            || CameraAgentOidcAuthentication.IsBearer(context.User))
         {
             await next(context).ConfigureAwait(false);
             return;
@@ -80,6 +82,7 @@ internal sealed class OwnerBootstrapGateMiddleware(
 
         return IsExactPath(path, "/Account/Login") ||
                IsExactPath(path, "/Account/Logout") ||
+               IsExactPath(path, "/auth/login") ||
                IsExactPath(path, ReplacementPath) ||
                IsExactPath(path, "/health") ||
                IsExactPath(path, "/alive") ||

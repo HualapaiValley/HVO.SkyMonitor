@@ -39,7 +39,6 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpLogging;
-using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Mvc;
@@ -184,25 +183,7 @@ public class Program
             localSettings is null ? static _ => false : localSettings.IsSettingsFileProvider));
         builder.Services.AddSingleton(provider => new CurrentSkyRefreshSetting(provider.GetRequiredService<IConfiguration>()));
 
-        var reverseProxy = builder.Configuration.GetSection(DeploymentReverseProxyOptions.SectionName).Get<DeploymentReverseProxyOptions>() ?? new();
-        if (reverseProxy.Enabled)
-        {
-            if (reverseProxy.TrustedProxies.Count == 0 || reverseProxy.TrustedProxies.Any(static value => !IPAddress.TryParse(value, out _)))
-            {
-                throw new InvalidOperationException("ReverseProxy:TrustedProxies must contain valid explicit IP addresses when forwarded headers are enabled.");
-            }
-            builder.Services.Configure<ForwardedHeadersOptions>(options =>
-            {
-                options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedHost | ForwardedHeaders.XForwardedProto;
-                options.ForwardLimit = 1;
-                options.KnownIPNetworks.Clear();
-                options.KnownProxies.Clear();
-                foreach (var proxy in reverseProxy.TrustedProxies)
-                {
-                    options.KnownProxies.Add(IPAddress.Parse(proxy));
-                }
-            });
-        }
+        var useForwardedHeaders = CameraAgentForwardedHeaders.Configure(builder.Services, builder.Configuration);
 
         // The Software page reads the same informational version, so telemetry and the UI name one build identity.
         var profiling = ProductionProfiling.ReadMode(builder.Configuration[ProductionProfiling.ConfigurationKey]);
@@ -383,12 +364,14 @@ public class Program
                 });
         }
 
+        var oidc = OidcSettings.Load(builder.Configuration);
         var authenticationBuilder = builder.Services.AddAuthentication(options =>
         {
             options.DefaultScheme = IdentityConstants.ApplicationScheme;
         });
 
         authenticationBuilder.AddIdentityCookies();
+        authenticationBuilder.AddCameraAgentOidc(oidc);
 
         builder.Services.ConfigureApplicationCookie(options =>
             ConfigureApplicationCookie(options, localIdentitySettings.CookieName));
@@ -471,7 +454,7 @@ public class Program
         app.Configuration.ValidateCameraAgentStorageConfiguration();
         _ = app.Services.GetRequiredService<CatalogSnapshotResult>();
 
-        if (reverseProxy.Enabled)
+        if (useForwardedHeaders)
         {
             app.UseForwardedHeaders();
         }
@@ -515,6 +498,11 @@ public class Program
         app.UseAuthorization();
 
         app.UseAntiforgery();
+        if (oidc.BrowserEnabled)
+        {
+            app.UseOidcBrowserAntiforgery();
+            app.MapCameraAgentOidcEndpoints();
+        }
 
         app.MapOpenApi().WithDocumentPerVersion();
         app.MapScalarApiReference(options =>
@@ -689,7 +677,9 @@ public class Program
         };
         options.Events.OnRedirectToAccessDenied = context =>
         {
-            if (CameraAgentMetricsEndpoint.PrefersAuthenticationStatusCode(context.Request.Path))
+            if (CameraAgentMetricsEndpoint.PrefersAuthenticationStatusCode(context.Request.Path)
+                || CameraAgentOidcAuthentication.IsBrowser(context.HttpContext.User)
+                || CameraAgentOidcAuthentication.IsBearer(context.HttpContext.User))
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 if (CameraAgentMetricsEndpoint.IsScrapePath(context.Request.Path))
@@ -720,7 +710,8 @@ public class Program
                 appBuilder.Use(async (context, next) =>
                 {
                     await next(context).ConfigureAwait(false);
-                    if (context.Response.HasStarted)
+                    if (context.Response.HasStarted || CameraAgentOidcAuthentication.IsBearer(context.User)
+                        || CameraAgentOidcAuthentication.IsBrowser(context.User))
                     {
                         return;
                     }

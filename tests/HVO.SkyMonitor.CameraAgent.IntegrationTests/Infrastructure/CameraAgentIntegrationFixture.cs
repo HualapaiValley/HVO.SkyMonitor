@@ -45,7 +45,8 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
         IReadOnlyDictionary<string, string?>? settings = null,
         string? storageRoot = null,
         Func<string, string>? configureCamera = null,
-        bool useKestrel = false)
+        bool useKestrel = false,
+        bool useRealAuthentication = false)
     {
         _storageRoot = Path.GetFullPath(storageRoot ?? Path.Combine(Path.GetTempPath(), $"hvo-cameraagent-standalone-integration-{Guid.NewGuid():N}"));
         Directory.CreateDirectory(_storageRoot);
@@ -83,22 +84,27 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
         {
             builder.UseEnvironment("Development");
             foreach (var setting in overrides.Where(static setting =>
-                         setting.Key.StartsWith("LocalIdentity:", StringComparison.Ordinal)))
+                         setting.Key.StartsWith("LocalIdentity:", StringComparison.Ordinal) ||
+                         setting.Key.StartsWith("Oidc:", StringComparison.Ordinal) ||
+                         setting.Key.StartsWith("ForwardedHeaders:", StringComparison.Ordinal)))
             {
                 builder.UseSetting(setting.Key, setting.Value);
             }
             builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(overrides!));
             builder.ConfigureTestServices(services =>
             {
-                services.AddAuthentication(options =>
-                    {
-                        options.DefaultAuthenticateScheme = IntegrationUserAuthenticationHandler.SchemeName;
-                        options.DefaultChallengeScheme = IntegrationUserAuthenticationHandler.SchemeName;
-                        options.DefaultForbidScheme = IntegrationUserAuthenticationHandler.SchemeName;
-                    })
-                    .AddScheme<AuthenticationSchemeOptions, IntegrationUserAuthenticationHandler>(
-                        IntegrationUserAuthenticationHandler.SchemeName,
-                        _ => { });
+                if (!useRealAuthentication)
+                {
+                    services.AddAuthentication(options =>
+                        {
+                            options.DefaultAuthenticateScheme = IntegrationUserAuthenticationHandler.SchemeName;
+                            options.DefaultChallengeScheme = IntegrationUserAuthenticationHandler.SchemeName;
+                            options.DefaultForbidScheme = IntegrationUserAuthenticationHandler.SchemeName;
+                        })
+                        .AddScheme<AuthenticationSchemeOptions, IntegrationUserAuthenticationHandler>(
+                            IntegrationUserAuthenticationHandler.SchemeName,
+                            _ => { });
+                }
 
                 fixtureBucket?.RegisterInstalledStorage(services);
                 configureServices?.Invoke(services);
@@ -126,12 +132,12 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
             .GetOrCreateAsync(CancellationToken.None).ConfigureAwait(false)).DeviceId;
     }
 
-    public HttpClient CreateCameraAgentClient()
+    public HttpClient CreateCameraAgentClient(Uri? baseAddress = null)
     {
         EnsureInitialized();
         return _agentFactory!.CreateClient(new WebApplicationFactoryClientOptions
         {
-            BaseAddress = _agentFactory.ClientOptions.BaseAddress,
+            BaseAddress = baseAddress ?? _agentFactory.ClientOptions.BaseAddress,
             AllowAutoRedirect = false
         });
     }
@@ -199,6 +205,8 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
         ["CameraAgent:RawIngressRoot"] = _storageRoot,
         // The shared host must never stop itself: a restart request is refused as unsupervised, wherever the tests run.
         ["CameraAgent:Restart:Supervised"] = "false",
+        // Keep in-process integration tests independent of public network time servers.
+        ["CameraAgent:TimeSync:Enabled"] = "false",
         ["Catalog:Root"] = _catalogFixture?.Root,
         ["Catalog:RequiredCatalogId"] = "hyg-v44-fixture",
         ["Catalog:RequiredPackageKind"] = "Fixture",
