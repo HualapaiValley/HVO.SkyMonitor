@@ -119,6 +119,8 @@ internal sealed partial class CameraAgentInstaller
         // The release is read and checked against its SHA256SUMS, its platform selected, and its archive verified before
         // the Docker daemon is contacted, so an unsupported architecture or tampered file fails with nothing yet mutated.
         var acquiredImage = await ReleaseAcquirer.AcquireImageAsync(request, cancellationToken).ConfigureAwait(false);
+        if (request.ScriptCompanionSha256 is { } scriptDigest)
+            ScriptDeployment.Admit(instanceId, scriptDigest, acquiredImage, uid, gid);
         request = ApplyReleaseImage(request, acquiredImage);
         if (request.Release is not null)
             _ = await PathPrograms.PlanAsync(paths, request.ProductionProductRoot, request.Release, string.Empty,
@@ -206,7 +208,8 @@ internal sealed partial class CameraAgentInstaller
         }
         if (silo && retained is { Completed: true, Manifest: { } completedManifest, Result: { } completedResult })
         {
-            var sameInputs = RequestIdentityMatches(retained.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
+            var sameInputs = completedManifest.ScriptCompanionSha256 == request.ScriptCompanionSha256 &&
+                RequestIdentityMatches(retained.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
             // A plan makes the run's refusals and reports what the run would verify; it starts no container (#1966 review).
             if (request.DryRun)
                 return SiloInstallation.PlanReRun(instanceId, sameInputs, completedManifest, completedResult, warnings);
@@ -215,7 +218,8 @@ internal sealed partial class CameraAgentInstaller
             var current = await ReadRetainedAsync(paths, cancellationToken).ConfigureAwait(false);
             if (current is not { Completed: true, Manifest: { } currentManifest, Result: { } currentResult })
                 throw new InstallerException("The installation changed while this re-run was starting; run it again.");
-            sameInputs = RequestIdentityMatches(current.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
+            sameInputs = currentManifest.ScriptCompanionSha256 == request.ScriptCompanionSha256 &&
+                RequestIdentityMatches(current.State.RequestSha256, identityRequest, instanceId, acquiredImage?.VerifiedRelease);
             var verifiedRuntime = await SiloInstallation.ReRunAsync(docker, paths, instanceId, sameInputs, currentManifest, currentResult, warnings, cancellationToken)
                 .ConfigureAwait(false);
             var token = await CameraAgentLifecycleManager.ReadInstallationVerificationTokenAsync(paths, currentManifest, cancellationToken)
@@ -336,6 +340,7 @@ internal sealed partial class CameraAgentInstaller
                 (existingManifest.Product != "HVO.SkyMonitor" ||
                  existingManifest.Component != DeploymentComponent.CameraAgent ||
                  existingManifest.InstanceId != instanceId ||
+                 existingManifest.ScriptCompanionSha256 != request.ScriptCompanionSha256 ||
                  existingManifest.InstallationId != installationId ||
                  existingManifest.ApplicationIdentity != applicationIdentity ||
                  existingManifest.ProductRoot != paths.ProductRoot ||
@@ -563,7 +568,7 @@ internal sealed partial class CameraAgentInstaller
             {
                 // Authenticated readiness for the Silo layout: the store, binding, private listener and data root verify,
                 // and the first-boot pause is still durable and in force through startup and owner bootstrap.
-                var verification = await SiloInstallation.VerifyAsync(docker, paths, instanceId, siloIdentity!, image, cancellationToken)
+                var verification = await SiloInstallation.VerifyAsync(docker, paths, instanceId, siloIdentity!, image, manifest, cancellationToken)
                     .ConfigureAwait(false);
                 if (verification.Readiness == "not-ready")
                     throw new InstallerException("The Silo runtime is not ready: its data-root headroom or archive store failed verification.");
@@ -1010,7 +1015,8 @@ internal sealed partial class CameraAgentInstaller
             previous?.DeepSkyCatalog,
             previous?.PreviousDeepSkyCatalog,
             previous?.HasPreviousDeepSkySelection ?? false,
-            silo);
+            silo,
+            request.ScriptCompanionSha256);
     }
 
     internal static InstallationResult CreateInstalledResult(
@@ -1402,6 +1408,14 @@ internal sealed partial class CameraAgentInstaller
                 request.SiloArchiveBucket,
                 request.SiloArchiveCaFile,
                 request.SiloArchiveCredentialFile
+            })));
+        }
+        if (request.ScriptCompanionSha256 is not null)
+        {
+            sha256 = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                request = sha256,
+                request.ScriptCompanionSha256
             })));
         }
         if (request.IlluminationMode is not null)

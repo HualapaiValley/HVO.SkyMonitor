@@ -85,7 +85,7 @@ internal sealed partial class CameraAgentLifecycleManager
         if (intent is null)
         {
             await ValidateComposeAuthorityAsync(docker, compose, manifest, cancellationToken).ConfigureAwait(false);
-            var verification = await SiloInstallation.VerifyAsync(docker, paths, receipt.InstanceId, silo, manifest.Image, cancellationToken)
+            var verification = await SiloInstallation.VerifyAsync(docker, paths, receipt.InstanceId, silo, manifest.Image, manifest, cancellationToken)
                 .ConfigureAwait(false);
             var application = await docker.InspectContainerAsync(compose.ContainerName, cancellationToken).ConfigureAwait(false);
             var storage = await docker.InspectContainerAsync(siloName, cancellationToken).ConfigureAwait(false);

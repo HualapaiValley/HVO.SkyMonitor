@@ -36,6 +36,7 @@ internal sealed partial class CameraAgentLifecycleManager
         uint uid,
         uint gid,
         TextWriter error,
+        Func<Guid, uint, byte[]> readScriptBinding,
         CancellationToken cancellationToken)
     {
         var kind = request.Operation!.Value;
@@ -94,6 +95,8 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             signedImage = await CheckReleaseCandidateAsync(manifest, docker, signedImage, cancellationToken).ConfigureAwait(false);
         }
+        if (imageChange && manifest.ScriptCompanionSha256 is not null)
+            ScriptDeployment.VerifyImageChange(request, manifest, resumed, signedImage, readScriptBinding);
         if (kind == LifecycleOperationKind.Upgrade && resumed?.MutationStarted != true && manifest.Silo is not null)
         {
             var container = await docker.InspectContainerAsync(compose.ContainerName, cancellationToken).ConfigureAwait(false);

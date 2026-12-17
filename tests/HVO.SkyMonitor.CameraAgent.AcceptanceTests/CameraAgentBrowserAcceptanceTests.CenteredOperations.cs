@@ -20,12 +20,26 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var token = deadline.Token;
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
+        try
+        {
+            await WarmUpCenteredCaptureAsync(token).ConfigureAwait(false);
+            // Creation and disposal have no cancellation overload. Always await cleanup and
+            // do not start a measured host if the deadline elapsed during disposal.
+            token.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException exception) when (token.IsCancellationRequested && !TestContext.CancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Waiting for the first VirtualSky acquisition and warm-up shutdown for {CenteredOperationsFixture.CameraId}.", exception);
+        }
+
         var fixture = new CenteredOperationsFixture();
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
             prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
-        // Surface configuration errors before browser navigation tries to read the configured graph.
-        await host.Services.GetRequiredService<CameraAgentConfigurationInitializer>().StartAsync(token).ConfigureAwait(false);
-        Assert.IsTrue(host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>().IsConfigured);
+        var accessor = host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>();
+        var configuration = await accessor.WaitForConfigurationAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(accessor.IsConfigured);
+        Assert.AreEqual(CenteredOperationsFixture.CameraId, configuration.CenteredExposure?.CameraId);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new() { BaseURL = host.BaseAddress.AbsoluteUri }).ConfigureAwait(false);
@@ -130,6 +144,21 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await Assertions.Expect(page.GetByText("The selected profile uses legacy presentation.", new() { Exact = false })).ToBeVisibleAsync().ConfigureAwait(false);
         await Assertions.Expect(page.GetByRole(AriaRole.Link, new() { Name = "Processing executions", Exact = true })).ToBeVisibleAsync().ConfigureAwait(false);
         Assert.AreEqual(0, await page.GetByRole(AriaRole.Region, new() { Name = "Acquisition and buffer" }).CountAsync().ConfigureAwait(false));
+    }
+
+    // As in #1928, prime the first VirtualSky dispatch in a disposable host. Cold startup can
+    // exceed the 50 ms shutter tolerance. The measured host still has exactly five attempts
+    // and its own camera, journal and Silo, with no replacement for a late exposure.
+    private static async Task WarmUpCenteredCaptureAsync(CancellationToken token)
+    {
+        var fixture = new CenteredOperationsFixture();
+        await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
+            prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        await fixture.StartAsync(host.Root, token).ConfigureAwait(false);
+        var reader = host.Services.GetRequiredService<ICenteredExposureRuntimeReader>();
+        while ((await reader.ReadCurrentAsync(fixture.Camera, token).ConfigureAwait(false)).AcquisitionHead is null)
+            await Task.Delay(100, token).ConfigureAwait(false);
     }
 
     private static string RevisionLink(CenteredView view) => CenteredViewLinks.Revision(

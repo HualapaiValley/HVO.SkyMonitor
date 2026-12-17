@@ -307,13 +307,14 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     private static SiloStagedState ParseState(string state) => (SiloStagedState)Array.IndexOf(StateNames, state);
 
+    private readonly SiloDatabase _database = new(path, Format, SiloPublicationState.BindingMetadata(binding));
+
     public string Path { get; } = path;
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
         var metadata = BindingMetadata(binding);
-        await CheckBeforeOpenAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(Path, cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenForInitializationAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
         await EnsureSchemaAsync(connection, Format, metadata, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, null, """
             INSERT INTO journal_head(head_key, writer_generation, generation, sequence) VALUES(1, 1, 0, 0)
@@ -332,7 +333,7 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
         ["storage_binding_id"] = binding.BindingId
     };
 
-    public ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken) => OpenAsync(Path, cancellationToken);
+    public ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken) => _database.OpenExistingAsync(cancellationToken);
 
     private long Now() => clock.GetUtcNow().ToUnixTimeMilliseconds();
 

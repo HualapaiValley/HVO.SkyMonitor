@@ -668,10 +668,12 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
         index.ReopenViewAsync(stores, streamId, referenceCaptureId, baseId, revisionId, cancellationToken);
 
     /// <summary>
-    /// Rebuild an empty index from durable records (#1965 5.3, 7.5). The live catalog, including committed pages in its
-    /// WAL, is first proven to be this instance's own supported catalog on a copy, so a foreign or newer one is refused
-    /// untouched. The new index is built aside, published as a complete <c>.replacement</c>, and swapped in by rename;
-    /// <see cref="SiloCatalogFiles.Recover"/> finishes or discards any interruption. Replay starts at the newest trusted
+    /// Rebuild an index from durable records (#1965 5.3, 7.5). Validate all existing catalog images,
+    /// including committed WAL pages, before replay and again before replacement. A valid journal
+    /// prefix cannot establish ownership of unrelated objects, including <c>sqliteXforeign</c> in a
+    /// previously accepted v1 database. Refuse those inputs with their original durable files intact.
+    /// The new index is built separately and published as a sealed <c>.replacement</c>.
+    /// Recovery checks every surviving image before continuing. Replay starts at the newest trusted
     /// anchor whose exact version verifies, falls back to older ones, and otherwise starts at generation 1. With the
     /// writer's evidence, nothing past its committed head is adopted and a P3 awaiting its first P4 is recovered under
     /// P3 recovery rather than as settled history.
@@ -687,19 +689,23 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
         SiloVerifier.ValidateMetadataReadLimit(options.MaximumCheckpointBytes, nameof(options.MaximumCheckpointBytes));
         var target = root.IndexDatabasePath;
         var metadata = SiloPublicationState.BindingMetadata(binding);
+        cancellationToken.ThrowIfCancellationRequested();
+        SiloFileLease.RequireIdle(target);
         await SiloCatalogFiles.RecoverAsync(target, SiloCatalogIndex.Format, metadata, cancellationToken).ConfigureAwait(false);
-        await SiloSqlite.InspectAsync(target, SiloCatalogIndex.Format, metadata, root.Root.Path, cancellationToken).ConfigureAwait(false);
+        var original = SiloCatalogFiles.Capture(target, includeBuilder: false);
+        using (SiloFileLease.Replace(target))
+            original.RequireUnchanged();
         var building = SiloCatalogFiles.Building(target);
-        SiloCatalogFiles.DeleteWithSidecars(building);
         var writer = options.Writer;
         var bound = SiloJournalBound.Of(writer);
         string startKind;
         SiloJournalPosition? anchor;
-        try
+        // Failed or interrupted builds retain their scratch. Only a subsequent, fully proven recovery
+        // can remove it. Never unlink an unverified file that raced into the builder's place.
         {
             using (var index = new SiloCatalogIndex(building, binding, clock))
             {
-                await index.InitializeAsync(cancellationToken).ConfigureAwait(false);
+                await index.InitializeAsync(building: true, cancellationToken).ConfigureAwait(false);
                 var walker = new SiloJournalWalker(options.JournalSource, binding, witness);
                 var start = await ChooseStartAsync(walker, binding, trust, bound, options.MaximumCheckpointBytes, cancellationToken)
                     .ConfigureAwait(false);
@@ -729,22 +735,26 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
                 await index.EvaluatePublicationsAsync(stores, null, retryClosed: false, cancellationToken).ConfigureAwait(false);
                 await index.SealForReplacementAsync(cancellationToken).ConfigureAwait(false);
             }
+            var sealedFiles = SiloCatalogFiles.Capture(target);
+            if (File.Exists(building + "-wal") || File.Exists(building + "-journal") || File.Exists(building + "-shm") ||
+                !await SiloSqlite.InspectAsync(building, SiloCatalogIndex.Format, metadata, root.Root.Path, cancellationToken).ConfigureAwait(false))
+                throw new InvalidDataException("The rebuilt Silo catalog did not seal as a single supported database.");
+            using var live = SiloFileLease.Replace(target);
+            using var exclusive = SiloFileLease.Replace(building);
+            using var replacement = SiloFileLease.Replace(SiloCatalogFiles.Replacement(target));
+            sealedFiles.RequireUnchanged();
+            original.RequireUnchanged();
             DurableSync.File(building);
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(building, SiloCatalogFiles.Replacement(target));
             DurableSync.Directory(root.Root.Path);
         }
-        finally
-        {
-            SiloCatalogFiles.DeleteWithSidecars(building);
-        }
-        // From here a complete replacement exists; any interruption is finished by Recover.
+        // Replay may take a long time. Re-prove every input, including the sealed replacement,
+        // before the first destructive operation, just as for recovery after a process interruption.
+        var ready = SiloCatalogFiles.Capture(target);
         faults?.Hit(SiloFaultPoint.AfterReplacementReady);
-        if (File.Exists(target))
-        {
-            SiloCatalogFiles.Retire(target);
-        }
-        faults?.Hit(SiloFaultPoint.AfterTargetRetired);
-        SiloCatalogFiles.Recover(target);
+        ready.RequireUnchanged();
+        await SiloCatalogFiles.RecoverAsync(target, SiloCatalogIndex.Format, metadata, faults, cancellationToken).ConfigureAwait(false);
         using var rebuilt = new SiloCatalogIndex(target, binding, clock);
         await rebuilt.InitializeAsync(cancellationToken).ConfigureAwait(false);
         return new(startKind, anchor, await rebuilt.ReadAuthorityAsync(cancellationToken).ConfigureAwait(false));

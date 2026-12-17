@@ -21,7 +21,8 @@ internal sealed record ComposeFiles(
     string RigProfileVersion,
     string ScheduleSchemaVersion,
     string ScheduleState,
-    string? ReplayRunnerContainerName);
+    string? ReplayRunnerContainerName,
+    string? ScriptCompanionSha256 = null);
 
 internal static class ComposeDeployment
 {
@@ -360,6 +361,8 @@ services:
             ResourceLimitsPlaceholder,
             CameraAgentContainerResources.RenderLimits(resources ?? CameraAgentContainerResources.Legacy),
             StringComparison.Ordinal);
+        if (request.ScriptCompanionSha256 is { } digest)
+            template = ScriptDeployment.Attach(template, instanceId, digest);
         if (!passwordAuthorityEnabled)
         {
             template = template.Replace(
@@ -439,7 +442,8 @@ services:
                 configuration.ScheduleState,
                 request.ReplayProfile == CameraAgentReplayProfile.LocalRunner
                     ? $"hvo-skymonitor-{compactId}-replay"
-                    : null),
+                    : null,
+                request.ScriptCompanionSha256),
             Path.Combine(outputPaths.ConfigRoot, "camera-module.json"),
             configuration.Json,
             settings,

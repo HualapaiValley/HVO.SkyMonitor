@@ -338,7 +338,12 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         var path = source.PhysicalState.Resolve(marker.StoreId + ".db");
         var current = Volatile.Read(ref _index);
         var exists = File.Exists(path);
-        if (current is not null && current.Matches(marker) && exists) return current;
+        if (current is not null && current.Matches(marker) && exists)
+        {
+            // A marker describes the configured store. It cannot vouch for a changed file.
+            await current.VerifyExistingAsync(cancellationToken).ConfigureAwait(false);
+            return current;
+        }
         Volatile.Write(ref _index, null);
         if (!create && !exists) return null;
         foreach (var suffix in new[] { "-wal", "-shm", "-journal" })

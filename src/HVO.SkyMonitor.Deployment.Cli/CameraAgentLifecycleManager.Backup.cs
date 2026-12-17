@@ -829,7 +829,7 @@ internal sealed partial class CameraAgentLifecycleManager
                 Manifest.RuntimeUid, Manifest.RuntimeGid, cancellationToken,
                 allowQuarantinedReadiness: AllowQuarantinedReadiness).ConfigureAwait(false);
             if (Manifest.Silo is { } installed)
-                await SiloInstallation.VerifyAsync(Docker, Paths, Manifest.InstanceId, installed, Manifest.Image, cancellationToken)
+                await SiloInstallation.VerifyAsync(Docker, Paths, Manifest.InstanceId, installed, Manifest.Image, Manifest, cancellationToken)
                     .ConfigureAwait(false);
             await RestoreCaptureAsync(Lifecycle, Paths, Manifest, operation, LifecycleControlToken, cancellationToken).ConfigureAwait(false);
             return verified;

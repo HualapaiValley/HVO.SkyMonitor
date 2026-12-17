@@ -389,6 +389,8 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
         _writer.Dispose();
     }
 
+    private readonly SiloDatabase _database = new(path, Format, SiloPublicationState.BindingMetadata(binding));
+
     public string Path { get; } = path;
 
     public SiloStorageBinding Binding { get; } = binding;
@@ -397,12 +399,21 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
     /// Prove any interrupted replacement belongs to this instance before finishing or discarding it, refuse a foreign or
     /// newer catalog (judging committed WAL pages on a copy, so nothing is written), then create or prove the schema.
     /// </summary>
-    public async ValueTask InitializeAsync(CancellationToken cancellationToken)
+    public ValueTask InitializeAsync(CancellationToken cancellationToken) => InitializeAsync(false, cancellationToken);
+
+    internal async ValueTask InitializeAsync(bool building, CancellationToken cancellationToken)
     {
         var metadata = SiloPublicationState.BindingMetadata(Binding);
-        await SiloCatalogFiles.RecoverAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
-        await CheckBeforeOpenAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(Path, cancellationToken).ConfigureAwait(false);
+        if (building)
+        {
+            // A new replay has no predecessors. Never apply live recovery rules to nested scratch names.
+            SiloFiles.CreateNew(Path);
+        }
+        else
+        {
+            await SiloCatalogFiles.RecoverAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
+        }
+        using var connection = await OpenForInitializationAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
         await EnsureSchemaAsync(connection, Format, metadata, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, null, """
             INSERT INTO catalog_cursor(cursor_key, generation, sequence) VALUES(1, 0, 0) ON CONFLICT(cursor_key) DO NOTHING;
@@ -411,7 +422,7 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
             """, cancellationToken, ("$now", clock.GetUtcNow().ToUnixTimeMilliseconds())).ConfigureAwait(false);
     }
 
-    internal ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken) => OpenAsync(Path, cancellationToken);
+    internal ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken) => _database.OpenExistingAsync(cancellationToken);
 
     private long Now() => clock.GetUtcNow().ToUnixTimeMilliseconds();
 
@@ -512,9 +523,11 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
         {
             using var command = connection.CreateCommand();
             command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not 0L)
+                throw new IOException("Silo could not checkpoint the replacement catalog.");
             command.CommandText = "PRAGMA journal_mode = DELETE;";
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not "delete")
+                throw new IOException("Silo could not seal the replacement catalog.");
         }, cancellationToken).ConfigureAwait(false);
     }
 }

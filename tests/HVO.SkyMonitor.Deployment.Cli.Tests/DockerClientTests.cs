@@ -8,6 +8,53 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 [TestCategory("Unit")]
 public sealed class DockerClientTests
 {
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task ComposeAsync_UsesInstanceEnvironmentForConfigAndLifecycleCommands()
+    {
+        var directory = Directory.CreateTempSubdirectory("hvo-compose-");
+        string[] names = ["PATH", "CAMERAAGENT_IMAGE", "HVO_SILO_IMAGE", "HVO_CONFIG_ROOT", "HVO_SCRIPT_COMPANION", "COMPOSE_PROFILES"];
+        var previous = names.ToDictionary(static name => name, Environment.GetEnvironmentVariable, StringComparer.Ordinal);
+        var ct = CancellationToken.None;
+        try
+        {
+            var executable = Path.Combine(directory.FullName, "docker");
+            await File.WriteAllTextAsync(executable, """
+                #!/bin/sh
+                if [ "$1" = context ]; then
+                    printf '%s\n' unix:///tmp/hvo-no-docker.sock
+                    exit
+                fi
+                [ "$3 $4 $6 $8" = 'compose --project-name --env-file --file' ] || exit 1
+                [ -z "${HVO_SILO_IMAGE+x}${HVO_CONFIG_ROOT+x}${HVO_SCRIPT_COMPANION+x}${COMPOSE_PROFILES+x}" ] || exit 2
+                IFS= read -r setting < "$7"
+                printf '%s:%s\n' "${10}" "${CAMERAAGENT_IMAGE-${setting#CAMERAAGENT_IMAGE=}}"
+                """, ct);
+            File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Environment.SetEnvironmentVariable("PATH", directory.FullName + Path.PathSeparator + previous["PATH"]);
+            foreach (var name in names.Skip(1)) Environment.SetEnvironmentVariable(name, "conflicting-caller-value");
+
+            var image = "sha256:" + new string('a', 64);
+            var docker = new DockerClient(new ProcessRunner());
+            foreach (var file in new[] { "previous.env", "candidate.env", "instance.env" })
+            {
+                var environment = Path.Combine(directory.FullName, file);
+                await File.WriteAllTextAsync(environment, $"CAMERAAGENT_IMAGE={image}\n", ct);
+                foreach (var command in new[] { "config", "up", "stop" })
+                {
+                    var result = await docker.ComposeAsync("compose.yml", environment, "instance", [command], ct);
+                    Assert.AreEqual($"{command}:{image}", result.StandardOutput.Trim());
+                }
+            }
+        }
+        finally
+        {
+            foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value);
+            directory.Delete(recursive: true);
+        }
+    }
+
     /// <summary>
     /// The image store a plan names a release's image for (#1384): <c>docker info</c> reports the containerd image store
     /// as a containerd snapshotter driver type, and the classic store reports none.

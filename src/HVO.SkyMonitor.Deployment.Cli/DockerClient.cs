@@ -595,13 +595,15 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         string projectName,
         IReadOnlyList<string> command,
         CancellationToken cancellationToken,
-        string? overrideFile = null)
+        string? overrideFile = null,
+        string? projectDirectory = null)
     {
         var arguments = new List<string>
         {
             "compose", "--project-name", projectName, "--env-file", environmentFile, "--file", composeFile
         };
         if (overrideFile is not null) arguments.AddRange(["--file", overrideFile]);
+        if (projectDirectory is not null) arguments.AddRange(["--project-directory", projectDirectory]);
         arguments.AddRange(command);
         return RunDockerAsync(arguments, cancellationToken);
     }
@@ -612,11 +614,13 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         ImageInstallationIdentity imageIdentity,
         uint uid,
         uint gid,
+        string? expectedDeepSkyRoot,
         CancellationToken cancellationToken)
     {
         var result = await RunDockerAsync(["container", "inspect", compose.ContainerName], cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(result.StandardOutput);
         var container = document.RootElement[0];
+        ScriptDeployment.Verify(container, paths, compose.ScriptCompanionSha256, uid, gid, expectedDeepSkyRoot);
         var config = container.GetProperty("Config");
         var host = container.GetProperty("HostConfig");
         var mounts = container.GetProperty("Mounts").EnumerateArray().ToArray();
@@ -665,6 +669,7 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
                 ["container", "inspect", compose.ContainerName], cancellationToken).ConfigureAwait(false);
             using var document = JsonDocument.Parse(result.StandardOutput);
             var container = document.RootElement[0];
+            ScriptDeployment.Verify(container, paths, compose.ScriptCompanionSha256, uid, gid, expectedDeepSkyRoot);
             var state = container.GetProperty("State");
             var config = container.GetProperty("Config");
             var host = container.GetProperty("HostConfig");

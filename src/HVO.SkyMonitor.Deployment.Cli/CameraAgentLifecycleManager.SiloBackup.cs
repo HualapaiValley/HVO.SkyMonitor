@@ -194,7 +194,7 @@ internal sealed partial class CameraAgentLifecycleManager
             throw InstallerException.Refused("A new Silo backup requires the installed CameraAgent to be running so it can drain and prove its cutoff.");
 
         await ValidateComposeAuthorityAsync(docker, compose, manifest, cancellationToken).ConfigureAwait(false);
-        await SiloInstallation.VerifyAsync(docker, paths, manifest.InstanceId, silo, manifest.Image, cancellationToken).ConfigureAwait(false);
+        await SiloInstallation.VerifyAsync(docker, paths, manifest.InstanceId, silo, manifest.Image, manifest, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<(IReadOnlyList<SiloBackupVersion> Versions, SiloBackupVersion Fence, string? ArchiveReplicationKey)> StopSiloForBackupAsync(

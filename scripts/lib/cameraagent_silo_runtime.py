@@ -1,16 +1,23 @@
 """Local Docker ownership and exact-version S3 reads for the disposable qualifier."""
 
+from collections import deque
+from contextlib import contextmanager, nullcontext
 import datetime as dt
+import fcntl
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import stat
 import subprocess
+import sys
+import threading
 import time
 from urllib.parse import quote, urlencode
 import xml.etree.ElementTree as ET
@@ -116,31 +123,449 @@ def docker_failure(args, returncode, stderr):
     return f"{message}: {detail[:4096]}" if detail else message
 
 
-class Commands:
-    def __init__(self, seconds):
-        self.deadline = time.monotonic() + seconds
+_RUN_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM)
+_active_run_signal_guard = None
 
-    def run(self, args, *, env=None, data=None, cwd=None, seconds=30, log=None):
-        remaining = self.deadline - time.monotonic()
-        require(remaining > 0, "command deadline elapsed")
-        docker = Path(args[0]).name == "docker"
-        with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE if log is None else log,
-                              stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
-                              text=True, start_new_session=True) as child:
+
+class _RunSignalGuard:
+    def __init__(self):
+        self.handlers = {}
+        self.pending = deque()
+        self.defer_depth = 1
+        self.active = True
+        self.install_error = None
+
+    def __call__(self, signum, frame):
+        if not self.active:
+            self.handlers[signum](signum, frame)
+        elif self.defer_depth:
+            self.pending.append((signum, frame))
+        else:
+            # Latch before calling code that can raise. Unwinding a failed
+            # handshake or communicate must already be safe from another stop.
+            self.defer_depth = 1
+            self.handlers[signum](signum, frame)
+            self.defer_depth = 0
+
+    def replay(self, *, draining=False):
+        first_error = None
+        while self.pending:
+            signum, frame = self.pending.popleft()
             try:
-                result, stderr = child.communicate(data, timeout=min(seconds, remaining))
-            except BaseException:
+                if draining or self.defer_depth:
+                    self.handlers[signum](signum, frame)
+                else:
+                    self(signum, frame)
+            except BaseException as error:
+                if not draining:
+                    raise
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    @contextmanager
+    def interruptible(self, scope):
+        with scope():
+            previous = self.defer_depth
+            try:
+                if previous == 1:
+                    self.replay()
+                self.defer_depth = previous - 1
+                if previous == 1:
+                    # Catch a delivery latched as the first replay returned,
+                    # before the store that made the window interruptible.
+                    self.replay()
+                yield
+            finally:
+                self.defer_depth = previous
+
+    @contextmanager
+    def defer(self):
+        previous = self.defer_depth
+        try:
+            self.defer_depth = previous + 1
+            yield
+        except BaseException:
+            # Keep a failing interruptible operation latched until its
+            # window closes. A nested deferred section keeps its own depth.
+            self.defer_depth = previous or 1
+            raise
+        else:
+            if previous == 0:
+                self.replay()
+            self.defer_depth = previous
+            if previous == 0:
+                self.replay()
+
+
+def _install_run_handlers(guard, action, index=0):
+    if index == len(_RUN_SIGNALS):
+        return action(guard)
+
+    signum = _RUN_SIGNALS[index]
+    previous = signal.getsignal(signum)
+    if isinstance(previous, _RunSignalGuard) and not previous.active:
+        previous = previous.handlers[signum]
+    if not callable(previous):
+        return _install_run_handlers(guard, action, index + 1)
+
+    guard.handlers[signum] = previous
+    # CPython checks pending signals before replacing a handler. Protect
+    # each attempt with its successor, including the entry to the finally.
+    # Four attempts cover up to three interruptions without a retry loop.
+    try:
+        try:
+            try:
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
+                    signal.signal(signum, guard)
+                    return _install_run_handlers(guard, action, index + 1)
+                except BaseException as error:
+                    if guard.install_error is None:
+                        guard.install_error = error
+                    raise
+                finally:
+                    signal.signal(signum, previous)
+            finally:
+                if signal.getsignal(signum) is not previous:
+                    signal.signal(signum, previous)
+        finally:
+            if signal.getsignal(signum) is not previous:
+                signal.signal(signum, previous)
+    finally:
+        if signal.getsignal(signum) is not previous:
+            signal.signal(signum, previous)
+
+
+def _run_signal_guard(action):
+    global _active_run_signal_guard
+    if threading.current_thread() is not threading.main_thread():
+        return action(_RunSignalGuard())
+    if _active_run_signal_guard is not None:
+        with _active_run_signal_guard.defer():
+            return action(_active_run_signal_guard)
+
+    guard = _RunSignalGuard()
+    failure = None
+
+    def invoke(guard):
+        global _active_run_signal_guard
+        nonlocal failure
+        _active_run_signal_guard = guard
+        try:
+            return action(guard)
+        except BaseException as error:
+            failure = error
+
+    try:
+        result = _install_run_handlers(guard, invoke)
+    except BaseException as error:
+        if failure is None:
+            failure = guard.install_error if guard.install_error is not None else error
+    finally:
+        # Even after exhausting restore attempts a remaining wrapper must
+        # still deliver subsequent signals to the original handler.
+        guard.active = False
+        _active_run_signal_guard = None
+    try:
+        guard.replay(draining=True)
+    except BaseException as error:
+        if failure is None:
+            failure = error
+    if failure is not None:
+        raise failure
+    return result
+
+
+class _CommandProcess(subprocess.Popen):
+    """Use Popen's pipe setup and communication with a bounded POSIX exec handshake."""
+
+    def __init__(self, deadline, timeout, interruptible, defer):
+        self.returncode = None
+        self.pid = None
+        self._pidfd = None
+        self._observed_returncode = None
+        self.stdin = self.stdout = self.stderr = None
+        self.deadline = deadline
+        self.timeout = timeout
+        self.interruptible = interruptible
+        self.defer = defer
+
+    def launch(self, args, *, env, cwd, data, log, docker):
+        super().__init__(
+            args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if log is None else log,
+            stderr=subprocess.PIPE if docker else subprocess.DEVNULL if log is None else log,
+            text=True, start_new_session=True)
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(self.args, self.timeout)
+        return remaining
+
+    def _execute_child(self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env,
+                       startupinfo, creationflags, shell, p2cread, p2cwrite, c2pread, c2pwrite,
+                       errread, errwrite, restore_signals, gid, gids, uid, umask,
+                       start_new_session, process_group):
+        # Commands passes an argument vector and uses CPython's POSIX fork/exec
+        # primitive. Disable vfork so the parent gets the PID even if the
+        # child stalls before setsid or exec. No Python hook runs in the child.
+        sys.audit("subprocess.Popen", args[0], args, cwd, env)
+        program = os.fsencode(args[0])
+        search = ((program,) if os.path.dirname(program) else
+                  tuple(os.path.join(os.fsencode(directory), program) for directory in os.get_exec_path(env)))
+        environment = None
+        if env is not None:
+            environment = []
+            for key, value in env.items():
+                key = os.fsencode(key)
+                if b"=" in key:
+                    raise ValueError("illegal environment variable name")
+                environment.append(key + b"=" + os.fsencode(value))
+
+        # CPython 3.14 removed the explicit vfork flag. On Linux, requesting
+        # the existing group ID disables vfork without changing credentials.
+        fork_options = (False,) if sys.version_info < (3, 14) else ()
+        if not fork_options and sys.platform == "linux":
+            real, effective, saved = os.getresgid()
+            require(real == effective == saved, "bounded command launch needs matching group IDs")
+            gid = effective
+
+        # Commands owns cancellation. Popen's courtesy wait on SIGINT could
+        # reap a leader before Commands has killed the remaining group.
+        self._sigint_wait_secs = -1
+        error_read = None
+        try:
+            error_read, error_write = os.pipe()
+            try:
+                if error_write < 3:
+                    replacement = fcntl.fcntl(error_write, fcntl.F_DUPFD_CLOEXEC, 3)
+                    os.close(error_write)
+                    error_write = replacement
+                self.pid = subprocess._fork_exec(
+                    args, search, close_fds, (error_write,), cwd, environment,
+                    p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,
+                    error_read, error_write, restore_signals, start_new_session,
+                    process_group, gid, gids, uid, umask, None, *fork_options)
+                # Finish handing the close-on-exec descriptor to FileIO
+                # before replaying any stop.
+                self._pidfd = io.FileIO("command pidfd", opener=lambda *_: os.pidfd_open(self.pid, 0))
+                self._child_created = True
+            finally:
+                os.close(error_write)
+            self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
+
+            # Only fd/PID registration is deferred. EOF means exec closed the
+            # close-on-exec pipe, or the child died. A payload reports failure.
+            payload = bytearray()
+            with self.interruptible(), selectors.PollSelector() as selector:
+                selector.register(error_read, selectors.EVENT_READ)
+                while len(payload) <= 50000:
+                    if not selector.select(self.remaining()):
+                        continue
+                    chunk = os.read(error_read, 50001 - len(payload))
+                    if not chunk:
+                        break
+                    payload.extend(chunk)
+        finally:
+            if error_read is not None:
+                os.close(error_read)
+        if payload:
+            self._raise_exec_error(payload, cwd)
+
+    def _raise_exec_error(self, payload, cwd):
+        # CPython's child reports exception name, hex errno and failure stage.
+        try:
+            kind, code, stage = payload.split(b":", 2)
+            error = int(code, 16)
+        except ValueError:
+            raise subprocess.SubprocessError("invalid child exec error") from None
+        if error:
+            path = self.args[0]
+            if stage.startswith(b"noexec"):
+                path = cwd if stage == b"noexec:chdir" else None
+            raise OSError(error, os.strerror(error), path)
+        if kind == b"ValueError":
+            raise ValueError(os.fsdecode(stage))
+        raise subprocess.SubprocessError(os.fsdecode(stage))
+
+    def _waitid(self, flags):
+        if self._pidfd is None:
+            # Registration failed after fork. Only a waitable child of this
+            # process may be signaled, and only while its PID is unreaped.
+            return os.waitid(os.P_PID, self.pid, os.WEXITED | flags)
+        return os.waitid(os.P_PIDFD, self._pidfd.fileno(), os.WEXITED | flags)
+
+    def _publish_exit(self):
+        # ECHILD after our own interrupted reap must retain the saved status.
+        # Without an observation (e.g. SIGCHLD ignored) follow Popen's default.
+        self.returncode = 0 if self._observed_returncode is None else self._observed_returncode
+        if self._pidfd is not None:
+            self._pidfd.close()
+
+    def _wait_for_exit(self, flags=0):
+        try:
+            info = self._waitid(os.WNOWAIT | flags)
+        except ChildProcessError:
+            self._publish_exit()
+            return False
+        if info is None:
+            return False
+        self._observed_returncode = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+        return True
+
+    def _reap_observed(self):
+        # Keep the observation across an exception after the kernel reaps.
+        with self.defer():
+            try:
+                self._waitid(os.WNOHANG)
+            except ChildProcessError:
+                pass
+            self._publish_exit()
+
+    def _try_wait(self, wait_flags):
+        # Popen holds _waitpid_lock and expects a waitpid-format status.
+        if self.returncode is None and self._wait_for_exit(wait_flags):
+            self._reap_observed()
+        code = self.returncode
+        if code is None:
+            return 0, 0
+        return self.pid, code << 8 if code >= 0 else -code
+
+    def _internal_poll(self, _deadstate=None):
+        # Popen.poll and Popen.__del__ bypass _try_wait by default.
+        if self.returncode is None:
+            with self.defer():
+                if self._waitpid_lock.acquire(False):
+                    try:
+                        if self.returncode is None:
+                            self._try_wait(os.WNOHANG)
+                    except OSError:
+                        if _deadstate is not None:
+                            return _deadstate
+                        raise
+                    finally:
+                        self._waitpid_lock.release()
+        return self.returncode
+
+    def _wait(self, timeout):
+        # Use the same protected nonblocking lock handoff for poll and wait.
+        # Sleep outside it so a live child cannot defer a stop indefinitely.
+        if timeout is not None and timeout < 0 and self.returncode is None:
+            # Popen calls _wait even when its SIGINT grace period is zero.
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        end = None if timeout is None else time.monotonic() + timeout
+        delay = 0.0005
+        while self._internal_poll() is None:
+            delay = min(delay * 2, 0.05)
+            if end is not None:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                time.sleep(min(delay, remaining))
+            else:
+                time.sleep(delay)
+        return self.returncode
+
+    def terminate_and_reap(self):
+        if self.pid is None:
+            return
+        with self.defer(), self._waitpid_lock:
+            if self.returncode is not None:
+                return
+            exited = self._wait_for_exit(os.WNOHANG)
+            if self.returncode is not None:  # ECHILD, including an interrupted reap
+                return
+            if not exited:
+                self._kill_group()
+                try:
+                    if self._pidfd is None:
+                        os.kill(self.pid, signal.SIGKILL)
+                    else:
+                        signal.pidfd_send_signal(self._pidfd.fileno(), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                child.wait()
-                raise
-            if child.returncode:
-                raise QualificationError(docker_failure(args, child.returncode, stderr) if docker else
-                                         f"{Path(args[0]).name} command failed (exit {child.returncode})")
-            return result
+                if not self._wait_for_exit():
+                    return
+            # An exited leader still pins its group until reaped. Kill any
+            # pipe holders, including helpers started during the direct kill.
+            self._kill_group()
+            self._reap_observed()
+
+    def _kill_group(self):
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def close_pipes(self):
+        if self.returncode is not None and self._pidfd is not None:
+            self._pidfd.close()
+        for stream in (self.stdin, self.stdout, self.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+
+class Commands:
+    """Run commands with one timeout for launch and communication."""
+
+    def __init__(self, seconds, *, command_scope=None):
+        self.deadline = time.monotonic() + seconds
+        self.command_scope = command_scope
+
+    def run(self, args, *, env=None, data=None, cwd=None, seconds=30, log=None):
+        start = time.monotonic()
+        require(self.deadline > start, "command deadline elapsed")
+        timeout = min(seconds, self.deadline - start)
+        deadline = start + timeout
+        docker = Path(args[0]).name == "docker"
+        scope = self.command_scope() if self.command_scope is not None else nullcontext((nullcontext, nullcontext))
+
+        def execute(guard):
+            failure = None
+            try:
+                with scope as (scope_interruptible, _):
+                    def interruptible():
+                        return guard.interruptible(scope_interruptible)
+
+                    child = _CommandProcess(deadline, timeout, interruptible, guard.defer)
+                    try:
+                        child.launch(args, env=env, cwd=cwd, data=data, log=log, docker=docker)
+                        with interruptible():
+                            try:
+                                result, stderr = child.communicate(data, timeout=child.remaining())
+                            except BaseException as error:
+                                # Save the operation's failure before leaving the
+                                # interruptible window and entering owned cleanup.
+                                failure = error
+                    except BaseException as error:
+                        if failure is None:
+                            failure = error
+                    finally:
+                        try:
+                            if child.pid is not None and child.returncode is None:
+                                child.terminate_and_reap()
+                        finally:
+                            child.close_pipes()
+                    if failure is None:
+                        if child.returncode:
+                            raise QualificationError(docker_failure(args, child.returncode, stderr) if docker else
+                                                     f"{Path(args[0]).name} command failed (exit {child.returncode})")
+                        return result
+            except BaseException:
+                # A scoped stop can also raise as the command scope exits.
+                # Preserve the failure that already ended the operation.
+                if failure is None:
+                    raise
+            if isinstance(failure, subprocess.TimeoutExpired):
+                failure.timeout = timeout
+            try:
+                raise failure
+            finally:
+                failure = None
+
+        return _run_signal_guard(execute)
 
 
 def silo_cgroup_memory(item, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):

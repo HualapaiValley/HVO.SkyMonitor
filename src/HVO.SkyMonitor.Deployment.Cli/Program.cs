@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Runtime.InteropServices;
+using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 using HVO.SkyMonitor.Deployment.Contracts;
 using HVO.SkyMonitor.Deployment.Wizard;
 
@@ -64,7 +65,41 @@ internal static class Program
             context.Cancel = true;
             cancellation.Cancel();
         });
+        if (args is ["prepare-script-companion" or "internal-script-companion", ..])
+            return await ScriptCommandAsync(args, ScriptProvisioning.Prepare, ScriptExecutor.RunAsync,
+                cancellation.Token).ConfigureAwait(false);
         return await RunAsync(args, ProgramServices.Production, cancellation.Token).ConfigureAwait(false);
+    }
+
+    internal static async Task<int> ScriptCommandAsync(string[] args, Func<Guid, string> prepare,
+        Func<Guid, string, CancellationToken, Task> execute, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (args.Length < 2 || !Guid.TryParseExact(args[1], "N", out var instance) || instance == Guid.Empty)
+                return (int)InstallerExitCode.Usage;
+            if (args is ["prepare-script-companion", _])
+            {
+                var bindingDigest = prepare(instance);
+                if (!ScriptBinding.IsHash(bindingDigest)) throw new InvalidDataException();
+                Console.WriteLine(bindingDigest);
+            }
+            else if (args is ["internal-script-companion", _, var digest])
+                await execute(instance, digest, cancellationToken).ConfigureAwait(false);
+            else
+                return (int)InstallerExitCode.Usage;
+            return (int)InstallerExitCode.Done;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return (int)InstallerExitCode.Interrupted;
+        }
+        catch (Exception exception) when (exception is InstallerException or InvalidDataException or IOException or
+            UnauthorizedAccessException or JsonException or PlatformNotSupportedException or System.Net.Sockets.SocketException)
+        {
+            await Console.Error.WriteLineAsync("Script companion unavailable. Verify the approved installation, identity and delegated service.").ConfigureAwait(false);
+            return (int)InstallerExitCode.Refused;
+        }
     }
 
     /// <summary>

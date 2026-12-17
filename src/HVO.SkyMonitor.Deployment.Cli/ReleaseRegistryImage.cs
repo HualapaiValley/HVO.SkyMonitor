@@ -180,7 +180,11 @@ internal static class ReleaseRegistryImage
                 $"The CameraAgent image {release.DigestReference} in its registry is not labelled as CameraAgent {release.Version} " +
                 $"from commit {release.Commit}, created {release.Created}, as release {release.ReleaseTag} requires. Nothing was pulled.");
         }
-        return (identity, release with { ImageIds = [.. new[] { digest, manifestDigest, configDigest }.Distinct(StringComparer.Ordinal)] },
+        return (identity, release with
+        {
+            ImageIds = [.. new[] { digest, manifestDigest, configDigest }.Distinct(StringComparer.Ordinal)],
+            NativeManifestDigest = manifestDigest
+        },
             CameraAgentImageLabels.Label(labels, CameraAgentImageLabels.ConfigurationDefaultsLabel));
     }
 

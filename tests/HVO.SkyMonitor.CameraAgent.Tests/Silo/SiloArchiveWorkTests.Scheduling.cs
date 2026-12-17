@@ -685,18 +685,34 @@ public sealed partial class SiloArchiveWorkTests
 
     [TestMethod]
     [DoNotParallelize]
-    public async Task PrefixLagReadFailurePreservesVerificationStateAndRecovers()
+    public Task PrefixLagReadFailurePreservesVerificationStateAndRecovers() =>
+        VerifyPrefixReadFailureAsync(schemaDrift: false);
+
+    [TestMethod]
+    [DoNotParallelize]
+    public Task PrefixVerificationRefusesPublicationSchemaDriftAndRecoversFromCleanCopy() =>
+        VerifyPrefixReadFailureAsync(schemaDrift: true);
+
+    private async Task VerifyPrefixReadFailureAsync(bool schemaDrift)
     {
         const string lagName = "camera_agent.silo.archive.prefix.lag";
+        const string misses = "camera_agent.silo.archive.exact_version.misses";
+        const int gaugeReadUnavailable = 7394;
         long? lag = null;
+        Action? onJournalMiss = null;
         using var listener = new MeterListener
         {
             InstrumentPublished = (instrument, meterListener) =>
             {
-                if (instrument.Name == lagName) meterListener.EnableMeasurementEvents(instrument);
+                if (instrument.Meter.Name == CaptureProcessingTelemetry.MeterName && instrument.Name is lagName or misses)
+                    meterListener.EnableMeasurementEvents(instrument);
             }
         };
-        listener.SetMeasurementEventCallback<long>((_, value, _, _) => lag = value);
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            if (instrument.Name == lagName) lag = value;
+            else if (tags is [{ Key: "kind", Value: "journal" }]) onJournalMiss?.Invoke();
+        });
         listener.Start();
 
         var token = TestContext.CancellationToken;
@@ -713,48 +729,101 @@ public sealed partial class SiloArchiveWorkTests
             new(3, "restore", 2, new Dictionary<string, long> { ["capture-sequence"] = 3L << 40 }, first.Position, first.Sha256),
             token).ConfigureAwait(false);
         using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
-        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        var logger = new OrbitalTestLogger<SiloArchiveWorker>();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, logger);
         var pending = await worker.RunCycleAsync(token).ConfigureAwait(false);
         Assert.AreEqual("pending", pending.State);
         Assert.AreEqual("archive-journal-version-pending", pending.Reason);
-        listener.RecordObservableInstruments();
-        Assert.AreEqual(1L, lag);
+        Assert.AreEqual(1L, ReadLag());
+        Assert.DoesNotContain(gaugeReadUnavailable, logger.EventIds);
 
-        var injected = false;
-        fixture.BeforeProfileCheckAsync = async requestToken =>
+        var index = new SiloArchiveIndex(source.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
+        var prefix = await index.ReadPrefixAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(first.Position, prefix.Position);
+        Assert.AreEqual(first.Sha256, prefix.Sha256);
+        var path = source.State.Path;
+        var root = source.PhysicalState.Path;
+        var clean = SiloDatabaseOwnershipTests.Capture(root);
+        if (schemaDrift)
         {
-            // The prefix proof ran before this request. Its missing-version retry is
-            // deferred, so only the telemetry count will read journal_operations now.
-            using var writer = await SiloSqlite.OpenAsync(source.State.Path, requestToken).ConfigureAwait(false);
-            await SiloSqlite.ExecuteAsync(writer, null, "ALTER TABLE journal_operations RENAME TO unavailable_operations;", requestToken)
-                .ConfigureAwait(false);
-            injected = true;
-        };
-        try
-        {
-            Assert.AreEqual(pending, await worker.RunCycleAsync(token).ConfigureAwait(false));
-            Assert.IsTrue(injected);
-            listener.RecordObservableInstruments();
-            Assert.AreEqual(1L, lag, "A transient read failure keeps the last good sample.");
-        }
-        finally
-        {
-            fixture.BeforeProfileCheckAsync = null;
-            if (injected)
+            // The worker reopens the writer head after profile verification, even on a deferred retry.
+            Dictionary<string, byte[]>? drifted = null;
+            fixture.BeforeProfileCheckAsync = async requestToken =>
             {
-                using var writer = await SiloSqlite.OpenAsync(source.State.Path, CancellationToken.None).ConfigureAwait(false);
-                await SiloSqlite.ExecuteAsync(writer, null, "ALTER TABLE unavailable_operations RENAME TO journal_operations;", CancellationToken.None)
-                    .ConfigureAwait(false);
+                await SiloDatabaseOwnershipTests.ExecuteAsync(path,
+                    "ALTER TABLE journal_operations RENAME TO unavailable_operations;", requestToken).ConfigureAwait(false);
+                drifted = SiloDatabaseOwnershipTests.Capture(root);
+            };
+            try
+            {
+                var failed = await worker.RunCycleAsync(token).ConfigureAwait(false);
+                Assert.IsNotNull(drifted);
+                Assert.AreEqual("failed", failed.State);
+                Assert.AreEqual("archive-configuration-or-evidence-invalid", failed.Reason);
+                Assert.AreEqual(1L, ReadLag());
+                Assert.AreEqual(prefix, await index.ReadPrefixAsync(token).ConfigureAwait(false));
+                var refusal = await Assert.ThrowsExactlyAsync<SiloFormatRefusedException>(
+                    () => source.State.ReadHeadAsync(token).AsTask()).ConfigureAwait(false);
+                Assert.AreEqual("a drifted schema", refusal.Found);
+                SiloDatabaseOwnershipTests.AssertUnchanged(root, drifted);
+            }
+            finally
+            {
+                fixture.BeforeProfileCheckAsync = null;
+            }
+
+            // Only this quiescent disposable fixture is restored. Keep the drifted image separate.
+            var copy = Path.Combine(silo.RootPath, "clean.db");
+            await File.WriteAllBytesAsync(copy, clean[path], token).ConfigureAwait(false);
+            using (SiloFileLease.Replace(path))
+            {
+                foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
+                {
+                    Assert.IsFalse(clean.ContainsKey(path + suffix));
+                    Assert.IsFalse(File.Exists(path + suffix));
+                }
+                File.Move(path, Path.Combine(silo.RootPath, "drifted.db"));
+                File.Move(copy, path);
+            }
+        }
+        else
+        {
+            // A missing journal version is reported synchronously after both head reads.
+            // Reserve the valid file then, so only the cross-generation gauge read is busy.
+            SiloFileLease? busy = null;
+            onJournalMiss = () => busy ??= SiloFileLease.Replace(path);
+            try
+            {
+                silo.Clock.Advance(TimeSpan.FromSeconds(2));
+                Assert.AreEqual(pending, await worker.RunCycleAsync(token).ConfigureAwait(false));
+                Assert.Contains(gaugeReadUnavailable, logger.EventIds);
+                Assert.IsNotNull(busy);
+                await Assert.ThrowsExactlyAsync<IOException>(() =>
+                    source.State.CountSegmentsBetweenAsync(prefix.Position, opening.Position, token).AsTask()).ConfigureAwait(false);
+                Assert.AreEqual(1L, ReadLag(), "A transient read failure keeps the last good sample.");
+            }
+            finally
+            {
+                onJournalMiss = null;
+                busy?.Dispose();
             }
         }
 
+        SiloDatabaseOwnershipTests.AssertUnchanged(root, clean);
+        Assert.AreEqual(prefix, await index.ReadPrefixAsync(token).ConfigureAwait(false));
+        Assert.AreEqual(1L, await source.State.CountSegmentsBetweenAsync(prefix.Position, opening.Position, token).ConfigureAwait(false));
         fixture.Replicate(store, opening);
-        silo.Clock.Advance(TimeSpan.FromSeconds(2));
+        silo.Clock.Advance(TimeSpan.FromSeconds(4));
         Assert.AreEqual("reachable", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
-        listener.RecordObservableInstruments();
-        Assert.AreEqual(0L, lag);
-        var index = new SiloArchiveIndex(source.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
+        Assert.AreEqual(0L, ReadLag());
         Assert.AreEqual((opening.Position, opening.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
+
+        long? ReadLag()
+        {
+            lag = null;
+            listener.RecordObservableInstruments();
+            return lag;
+        }
     }
 
     [TestMethod]

@@ -117,7 +117,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             .ReadOutputByArtifactIdAsync(savedId, CancellationToken.None).ConfigureAwait(false);
         Assert.IsNotNull(savedOutput);
         CollectionAssert.Contains(savedOutput.Artifact.SourceArtifactIds.ToArray(), presentation.Presentation.ManifestArtifactId);
-        var savedBytes = await File.ReadAllBytesAsync(Path.Combine(host.Root, savedOutput.PayloadRelativePath)).ConfigureAwait(false);
+        await using var download = await context.APIRequest.GetAsync(savedUrl.AbsoluteUri).ConfigureAwait(false);
+        Assert.AreEqual(200, download.Status);
+        var savedBytes = await download.BodyAsync().ConfigureAwait(false);
         Assert.AreEqual(savedOutput.Artifact.ChecksumSha256, PayloadChecksum.ComputeSha256(savedBytes));
         await ScreenshotAsync("frozen-stack-saved").ConfigureAwait(false);
         var candidateHref = await page.Locator(".source-list a[href^='/transients/']").GetAttributeAsync("href").ConfigureAwait(false);

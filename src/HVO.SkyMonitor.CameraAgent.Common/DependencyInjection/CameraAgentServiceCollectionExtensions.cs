@@ -55,6 +55,26 @@ public static class CameraAgentServiceCollectionExtensions
         _ = SiloInstalledSettings.ReadHostConfiguration(configuration);
     }
 
+    internal static void AddScriptTask(IServiceCollection services, IConfiguration configuration,
+        string? selector, bool installed)
+    {
+        if (selector is not null)
+        {
+            services.AddSingleton(provider => new InstalledScriptClient(selector, provider.GetRequiredService<TimeProvider>(),
+                provider.GetRequiredService<ILogger<InstalledScriptClient>>()));
+            services.AddHostedService(provider => provider.GetRequiredService<InstalledScriptClient>());
+            services.AddSingleton<ILocalAutomationPeriodicTaskAdapter>(provider => new CustomScriptTaskAdapter(
+                provider.GetRequiredService<InstalledScriptClient>(), provider.GetRequiredService<TimeProvider>()));
+        }
+        else
+        {
+            // Installed profiles never accept script content from writable settings, including when the marker is missing.
+            var scripts = services.AddOptions<CustomScriptOptions>();
+            if (!installed) scripts.Bind(configuration.GetSection("CameraAgent:CustomScripts"));
+            services.AddSingleton<ILocalAutomationPeriodicTaskAdapter, CustomScriptTaskAdapter>();
+        }
+    }
+
     public static IServiceCollection AddCameraAgentInfrastructure(
         this IServiceCollection services,
         IConfiguration configuration,
@@ -299,8 +319,8 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton<ILocalAutomationPeriodicTaskAdapter, HVO.SkyMonitor.CameraAgent.Common.Deployment.CameraAgentRestartAutomationAdapter>();
         services.AddSingleton<LocalAutomationTelemetry>();
         services.AddSingleton<ILocalAutomationCaptureSequenceSource, DeploymentContinuityCaptureSequenceSource>();
-        services.AddOptions<CustomScriptOptions>().Bind(configuration.GetSection("CameraAgent:CustomScripts"));
-        services.AddSingleton<ILocalAutomationPeriodicTaskAdapter, CustomScriptTaskAdapter>();
+        AddScriptTask(services, configuration, Environment.GetEnvironmentVariable("HVO_SCRIPT_COMPANION"),
+            installed: Environment.GetEnvironmentVariable("HVO_KEY_PER_FILE_DIRECTORY") == "/run/hvo-secrets");
         services.AddSingleton<EnvironmentalLocalAutomationTaskRegistry>();
         services.AddSingleton<ILocalAutomationTaskRegistry, LocalAutomationTaskRegistry>();
         services.AddSingleton<LocalAutomationWindowPlanner>();
