@@ -50,6 +50,18 @@ internal sealed class ProcessRunner(int? maximumOutputCharacters = null) : IProc
             process.StartInfo.ArgumentList.Add(argument);
         }
         process.StartInfo.Environment.Remove("HVO_GITHUB_TOKEN");
+        if (fileName == "docker" && arguments is ["--host", _, "compose", "--project-name", ..])
+        {
+            // Managed Compose reads instance values from its explicit --env-file. The shell takes precedence
+            // otherwise, even when the same files were authenticated with a prior Compose invocation.
+            var environment = process.StartInfo.Environment;
+            foreach (var name in environment.Keys.Where(static name =>
+                         name == "CAMERAAGENT_IMAGE" || name.StartsWith("HVO_", StringComparison.Ordinal) ||
+                         name.StartsWith("COMPOSE_", StringComparison.Ordinal)).ToArray())
+            {
+                environment.Remove(name);
+            }
+        }
 
         try
         {

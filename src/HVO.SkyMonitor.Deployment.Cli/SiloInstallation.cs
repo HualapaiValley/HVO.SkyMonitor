@@ -222,12 +222,22 @@ internal static class SiloInstallation
     /// bucket, store or credential fails here. Headroom and the optional archive are reported, not thrown, so the caller
     /// decides readiness.
     /// </summary>
+    public static Task<SiloVerification> VerifyAsync(
+        DockerClient docker,
+        InstallationPaths paths,
+        Guid instanceId,
+        SiloInstallationIdentity silo,
+        ImageInstallationIdentity application,
+        CancellationToken cancellationToken)
+        => VerifyAsync(docker, paths, instanceId, silo, application, null, cancellationToken);
+
     public static async Task<SiloVerification> VerifyAsync(
         DockerClient docker,
         InstallationPaths paths,
         Guid instanceId,
         SiloInstallationIdentity silo,
         ImageInstallationIdentity application,
+        InstanceManifest? installation,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(application);
@@ -252,7 +262,7 @@ internal static class SiloInstallation
             .ConfigureAwait(false);
         await docker.EnsureSiloDataRootExclusiveAsync(expectedRoot, container, cancellationToken).ConfigureAwait(false);
         var (access, secret) = ReadWriterCredential(paths);
-        var cameraAgent = await VerifyApplicationAsync(docker, paths, instanceId, silo, application, cancellationToken).ConfigureAwait(false);
+        var cameraAgent = await VerifyApplicationAsync(docker, paths, instanceId, silo, application, installation, cancellationToken).ConfigureAwait(false);
         var verified = SiloRuntimeProfile.ParseScriptResult(
             await docker.RunInApplicationNetworkAsync(cameraAgent.Id, observed.ImageId!, platform.Platform, observed.User!, instanceId,
                 SiloRuntimeProfile.VerifyBindingScript(silo.Bucket, silo.MarkerVersionId,
@@ -425,7 +435,7 @@ internal static class SiloInstallation
         CancellationToken cancellationToken)
     {
         var silo = AdmitReRun(instanceId, sameInputs, manifest, result);
-        var verification = await VerifyAsync(docker, paths, instanceId, silo, manifest.Image, cancellationToken).ConfigureAwait(false);
+        var verification = await VerifyAsync(docker, paths, instanceId, silo, manifest.Image, manifest, cancellationToken).ConfigureAwait(false);
         if (verification.Readiness == "not-ready")
             throw InstallerException.Refused(
                 "This Silo-layout instance is installed but not ready: its data-root headroom is below the reserve or its archive store " +
@@ -662,10 +672,11 @@ internal static class SiloInstallation
     /// </summary>
     private static async Task<ApplicationContainerObservation> VerifyApplicationAsync(
         DockerClient docker, InstallationPaths paths, Guid instanceId, SiloInstallationIdentity silo, ImageInstallationIdentity application,
+        InstanceManifest? installation,
         CancellationToken cancellationToken)
     {
         var project = ComposeDeployment.ContainerNameFor(instanceId);
-        var observed = await docker.ObserveApplicationContainerAsync(project, cancellationToken).ConfigureAwait(false)
+        var observed = await docker.ObserveApplicationContainerAsync(project, installation, cancellationToken).ConfigureAwait(false)
             ?? throw InstallerException.Refused("CameraAgent is not running: its container does not exist.");
         if (!observed.Running)
             throw InstallerException.Refused("CameraAgent is not running.");

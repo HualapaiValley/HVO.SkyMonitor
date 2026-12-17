@@ -352,7 +352,10 @@ public sealed class OwnerRecoveryManagerTests
 
         internal static async Task<RecoveryFixture> CreateAsync(bool silo = false)
         {
-            var root = Path.Combine(Path.GetTempPath(), $"hvo-or-{Guid.NewGuid():N}"[..15]);
+            // The full socket path includes a UUID and the production directory layout.
+            // Use a short absolute root so TMPDIR cannot exceed Linux's 107-byte limit.
+            var root = Path.Combine("/tmp", Path.GetRandomFileName());
+            Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             var instanceId = Guid.NewGuid();
             var paths = InstallationPaths.Create(root, instanceId, HygV44.CatalogId);
             foreach (var directory in new[]

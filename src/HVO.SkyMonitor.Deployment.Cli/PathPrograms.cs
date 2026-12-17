@@ -35,6 +35,8 @@ internal static partial class PathPrograms
         }
     }
 
+    internal static ReleaseAsset InstallerAsset(VerifiedRelease release) => Asset(release, "hvo-sky-install");
+
     private static ReleaseAsset Asset(VerifiedRelease release, string name)
         => release.Manifest.Assets.SingleOrDefault(asset => asset.Name == $"{name}-{Runtime}" &&
                asset.Kind == (name == "hvo-sky" ? "cli" : "installer") && asset.Platform == Runtime)

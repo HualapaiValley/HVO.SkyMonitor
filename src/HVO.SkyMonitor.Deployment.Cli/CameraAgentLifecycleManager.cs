@@ -42,11 +42,13 @@ internal sealed partial class CameraAgentLifecycleManager
         CancellationToken cancellationToken,
         TextWriter? output = null,
         TextWriter? error = null,
-        Func<string?, ReleaseImageSource?, string, CancellationToken, Task<AcquiredImage?>>? acquireReleaseImage = null)
+        Func<string?, ReleaseImageSource?, string, CancellationToken, Task<AcquiredImage?>>? acquireReleaseImage = null,
+        Func<Guid, uint, byte[]>? readScriptBinding = null)
     {
         SiloLayoutAdmitted.Value = AdmitsSiloLayout(request.Operation);
         var result = await ExecuteCoreAsync(request, processRunner, lifecycleClientFactory, ownerClientFactory,
-            uid, gid, output, error, acquireReleaseImage ?? ReleaseAcquirer.AcquireImageAsync, cancellationToken).ConfigureAwait(false);
+            uid, gid, output, error, acquireReleaseImage ?? ReleaseAcquirer.AcquireImageAsync,
+            readScriptBinding ?? ScriptDeployment.ReadInstalledBinding, cancellationToken).ConfigureAwait(false);
         if (result.Plan is null || request.InstanceId is not { } id ||
             request.Operation is not (LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback or
                 LifecycleOperationKind.Uninstall or LifecycleOperationKind.Reinstall or LifecycleOperationKind.Purge)) return result;
@@ -63,6 +65,7 @@ internal sealed partial class CameraAgentLifecycleManager
         Func<Uri, ICameraAgentLifecycleClient>? lifecycleClientFactory, Func<Uri, IOwnerBootstrapClient>? ownerClientFactory,
         uint uid, uint gid, TextWriter? output, TextWriter? error,
         Func<string?, ReleaseImageSource?, string, CancellationToken, Task<AcquiredImage?>> acquireReleaseImage,
+        Func<Guid, uint, byte[]> readScriptBinding,
         CancellationToken cancellationToken)
     {
         request.Validate();
@@ -174,6 +177,7 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         var docker = new DockerClient(processRunner);
         var compose = ComposeFrom(paths, manifest, result);
+        VerifyRetainedCompanion();
         // An image change, and a backup that restarts the instance, read which limits Docker enforces from the same
         // docker info read (#1357).
         var capabilities = request.Operation is LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback or LifecycleOperationKind.Backup
@@ -190,7 +194,8 @@ internal sealed partial class CameraAgentLifecycleManager
         // Every refusal that can be decided before the first write is decided here, for the command and its plan alike,
         // so a refusal says truthfully that nothing changed (#1315).
         (signedImage, var imported, var hostLimits, var candidateAlreadyActive) = await AdmitBeforeWritingAsync(
-                request, paths, manifest, compose, docker, capabilities, signedImage, processRunner, uid, gid, error, cancellationToken)
+                request, paths, manifest, compose, docker, capabilities, signedImage, processRunner, uid, gid, error,
+                readScriptBinding, cancellationToken)
             .ConfigureAwait(false);
         var written = ReadWrittenState(paths);
         try
@@ -244,6 +249,15 @@ internal sealed partial class CameraAgentLifecycleManager
                 installationVerificationToken = await ReadInstallationVerificationTokenAsync(paths, manifest, cancellationToken)
                     .ConfigureAwait(false);
             }
+            if (request.Operation is LifecycleOperationKind.Upgrade or LifecycleOperationKind.Rollback)
+            {
+                if (manifest.ScriptCompanionSha256 != compose.ScriptCompanionSha256)
+                    throw ScriptDeployment.InvalidAttachment();
+                VerifyRetainedCompanion();
+                if (manifest.ScriptCompanionSha256 is not null)
+                    ScriptDeployment.VerifyImageChange(request, manifest, request.Resume ? retainedOperation : null,
+                        signedImage, readScriptBinding);
+            }
             return request.Operation switch
             {
                 LifecycleOperationKind.Upgrade => await ChangeImageAsync(
@@ -282,6 +296,19 @@ internal sealed partial class CameraAgentLifecycleManager
                     ? OperationLock.AcquireExisting(path, cancellationToken: cancellationToken)
                     : OperationLock.Acquire(path, cancellationToken: cancellationToken);
             }
+        }
+
+        void VerifyRetainedCompanion()
+        {
+            if (manifest.ScriptCompanionSha256 is not { } digest ||
+                request.Operation is not (LifecycleOperationKind.Reinstall or LifecycleOperationKind.Rollback or LifecycleOperationKind.Upgrade))
+                return;
+            ScriptReplacement.VerifyRetained(compose, manifest.InstanceId, digest);
+            // A pre-commit resume authenticates the operation's saved target pair during staging.
+            if (request.Operation == LifecycleOperationKind.Rollback && manifest.PreviousImage is not null &&
+                !(request.Resume && retainedOperation is
+                { Kind: LifecycleOperationKind.Rollback, MutationStarted: true, Phase: not LifecycleOperationPhase.Committed }))
+                ScriptReplacement.VerifyRetained(ScriptReplacement.RollbackFiles(paths.InstanceRoot, compose), manifest.InstanceId, digest);
         }
     }
 
@@ -411,11 +438,36 @@ internal sealed partial class CameraAgentLifecycleManager
         var operationRoot = Path.Combine(paths.OperationsRoot, "lifecycle", operation.OperationId.ToString("D"));
         var previousManifestPath = Path.Combine(operationRoot, "previous-instance-manifest.json");
         var previousResultPath = Path.Combine(operationRoot, "previous-installation-result.json");
+        var previousEnvironmentPath = Path.Combine(operationRoot, "previous.env");
+        var previousComposePath = Path.Combine(operationRoot, "previous-compose.yml");
+        string? originalEnvironment = null;
+        string? originalCompose = null;
         if (operation.MutationStarted && operation.Phase != LifecycleOperationPhase.Committed)
         {
             (manifest, installationResult) = await ReadRecoverySnapshotAsync(
                 paths, operation, previousManifestPath, previousResultPath, cancellationToken).ConfigureAwait(false);
-            await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
+            if (!File.Exists(previousEnvironmentPath) || !File.Exists(previousComposePath))
+                throw new InstallerException("The retained image operation is missing its exact Compose recovery records.");
+            var recoveryCompose = compose with { ComposeFile = previousComposePath, EnvironmentFile = previousEnvironmentPath };
+            // Resolve relative Compose paths as they will resolve after restoring to the live directory.
+            var projectDirectory = Path.GetDirectoryName(compose.ComposeFile)!;
+            if (manifest.ScriptCompanionSha256 != compose.ScriptCompanionSha256)
+                throw ScriptDeployment.InvalidAttachment();
+            originalEnvironment = await File.ReadAllTextAsync(previousEnvironmentPath, cancellationToken).ConfigureAwait(false);
+            if (manifest.ScriptCompanionSha256 is { } digest)
+            {
+                ScriptReplacement.VerifyRetained(recoveryCompose, manifest.InstanceId, digest);
+                var renderedImage = await docker.ComposeAsync(previousComposePath, previousEnvironmentPath,
+                    compose.ProjectName, ["config", "--images", "cameraagent"], cancellationToken, projectDirectory: projectDirectory)
+                    .ConfigureAwait(false);
+                if (renderedImage.StandardOutput.Trim() != manifest.Image.ImageId ||
+                    (rollback && !HasCanonicalImageDeclaration(originalEnvironment, manifest.Image.ImageId)))
+                    throw InstallerException.Refused("The retained Compose recovery image differs from the admitted script companion image.");
+            }
+            await ValidateComposeAuthorityAsync(docker, recoveryCompose, manifest, cancellationToken, projectDirectory).ConfigureAwait(false);
+            originalCompose = await File.ReadAllTextAsync(previousComposePath, cancellationToken).ConfigureAwait(false);
+            if (!rollback)
+                await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
         }
         if (operation is { MutationStarted: true, Phase: LifecycleOperationPhase.Committed })
         {
@@ -635,30 +687,31 @@ internal sealed partial class CameraAgentLifecycleManager
         expectedOwnerState ??= installationResult.OwnerBootstrapState;
         var allowOwnerStateProgression = allowLegacyOwnerStateProgression ||
                                          expectedOwnerState == "owner-password-change-required";
-        operation = await RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
+        // A pre-commit rollback resume must keep its recovery journal intact until saved-pair authentication succeeds.
+        var deferJournal = rollback && operation.MutationStarted;
+        if (!deferJournal)
+            operation = await RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         SafeFileSystem.CreateOwnerDirectory(Path.Combine(paths.OperationsRoot, "lifecycle"));
         SafeFileSystem.CreateOwnerDirectory(operationRoot);
-        var previousEnvironmentPath = Path.Combine(operationRoot, "previous.env");
-        var previousComposePath = Path.Combine(operationRoot, "previous-compose.yml");
-        if (operation.MutationStarted && (!File.Exists(previousEnvironmentPath) || !File.Exists(previousComposePath)))
-            throw new InstallerException("The retained image operation is missing its exact Compose recovery records.");
-        var originalEnvironment = operation.MutationStarted
-            ? await File.ReadAllTextAsync(previousEnvironmentPath, cancellationToken).ConfigureAwait(false)
-            : await File.ReadAllTextAsync(compose.EnvironmentFile, cancellationToken).ConfigureAwait(false);
-        var originalCompose = operation.MutationStarted
-            ? await File.ReadAllTextAsync(previousComposePath, cancellationToken).ConfigureAwait(false)
-            : await File.ReadAllTextAsync(compose.ComposeFile, cancellationToken).ConfigureAwait(false);
+        originalEnvironment ??= await File.ReadAllTextAsync(compose.EnvironmentFile, cancellationToken).ConfigureAwait(false);
+        originalCompose ??= await File.ReadAllTextAsync(compose.ComposeFile, cancellationToken).ConfigureAwait(false);
         var rollbackRoot = Path.Combine(paths.DeploymentStateRoot, "rollback");
         var retainedRollbackEnvironment = Path.Combine(rollbackRoot, "previous.env");
         var retainedRollbackCompose = Path.Combine(rollbackRoot, "previous-compose.yml");
-        if (rollback && (!File.Exists(retainedRollbackEnvironment) || !File.Exists(retainedRollbackCompose)))
-            throw new InstallerException("The retained rollback image is missing its exact Compose configuration.");
-        if (rollback && !IsSha256(manifest.PreviousComposeModelSha256))
-            throw new InstallerException("The retained rollback image is missing its authenticated Compose model identity.");
         var priorRollbackEnvironment = Path.Combine(operationRoot, "prior-rollback.env");
         var priorRollbackCompose = Path.Combine(operationRoot, "prior-rollback-compose.yml");
         var absentRollbackEnvironment = Path.Combine(operationRoot, "prior-rollback.env.absent");
         var absentRollbackCompose = Path.Combine(operationRoot, "prior-rollback-compose.yml.absent");
+        // Before commit, the shared pair may already hold the rollback operation's outgoing model.
+        var rollbackSource = rollback && operation.MutationStarted
+            ? compose with { ComposeFile = priorRollbackCompose, EnvironmentFile = priorRollbackEnvironment }
+            : compose with { ComposeFile = retainedRollbackCompose, EnvironmentFile = retainedRollbackEnvironment };
+        if (rollback && (!File.Exists(rollbackSource.EnvironmentFile) || !File.Exists(rollbackSource.ComposeFile)))
+            throw new InstallerException("The retained rollback image is missing its exact Compose configuration.");
+        if (rollback && !IsSha256(manifest.PreviousComposeModelSha256))
+            throw new InstallerException("The retained rollback image is missing its authenticated Compose model identity.");
+        if (rollback && operation.MutationStarted && manifest.ScriptCompanionSha256 is { } rollbackDigest)
+            ScriptReplacement.VerifyRetained(rollbackSource, manifest.InstanceId, rollbackDigest);
         if (!File.Exists(priorRollbackEnvironment) && !File.Exists(absentRollbackEnvironment))
         {
             if (File.Exists(retainedRollbackEnvironment))
@@ -676,15 +729,15 @@ internal sealed partial class CameraAgentLifecycleManager
         var hadRollbackEnvironment = File.Exists(priorRollbackEnvironment);
         var hadRollbackCompose = File.Exists(priorRollbackCompose);
         var candidateEnvironment = rollback
-            ? ReplaceEnvironmentValue(await File.ReadAllTextAsync(retainedRollbackEnvironment, cancellationToken).ConfigureAwait(false), "CAMERAAGENT_IMAGE", candidate.ImageId)
+            ? await File.ReadAllTextAsync(rollbackSource.EnvironmentFile, cancellationToken).ConfigureAwait(false)
             : ReplaceEnvironmentValue(originalEnvironment, "CAMERAAGENT_IMAGE", candidate.ImageId);
         var stagedEnvironment = Path.Combine(operationRoot, "candidate.env");
         var stagedCompose = Path.Combine(operationRoot, "candidate-compose.yml");
         var sourceCompose = rollback
-            ? await File.ReadAllTextAsync(retainedRollbackCompose, cancellationToken).ConfigureAwait(false)
+            ? await File.ReadAllTextAsync(rollbackSource.ComposeFile, cancellationToken).ConfigureAwait(false)
             : originalCompose;
         // Upgrade replay authenticates this durable file while the predecessor still runs. Stage the final upgrade limits
-        // in one write. Rollback must first authenticate its retained Compose model before applying the current limits.
+        // in one write. Rollback authenticates the unmodified saved pair before applying the current limits.
         var candidateResources = rollback ? manifest.Resources : CameraAgentContainerResources.UpgradeTarget(manifest.Resources);
         var preparedCompose = rollback ? sourceCompose : CameraAgentContainerResources.WithLimits(
             sourceCompose, candidateResources!, manifest.Resources ?? CameraAgentContainerResources.Legacy);
@@ -699,6 +752,14 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             if (candidateComposeSha256 != manifest.PreviousComposeModelSha256)
                 throw new InstallerException("The retained rollback Compose model differs from its authenticated identity.");
+            var renderedImage = await docker.ComposeAsync(
+                candidateCompose.ComposeFile, candidateCompose.EnvironmentFile, candidateCompose.ProjectName,
+                ["config", "--images", "cameraagent"], cancellationToken).ConfigureAwait(false);
+            if (!HasCanonicalImageDeclaration(candidateEnvironment, candidate.ImageId) ||
+                renderedImage.StandardOutput.Trim() != candidate.ImageId)
+            {
+                throw new InstallerException("The retained rollback Compose image differs from the admitted predecessor image.");
+            }
             var limitedCompose = CameraAgentContainerResources.WithLimits(
                 sourceCompose, candidateResources ?? CameraAgentContainerResources.Legacy, recorded: null);
             if (!string.Equals(limitedCompose, sourceCompose, StringComparison.Ordinal))
@@ -710,11 +771,15 @@ internal sealed partial class CameraAgentLifecycleManager
                 candidateComposeSha256 = ComposeDeployment.ComputeSha256(renderedCandidate.StandardOutput);
             }
         }
+        if (deferJournal)
+            operation = await RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         var baseAddress = installationResult.Url;
         var lifecycle = CreateLifecycleClient(baseAddress, lifecycleClientFactory);
         var candidateLifecycle = lifecycle;
         if (operation.MutationStarted)
         {
+            if (rollback)
+                await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
             SafeFileSystem.WriteTextAtomic(compose.ComposeFile, originalCompose);
             SafeFileSystem.WriteTextAtomic(compose.EnvironmentFile, originalEnvironment);
             SafeFileSystem.FlushDirectoryChain(Path.GetDirectoryName(compose.ComposeFile)!, paths.ProductRoot);
@@ -1221,7 +1286,7 @@ internal sealed partial class CameraAgentLifecycleManager
             if (before.Exists)
             {
                 await docker.VerifyContainerOwnershipAsync(
-                    compose, paths, manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken)
+                    compose, paths, manifest.Image, manifest.RuntimeUid, manifest.RuntimeGid, manifest.DeepSkyCatalog?.InstallRoot, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -2514,6 +2579,9 @@ internal sealed partial class CameraAgentLifecycleManager
             throw InstallerException.Refused(CameraAgentStateContract.FreshInstallRequired);
 
         var siloLayout = string.Equals(manifest.ComponentSchemaVersion, SiloRuntimeProfile.ComponentSchemaVersion, StringComparison.Ordinal);
+        if (manifest.ScriptCompanionSha256 is { } digest &&
+            (!siloLayout || !CameraAgent.Common.Automation.Scripts.ScriptBinding.IsHash(digest) || manifest.RuntimeGid == 0))
+            throw new InstallerException("The retained script companion identity is invalid.");
         if (siloLayout && !(allowSiloLayout || SiloLayoutAdmitted.Value))
             throw InstallerException.Refused(SiloLayoutUnsupported);
         if (siloLayout ? !IsCanonicalSilo(manifest) : manifest.Silo is not null)
@@ -2710,22 +2778,79 @@ internal sealed partial class CameraAgentLifecycleManager
             manifest.ScheduleState,
             manifest.ReplayProfile == HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner
                 ? $"hvo-skymonitor-{compact}-replay"
-                : null);
+                : null,
+            manifest.ScriptCompanionSha256);
     }
 
     internal static string ReplaceEnvironmentValue(string environment, string key, string value)
     {
         var prefix = key + "=";
         var lines = environment.Split('\n');
-        var matches = 0;
-        for (var index = 0; index < lines.Length; index++)
-        {
-            if (!lines[index].StartsWith(prefix, StringComparison.Ordinal)) continue;
-            lines[index] = prefix + value;
-            matches++;
-        }
-        return matches == 1 ? string.Join('\n', lines) : throw new InstallerException($"Compose environment omitted unique {key}.");
+        var match = Array.FindIndex(lines, line => DeclaresEnvironmentKey(line, key));
+        if (match < 0 || !lines[match].StartsWith(prefix, StringComparison.Ordinal) ||
+            !IsSafePlainEnvironmentValue(lines[match].AsSpan(prefix.Length)) ||
+            Array.FindIndex(lines, match + 1, line => DeclaresEnvironmentKey(line, key)) >= 0)
+            throw new InstallerException($"Compose environment omitted unique {key}.");
+        lines[match] = prefix + value;
+        return string.Join('\n', lines);
     }
+
+    internal static bool HasCanonicalImageDeclaration(string environment, string imageId)
+        => environment.Split('\n')
+            .Where(line => DeclaresEnvironmentKey(line, "CAMERAAGENT_IMAGE"))
+            .Select(line => line.TrimEnd('\r'))
+            .SequenceEqual([$"CAMERAAGENT_IMAGE={imageId}"], StringComparer.Ordinal);
+
+    private static bool DeclaresEnvironmentKey(ReadOnlySpan<char> line, string key)
+        => !IsPlainNonMatchingAssignment(line, key) && CountEnvironmentKeyTokens(line, key) > 0;
+
+    // A column-0 identifier assignment whose value has no quote, comment, or bare CR cannot start another statement, open
+    // a multiline quote, or close an earlier one, so a key token inside its value (such as a product root path segment)
+    // is data rather than a declaration.
+    private static bool IsPlainNonMatchingAssignment(ReadOnlySpan<char> line, string key)
+    {
+        var separator = line.IndexOf('=');
+        if (separator <= 0) return false;
+        var name = line[..separator];
+        if (name.SequenceEqual(key) || !IsAsciiIdentifier(name)) return false;
+        return IsSafePlainEnvironmentValue(line[(separator + 1)..]);
+    }
+
+    private static bool IsSafePlainEnvironmentValue(ReadOnlySpan<char> value)
+    {
+        if (value.EndsWith('\r')) value = value[..^1];
+        return value.IndexOfAny("'\"`\r#") < 0;
+    }
+
+    private static bool IsAsciiIdentifier(ReadOnlySpan<char> name)
+    {
+        if (name.IsEmpty || !((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z') || name[0] == '_'))
+            return false;
+        foreach (var c in name)
+            if (!IsAsciiIdentifierChar(c)) return false;
+        return true;
+    }
+
+    private static int CountEnvironmentKeyTokens(ReadOnlySpan<char> line, string key)
+    {
+        // Compose can resume parsing after a quoted value, including on a line that starts inside the quote.
+        var count = 0;
+        for (var offset = 0; offset < line.Length;)
+        {
+            var relativeIndex = line[offset..].IndexOf(key, StringComparison.Ordinal);
+            if (relativeIndex < 0) break;
+            var index = offset + relativeIndex;
+            var end = index + key.Length;
+            if ((index == 0 || !IsAsciiIdentifierChar(line[index - 1])) &&
+                (end == line.Length || !IsAsciiIdentifierChar(line[end])))
+                count++;
+            offset = index + 1;
+        }
+        return count;
+    }
+
+    private static bool IsAsciiIdentifierChar(char c)
+        => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
 
     private static bool IsCanonicalImage(
         ImageInstallationIdentity? image,
@@ -2850,10 +2975,12 @@ internal sealed partial class CameraAgentLifecycleManager
         DockerClient docker,
         ComposeFiles compose,
         InstanceManifest manifest,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? projectDirectory = null)
     {
         var rendered = await docker.ComposeAsync(
-            compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["config"], cancellationToken).ConfigureAwait(false);
+            compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["config"], cancellationToken,
+            projectDirectory: projectDirectory).ConfigureAwait(false);
         if (ComposeDeployment.ComputeSha256(rendered.StandardOutput) != manifest.ComposeModelSha256)
         {
             throw new InstallerException("The retained Compose model differs from the authenticated instance manifest.");
