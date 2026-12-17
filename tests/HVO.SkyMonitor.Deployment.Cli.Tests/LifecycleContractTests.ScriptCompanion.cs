@@ -168,23 +168,50 @@ public sealed partial class LifecycleContractTests
             fixture.Uid, fixture.Gid, CancellationToken.None, readScriptBinding: (_, _) => binding);
     }
 
+    private const string ShadowImageId = "sha256:7777777777777777777777777777777777777777777777777777777777777777";
+    private const string ExportImageAssignment = "export CAMERAAGENT_IMAGE = " + ShadowImageId;
+    private const string ColonImageAssignment = "CAMERAAGENT_IMAGE: " + ShadowImageId;
+    private const string ExportColonImageAssignment = "export CAMERAAGENT_IMAGE : " + ShadowImageId;
+    private const string NbspImageAssignment = "\u00A0CAMERAAGENT_IMAGE\u00A0= " + ShadowImageId;
+    private const string BareImageDeclaration = "CAMERAAGENT_IMAGE";
+    private const string ExportBareImageDeclaration = "export\u00A0CAMERAAGENT_IMAGE\u3000# inherit";
+    private const string BomImageAssignment = "\uFEFF\u00A0CAMERAAGENT_IMAGE=" + ShadowImageId;
+
     [TestMethod]
     [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow(false, "valid")]
-    [DataRow(false, "corrupt-binding")]
-    [DataRow(false, "missing-binding")]
-    [DataRow(false, "changed-rollback-image")]
-    [DataRow(false, "duplicate-rollback-image")]
-    [DataRow(true, "valid")]
-    [DataRow(true, "corrupt-binding")]
-    [DataRow(true, "missing-binding")]
-    [DataRow(true, "corrupt-prior-compose")]
-    [DataRow(true, "missing-prior-environment")]
-    [DataRow(true, "changed-rollback-image")]
-    [DataRow(true, "duplicate-rollback-image")]
-    [DataRow(true, "duplicate-recovery-image")]
-    public async Task SiloScriptCompanionRollbackAuthenticatesBindingAndPreservedTarget(bool resume, string damage)
+    [DataRow(false, "valid", null)]
+    [DataRow(false, "corrupt-binding", null)]
+    [DataRow(false, "missing-binding", null)]
+    [DataRow(false, "changed-rollback-image", null)]
+    [DataRow(false, "duplicate-rollback-image", ExportImageAssignment)]
+    [DataRow(false, "duplicate-rollback-image", ColonImageAssignment)]
+    [DataRow(false, "duplicate-rollback-image", ExportColonImageAssignment)]
+    [DataRow(false, "duplicate-rollback-image", NbspImageAssignment)]
+    [DataRow(false, "duplicate-rollback-image", BareImageDeclaration)]
+    [DataRow(false, "duplicate-rollback-image", ExportBareImageDeclaration)]
+    [DataRow(false, "duplicate-rollback-image", BomImageAssignment)]
+    [DataRow(true, "valid", null)]
+    [DataRow(true, "corrupt-binding", null)]
+    [DataRow(true, "missing-binding", null)]
+    [DataRow(true, "corrupt-prior-compose", null)]
+    [DataRow(true, "missing-prior-environment", null)]
+    [DataRow(true, "changed-rollback-image", null)]
+    [DataRow(true, "duplicate-rollback-image", ExportImageAssignment)]
+    [DataRow(true, "duplicate-rollback-image", ColonImageAssignment)]
+    [DataRow(true, "duplicate-rollback-image", ExportColonImageAssignment)]
+    [DataRow(true, "duplicate-rollback-image", NbspImageAssignment)]
+    [DataRow(true, "duplicate-rollback-image", BareImageDeclaration)]
+    [DataRow(true, "duplicate-rollback-image", ExportBareImageDeclaration)]
+    [DataRow(true, "duplicate-rollback-image", BomImageAssignment)]
+    [DataRow(true, "duplicate-recovery-image", ExportImageAssignment)]
+    [DataRow(true, "duplicate-recovery-image", ColonImageAssignment)]
+    [DataRow(true, "duplicate-recovery-image", ExportColonImageAssignment)]
+    [DataRow(true, "duplicate-recovery-image", NbspImageAssignment)]
+    [DataRow(true, "duplicate-recovery-image", BareImageDeclaration)]
+    [DataRow(true, "duplicate-recovery-image", ExportBareImageDeclaration)]
+    [DataRow(true, "duplicate-recovery-image", BomImageAssignment)]
+    public async Task SiloScriptCompanionRollbackAuthenticatesBindingAndPreservedTarget(bool resume, string damage, string? shadowDeclaration)
     {
         ArgumentNullException.ThrowIfNull(damage);
         var ct = CancellationToken.None;
@@ -283,8 +310,8 @@ public sealed partial class LifecycleContractTests
                         .Replace(nativeDigest, "sha256:" + new string('7', 64), StringComparison.Ordinal),
                     "changed-rollback-image" => CameraAgentLifecycleManager.ReplaceEnvironmentValue(
                         targetEnvironment, "CAMERAAGENT_IMAGE", "sha256:" + new string('7', 64)),
-                    "duplicate-rollback-image" => $"export CAMERAAGENT_IMAGE = sha256:{new string('7', 64)}\n{targetEnvironment}",
-                    "duplicate-recovery-image" => $"export CAMERAAGENT_IMAGE = sha256:{new string('7', 64)}\n{outgoingEnvironment}",
+                    "duplicate-rollback-image" => $"{shadowDeclaration}\n{targetEnvironment}",
+                    "duplicate-recovery-image" => $"{shadowDeclaration}\n{outgoingEnvironment}",
                     _ => targetCompose.Replace("pids_limit: 256", "pids_limit: 257", StringComparison.Ordinal)
                 });
 
@@ -345,18 +372,31 @@ public sealed partial class LifecycleContractTests
     }
 
     [TestMethod]
-    [DataRow("export CAMERAAGENT_IMAGE =")]
-    [DataRow("  CAMERAAGENT_IMAGE =")]
-    [DataRow("export\tCAMERAAGENT_IMAGE=")]
-    [DataRow("CAMERAAGENT_IMAGE\t=")]
+    [DataRow(ExportImageAssignment)]
+    [DataRow("  CAMERAAGENT_IMAGE =" + ShadowImageId)]
+    [DataRow("export\tCAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("CAMERAAGENT_IMAGE\t=" + ShadowImageId)]
+    [DataRow(ColonImageAssignment)]
+    [DataRow(ExportColonImageAssignment)]
+    [DataRow(NbspImageAssignment)]
+    [DataRow(BareImageDeclaration)]
+    [DataRow("export\u00A0CAMERAAGENT_IMAGE")]
+    [DataRow(ExportBareImageDeclaration)]
+    [DataRow(BomImageAssignment)]
     public void ReplaceEnvironmentValueRefusesShadowedCameraAgentImage(string declaration)
     {
-        var environment = $"{declaration}sha256:{new string('7', 64)}\nCAMERAAGENT_IMAGE=sha256:{new string('8', 64)}\n";
+        const string key = "CAMERAAGENT_IMAGE";
+        var canonical = $"{key}=sha256:{new string('8', 64)}\n";
+        var replacement = "sha256:" + new string('9', 64);
 
-        var refusal = Assert.ThrowsExactly<InstallerException>(() =>
-            CameraAgentLifecycleManager.ReplaceEnvironmentValue(environment, "CAMERAAGENT_IMAGE", "sha256:" + new string('9', 64)));
+        foreach (var environment in new[] { $"{declaration}\n{canonical}", $"{canonical}{declaration}\n" })
+        {
+            var refusal = Assert.ThrowsExactly<InstallerException>(() =>
+                CameraAgentLifecycleManager.ReplaceEnvironmentValue(environment, key, replacement));
 
-        StringAssert.Contains(refusal.Message, "Compose environment omitted unique CAMERAAGENT_IMAGE.", StringComparison.Ordinal);
+            StringAssert.Contains(refusal.Message, "Compose environment omitted unique CAMERAAGENT_IMAGE.", StringComparison.Ordinal);
+        }
+        Assert.AreEqual($"{key}={replacement}\n", CameraAgentLifecycleManager.ReplaceEnvironmentValue(canonical, key, replacement));
     }
 
     private static async Task<byte[]> AttachScriptCompanionAsync(LifecycleFixture fixture, ImageInstallationIdentity image,

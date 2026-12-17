@@ -2802,14 +2802,22 @@ internal sealed partial class CameraAgentLifecycleManager
 
     private static bool DeclaresEnvironmentKey(ReadOnlySpan<char> line, string key)
     {
-        line = line.TrimStart(" \t");
+        if (!line.IsEmpty && line[0] == '\uFEFF')
+            line = line[1..];
+        line = line.TrimStart();
         if (line.IsEmpty || line[0] == '#') return false;
         const string export = "export";
-        if (line.Length > export.Length && line[export.Length] is ' ' or '\t' &&
+        if (line.Length > export.Length && char.IsWhiteSpace(line[export.Length]) &&
             line.StartsWith(export, StringComparison.Ordinal))
-            line = line[export.Length..].TrimStart(" \t");
-        var equals = line.IndexOf('=');
-        return equals >= 0 && line[..equals].TrimEnd(" \t").SequenceEqual(key);
+            line = line[export.Length..].TrimStart();
+        var separator = line.IndexOfAny('=', ':');
+        if (separator >= 0)
+            return line[..separator].TrimEnd().SequenceEqual(key);
+
+        var comment = line.IndexOf('#');
+        if (comment >= 0)
+            line = line[..comment];
+        return line.TrimEnd().SequenceEqual(key);
     }
 
     private static bool IsCanonicalImage(
