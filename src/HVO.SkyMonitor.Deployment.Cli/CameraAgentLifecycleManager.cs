@@ -453,17 +453,18 @@ internal sealed partial class CameraAgentLifecycleManager
             var projectDirectory = Path.GetDirectoryName(compose.ComposeFile)!;
             if (manifest.ScriptCompanionSha256 != compose.ScriptCompanionSha256)
                 throw ScriptDeployment.InvalidAttachment();
+            originalEnvironment = await File.ReadAllTextAsync(previousEnvironmentPath, cancellationToken).ConfigureAwait(false);
             if (manifest.ScriptCompanionSha256 is { } digest)
             {
                 ScriptReplacement.VerifyRetained(recoveryCompose, manifest.InstanceId, digest);
                 var renderedImage = await docker.ComposeAsync(previousComposePath, previousEnvironmentPath,
                     compose.ProjectName, ["config", "--images", "cameraagent"], cancellationToken, projectDirectory: projectDirectory)
                     .ConfigureAwait(false);
-                if (renderedImage.StandardOutput.Trim() != manifest.Image.ImageId)
+                if (renderedImage.StandardOutput.Trim() != manifest.Image.ImageId ||
+                    (rollback && !HasCanonicalImageDeclaration(originalEnvironment, manifest.Image.ImageId)))
                     throw InstallerException.Refused("The retained Compose recovery image differs from the admitted script companion image.");
             }
             await ValidateComposeAuthorityAsync(docker, recoveryCompose, manifest, cancellationToken, projectDirectory).ConfigureAwait(false);
-            originalEnvironment = await File.ReadAllTextAsync(previousEnvironmentPath, cancellationToken).ConfigureAwait(false);
             originalCompose = await File.ReadAllTextAsync(previousComposePath, cancellationToken).ConfigureAwait(false);
             if (!rollback)
                 await WriteRecoverySnapshotAsync(paths, manifest, installationResult, cancellationToken).ConfigureAwait(false);
@@ -686,7 +687,10 @@ internal sealed partial class CameraAgentLifecycleManager
         expectedOwnerState ??= installationResult.OwnerBootstrapState;
         var allowOwnerStateProgression = allowLegacyOwnerStateProgression ||
                                          expectedOwnerState == "owner-password-change-required";
-        operation = await RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
+        // A pre-commit rollback resume must keep its recovery journal intact until saved-pair authentication succeeds.
+        var deferJournal = rollback && operation.MutationStarted;
+        if (!deferJournal)
+            operation = await RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         SafeFileSystem.CreateOwnerDirectory(Path.Combine(paths.OperationsRoot, "lifecycle"));
         SafeFileSystem.CreateOwnerDirectory(operationRoot);
         originalEnvironment ??= await File.ReadAllTextAsync(compose.EnvironmentFile, cancellationToken).ConfigureAwait(false);
@@ -748,13 +752,10 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             if (candidateComposeSha256 != manifest.PreviousComposeModelSha256)
                 throw new InstallerException("The retained rollback Compose model differs from its authenticated identity.");
-            var savedImage = candidateEnvironment.Split('\n')
-                .Where(line => line.StartsWith("CAMERAAGENT_IMAGE=", StringComparison.Ordinal))
-                .Select(line => line.TrimEnd('\r'));
             var renderedImage = await docker.ComposeAsync(
                 candidateCompose.ComposeFile, candidateCompose.EnvironmentFile, candidateCompose.ProjectName,
                 ["config", "--images", "cameraagent"], cancellationToken).ConfigureAwait(false);
-            if (!savedImage.SequenceEqual([$"CAMERAAGENT_IMAGE={candidate.ImageId}"], StringComparer.Ordinal) ||
+            if (!HasCanonicalImageDeclaration(candidateEnvironment, candidate.ImageId) ||
                 renderedImage.StandardOutput.Trim() != candidate.ImageId)
             {
                 throw new InstallerException("The retained rollback Compose image differs from the admitted predecessor image.");
@@ -770,6 +771,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 candidateComposeSha256 = ComposeDeployment.ComputeSha256(renderedCandidate.StandardOutput);
             }
         }
+        if (deferJournal)
+            operation = await RecordAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         var baseAddress = installationResult.Url;
         var lifecycle = CreateLifecycleClient(baseAddress, lifecycleClientFactory);
         var candidateLifecycle = lifecycle;
@@ -2783,14 +2786,30 @@ internal sealed partial class CameraAgentLifecycleManager
     {
         var prefix = key + "=";
         var lines = environment.Split('\n');
-        var matches = 0;
-        for (var index = 0; index < lines.Length; index++)
-        {
-            if (!lines[index].StartsWith(prefix, StringComparison.Ordinal)) continue;
-            lines[index] = prefix + value;
-            matches++;
-        }
-        return matches == 1 ? string.Join('\n', lines) : throw new InstallerException($"Compose environment omitted unique {key}.");
+        var match = Array.FindIndex(lines, line => DeclaresEnvironmentKey(line, key));
+        if (match < 0 || !lines[match].StartsWith(prefix, StringComparison.Ordinal) ||
+            Array.FindIndex(lines, match + 1, line => DeclaresEnvironmentKey(line, key)) >= 0)
+            throw new InstallerException($"Compose environment omitted unique {key}.");
+        lines[match] = prefix + value;
+        return string.Join('\n', lines);
+    }
+
+    private static bool HasCanonicalImageDeclaration(string environment, string imageId)
+        => environment.Split('\n')
+            .Where(line => DeclaresEnvironmentKey(line, "CAMERAAGENT_IMAGE"))
+            .Select(line => line.TrimEnd('\r'))
+            .SequenceEqual([$"CAMERAAGENT_IMAGE={imageId}"], StringComparer.Ordinal);
+
+    private static bool DeclaresEnvironmentKey(ReadOnlySpan<char> line, string key)
+    {
+        line = line.TrimStart(" \t");
+        if (line.IsEmpty || line[0] == '#') return false;
+        const string export = "export";
+        if (line.Length > export.Length && line[export.Length] is ' ' or '\t' &&
+            line.StartsWith(export, StringComparison.Ordinal))
+            line = line[export.Length..].TrimStart(" \t");
+        var equals = line.IndexOf('=');
+        return equals >= 0 && line[..equals].TrimEnd(" \t").SequenceEqual(key);
     }
 
     private static bool IsCanonicalImage(

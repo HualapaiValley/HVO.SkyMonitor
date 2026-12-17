@@ -175,12 +175,15 @@ public sealed partial class LifecycleContractTests
     [DataRow(false, "corrupt-binding")]
     [DataRow(false, "missing-binding")]
     [DataRow(false, "changed-rollback-image")]
+    [DataRow(false, "duplicate-rollback-image")]
     [DataRow(true, "valid")]
     [DataRow(true, "corrupt-binding")]
     [DataRow(true, "missing-binding")]
     [DataRow(true, "corrupt-prior-compose")]
     [DataRow(true, "missing-prior-environment")]
     [DataRow(true, "changed-rollback-image")]
+    [DataRow(true, "duplicate-rollback-image")]
+    [DataRow(true, "duplicate-recovery-image")]
     public async Task SiloScriptCompanionRollbackAuthenticatesBindingAndPreservedTarget(bool resume, string damage)
     {
         ArgumentNullException.ThrowIfNull(damage);
@@ -244,7 +247,12 @@ public sealed partial class LifecycleContractTests
             Assert.IsTrue(interrupted.MutationStarted);
             RestoreCrashImage(fixture, crash);
             // At commit the files have already been published. Restore the last durable pre-commit journal.
-            await SafeFileSystem.WriteJsonAtomicAsync(paths.LifecycleStatePath, interrupted,
+            await SafeFileSystem.WriteJsonAtomicAsync(paths.LifecycleStatePath, interrupted with
+            {
+                Status = InstallationStatus.Failed,
+                FailureCode = "lifecycle-failed",
+                FailureMessage = "Interrupted before commit."
+            },
                 DeploymentJsonContext.Default.LifecycleOperationState, ct);
             Assert.AreEqual(outgoingCompose, await File.ReadAllTextAsync(sharedCompose, ct));
             Assert.AreEqual(outgoingEnvironment, await File.ReadAllTextAsync(sharedEnvironment, ct));
@@ -260,7 +268,9 @@ public sealed partial class LifecycleContractTests
             {
                 "corrupt-prior-compose" => Path.Combine(operationRoot, "prior-rollback-compose.yml"),
                 "missing-prior-environment" => Path.Combine(operationRoot, "prior-rollback.env"),
-                "changed-rollback-image" => resume ? Path.Combine(operationRoot, "prior-rollback.env") : sharedEnvironment,
+                "changed-rollback-image" or "duplicate-rollback-image" =>
+                    resume ? Path.Combine(operationRoot, "prior-rollback.env") : sharedEnvironment,
+                "duplicate-recovery-image" => Path.Combine(operationRoot, "previous.env"),
                 _ => bindingPath
             };
             var originalBytes = await File.ReadAllBytesAsync(damagedPath, ct);
@@ -273,6 +283,8 @@ public sealed partial class LifecycleContractTests
                         .Replace(nativeDigest, "sha256:" + new string('7', 64), StringComparison.Ordinal),
                     "changed-rollback-image" => CameraAgentLifecycleManager.ReplaceEnvironmentValue(
                         targetEnvironment, "CAMERAAGENT_IMAGE", "sha256:" + new string('7', 64)),
+                    "duplicate-rollback-image" => $"export CAMERAAGENT_IMAGE = sha256:{new string('7', 64)}\n{targetEnvironment}",
+                    "duplicate-recovery-image" => $"export CAMERAAGENT_IMAGE = sha256:{new string('7', 64)}\n{outgoingEnvironment}",
                     _ => targetCompose.Replace("pids_limit: 256", "pids_limit: 257", StringComparison.Ordinal)
                 });
 
@@ -289,27 +301,20 @@ public sealed partial class LifecycleContractTests
             {
                 "corrupt-prior-compose" => "differs from its authenticated identity",
                 "missing-prior-environment" => "missing its exact Compose configuration",
-                "changed-rollback-image" => "differs from the admitted predecessor image",
+                "changed-rollback-image" or "duplicate-rollback-image" => "differs from the admitted predecessor image",
+                "duplicate-recovery-image" => "differs from the admitted script companion image",
                 _ => "The admitted script companion binding could not be verified."
             }, StringComparison.Ordinal);
             if (damagedPath == bindingPath)
-            {
                 Assert.IsTrue(refusal.IsRefusal);
+            if (resume || damagedPath == bindingPath)
                 CollectionAssert.AreEqual(journal, await File.ReadAllBytesAsync(paths.LifecycleStatePath, ct));
-            }
             for (var index = 0; index < liveFiles.Length; index++)
                 CollectionAssert.AreEqual(before[index], await File.ReadAllBytesAsync(liveFiles[index], ct), liveFiles[index]);
             Assert.AreEqual(starts, fixture.Runner.ComposeUpCount);
             Assert.AreEqual(restarts, fixture.Runner.ComposeRestartCount);
             Assert.AreEqual(stops, fixture.Runner.ComposeStopCount);
-            if (resume)
-            {
-                var after = await CameraAgentLifecycleManager.ReadOperationAsync(paths.LifecycleStatePath, ct);
-                Assert.AreEqual(interrupted!.OperationId, after!.OperationId);
-                Assert.AreEqual(LifecycleOperationPhase.CandidateVerified, after.Phase);
-                Assert.IsTrue(after.MutationStarted);
-            }
-            else if (damage == "changed-rollback-image")
+            if (!resume && damage is ("changed-rollback-image" or "duplicate-rollback-image"))
             {
                 var after = await CameraAgentLifecycleManager.ReadOperationAsync(paths.LifecycleStatePath, ct);
                 Assert.IsNotNull(after);
@@ -337,6 +342,21 @@ public sealed partial class LifecycleContractTests
         Task<LifecycleResult> RunAsync(LifecycleRequest operation) => CameraAgentLifecycleManager.ExecuteAsync(
             operation, fixture.Runner, _ => lifecycle, _ => new FakeOwnerClient(fixture.ApplicationIdentity),
             fixture.Uid, fixture.Gid, ct, readScriptBinding: (_, _) => File.ReadAllBytes(bindingPath));
+    }
+
+    [TestMethod]
+    [DataRow("export CAMERAAGENT_IMAGE =")]
+    [DataRow("  CAMERAAGENT_IMAGE =")]
+    [DataRow("export\tCAMERAAGENT_IMAGE=")]
+    [DataRow("CAMERAAGENT_IMAGE\t=")]
+    public void ReplaceEnvironmentValueRefusesShadowedCameraAgentImage(string declaration)
+    {
+        var environment = $"{declaration}sha256:{new string('7', 64)}\nCAMERAAGENT_IMAGE=sha256:{new string('8', 64)}\n";
+
+        var refusal = Assert.ThrowsExactly<InstallerException>(() =>
+            CameraAgentLifecycleManager.ReplaceEnvironmentValue(environment, "CAMERAAGENT_IMAGE", "sha256:" + new string('9', 64)));
+
+        StringAssert.Contains(refusal.Message, "Compose environment omitted unique CAMERAAGENT_IMAGE.", StringComparison.Ordinal);
     }
 
     private static async Task<byte[]> AttachScriptCompanionAsync(LifecycleFixture fixture, ImageInstallationIdentity image,
