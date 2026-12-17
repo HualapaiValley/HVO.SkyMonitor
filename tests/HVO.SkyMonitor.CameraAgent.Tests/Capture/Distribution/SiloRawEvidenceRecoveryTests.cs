@@ -217,6 +217,171 @@ public sealed partial class SiloRawEvidenceRecoveryTests
     }
 
     [TestMethod]
+    [DataRow(true, true)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task PredecessorCenteredDispatchIsSettledBeforeSiloFaultIsConsultedAsync(bool corruptDispatch, bool siloFault)
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-silo-lane-centered-dispatch");
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var token = timeout.Token;
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            var ingress = provider.GetRequiredService<RawCaptureIngress>();
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            var configuration = CreateCenteredConfiguration();
+            var setpoint = new CaptureSetpoint(TimeSpan.FromMilliseconds(10), 5, null, null);
+            var reservation = await ingress.ReserveCenteredAsync(configuration,
+                new CenteredSceneResources(null, null, null, null, "fixture"), null, token).ConfigureAwait(false);
+            await ingress.DispatchCenteredAsync(reservation.Pending.Key, setpoint, null, "fixture", token).ConfigureAwait(false);
+            var accepted = await ingress.AcceptCenteredAsync(configuration,
+                CreateCenteredSubmission(DateTimeOffset.UtcNow.AddMinutes(-1), setpoint), reservation, token).ConfigureAwait(false);
+            var captureId = accepted.Manifest.Descriptor.Capture.CaptureId;
+
+            using var connection = await OpenAsync(root).ConfigureAwait(false);
+            var rawRow = await ScalarLongAsync(connection, FormattableString.Invariant(
+                $"SELECT raw_capture_row_id FROM raw_captures WHERE capture_id = '{captureId:N}';")).ConfigureAwait(false);
+            // A live capture whose lane carries a frozen context and an execution, so the claim reaches
+            // the predecessor dispatch check rather than the unbound-centered early return.
+            Assert.AreEqual(1L, await ScalarLongAsync(connection, FormattableString.Invariant($"""
+                SELECT COUNT(*) FROM capture_lane_work w
+                JOIN capture_lane_contexts c ON c.raw_capture_row_id = w.raw_capture_row_id
+                JOIN processing_executions e ON e.capture_id = '{captureId:N}' AND e.execution_class = 'Live'
+                WHERE w.raw_capture_row_id = {rawRow} AND w.lane_name = 'standard';
+                """)).ConfigureAwait(false));
+
+            // Store the supported predecessor manifest form, which omits the embedded requested setpoint, with
+            // its matching digest. The captured context and rig are kept, so only the dispatch row decides.
+            var manifest = accepted.Manifest;
+            var acquisition = manifest.Descriptor.CenteredAcquisition!;
+            var predecessor = CaptureContractJson.Serialize(manifest with
+            {
+                Descriptor = manifest.Descriptor with
+                {
+                    CenteredAcquisition = acquisition with
+                    {
+                        Module = acquisition.Module! with { RequestedSetpoint = null }
+                    }
+                }
+            });
+            using (var store = connection.CreateCommand())
+            {
+                store.CommandText = """
+                    UPDATE raw_captures SET manifest_json = $manifest, manifest_sha256 = $digest
+                    WHERE raw_capture_row_id = $raw;
+                    """;
+                store.Parameters.AddWithValue("$manifest", predecessor);
+                store.Parameters.AddWithValue("$digest", CaptureContractJson.ComputeManifestSha256(predecessor));
+                store.Parameters.AddWithValue("$raw", rawRow);
+                Assert.AreEqual(1, await store.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            }
+            if (corruptDispatch)
+            {
+                using var corrupt = connection.CreateCommand();
+                corrupt.CommandText = "UPDATE centered_exposure_attempts SET requested_json = $bad WHERE capture_id = $capture;";
+                corrupt.Parameters.AddWithValue("$bad", "{"u8.ToArray());
+                corrupt.Parameters.AddWithValue("$capture", captureId.ToString("N"));
+                Assert.AreEqual(1, await corrupt.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            }
+
+            var artifacts = provider.GetRequiredService<SiloArtifactStorage>();
+            var fence = provider.GetRequiredService<SiloInstalledStorage>().PhysicalState.Resolve("retention-v1.json");
+            if (siloFault)
+            {
+                await File.WriteAllTextAsync(fence, "{", token).ConfigureAwait(false);
+                // The Silo-side fault is live for this whole claim.
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+                    await artifacts.HasRawEvidenceAsync(manifest.Descriptor, token).ConfigureAwait(false)).ConfigureAwait(false);
+            }
+            var lane = provider.GetRequiredService<CaptureLanePolicy>().Definitions.Single(
+                static definition => definition.Name == "standard");
+            var laneStore = provider.GetRequiredService<ICaptureLaneStore>();
+
+            if (corruptDispatch)
+            {
+                // The retained dispatch is journal-only evidence, so the first claim quarantines the head
+                // without contacting Silo, whether or not Silo is healthy.
+                Assert.IsNull(await laneStore.ClaimAsync(lane, "test", configuration, token).ConfigureAwait(false));
+                Assert.AreEqual(1L, await ScalarLongAsync(connection, FormattableString.Invariant($"""
+                    SELECT COUNT(*) FROM capture_lane_work WHERE raw_capture_row_id = {rawRow} AND lane_name = 'standard'
+                        AND state = 'quarantined' AND failure_reason = 'evidence-invalid' AND attempt_count = 0;
+                    """)).ConfigureAwait(false));
+                Assert.AreEqual(1L, await ScalarLongAsync(connection, FormattableString.Invariant($"""
+                    SELECT COUNT(*) FROM raw_captures WHERE raw_capture_row_id = {rawRow}
+                        AND state = 'quarantined' AND failure_reason = 'lane-evidence-invalid';
+                    """)).ConfigureAwait(false));
+                return;
+            }
+
+            // A valid retained dispatch still consults Silo: the fault is surfaced and the work stays pending.
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+                await laneStore.ClaimAsync(lane, "test", configuration, token).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.AreEqual(1L, await ScalarLongAsync(connection, FormattableString.Invariant($"""
+                SELECT COUNT(*) FROM capture_lane_work WHERE raw_capture_row_id = {rawRow} AND lane_name = 'standard'
+                    AND state = 'pending' AND attempt_count = 0 AND failure_reason IS NULL AND lease_token IS NULL;
+                """)).ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarLongAsync(connection, "SELECT COUNT(*) FROM raw_captures WHERE state <> 'committed';")
+                .ConfigureAwait(false));
+
+            // Once the Silo fault is repaired, the predecessor work is leased with its retained request.
+            File.Delete(fence);
+            var lease = await laneStore.ClaimAsync(lane, "test", configuration, token).ConfigureAwait(false);
+            Assert.IsNotNull(lease);
+            Assert.AreEqual(captureId, lease.Context.RawCapture.Manifest.Descriptor.Capture.CaptureId);
+            Assert.AreEqual(1, lease.Attempt);
+            Assert.AreEqual(setpoint, lease.Context.Submission.Request.RequestedSetpoint);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static CameraModuleConfig CreateCenteredConfiguration()
+    {
+        var configuration = ProcessingGraphOperationsTests.CreateConfiguration();
+        return configuration with
+        {
+            Rig = configuration.Rig with
+            {
+                Sensor = configuration.Rig.Sensor with { PixelFormat = CameraPixelFormat.Mono16, StrideBytes = 4 }
+            },
+            CenteredExposure = new("camera", CenteredExposureProfile.CurrentExecutionVersion),
+            Pipeline = new([
+                    new("Calibration", "linear", DependsOn: ["$raw"], Required: false,
+                        Publication: new(CaptureProcessingPersistenceMode.MemoryOnly)),
+                    new("Storage", "storage", DependsOn: ["$raw"], Options: JsonSerializer.SerializeToElement(
+                        new SiloCaptureProcessingStepOptions { UpdateLatestFrame = false }))],
+                DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
+            DeploymentLocation = DeploymentLocationSnapshot.Create("test-site", 1, "test", null,
+                DateTimeOffset.UnixEpoch, null, 35, -113, 500, "UTC")
+        };
+    }
+
+    private static CaptureLoopSubmission CreateCenteredSubmission(DateTimeOffset utc, CaptureSetpoint setpoint)
+    {
+        var frame = new CameraFrame(utc, 2, 2, CameraPixelFormat.Mono16,
+            new byte[] { 250, 174, 10, 175, 26, 175, 0, 0 },
+            new FrameMetadata(setpoint.Exposure, setpoint.Gain, 5, SourceId: "same-model"), 4)
+        {
+            Layout = new(2, 2, 4, CameraPixelFormat.Mono16, FrameByteOrder.LittleEndian, 12, 16,
+                FrameSamplePacking.ByteAligned, ColorFilterArrayPattern.None, 0, 2800, 8)
+            {
+                LevelCodeSpace = FrameLevelCodeSpace.NativeSample,
+                StoredCodeTransform = FrameStoredCodeTransform.FullRangeScaledV1,
+                Readout = new(2, 2, 0, 0, 2, 2, 1, 1, FrameBinningAlgorithm.IdentityV1, null, null)
+            }
+        };
+        return new(new(utc, TimeSpan.FromSeconds(1), CaptureMode.Still, setpoint),
+            new(frame, setpoint, TimeSpan.Zero, CaptureMode.Still, false)
+            {
+                AcquisitionTiming = new(utc, utc.AddMilliseconds(10), utc.AddMilliseconds(12))
+            }, utc, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(12));
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task SiloEvidenceRecoverySettlesLaneFailuresBeforeOrAfterPublication(bool publishBeforeFailure)

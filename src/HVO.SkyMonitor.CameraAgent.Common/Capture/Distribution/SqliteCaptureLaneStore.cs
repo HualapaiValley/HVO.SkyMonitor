@@ -100,7 +100,8 @@ internal sealed class SqliteCaptureLaneStore(
             }
 
             // Each pass samples the head outside the writer. A pass whose writer transaction finds different
-            // work commits what it changed (such as expiry) and samples again, so null always means no eligible work.
+            // work commits what it changed (such as expiry) and samples again, so expiry exposing an eligible
+            // successor does not return null. The writer still returns null after it settles its own head.
             for (var pass = 1; ; pass++)
             {
                 // The Silo catalog can wait for inspection and SQLite connection configuration.
@@ -120,7 +121,9 @@ internal sealed class SqliteCaptureLaneStore(
                     }
                     // Evidence the journal alone proves invalid is settled by the writer below without
                     // contacting Silo, so a Silo-side fault cannot delay its durable disposition.
-                    else if (ReadJournalVerifiedManifest(sampledCandidate, fallbackConfiguration) is { } sampledManifest)
+                    else if (await ReadJournalVerifiedManifestAsync(
+                                 connection, lane, sampledCandidate, fallbackConfiguration, cancellationToken)
+                             .ConfigureAwait(false) is { } sampledManifest)
                     {
                         try
                         {
@@ -197,35 +200,8 @@ internal sealed class SqliteCaptureLaneStore(
                     var envelope = candidate.ContextJson is not null && candidate.ContextSha256 is not null
                         ? CaptureLaneEnvelopeSerializer.Deserialize(candidate.ContextJson, candidate.ContextSha256)
                         : CreateFallbackEnvelope(fallbackConfiguration, manifest.Descriptor);
-                    if (manifest.CenteredExposure is { } centered &&
-                        manifest.Descriptor.CenteredAcquisition?.Module?.RequestedSetpoint is null)
-                    {
-                        CaptureSetpoint request;
-                        try
-                        {
-                            request = await SqliteRawCaptureJournal.ReadCenteredRequestAsync(connection, transaction,
-                                centered.Source, manifest.Descriptor.Capture.CaptureId, allowUnbound: false, cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-                        catch (RawIngressConflictException exception)
-                        {
-                            throw new InvalidDataException("The predecessor lane request has no valid retained dispatch.", exception);
-                        }
-                        var submission = envelope.Submission;
-                        var controls = manifest.Descriptor.Controls;
-                        if (request.Exposure != controls.RequestedExposure || request.Gain != controls.RequestedGain ||
-                            submission.Request.RequestedSetpoint != request &&
-                            submission.Request.RequestedSetpoint != new CaptureSetpoint(
-                                controls.RequestedExposure, controls.RequestedGain, null, null))
-                            throw new InvalidDataException("The predecessor lane request differs from its retained dispatch.");
-                        envelope = envelope with
-                        {
-                            Submission = submission with
-                            {
-                                Request = submission.Request with { RequestedSetpoint = request }
-                            }
-                        };
-                    }
+                    envelope = await ApplyRetainedPredecessorRequestAsync(
+                        connection, transaction, manifest, envelope, cancellationToken).ConfigureAwait(false);
                     var capturedRig = candidate.ContextJson is not null && candidate.ContextSha256 is not null
                         ? JsonSerializer.Deserialize<CaptureLaneEnvelope>(candidate.ContextJson,
                             EnvelopeJsonOptions)?.Configuration.Rig
@@ -365,29 +341,47 @@ internal sealed class SqliteCaptureLaneStore(
         }
     }
 
-    // The journal-only checks the writer repeats before leasing: manifest bytes, frozen context and rig.
-    // Returns null when the journal itself proves the evidence invalid.
-    private static ArtifactManifestV2? ReadJournalVerifiedManifest(Candidate candidate, CameraModuleConfig fallbackConfiguration)
+    // The journal-only checks the writer repeats before leasing: manifest bytes, unbound centered work, frozen
+    // context, a predecessor's retained dispatch, and rig. Returns null when the writer would settle the head
+    // without Silo evidence, so the Silo lookup is skipped and a Silo fault cannot delay that disposition.
+    private static async Task<ArtifactManifestV2?> ReadJournalVerifiedManifestAsync(
+        SqliteConnection connection,
+        CaptureLaneDefinition lane,
+        Candidate candidate,
+        CameraModuleConfig fallbackConfiguration,
+        CancellationToken cancellationToken)
     {
         var parsed = CaptureContractJson.ParseManifest(candidate.ManifestJson);
-        if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest ||
-            !string.Equals(CaptureContractJson.ComputeManifestSha256(candidate.ManifestJson), candidate.ManifestSha256,
+        if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest)
+        {
+            return null;
+        }
+        if (manifest.CenteredExposure is not null && lane.Name == "standard" &&
+            (candidate.ExecutionId is null || candidate.ContextJson is null || candidate.ContextSha256 is null))
+        {
+            return null;
+        }
+        if (!string.Equals(CaptureContractJson.ComputeManifestSha256(candidate.ManifestJson), candidate.ManifestSha256,
                 StringComparison.Ordinal))
         {
             return null;
         }
         try
         {
+            CaptureLaneEnvelope envelope;
             CameraRigConfig? rig;
             if (candidate.ContextJson is not null && candidate.ContextSha256 is not null)
             {
-                _ = CaptureLaneEnvelopeSerializer.Deserialize(candidate.ContextJson, candidate.ContextSha256);
+                envelope = CaptureLaneEnvelopeSerializer.Deserialize(candidate.ContextJson, candidate.ContextSha256);
                 rig = JsonSerializer.Deserialize<CaptureLaneEnvelope>(candidate.ContextJson, EnvelopeJsonOptions)?.Configuration.Rig;
             }
             else
             {
-                rig = CreateFallbackEnvelope(fallbackConfiguration, manifest.Descriptor).Configuration.Rig;
+                envelope = CreateFallbackEnvelope(fallbackConfiguration, manifest.Descriptor);
+                rig = envelope.Configuration.Rig;
             }
+            _ = await ApplyRetainedPredecessorRequestAsync(connection, null, manifest, envelope, cancellationToken)
+                .ConfigureAwait(false);
             return rig is not null && string.Equals(CameraRigProfileIdentity.ComputeSha256(rig),
                 manifest.Descriptor.Profiles.Rig.Sha256, StringComparison.OrdinalIgnoreCase)
                 ? manifest
@@ -397,6 +391,47 @@ internal sealed class SqliteCaptureLaneStore(
         {
             return null;
         }
+    }
+
+    // A supported predecessor centered manifest omits its requested setpoint. Its bound dispatch is read from
+    // the raw journal; a missing, malformed or contradictory dispatch is invalid evidence.
+    private static async Task<CaptureLaneEnvelope> ApplyRetainedPredecessorRequestAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        ArtifactManifestV2 manifest,
+        CaptureLaneEnvelope envelope,
+        CancellationToken cancellationToken)
+    {
+        if (manifest.CenteredExposure is not { } centered ||
+            manifest.Descriptor.CenteredAcquisition?.Module?.RequestedSetpoint is not null)
+        {
+            return envelope;
+        }
+        CaptureSetpoint request;
+        try
+        {
+            request = await SqliteRawCaptureJournal.ReadCenteredRequestAsync(connection, transaction,
+                centered.Source, manifest.Descriptor.Capture.CaptureId, allowUnbound: false, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (RawIngressConflictException exception)
+        {
+            throw new InvalidDataException("The predecessor lane request has no valid retained dispatch.", exception);
+        }
+        var submission = envelope.Submission;
+        var controls = manifest.Descriptor.Controls;
+        if (request.Exposure != controls.RequestedExposure || request.Gain != controls.RequestedGain ||
+            submission.Request.RequestedSetpoint != request &&
+            submission.Request.RequestedSetpoint != new CaptureSetpoint(
+                controls.RequestedExposure, controls.RequestedGain, null, null))
+            throw new InvalidDataException("The predecessor lane request differs from its retained dispatch.");
+        return envelope with
+        {
+            Submission = submission with
+            {
+                Request = submission.Request with { RequestedSetpoint = request }
+            }
+        };
     }
 
     private static bool IsSameJournalEvidence(Candidate? sampled, Candidate current) =>
