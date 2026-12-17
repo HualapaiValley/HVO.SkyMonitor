@@ -58,6 +58,26 @@ public sealed partial class CameraAgentArtifactServiceTests
     }
 
     [TestMethod]
+    public async Task PreviewCanValidateWhileProcessingOwnsSharedStorageLifecycleAsync()
+    {
+        using var fixture = await ArtifactFixture.CreateAsync().ConfigureAwait(false);
+        var raw = await fixture.AddRawAsync().ConfigureAwait(false);
+        var output = await fixture.AddOutputAsync(raw.Manifest, FrameArtifactRole.Preview).ConfigureAwait(false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var lifecycle = StorageLifecycleLock.ForRoot(fixture.Root);
+        await lifecycle.WaitSharedAsync(timeout.Token).ConfigureAwait(false);
+        try
+        {
+            var preview = await fixture.Service.GetPreviewAsync(output.ArtifactId, timeout.Token).ConfigureAwait(false);
+            Assert.AreEqual(CameraAgentArtifactReadStatus.Found, preview.Status);
+        }
+        finally
+        {
+            lifecycle.ReleaseShared();
+        }
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task MissingAndCorruptEvidenceFailsClosedAsync(bool useHistory)

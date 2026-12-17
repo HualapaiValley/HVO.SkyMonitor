@@ -90,14 +90,41 @@ internal sealed class SqliteCaptureLaneStore(
         try
         {
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            if (!_hasExecutionSchema)
+            {
+                _hasExecutionSchema = await HasExecutionSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
+            }
+
+            // The Silo catalog can wait for inspection and SQLite connection configuration.
+            // Keep that wait outside the raw journal's single-writer transaction. The raw
+            // lifecycle gate still protects staging from reclaim until the lease is committed.
+            Candidate? sampledCandidate = null;
+            ArtifactManifestV2? sampledManifest = null;
+            var siloEvidenceVisible = false;
+            if (silo is not null)
+            {
+                var sampleTime = _timeProvider.GetUtcNow();
+                sampledCandidate = await ReadCandidateAsync(connection, null, lane, sampleTime, cancellationToken)
+                    .ConfigureAwait(false);
+                if (sampledCandidate is not null && IsEligible(sampledCandidate, sampleTime))
+                {
+                    var parsed = CaptureContractJson.ParseManifest(sampledCandidate.ManifestJson);
+                    if (parsed.IsValid && parsed.Document?.Manifest is { } manifest)
+                    {
+                        sampledManifest = manifest;
+                        siloEvidenceVisible = await silo.HasRawEvidenceAsync(manifest.Descriptor, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    sampledCandidate = null;
+                }
+            }
+
             using var transaction = BeginImmediate(connection);
             var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lane.Name, cancellationToken)
                 .ConfigureAwait(false);
-            if (!_hasExecutionSchema)
-            {
-                _hasExecutionSchema = await HasExecutionSchemaAsync(connection, cancellationToken, transaction)
-                    .ConfigureAwait(false);
-            }
             var now = _timeProvider.GetUtcNow();
             if (_hasExecutionSchema && string.Equals(lane.Name, "standard", StringComparison.Ordinal))
             {
@@ -110,14 +137,25 @@ internal sealed class SqliteCaptureLaneStore(
                 await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
                 return null;
             }
+            if (silo is not null &&
+                (sampledCandidate?.WorkId != candidate.WorkId || sampledCandidate.ManifestSha256 != candidate.ManifestSha256))
+            {
+                // Expiry or a concurrent journal change exposed different work. Sample it on the next claim.
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                return null;
+            }
 
             var token = Guid.NewGuid().ToString("N");
             CaptureLaneHandlerContext context;
-            bool siloEvidenceVisible;
             try
             {
-                var parsed = CaptureContractJson.ParseManifest(candidate.ManifestJson);
-                if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest)
+                var manifest = sampledManifest;
+                if (silo is null)
+                {
+                    var parsed = CaptureContractJson.ParseManifest(candidate.ManifestJson);
+                    if (parsed.IsValid) manifest = parsed.Document?.Manifest;
+                }
+                if (manifest is null)
                 {
                     throw new InvalidDataException("Capture lane work references an invalid committed manifest.");
                 }
@@ -175,12 +213,8 @@ internal sealed class SqliteCaptureLaneStore(
                 {
                     throw new InvalidDataException("Capture lane rig differs from the committed manifest.");
                 }
-                // P4 can advance while the publisher has released the raw lifecycle gate. Take the
-                // lease's visibility sample from the local WAL index, without opening any S3 objects.
                 var stage = RawIngressFileStore.GetPaths(
                     _root, manifest.Descriptor.Timing.ExposureStartedUtc, manifest.Descriptor.Artifact.ArtifactId);
-                siloEvidenceVisible = silo is not null &&
-                    await silo.HasRawEvidenceAsync(manifest.Descriptor, cancellationToken).ConfigureAwait(false);
                 if (!siloEvidenceVisible)
                 {
                     RawIngressFileStore.EnsureNoSymbolicLinks(_root, stage.PayloadAbsolutePath);
@@ -459,6 +493,16 @@ internal sealed class SqliteCaptureLaneStore(
         await lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var reason = NormalizeReason(result.Reason);
+            var evidenceFailure = reason is "evidence-unavailable" or "evidence-invalid";
+            var publishedEvidenceFailed = evidenceFailure && (lease.SiloEvidenceVisibleAtClaim || result.PublishedSiloEvidenceFailed);
+            var requestedOutcome = publishedEvidenceFailed ? CaptureLaneHandlerOutcome.TerminalFailure : result.Outcome;
+            var deferred = requestedOutcome == CaptureLaneHandlerOutcome.Deferred;
+            var abandoned = requestedOutcome == CaptureLaneHandlerOutcome.Abandoned;
+            var retry = deferred || requestedOutcome == CaptureLaneHandlerOutcome.RetryableFailure && lease.Attempt < _options.MaximumAttempts;
+            // Only a lease issued before visibility may recover from missing staging.
+            var siloVisibleNow = publishedEvidenceFailed || !retry && !abandoned && evidenceFailure && silo is not null &&
+                await silo.HasRawEvidenceAsync(lease.Context.RawCapture.Manifest.Descriptor, cancellationToken).ConfigureAwait(false);
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = BeginImmediate(connection);
             var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lease.Lane, cancellationToken)
@@ -475,19 +519,6 @@ internal sealed class SqliteCaptureLaneStore(
                 throw new CaptureLaneLeaseLostException($"Capture lane '{lease.Lane}' lease ownership was lost.");
             }
             EnsureOwned(lease, current, _timeProvider.GetUtcNow());
-            var reason = NormalizeReason(result.Reason);
-            var evidenceFailure = reason is "evidence-unavailable" or "evidence-invalid";
-            var publishedEvidenceFailed = evidenceFailure && (lease.SiloEvidenceVisibleAtClaim || result.PublishedSiloEvidenceFailed);
-            var requestedOutcome = publishedEvidenceFailed ? CaptureLaneHandlerOutcome.TerminalFailure : result.Outcome;
-            var deferred = requestedOutcome == CaptureLaneHandlerOutcome.Deferred;
-            // Abandoned work is finished without output and never retried; unlike quarantine it leaves the lane and
-            // ingress moving, while required sibling lanes keep the raw held until they complete.
-            var abandoned = requestedOutcome == CaptureLaneHandlerOutcome.Abandoned;
-            var retry = deferred || requestedOutcome == CaptureLaneHandlerOutcome.RetryableFailure && lease.Attempt < _options.MaximumAttempts;
-            // Only a lease issued before visibility may recover from missing staging. The indexed
-            // visibility bit alone says nothing about the integrity of an already-published pair.
-            var siloVisibleNow = publishedEvidenceFailed || !retry && !abandoned && evidenceFailure && silo is not null &&
-                await silo.HasRawEvidenceAsync(lease.Context.RawCapture.Manifest.Descriptor, cancellationToken).ConfigureAwait(false);
             var restorationStage = !publishedEvidenceFailed && siloVisibleNow
                 ? FormattableString.Invariant($"raw-evidence-silo-restored.lane.{lease.WorkId}")
                 : null;

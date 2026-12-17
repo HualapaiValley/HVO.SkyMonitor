@@ -179,7 +179,7 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
         {
             ArtifactEvidenceLookup evidence;
             var lifecycle = StorageLifecycleLock.ForRoot(_root);
-            await StorageLifecycleLock.WaitAsync(lifecycle, "artifact-read", _logger, cancellationToken).ConfigureAwait(false);
+            await lifecycle.WaitSharedAsync("artifact-read", _logger, cancellationToken).ConfigureAwait(false);
             try
             {
                 await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
@@ -188,7 +188,7 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
             }
             finally
             {
-                lifecycle.Release();
+                lifecycle.ReleaseShared();
             }
 
             if (evidence.Status != CameraAgentArtifactReadStatus.Found || evidence.Row is not { } row)
@@ -1194,8 +1194,8 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
         }
     }
 
-    // The root lifecycle gate serializes artifact lookups, so one private handle is sufficient.
-    // Only the scan owns this slot. A concurrent dispose closes the idle handle or lets the borrower close it.
+    // The scan can reuse one private handle. Each concurrent lookup borrows or opens its own handle.
+    // A concurrent dispose closes the idle handle or lets the borrower close it.
     internal sealed class RetainedHistoryRead(CameraAgentArtifactService owner) : IRetainedHistoryArtifactRead
     {
         private readonly object _gate = new();

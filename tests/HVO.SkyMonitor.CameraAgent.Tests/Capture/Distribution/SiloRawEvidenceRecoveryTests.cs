@@ -24,6 +24,66 @@ public sealed partial class SiloRawEvidenceRecoveryTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public async Task LaneEvidenceLookupDoesNotReserveRawJournalWriterAsync(bool settleFailure)
+    {
+        using var fixture = CreateFixture(new());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var (settings, store) = await CreateRecoverySiloAsync().ConfigureAwait(false);
+        using var storage = CreateRecoveryStorage(settings, fixture, store, new SiloTestFaults(), new SiloTestPayloads());
+        var artifacts = new SiloArtifactStorage(storage, fixture.Time);
+        var state = new RawIngressState(fixture.Time);
+        using var telemetry = new RawIngressTelemetry(state);
+        using var ingress = new RawCaptureIngress(fixture.Options, new FixedCapacityProvider(), state, fixture.Time,
+            telemetry, NullLogger<RawCaptureIngress>.Instance, new NullRawIngressFaultInjector(), fixture.Policy,
+            laneState: fixture.LaneState, silo: storage, siloSettings: settings, siloArtifacts: artifacts);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsNotNull(await ingress.AcceptAsync(fixture.Configuration, fixture.CreateSubmission(0), token).ConfigureAwait(false));
+        var lane = fixture.Policy.Definitions.Single(definition => definition.Name == "standard");
+        var laneStore = new SqliteCaptureLaneStore(fixture.Root, 5, fixture.Options.Value.CaptureDistribution,
+            fixture.Policy, fixture.Time, new NullCaptureLaneFaultInjector(), silo: artifacts);
+        var existing = settleFailure
+            ? await laneStore.ClaimAsync(lane, "test", fixture.Configuration, token).ConfigureAwait(false)
+            : null;
+        if (settleFailure)
+        {
+            Assert.IsNotNull(existing);
+            Assert.IsFalse(existing.SiloEvidenceVisibleAtClaim);
+        }
+        using var connection = await OpenAsync(fixture.Root).ConfigureAwait(false);
+        using var inspection = SiloFileLease.TryInspect(storage.Index.Path);
+        Assert.IsNotNull(inspection);
+        var operation = RunLaneOperationAsync();
+        try
+        {
+            Assert.IsFalse(operation.IsCompleted, "The catalog lookup must still be waiting for the inspection.");
+            // Probe the same write reservation replay and centered recovery take. A zero-wait
+            // native probe detects ownership immediately, independent of command timeout.
+            Assert.AreEqual(SQLitePCL.raw.SQLITE_OK, SQLitePCL.raw.sqlite3_exec(connection.Handle, "BEGIN IMMEDIATE;"));
+            Assert.AreEqual(SQLitePCL.raw.SQLITE_OK, SQLitePCL.raw.sqlite3_exec(connection.Handle, "ROLLBACK;"));
+        }
+        finally
+        {
+            inspection.Dispose();
+            await operation.WaitAsync(TimeSpan.FromSeconds(2), token).ConfigureAwait(false);
+        }
+
+        async Task RunLaneOperationAsync()
+        {
+            if (existing is null)
+            {
+                Assert.IsNotNull(await laneStore.ClaimAsync(lane, "test", fixture.Configuration, token).ConfigureAwait(false));
+                return;
+            }
+            var result = await laneStore.FailAsync(existing, CaptureLaneHandlerResult.Terminal("evidence-unavailable"), token)
+                .ConfigureAwait(false);
+            Assert.AreEqual((CaptureLaneHandlerOutcome.TerminalFailure, false), result);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public async Task SiloEvidenceRecoverySettlesLaneFailuresBeforeOrAfterPublication(bool publishBeforeFailure)
     {
         using var fixture = CreateFixture(new()
