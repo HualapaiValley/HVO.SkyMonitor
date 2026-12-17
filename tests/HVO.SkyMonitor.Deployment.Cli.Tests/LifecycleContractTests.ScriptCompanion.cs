@@ -176,6 +176,10 @@ public sealed partial class LifecycleContractTests
     private const string BareImageDeclaration = "CAMERAAGENT_IMAGE";
     private const string ExportBareImageDeclaration = "export\u00A0CAMERAAGENT_IMAGE\u3000# inherit";
     private const string BomImageAssignment = "\uFEFF\u00A0CAMERAAGENT_IMAGE=" + ShadowImageId;
+    private const string DoubleQuotedTrailingImage = "A=\"x\" CAMERAAGENT_IMAGE=" + ShadowImageId;
+    private const string SingleQuotedTrailingImage = "A='x'CAMERAAGENT_IMAGE=" + ShadowImageId;
+    private const string MultilineQuotedTrailingImage = "A=\"x\n\" CAMERAAGENT_IMAGE=" + ShadowImageId;
+    private const string MultilineHashQuotedTrailingImage = "A=\"x\n#comment-inside-quote\" CAMERAAGENT_IMAGE=" + ShadowImageId;
 
     [TestMethod]
     [DoNotParallelize]
@@ -191,6 +195,10 @@ public sealed partial class LifecycleContractTests
     [DataRow(false, "duplicate-rollback-image", BareImageDeclaration)]
     [DataRow(false, "duplicate-rollback-image", ExportBareImageDeclaration)]
     [DataRow(false, "duplicate-rollback-image", BomImageAssignment)]
+    [DataRow(false, "duplicate-rollback-image", DoubleQuotedTrailingImage)]
+    [DataRow(false, "duplicate-rollback-image", SingleQuotedTrailingImage)]
+    [DataRow(false, "duplicate-rollback-image", MultilineQuotedTrailingImage)]
+    [DataRow(false, "duplicate-rollback-image", MultilineHashQuotedTrailingImage)]
     [DataRow(true, "valid", null)]
     [DataRow(true, "corrupt-binding", null)]
     [DataRow(true, "missing-binding", null)]
@@ -204,6 +212,10 @@ public sealed partial class LifecycleContractTests
     [DataRow(true, "duplicate-rollback-image", BareImageDeclaration)]
     [DataRow(true, "duplicate-rollback-image", ExportBareImageDeclaration)]
     [DataRow(true, "duplicate-rollback-image", BomImageAssignment)]
+    [DataRow(true, "duplicate-rollback-image", DoubleQuotedTrailingImage)]
+    [DataRow(true, "duplicate-rollback-image", SingleQuotedTrailingImage)]
+    [DataRow(true, "duplicate-rollback-image", MultilineQuotedTrailingImage)]
+    [DataRow(true, "duplicate-rollback-image", MultilineHashQuotedTrailingImage)]
     [DataRow(true, "duplicate-recovery-image", ExportImageAssignment)]
     [DataRow(true, "duplicate-recovery-image", ColonImageAssignment)]
     [DataRow(true, "duplicate-recovery-image", ExportColonImageAssignment)]
@@ -211,6 +223,10 @@ public sealed partial class LifecycleContractTests
     [DataRow(true, "duplicate-recovery-image", BareImageDeclaration)]
     [DataRow(true, "duplicate-recovery-image", ExportBareImageDeclaration)]
     [DataRow(true, "duplicate-recovery-image", BomImageAssignment)]
+    [DataRow(true, "duplicate-recovery-image", DoubleQuotedTrailingImage)]
+    [DataRow(true, "duplicate-recovery-image", SingleQuotedTrailingImage)]
+    [DataRow(true, "duplicate-recovery-image", MultilineQuotedTrailingImage)]
+    [DataRow(true, "duplicate-recovery-image", MultilineHashQuotedTrailingImage)]
     public async Task SiloScriptCompanionRollbackAuthenticatesBindingAndPreservedTarget(bool resume, string damage, string? shadowDeclaration)
     {
         ArgumentNullException.ThrowIfNull(damage);
@@ -383,6 +399,11 @@ public sealed partial class LifecycleContractTests
     [DataRow("export\u00A0CAMERAAGENT_IMAGE")]
     [DataRow(ExportBareImageDeclaration)]
     [DataRow(BomImageAssignment)]
+    [DataRow(DoubleQuotedTrailingImage)]
+    [DataRow(SingleQuotedTrailingImage)]
+    [DataRow(MultilineQuotedTrailingImage)]
+    [DataRow(MultilineHashQuotedTrailingImage)]
+    [DataRow("A=1\rCAMERAAGENT_IMAGE=" + ShadowImageId)]
     public void ReplaceEnvironmentValueRefusesShadowedCameraAgentImage(string declaration)
     {
         const string key = "CAMERAAGENT_IMAGE";
@@ -397,6 +418,18 @@ public sealed partial class LifecycleContractTests
             StringAssert.Contains(refusal.Message, "Compose environment omitted unique CAMERAAGENT_IMAGE.", StringComparison.Ordinal);
         }
         Assert.AreEqual($"{key}={replacement}\n", CameraAgentLifecycleManager.ReplaceEnvironmentValue(canonical, key, replacement));
+    }
+
+    [TestMethod]
+    [DataRow("CAMERAAGENT_IMAGE=\"" + ShadowImageId + "\" CAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("CAMERAAGENT_IMAGE=" + ShadowImageId + "\rCAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("CAMERAAGENT_IMAGE=" + ShadowImageId + "\rA=1")]
+    public void ReplaceEnvironmentValueRefusesShadowedCameraAgentImageOnMatchedLine(string declaration)
+    {
+        var refusal = Assert.ThrowsExactly<InstallerException>(() =>
+            CameraAgentLifecycleManager.ReplaceEnvironmentValue(declaration + "\n", "CAMERAAGENT_IMAGE", ShadowImageId));
+
+        StringAssert.Contains(refusal.Message, "Compose environment omitted unique CAMERAAGENT_IMAGE.", StringComparison.Ordinal);
     }
 
     private static async Task<byte[]> AttachScriptCompanionAsync(LifecycleFixture fixture, ImageInstallationIdentity image,

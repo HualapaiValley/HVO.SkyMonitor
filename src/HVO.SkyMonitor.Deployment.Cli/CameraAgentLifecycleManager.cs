@@ -2788,6 +2788,8 @@ internal sealed partial class CameraAgentLifecycleManager
         var lines = environment.Split('\n');
         var match = Array.FindIndex(lines, line => DeclaresEnvironmentKey(line, key));
         if (match < 0 || !lines[match].StartsWith(prefix, StringComparison.Ordinal) ||
+            CountEnvironmentKeyTokens(lines[match], key) != 1 ||
+            lines[match].AsSpan().TrimEnd('\r').Contains('\r') ||
             Array.FindIndex(lines, match + 1, line => DeclaresEnvironmentKey(line, key)) >= 0)
             throw new InstallerException($"Compose environment omitted unique {key}.");
         lines[match] = prefix + value;
@@ -2801,24 +2803,28 @@ internal sealed partial class CameraAgentLifecycleManager
             .SequenceEqual([$"CAMERAAGENT_IMAGE={imageId}"], StringComparer.Ordinal);
 
     private static bool DeclaresEnvironmentKey(ReadOnlySpan<char> line, string key)
-    {
-        if (!line.IsEmpty && line[0] == '\uFEFF')
-            line = line[1..];
-        line = line.TrimStart();
-        if (line.IsEmpty || line[0] == '#') return false;
-        const string export = "export";
-        if (line.Length > export.Length && char.IsWhiteSpace(line[export.Length]) &&
-            line.StartsWith(export, StringComparison.Ordinal))
-            line = line[export.Length..].TrimStart();
-        var separator = line.IndexOfAny('=', ':');
-        if (separator >= 0)
-            return line[..separator].TrimEnd().SequenceEqual(key);
+        => CountEnvironmentKeyTokens(line, key) > 0;
 
-        var comment = line.IndexOf('#');
-        if (comment >= 0)
-            line = line[..comment];
-        return line.TrimEnd().SequenceEqual(key);
+    private static int CountEnvironmentKeyTokens(ReadOnlySpan<char> line, string key)
+    {
+        // Compose can resume parsing after a quoted value, including on a line that starts inside the quote.
+        var count = 0;
+        for (var offset = 0; offset < line.Length;)
+        {
+            var relativeIndex = line[offset..].IndexOf(key, StringComparison.Ordinal);
+            if (relativeIndex < 0) break;
+            var index = offset + relativeIndex;
+            var end = index + key.Length;
+            if ((index == 0 || !IsAsciiIdentifierChar(line[index - 1])) &&
+                (end == line.Length || !IsAsciiIdentifierChar(line[end])))
+                count++;
+            offset = index + 1;
+        }
+        return count;
     }
+
+    private static bool IsAsciiIdentifierChar(char c)
+        => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
 
     private static bool IsCanonicalImage(
         ImageInstallationIdentity? image,
