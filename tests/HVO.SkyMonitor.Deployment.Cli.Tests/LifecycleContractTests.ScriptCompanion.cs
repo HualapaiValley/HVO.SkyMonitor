@@ -424,6 +424,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("CAMERAAGENT_IMAGE=\"" + ShadowImageId + "\" CAMERAAGENT_IMAGE=" + ShadowImageId)]
     [DataRow("CAMERAAGENT_IMAGE=" + ShadowImageId + "\rCAMERAAGENT_IMAGE=" + ShadowImageId)]
     [DataRow("CAMERAAGENT_IMAGE=" + ShadowImageId + "\rA=1")]
+    [DataRow("CAMERAAGENT_IMAGE=" + ShadowImageId + " #CAMERAAGENT_IMAGE")]
     public void ReplaceEnvironmentValueRefusesShadowedCameraAgentImageOnMatchedLine(string declaration)
     {
         var refusal = Assert.ThrowsExactly<InstallerException>(() =>
@@ -431,6 +432,87 @@ public sealed partial class LifecycleContractTests
 
         StringAssert.Contains(refusal.Message, "Compose environment omitted unique CAMERAAGENT_IMAGE.", StringComparison.Ordinal);
     }
+
+    // A host product root is any portable path, so a generated value can contain a key name as a path segment.
+    [TestMethod]
+    [DataRow("/srv/CAMERAAGENT_IMAGE")]
+    [DataRow("/srv/HVO_STATE_ROOT")]
+    [DataRow("/srv/HVO_CONFIG_ROOT")]
+    public void GeneratedEnvironmentUnderKeyNamedProductRootKeepsImageDeclarationAndRebindsInOrder(string productRoot)
+    {
+        var imageId = "sha256:" + new string('8', 64);
+        var replacement = "sha256:" + new string('9', 64);
+        var environment = RenderKeyNamedEnvironment(productRoot, imageId, SiloImagePin.Platforms[0].ManifestDigest);
+        StringAssert.Contains(environment, $"\nHVO_CONFIG_ROOT={productRoot}/cameraagents/", StringComparison.Ordinal);
+
+        // Rollback and recovery admit the generated predecessor image.
+        Assert.IsTrue(CameraAgentLifecycleManager.HasCanonicalImageDeclaration(environment, imageId));
+        Assert.IsFalse(CameraAgentLifecycleManager.HasCanonicalImageDeclaration(environment, replacement));
+        // Upgrade rebinds only the image line.
+        var upgraded = CameraAgentLifecycleManager.ReplaceEnvironmentValue(environment, "CAMERAAGENT_IMAGE", replacement);
+        Assert.AreEqual(environment.Replace($"CAMERAAGENT_IMAGE={imageId}\n", $"CAMERAAGENT_IMAGE={replacement}\n",
+            StringComparison.Ordinal), upgraded);
+        Assert.IsTrue(CameraAgentLifecycleManager.HasCanonicalImageDeclaration(upgraded, replacement));
+
+        // Silo activation rebinds each key in its fixed order, from another root and from the same root.
+        var target = RenderKeyNamedEnvironment(productRoot, replacement, "sha256:" + new string('6', 64));
+        foreach (var source in new[] { RenderKeyNamedEnvironment("/srv/hvo-source", imageId, SiloImagePin.Platforms[0].ManifestDigest), environment })
+        {
+            var rebound = source;
+            foreach (var key in new[]
+                     {
+                         "HVO_CONFIG_ROOT", "HVO_STATE_ROOT", "HVO_PASSWORD_FILE", "HVO_SILO_DATA_ROOT", "CAMERAAGENT_IMAGE",
+                         "HVO_SILO_IMAGE", "HVO_CATALOG_ROOT", "HVO_DEEP_SKY_CATALOG_ROOT"
+                     })
+                rebound = CameraAgentLifecycleManager.ReplaceEnvironmentValue(rebound, key, EnvironmentValue(target, key));
+            Assert.AreEqual(target, rebound);
+        }
+    }
+
+    [TestMethod]
+    [DataRow("HVO_CONFIG_ROOT=\"/srv/CAMERAAGENT_IMAGE\" CAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("HVO_CONFIG_ROOT='/srv/CAMERAAGENT_IMAGE'CAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("HVO_CONFIG_ROOT=/srv/CAMERAAGENT_IMAGE\rCAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("HVO_CONFIG_ROOT=/srv/CAMERAAGENT_IMAGE #CAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("HVO_CONFIG_ROOT=`/srv/CAMERAAGENT_IMAGE` CAMERAAGENT_IMAGE=" + ShadowImageId)]
+    [DataRow("export HVO_CONFIG_ROOT=/srv/CAMERAAGENT_IMAGE")]
+    [DataRow("HVO-CONFIG-ROOT=/srv/CAMERAAGENT_IMAGE")]
+    public void GeneratedEnvironmentUnderKeyNamedProductRootRefusesShadowedOrNonPlainImageTokens(string declaration)
+    {
+        var imageId = "sha256:" + new string('8', 64);
+        var environment = RenderKeyNamedEnvironment("/srv/CAMERAAGENT_IMAGE", imageId, SiloImagePin.Platforms[0].ManifestDigest);
+
+        foreach (var shadowed in new[] { $"{declaration}\n{environment}", $"{environment}{declaration}\n" })
+        {
+            Assert.IsFalse(CameraAgentLifecycleManager.HasCanonicalImageDeclaration(shadowed, imageId));
+            var refusal = Assert.ThrowsExactly<InstallerException>(() =>
+                CameraAgentLifecycleManager.ReplaceEnvironmentValue(shadowed, "CAMERAAGENT_IMAGE", ShadowImageId));
+            StringAssert.Contains(refusal.Message, "Compose environment omitted unique CAMERAAGENT_IMAGE.", StringComparison.Ordinal);
+        }
+    }
+
+    private static string RenderKeyNamedEnvironment(string productRoot, string imageId, string siloImageId)
+    {
+        var instanceId = Guid.Parse("6f1c1e3c-4b8e-4a39-9a43-6f3cb1a1d2a5");
+        var request = new InstallRequest
+        {
+            AllowTestProductRoot = true,
+            ProductRoot = productRoot,
+            InstanceId = instanceId,
+            FriendlyName = "VirtualSky",
+            StorageLayout = CameraAgentStorageLayout.Silo
+        };
+        var paths = InstallationPaths.Create(productRoot, instanceId, ProductionCatalog.DefaultCatalogId);
+        var deepSky = new CatalogInstallationIdentity("openngc", "openngc-v1.0-r1", "1", "1", new string('d', 64), 1, 1,
+            Path.Combine(productRoot, "catalogs", "openngc"), new string('d', 64), "local-offline");
+        var silo = new SiloComposeInputs(siloImageId, "linux/amd64", SiloRuntimeProfile.DataRoot(paths), Guid.Empty);
+        return ComposeDeployment.Render(request, paths, instanceId, Guid.Parse("996df18f-d146-4fb5-9ba4-60568d739447"),
+            1001, 1001, imageId, "hyg-v4.4-p4-s3-r1", Path.Combine(paths.StateRoot, "deployment", "owner-password"),
+            "verification-token", "lifecycle-token", false, null, deepSkyCatalog: deepSky, silo: silo).EnvironmentText;
+    }
+
+    private static string EnvironmentValue(string environment, string key)
+        => environment.Split('\n').Single(line => line.StartsWith(key + "=", StringComparison.Ordinal))[(key.Length + 1)..];
 
     private static async Task<byte[]> AttachScriptCompanionAsync(LifecycleFixture fixture, ImageInstallationIdentity image,
         string build, string imageDigest, bool retiredConfiguration = false)

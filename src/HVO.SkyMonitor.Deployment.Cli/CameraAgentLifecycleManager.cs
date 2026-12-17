@@ -2788,22 +2788,48 @@ internal sealed partial class CameraAgentLifecycleManager
         var lines = environment.Split('\n');
         var match = Array.FindIndex(lines, line => DeclaresEnvironmentKey(line, key));
         if (match < 0 || !lines[match].StartsWith(prefix, StringComparison.Ordinal) ||
-            CountEnvironmentKeyTokens(lines[match], key) != 1 ||
-            lines[match].AsSpan().TrimEnd('\r').Contains('\r') ||
+            !IsSafePlainEnvironmentValue(lines[match].AsSpan(prefix.Length)) ||
             Array.FindIndex(lines, match + 1, line => DeclaresEnvironmentKey(line, key)) >= 0)
             throw new InstallerException($"Compose environment omitted unique {key}.");
         lines[match] = prefix + value;
         return string.Join('\n', lines);
     }
 
-    private static bool HasCanonicalImageDeclaration(string environment, string imageId)
+    internal static bool HasCanonicalImageDeclaration(string environment, string imageId)
         => environment.Split('\n')
             .Where(line => DeclaresEnvironmentKey(line, "CAMERAAGENT_IMAGE"))
             .Select(line => line.TrimEnd('\r'))
             .SequenceEqual([$"CAMERAAGENT_IMAGE={imageId}"], StringComparer.Ordinal);
 
     private static bool DeclaresEnvironmentKey(ReadOnlySpan<char> line, string key)
-        => CountEnvironmentKeyTokens(line, key) > 0;
+        => !IsPlainNonMatchingAssignment(line, key) && CountEnvironmentKeyTokens(line, key) > 0;
+
+    // A column-0 identifier assignment whose value has no quote, comment, or bare CR cannot start another statement, open
+    // a multiline quote, or close an earlier one, so a key token inside its value (such as a product root path segment)
+    // is data rather than a declaration.
+    private static bool IsPlainNonMatchingAssignment(ReadOnlySpan<char> line, string key)
+    {
+        var separator = line.IndexOf('=');
+        if (separator <= 0) return false;
+        var name = line[..separator];
+        if (name.SequenceEqual(key) || !IsAsciiIdentifier(name)) return false;
+        return IsSafePlainEnvironmentValue(line[(separator + 1)..]);
+    }
+
+    private static bool IsSafePlainEnvironmentValue(ReadOnlySpan<char> value)
+    {
+        if (value.EndsWith('\r')) value = value[..^1];
+        return value.IndexOfAny("'\"`\r#") < 0;
+    }
+
+    private static bool IsAsciiIdentifier(ReadOnlySpan<char> name)
+    {
+        if (name.IsEmpty || !((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z') || name[0] == '_'))
+            return false;
+        foreach (var c in name)
+            if (!IsAsciiIdentifierChar(c)) return false;
+        return true;
+    }
 
     private static int CountEnvironmentKeyTokens(ReadOnlySpan<char> line, string key)
     {
