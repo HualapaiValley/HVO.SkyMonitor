@@ -355,7 +355,10 @@ public sealed partial class KeycloakAuthenticationTests
     {
         using (var local = new CameraAgentIntegrationFixture())
         {
-            await local.InitializeAsync(useRealAuthentication: true).ConfigureAwait(false);
+            // OIDC stays unset; only the clock probe is disabled so the local-only host makes no external call.
+            await local.InitializeAsync(
+                settings: new Dictionary<string, string?> { ["CameraAgent:TimeSync:Enabled"] = "false" },
+                useRealAuthentication: true).ConfigureAwait(false);
             using var client = local.CreateCameraAgentClient(Https);
             Assert.IsFalse((await ReadBodyAsync(client, LoginPage).ConfigureAwait(false)).Contains("Sign in with HVO", StringComparison.Ordinal));
             await ExpectAsync(client, OidcLogin, HttpStatusCode.NotFound).ConfigureAwait(false);
