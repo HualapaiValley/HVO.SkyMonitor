@@ -43,8 +43,19 @@ internal static class CameraAgentOidcAuthentication
                 options.SlidingExpiration = false;
                 options.Events.OnValidatePrincipal = context =>
                 {
-                    if (context.Principal?.FindFirst("iss")?.Value != settings.Authority)
+                    if (context.Principal is not { } principal || !IsBrowser(principal)
+                        || principal.FindFirst("iss")?.Value != settings.Authority
+                        || context.Properties.ExpiresUtc is not { } expiresUtc
+                        || expiresUtc <= context.Options.TimeProvider!.GetUtcNow())
+                    {
                         context.RejectPrincipal();
+                    }
+                    else
+                    {
+                        // The circuit retains the identity but has no access to the cookie ticket.
+                        // Carry the expiry from the authenticated ticket, independent of provider claims.
+                        ((ClaimsIdentity)principal.Identity!).BootstrapContext = expiresUtc;
+                    }
                     return Task.CompletedTask;
                 };
             });
@@ -128,6 +139,13 @@ internal static class CameraAgentOidcAuthentication
     }
 
     internal static bool IsBrowser(ClaimsPrincipal principal) => IsIdentity(principal, CookieScheme);
+    internal static DateTimeOffset? GetBrowserTicketExpiry(ClaimsPrincipal principal)
+        => (principal.Identity as ClaimsIdentity)?.BootstrapContext is DateTimeOffset expiry ? expiry : null;
+
+    internal static bool IsValidBrowserSession(ClaimsPrincipal principal, OidcSettings settings, DateTimeOffset now)
+        => settings.BrowserEnabled && principal.FindFirst("iss")?.Value == settings.Authority
+            && GetBrowserTicketExpiry(principal) is { } expiry && expiry > now;
+
     internal static bool IsBearer(ClaimsPrincipal principal) => IsIdentity(principal, ApiScheme);
 
     internal static bool IsAdmin(ClaimsPrincipal principal, OidcSettings settings)

@@ -38,7 +38,8 @@ internal sealed class OfflineIdentityProvider : HttpMessageHandler
         ["Oidc:MetadataAddress"] = Discovery,
         ["Oidc:ClientId"] = ClientId,
         ["Oidc:ClientSecret"] = ClientSecret,
-        ["Oidc:ApiAudience"] = Audience
+        ["Oidc:ApiAudience"] = Audience,
+        ["CameraAgent:TimeSync:Enabled"] = "false"
     };
 
     internal void Install(IServiceCollection services)

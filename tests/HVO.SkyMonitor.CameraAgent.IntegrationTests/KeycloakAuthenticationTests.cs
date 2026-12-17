@@ -1,18 +1,27 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
 using HVO.SkyMonitor.CameraAgent.Authentication;
+using HVO.SkyMonitor.CameraAgent.Components.Account;
+using HVO.SkyMonitor.CameraAgent.Configuration;
+using HVO.SkyMonitor.CameraAgent.Data;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Common.Security;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.DataProtection.Repositories;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 using Microsoft.IdentityModel.Tokens;
 
 namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
@@ -28,6 +37,10 @@ public sealed partial class KeycloakAuthenticationTests
     private const string OidcLogout = "/auth/logout";
     private const string OperationsRead = "/api/v1/operations/info";
     private const string OperationsMutate = "/api/v1/operations/restart";
+    private const string Gallery = "/api/v1/operations/gallery";
+    private const string InternalAntiforgery = "/api/internal/deployment/antiforgery";
+    private const string OperationsPage = "/operations";
+    private const string OidcCookie = "__Host-SkyMonitor.Oidc";
     private const string Bootstrap = "/api/internal/owner-bootstrap/status";
     private const string ManageKeys = "/Account/Manage/ApiKeys";
 
@@ -135,12 +148,14 @@ public sealed partial class KeycloakAuthenticationTests
         var admin = identity.Token(isAdmin: true);
         await ExpectAsync(client, OperationsRead, HttpStatusCode.OK, read).ConfigureAwait(false);
         await ExpectAsync(client, OperationsRead, HttpStatusCode.OK, admin).ConfigureAwait(false);
+        await ExpectAsync(client, "/metrics", HttpStatusCode.OK, read).ConfigureAwait(false);
+        await ExpectAsync(client, "/metrics", HttpStatusCode.OK, admin).ConfigureAwait(false);
         await ExpectAsync(client, OperationsRead, HttpStatusCode.Forbidden, write).ConfigureAwait(false);
         await ExpectAsync(client, OperationsRead, HttpStatusCode.OK, identity.Token(scp: "hvo:sky:read")).ConfigureAwait(false);
         await ExpectAsync(client, OperationsRead, HttpStatusCode.Forbidden, identity.Token(scope: "", scp: "hvo:sky:read")).ConfigureAwait(false);
         await ExpectAsync(client, OperationsRead, HttpStatusCode.Forbidden, identity.Token(scope: "hvo:sky:READ")).ConfigureAwait(false);
-        await ExpectAsync(client, Bootstrap, HttpStatusCode.Forbidden, admin).ConfigureAwait(false);
-        await ExpectAsync(client, ManageKeys, HttpStatusCode.Forbidden, admin).ConfigureAwait(false);
+        await ExpectAsync(client, Bootstrap, HttpStatusCode.Unauthorized, admin).ConfigureAwait(false);
+        await ExpectAsync(client, ManageKeys, HttpStatusCode.Unauthorized, admin).ConfigureAwait(false);
 
         using var readMutation = await RestartAsync(client, read).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.Forbidden, readMutation.StatusCode);
@@ -179,6 +194,160 @@ public sealed partial class KeycloakAuthenticationTests
         duplicate.Headers.TryAddWithoutValidation("Authorization", [$"Bearer {read}", $"Bearer {readKey}"]);
         using var duplicateResponse = await client.SendAsync(duplicate).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.Unauthorized, duplicateResponse.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task CircuitUsesAuthenticatedTicketExpiryAndPreservesLocalStampValidationAsync()
+    {
+        using var identity = new OfflineIdentityProvider();
+        using var fixture = new CameraAgentIntegrationFixture();
+        var observedTicket = new TaskCompletionSource<(ClaimsPrincipal Principal, DateTimeOffset Expiry)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        await fixture.InitializeAsync(services =>
+        {
+            identity.Install(services);
+            services.PostConfigure<CookieAuthenticationOptions>(CameraAgentOidcAuthentication.CookieScheme, options =>
+            {
+                var validate = options.Events.OnValidatePrincipal;
+                options.Events.OnValidatePrincipal = async context =>
+                {
+                    await validate(context).ConfigureAwait(false);
+                    if (context.Principal is { } principal && context.Properties.ExpiresUtc is { } expiry)
+                        observedTicket.TrySetResult((principal, expiry));
+                };
+            });
+        }, OfflineIdentityProvider.Settings(), useRealAuthentication: true).ConfigureAwait(false);
+
+        using var scope = fixture.CreateCameraAgentScope();
+        var services = scope.ServiceProvider;
+        var localCookie = services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(IdentityConstants.ApplicationScheme).Cookie.Name!;
+        using var browser = fixture.CreateCameraAgentClient(Https);
+        await SignInLocalAsync(browser).ConfigureAwait(false);
+        await CompleteLoginAsync(browser, identity, isAdmin: true, clearsLocalCookie: localCookie).ConfigureAwait(false);
+        await ExpectAsync(browser, OperationsRead, HttpStatusCode.OK).ConfigureAwait(false);
+
+        var (principal, expiry) = await observedTicket.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.IsNull(principal.FindFirst(ClaimTypes.NameIdentifier));
+        Assert.AreEqual(expiry, CameraAgentOidcAuthentication.GetBrowserTicketExpiry(principal));
+        var clock = new CircuitClock();
+        using var provider = new IdentityRevalidatingAuthenticationStateProvider(
+            services.GetRequiredService<ILoggerFactory>(), services.GetRequiredService<IServiceScopeFactory>(),
+            services.GetRequiredService<IOptions<IdentityOptions>>(), services.GetRequiredService<OidcSettings>(), clock);
+        Assert.IsTrue(await provider.ValidatePrincipalAsync(principal).ConfigureAwait(false));
+
+        var wrongIssuer = ((ClaimsIdentity)principal.Identity!).Clone();
+        wrongIssuer.RemoveClaim(wrongIssuer.FindFirst("iss"));
+        wrongIssuer.AddClaim(new Claim("iss", OfflineIdentityProvider.Issuer + "/"));
+        Assert.IsFalse(await provider.ValidatePrincipalAsync(new ClaimsPrincipal(wrongIssuer)).ConfigureAwait(false));
+
+        var signedOut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.AuthenticationStateChanged += state =>
+        {
+            if (state.IsCompletedSuccessfully && state.Result.User.Identity?.IsAuthenticated != true)
+                signedOut.TrySetResult();
+        };
+        clock.SetUtcNow(expiry - TimeSpan.FromMilliseconds(250));
+        provider.SetAuthenticationState(Task.FromResult(new AuthenticationState(principal)));
+        await signedOut.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.IsFalse(await provider.ValidatePrincipalAsync(principal).ConfigureAwait(false));
+
+        await SignInLocalAsync(browser, clearsOidcCookie: true).ConfigureAwait(false);
+        await ExpectAsync(browser, OperationsRead, HttpStatusCode.OK).ConfigureAwait(false);
+        var users = services.GetRequiredService<UserManager<ApplicationUser>>();
+        var owner = await users.FindByIdAsync(fixture.OwnerId).ConfigureAwait(false);
+        Assert.IsNotNull(owner);
+        var local = await services.GetRequiredService<IUserClaimsPrincipalFactory<ApplicationUser>>()
+            .CreateAsync(owner).ConfigureAwait(false);
+        Assert.IsTrue(await provider.ValidatePrincipalAsync(local).ConfigureAwait(false));
+        Assert.IsTrue((await users.UpdateSecurityStampAsync(owner).ConfigureAwait(false)).Succeeded);
+        Assert.IsFalse(await provider.ValidatePrincipalAsync(local).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task GalleryMaterializationAcceptsWriteCredentialsAndRequiresBrowserAntiforgeryAsync()
+    {
+        using var identity = new OfflineIdentityProvider();
+        using var fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync(identity.Install, OfflineIdentityProvider.Settings(), useRealAuthentication: true).ConfigureAwait(false);
+        using var machine = fixture.CreateCameraAgentClient(Https);
+        var readOnly = identity.Token(scope: "hvo:sky:read");
+        var writeOnly = identity.Token(scope: "hvo:sky:write");
+        var missingCapture = $"{Gallery}/{Guid.NewGuid():D}/materializations";
+
+        await ExpectAsync(machine, Gallery, HttpStatusCode.OK, readOnly).ConfigureAwait(false);
+        await ExpectAsync(machine, Gallery, HttpStatusCode.Forbidden, writeOnly).ConfigureAwait(false);
+        using var readMutation = await MaterializeAsync(machine, missingCapture, readOnly).ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.Forbidden, readMutation.StatusCode);
+        foreach (var credential in new[]
+        {
+            writeOnly, identity.Token(scope: "hvo:sky:read hvo:sky:write"), identity.Token(isAdmin: true),
+            await CreateKeyAsync(fixture, ApiKeyAccessLevel.ReadWrite).ConfigureAwait(false)
+        })
+        {
+            using var mutation = await MaterializeAsync(machine, missingCapture, credential).ConfigureAwait(false);
+            await ExpectMissingMaterializationAsync(mutation).ConfigureAwait(false);
+        }
+
+        using var browser = fixture.CreateCameraAgentClient(Https);
+        await CompleteLoginAsync(browser, identity, isAdmin: true).ConfigureAwait(false);
+        await ExpectBrowserAntiforgeryAsync(browser).ConfigureAwait(false);
+        await SignInLocalAsync(browser).ConfigureAwait(false);
+        await ExpectBrowserAntiforgeryAsync(browser).ConfigureAwait(false);
+
+        async Task ExpectBrowserAntiforgeryAsync(HttpClient client)
+        {
+            using var forged = await MaterializeAsync(client, missingCapture).ConfigureAwait(false);
+            Assert.AreEqual(HttpStatusCode.BadRequest, forged.StatusCode);
+            var token = FormToken(await ReadBodyAsync(client, ManageKeys).ConfigureAwait(false));
+            using var authorized = await MaterializeAsync(client, missingCapture, antiforgery: token).ConfigureAwait(false);
+            await ExpectMissingMaterializationAsync(authorized).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
+    public async Task BearerDoesNotEnterInternalOrBrowserRoutesOrFallBackToAnOwnerCookieAsync()
+    {
+        using var identity = new OfflineIdentityProvider();
+        using var fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync(identity.Install, OfflineIdentityProvider.Settings(), useRealAuthentication: true).ConfigureAwait(false);
+        using var browser = fixture.CreateCameraAgentClient(Https);
+        await SignInLocalAsync(browser).ConfigureAwait(false);
+        var read = identity.Token(scope: "hvo:sky:read");
+        var admin = identity.Token(isAdmin: true);
+        var key = await CreateKeyAsync(fixture, ApiKeyAccessLevel.Read).ConfigureAwait(false);
+
+        foreach (var path in new[] { InternalAntiforgery, "/api/internal/deployment/continuity", OperationsPage, Bootstrap, ManageKeys })
+        {
+            await ExpectAsync(browser, path, HttpStatusCode.OK).ConfigureAwait(false);
+            await ExpectAsync(browser, path, HttpStatusCode.OK, key).ConfigureAwait(false);
+            await ExpectAsync(browser, path, HttpStatusCode.Unauthorized, read).ConfigureAwait(false);
+            await ExpectAsync(browser, path, HttpStatusCode.Unauthorized, admin).ConfigureAwait(false);
+        }
+
+        foreach (var path in new[] { Bootstrap, ManageKeys })
+        {
+            foreach (var attempt in new[]
+            {
+                new[] { $"Bearer {admin}", $"Bearer {key}" },
+                new[] { $"Bearer {admin}, Bearer {key}" },
+                new[] { $"Bearer {key}", $"Bearer {admin}" },
+                new[] { "Bearer" },
+                new[] { $"Bearer={admin}" }
+            })
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, Relative(path));
+                Assert.IsTrue(request.Headers.TryAddWithoutValidation("Authorization", attempt));
+                using var response = await browser.SendAsync(request).ConfigureAwait(false);
+                Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode, path);
+            }
+
+            await ExpectAsync(browser, path, HttpStatusCode.Unauthorized, admin, key).ConfigureAwait(false);
+        }
+
+        await CompleteLoginAsync(browser, identity, isAdmin: true).ConfigureAwait(false);
+        await ExpectAsync(browser, InternalAntiforgery, HttpStatusCode.OK).ConfigureAwait(false);
+        await ExpectAsync(browser, OperationsPage, HttpStatusCode.OK).ConfigureAwait(false);
     }
 
     [TestMethod]
@@ -290,17 +459,20 @@ public sealed partial class KeycloakAuthenticationTests
         await ExpectAsync(restartedClient, OperationsRead, HttpStatusCode.OK).ConfigureAwait(false);
     }
 
-    private static async Task CompleteLoginAsync(HttpClient client, OfflineIdentityProvider provider, bool isAdmin)
+    private static async Task CompleteLoginAsync(
+        HttpClient client, OfflineIdentityProvider provider, bool isAdmin, string? clearsLocalCookie = null)
     {
         using var challenge = await client.GetAsync(Relative(OidcLogin + "?returnUrl=%2F")).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.Redirect, challenge.StatusCode);
         using var callback = await client.GetAsync(provider.Authorize(challenge.Headers.Location!, isAdmin)).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.Redirect, callback.StatusCode, await callback.Content.ReadAsStringAsync().ConfigureAwait(false));
         Assert.AreEqual("/", callback.Headers.Location?.OriginalString);
-        Assert.IsFalse(string.IsNullOrEmpty(CookieHeader(callback, "__Host-SkyMonitor.Oidc=")));
+        Assert.IsFalse(string.IsNullOrEmpty(CookieHeader(callback, OidcCookie + "=")));
+        if (clearsLocalCookie is not null)
+            AssertCookieCleared(callback, clearsLocalCookie);
     }
 
-    private static async Task SignInLocalAsync(HttpClient client)
+    private static async Task SignInLocalAsync(HttpClient client, bool clearsOidcCookie = false)
     {
         var html = await ReadBodyAsync(client, LoginPage).ConfigureAwait(false);
         using var login = await PostFormAsync(client, LoginPage, new Dictionary<string, string>
@@ -311,6 +483,8 @@ public sealed partial class KeycloakAuthenticationTests
             ["Input.Password"] = "IntegrationOwner!123"
         }).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.Redirect, login.StatusCode);
+        if (clearsOidcCookie)
+            AssertCookieCleared(login, OidcCookie);
     }
 
     private static async Task<string> CreateKeyAsync(CameraAgentIntegrationFixture fixture, ApiKeyAccessLevel access)
@@ -331,6 +505,32 @@ public sealed partial class KeycloakAuthenticationTests
         Assert.AreEqual(status, response.StatusCode, path);
         if (status == HttpStatusCode.Unauthorized)
             Assert.IsFalse(response.Headers.WwwAuthenticate.Any(value => value.Parameter?.Contains("error_description", StringComparison.Ordinal) == true));
+    }
+
+    private static async Task<HttpResponseMessage> MaterializeAsync(
+        HttpClient client, string path, string? bearer = null, string? antiforgery = null)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, Relative(path))
+        {
+            Content = JsonContent.Create(new { enabledLayerIdentitySha256 = Array.Empty<string>() })
+        };
+        if (bearer is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+        if (antiforgery is not null) request.Headers.Add("RequestVerificationToken", antiforgery);
+        return await client.SendAsync(request).ConfigureAwait(false);
+    }
+
+    private static async Task ExpectMissingMaterializationAsync(HttpResponseMessage response)
+    {
+        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode, body);
+        StringAssert.Contains(body, "Structured layers are unavailable for this capture.", StringComparison.Ordinal);
+    }
+
+    private static void AssertCookieCleared(HttpResponseMessage response, string name)
+    {
+        var cookies = SetCookieHeaderValue.ParseList(response.Headers.GetValues("Set-Cookie").ToList());
+        Assert.IsTrue(cookies.Any(cookie => cookie.Name.Value == name && cookie.Value.Length == 0
+            && (cookie.MaxAge == TimeSpan.Zero || cookie.Expires <= DateTimeOffset.UtcNow)), name);
     }
 
     private static async Task<HttpResponseMessage> RestartAsync(HttpClient client, string? bearer = null, string? antiforgery = null)
@@ -363,6 +563,16 @@ public sealed partial class KeycloakAuthenticationTests
         using var response = await client.GetAsync(Relative(path)).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, path);
         return await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+    }
+
+    private sealed class CircuitClock : TimeProvider
+    {
+        private long offsetTicks;
+
+        public void SetUtcNow(DateTimeOffset now)
+            => Interlocked.Exchange(ref offsetTicks, (now - DateTimeOffset.UtcNow).Ticks);
+
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddTicks(Interlocked.Read(ref offsetTicks));
     }
 
     private static Uri Relative(string path) => new(path, UriKind.Relative);

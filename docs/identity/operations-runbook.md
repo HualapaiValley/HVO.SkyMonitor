@@ -51,7 +51,9 @@ browser operators. Use an access-token audience mapper for the SkyMonitor API
 and grant service accounts only their required scopes. An access token with
 `hvo:sky:read` can read operations, `hvo:sky:write` can change operations, and
 `Admin` can do both. Configure both scopes for automation that needs both.
-API key management and owner bootstrap status require a browser owner session.
+Machine credentials are accepted on the operations API and metrics scrape.
+Browser pages, internal deployment endpoints, API key management, and owner
+bootstrap status require a browser owner session where owner access applies.
 The operations API and metrics scrape continue to accept
 `Authorization: Bearer <key>` for scoped API keys. With the Keycloak API audience
 configured, clients can also send `X-Api-Key: <key>`. Send one credential per request.
@@ -63,6 +65,15 @@ example, `ForwardedHeaders__AllowedHosts__0=cameraagent01.hualapaivalleyobservat
 sets the first allowed forwarded host. CameraAgent reads one hop and defaults
 to loopback trust and loopback forwarded hosts when those lists are empty.
 Preserve the original HTTPS scheme and public host at Caddy.
+
+When upgrading an installation that uses `FORWARDEDHEADERS_ENABLED` or
+`ReverseProxy`, add the public DNS name to `ForwardedHeaders:AllowedHosts`
+if the proxy sends a non-loopback `X-Forwarded-Host`. Without explicit
+`ForwardedHeaders:KnownProxies` or `ForwardedHeaders:KnownNetworks`, CameraAgent
+trusts loopback peers or the existing `ReverseProxy:TrustedProxies` fallback.
+The forwarded-host allowlist applies to `X-Forwarded-Host`. Configure the
+Caddy site or ASP.NET Core Host Filtering to restrict the original `Host`
+when CameraAgent receives it unchanged.
 
 Discovery and signing keys are retrieved when Keycloak credentials are used.
 A WAN outage can prevent new HVO sign-ins and JWT validation if verification
@@ -232,8 +243,10 @@ Each key belongs to the CameraAgent instance that issued it.
 2. Choose `Read` unless the client changes settings or runs operations, then
    create the key. Copy it from that page straight into the client's credential
    store; it is shown once and cannot be shown again.
-3. Send it only as `Authorization: Bearer <key>` to `/api/v1/operations/...` or `GET /metrics`.
-   A key in a URL is refused. Any other path ignores the key and uses the browser session.
+3. Send it as `Authorization: Bearer <key>` to `/api/v1/operations/...` or
+   `GET /metrics`. When the Keycloak API audience is configured, `X-Api-Key: <key>`
+   is also available on those routes. Send one credential per request. Keys
+   in URLs are ignored, and standalone API keys on other routes are ignored.
 4. Rotate make-before-break: create a new key, move each client to it, then
    revoke the old one on the same page. Revocation takes effect at the next
    request.

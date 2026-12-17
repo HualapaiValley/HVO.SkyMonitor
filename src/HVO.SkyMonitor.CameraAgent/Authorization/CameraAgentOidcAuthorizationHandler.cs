@@ -5,13 +5,15 @@ using Microsoft.AspNetCore.Authorization;
 
 namespace HVO.SkyMonitor.CameraAgent.Authorization;
 
-internal sealed class CameraAgentOidcAuthorizationHandler(OidcSettings settings) : IAuthorizationHandler
+internal sealed class CameraAgentOidcAuthorizationHandler(OidcSettings settings, TimeProvider clock) : IAuthorizationHandler
 {
     public Task HandleAsync(AuthorizationHandlerContext context)
     {
         var user = context.User;
-        var browser = CameraAgentOidcAuthentication.IsBrowser(user);
-        var bearer = CameraAgentOidcAuthentication.IsBearer(user);
+        var browser = CameraAgentOidcAuthentication.IsBrowser(user)
+            && CameraAgentOidcAuthentication.IsValidBrowserSession(user, settings, clock.GetUtcNow());
+        var bearer = CameraAgentOidcAuthentication.IsBearer(user) && context.Resource is HttpContext httpContext
+            && CameraAgentApiKeyAuthenticationMiddleware.AllowsMachineBearer(httpContext);
         if (!browser && !bearer)
             return Task.CompletedTask;
 

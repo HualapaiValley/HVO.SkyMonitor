@@ -47,6 +47,7 @@ using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 using Scalar.AspNetCore;
 using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
@@ -710,7 +711,8 @@ public class Program
                 appBuilder.Use(async (context, next) =>
                 {
                     await next(context).ConfigureAwait(false);
-                    if (context.Response.HasStarted || CameraAgentOidcAuthentication.IsBearer(context.User)
+                    if (context.Response.HasStarted || context.Response.Headers.ContainsKey(HeaderNames.WWWAuthenticate)
+                        || CameraAgentOidcAuthentication.IsBearer(context.User)
                         || CameraAgentOidcAuthentication.IsBrowser(context.User))
                     {
                         return;

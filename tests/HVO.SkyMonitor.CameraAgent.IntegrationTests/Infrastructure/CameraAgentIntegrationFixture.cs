@@ -205,8 +205,6 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
         ["CameraAgent:RawIngressRoot"] = _storageRoot,
         // The shared host must never stop itself: a restart request is refused as unsupervised, wherever the tests run.
         ["CameraAgent:Restart:Supervised"] = "false",
-        // Keep in-process integration tests independent of public network time servers.
-        ["CameraAgent:TimeSync:Enabled"] = "false",
         ["Catalog:Root"] = _catalogFixture?.Root,
         ["Catalog:RequiredCatalogId"] = "hyg-v44-fixture",
         ["Catalog:RequiredPackageKind"] = "Fixture",
