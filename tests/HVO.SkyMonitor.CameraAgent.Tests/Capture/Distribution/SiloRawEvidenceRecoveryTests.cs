@@ -8,8 +8,11 @@ using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using HVO.SkyMonitor.Deployment.Contracts;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using static HVO.SkyMonitor.CameraAgent.Tests.Capture.Distribution.DurableCaptureDistributionTests;
 
@@ -79,6 +82,138 @@ public sealed partial class SiloRawEvidenceRecoveryTests
                 .ConfigureAwait(false);
             Assert.AreEqual((CaptureLaneHandlerOutcome.TerminalFailure, false), result);
         }
+    }
+
+    [TestMethod]
+    public async Task ClaimLeasesEligibleSuccessorWhenWriterExpiresSampledHeadAsync()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-silo-lane-expired-head");
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var token = timeout.Token;
+            var clock = new Automation.MutableTimeProvider(new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero));
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root, new Dictionary<string, string?>
+            {
+                ["CameraAgent:ProcessingGraphs:LiveDeadlineSeconds"] = "100",
+                ["CameraAgent:ProcessingGraphs:LiveMaximumQueueAgeSeconds"] = "10"
+            }, clock);
+            var ingress = provider.GetRequiredService<IRawCaptureIngress>();
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            var configuration = ProcessingGraphOperationsTests.CreateConfiguration();
+            var capturedUtc = clock.GetUtcNow().AddMinutes(-1);
+            var first = await ingress.AcceptAsync(configuration,
+                ProcessingGraphOperationsTests.CreateSubmission(0, capturedUtc: capturedUtc), token).ConfigureAwait(false);
+            clock.Advance(TimeSpan.FromSeconds(6));
+            var second = await ingress.AcceptAsync(configuration,
+                ProcessingGraphOperationsTests.CreateSubmission(1, capturedUtc: capturedUtc), token).ConfigureAwait(false);
+            Assert.IsNotNull(first);
+            Assert.IsNotNull(second);
+            // The first execution passes its maximum queue age between the outside-writer sample and the writer.
+            clock.Advance(TimeSpan.FromSeconds(5));
+
+            var standard = provider.GetRequiredService<CaptureLanePolicy>().Definitions.Single(
+                static definition => definition.Name == "standard");
+            var lease = await provider.GetRequiredService<ICaptureLaneStore>().ClaimAsync(
+                standard, "drain", configuration, token).ConfigureAwait(false);
+
+            // A drain treats null as an empty lane, so the successor must be leased by this same claim.
+            Assert.IsNotNull(lease, "The claim reported an empty lane while eligible work remained.");
+            Assert.AreEqual(second.Manifest.Descriptor.Capture.CaptureId,
+                lease.Context.RawCapture.Manifest.Descriptor.Capture.CaptureId);
+            Assert.IsFalse(lease.SiloEvidenceVisibleAtClaim);
+            var executions = (await provider.GetRequiredService<ProcessingGraphOperationsCoordinator>()
+                .ReadExecutionsAsync(ProcessingGraphExecutionClass.Live, 10, token).ConfigureAwait(false))
+                .ToDictionary(static execution => execution.CaptureId);
+            Assert.AreEqual(ProcessingGraphExecutionStatus.Expired,
+                executions[first.Manifest.Descriptor.Capture.CaptureId].Status);
+            Assert.AreEqual("processing.live-maximum-age",
+                executions[first.Manifest.Descriptor.Capture.CaptureId].FailureReason);
+            Assert.AreEqual(ProcessingGraphExecutionStatus.Running,
+                executions[second.Manifest.Descriptor.Capture.CaptureId].Status);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task JournalEvidenceIsSettledBeforeSiloFaultIsConsultedAsync(bool corruptJournal)
+    {
+        using var fixture = CreateFixture(new());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        var (settings, store) = await CreateRecoverySiloAsync().ConfigureAwait(false);
+        using var storage = CreateRecoveryStorage(settings, fixture, store, new SiloTestFaults(), new SiloTestPayloads());
+        var artifacts = new SiloArtifactStorage(storage, fixture.Time);
+        var state = new RawIngressState(fixture.Time);
+        using var telemetry = new RawIngressTelemetry(state);
+        using var ingress = new RawCaptureIngress(fixture.Options, new FixedCapacityProvider(), state, fixture.Time,
+            telemetry, NullLogger<RawCaptureIngress>.Instance, new NullRawIngressFaultInjector(), fixture.Policy,
+            laneState: fixture.LaneState, silo: storage, siloSettings: settings, siloArtifacts: artifacts);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var first = await ingress.AcceptAsync(fixture.Configuration, fixture.CreateSubmission(0), token).ConfigureAwait(false);
+        Assert.IsNotNull(first);
+        Assert.IsNotNull(await ingress.AcceptAsync(fixture.Configuration, fixture.CreateSubmission(1), token).ConfigureAwait(false));
+        using var connection = await OpenAsync(fixture.Root).ConfigureAwait(false);
+        var firstRaw = await ScalarLongAsync(connection, FormattableString.Invariant(
+            $"SELECT raw_capture_row_id FROM raw_captures WHERE capture_id = '{first.Manifest.Descriptor.Capture.CaptureId:N}';"))
+            .ConfigureAwait(false);
+        if (corruptJournal)
+        {
+            // The manifest stays parseable; only its stored digest proves the journal entry invalid.
+            using var corrupt = connection.CreateCommand();
+            corrupt.CommandText = "UPDATE raw_captures SET manifest_sha256 = $digest WHERE raw_capture_row_id = $raw;";
+            corrupt.Parameters.AddWithValue("$digest", new string('0', 64));
+            corrupt.Parameters.AddWithValue("$raw", firstRaw);
+            Assert.AreEqual(1, await corrupt.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+        }
+        var fence = storage.PhysicalState.Resolve("retention-v1.json");
+        await File.WriteAllTextAsync(fence, "{", token).ConfigureAwait(false);
+        // The Silo-side fault is live for this whole claim.
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await artifacts.HasRawEvidenceAsync(first.Manifest.Descriptor, token).ConfigureAwait(false)).ConfigureAwait(false);
+        var lane = fixture.Policy.Definitions.Single(definition => definition.Name == "standard");
+        var laneStore = new SqliteCaptureLaneStore(fixture.Root, 5, fixture.Options.Value.CaptureDistribution,
+            fixture.Policy, fixture.Time, new NullCaptureLaneFaultInjector(), silo: artifacts);
+
+        if (corruptJournal)
+        {
+            // The journal alone proves the head invalid, so the first claim quarantines it without Silo.
+            Assert.IsNull(await laneStore.ClaimAsync(lane, "test", fixture.Configuration, token).ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarLongAsync(connection, FormattableString.Invariant($"""
+                SELECT COUNT(*) FROM capture_lane_work WHERE raw_capture_row_id = {firstRaw} AND lane_name = 'standard'
+                    AND state = 'quarantined' AND failure_reason = 'evidence-invalid' AND attempt_count = 0;
+                """)).ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarLongAsync(connection, FormattableString.Invariant($"""
+                SELECT COUNT(*) FROM raw_captures WHERE raw_capture_row_id = {firstRaw}
+                    AND state = 'quarantined' AND failure_reason = 'lane-evidence-invalid';
+                """)).ConfigureAwait(false));
+            return;
+        }
+
+        // Valid journal evidence with a Silo-side fault: the claim surfaces the fault (the distribution
+        // service records lane-claim-failed and retries) and leaves both captures pending and unquarantined.
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await laneStore.ClaimAsync(lane, "test", fixture.Configuration, token).ConfigureAwait(false)).ConfigureAwait(false);
+        Assert.AreEqual(2L, await ScalarLongAsync(connection, """
+            SELECT COUNT(*) FROM capture_lane_work WHERE lane_name = 'standard' AND state = 'pending'
+                AND attempt_count = 0 AND failure_reason IS NULL AND lease_token IS NULL;
+            """).ConfigureAwait(false));
+        Assert.AreEqual(0L, await ScalarLongAsync(connection, "SELECT COUNT(*) FROM raw_captures WHERE state <> 'committed';")
+            .ConfigureAwait(false));
+
+        // Once the Silo fault is repaired, the same work is leased in order.
+        File.Delete(fence);
+        var lease = await laneStore.ClaimAsync(lane, "test", fixture.Configuration, token).ConfigureAwait(false);
+        Assert.IsNotNull(lease);
+        Assert.AreEqual(first.Manifest.Descriptor.Capture.CaptureId, lease.Context.RawCapture.Manifest.Descriptor.Capture.CaptureId);
+        Assert.AreEqual(1, lease.Attempt);
+        Assert.IsFalse(lease.SiloEvidenceVisibleAtClaim);
     }
 
     [TestMethod]
