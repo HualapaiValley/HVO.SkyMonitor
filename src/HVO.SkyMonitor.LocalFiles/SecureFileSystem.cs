@@ -560,6 +560,60 @@ public static class SecureFileSystem
     }
 
     /// <summary>
+    /// On Linux, walks a canonical absolute path without following any links and pins the leaf with
+    /// <c>O_PATH</c>. Opens it for reading only after verifying the pinned inode is a non-empty regular
+    /// file no larger than <paramref name="maxBytes"/>. The caller must bound its read if the file grows.
+    /// </summary>
+    public static FileStream OpenPinnedNonEmptyRegularFileReadOnly(string absolutePath, int maxBytes)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(absolutePath);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Pinned non-empty regular file reads require Linux.");
+
+        if (!System.IO.Path.IsPathFullyQualified(absolutePath)
+            || absolutePath.EndsWith('/') || absolutePath.IndexOfAny(['\\', '\0']) >= 0
+            || !string.Equals(System.IO.Path.GetFullPath(absolutePath), absolutePath, StringComparison.Ordinal))
+            throw new ArgumentException("A canonical absolute file path is required.", nameof(absolutePath));
+
+        var segments = absolutePath[1..].Split('/');
+        var flags = LinuxOpenFlags.Path | LinuxOpenFlags.CloseOnExec | LinuxOpenFlags.NoFollow;
+        var directoryFlags = flags | LinuxOpenFlags.Directory;
+        var current = OpenDirectoryAnchorUnix("/", allowSymlinkedAnchor: false, isMacOs: false);
+        try
+        {
+            for (var index = 0; index < segments.Length; index++)
+            {
+                int descriptor;
+                int errno;
+                do
+                {
+                    descriptor = NativeLinuxOpenAt(current, segments[index], index == segments.Length - 1 ? flags : directoryFlags);
+                    errno = Marshal.GetLastPInvokeError();
+                }
+                while (descriptor < 0 && errno == ErrnoIntr);
+
+                if (descriptor < 0)
+                    throw CreateOpenFaultException(errno, "pin-regular-file", absolutePath, isMacOs: false);
+
+                var next = new SafeFileHandle((nint)descriptor, ownsHandle: true);
+                current.Dispose();
+                current = next;
+            }
+
+            if (!TryGetDescriptorTypeAndSizeUnix(current, isMacOs: false, out var type, out var size, out _)
+                || type != UnixRegularFileType || size < 1 || size > maxBytes)
+                throw new IOException("The pinned inode must be a non-empty regular file within the size limit.");
+
+            return File.OpenRead(FormattableString.Invariant($"/proc/self/fd/{current.DangerousGetHandle()}"));
+        }
+        finally
+        {
+            current.Dispose();
+        }
+    }
+
+    /// <summary>
     /// On Linux and macOS (POSIX), pins <paramref name="directoryPath"/> with
     /// <c>O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC</c>, opens <paramref name="fileName"/> strictly relative to that
     /// directory descriptor via <c>openat(dirFd, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)</c>, and

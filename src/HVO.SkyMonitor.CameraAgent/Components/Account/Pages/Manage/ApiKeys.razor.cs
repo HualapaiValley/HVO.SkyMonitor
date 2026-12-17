@@ -2,6 +2,8 @@ using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Data;
+using HVO.SkyMonitor.CameraAgent.Configuration;
+using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.Common.Security;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Http;
@@ -27,6 +29,9 @@ public sealed partial class ApiKeys
     private UserManager<ApplicationUser> UserManager { get; set; } = default!;
 
     [Inject]
+    private IOptions<LocalIdentityOptions> LocalIdentity { get; set; } = default!;
+
+    [Inject]
     private CameraAgentApiKeyStore Store { get; set; } = default!;
 
     [Inject]
@@ -48,7 +53,21 @@ public sealed partial class ApiKeys
 
         // A response to the post that creates a key carries the key; no response from this page is kept anywhere.
         HttpContext.Response.Headers.CacheControl = "no-store";
-        user = await UserManager.GetUserAsync(HttpContext.User);
+        if (CameraAgentOidcAuthentication.IsBrowser(HttpContext.User))
+        {
+            // Keys remain tied to the configured local owner so they still work offline.
+            user = await UserManager.FindByEmailAsync(LocalIdentity.Value.AdminEmail);
+            if (user is not { IsSiteOwner: true, PasswordChangeRequired: false })
+            {
+                user = null;
+                message = "Complete local owner setup to manage offline API keys.";
+                return;
+            }
+        }
+        else
+        {
+            user = await UserManager.GetUserAsync(HttpContext.User);
+        }
         if (user is null)
         {
             RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
@@ -62,7 +81,6 @@ public sealed partial class ApiKeys
     {
         if (user is null)
         {
-            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
             return;
         }
 
@@ -92,7 +110,6 @@ public sealed partial class ApiKeys
     {
         if (user is null)
         {
-            RedirectManager.RedirectToInvalidUser(UserManager, HttpContext);
             return;
         }
 

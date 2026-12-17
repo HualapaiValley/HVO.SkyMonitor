@@ -8,13 +8,77 @@ HTTP development Compose and direct execution.
 ## Health and authorization
 
 Check `/alive` for liveness and `/health` for readiness. The operator workspace
-requires the local site owner. `/metrics` accepts a ready site-owner session or
-an operations-read API key in the Authorization header.
+requires a ready local site-owner session or an authorized HVO browser session
+when Keycloak is enabled. `/metrics` uses the operations-read policy.
 
 Keep passwords, API keys, device credentials and Data Protection key material
 out of tickets, evidence, shell history and logs. Use the authentication UI
 and supported installer or API operations. Record the affected identity and
 validation outcome when you rotate or revoke a credential.
+
+## Optional HVO Keycloak
+
+Configure the `Oidc` section on CameraAgent. Leave `ClientId` and `ApiAudience`
+unset for standalone local Identity and scoped API keys.
+
+| Setting | Value |
+| --- | --- |
+| `Authority` | Exact issuer, for HVO use `https://auth.hualapaivalleyobservatory.org/realms/hvo` |
+| `ClientId` | `hvo-skymonitor`. Setting it enables browser sign-in. |
+| `ClientSecretFile` | Absolute path such as `/run/secrets/hvo_skymonitor_oidc_client_secret`. Mount a readable nonempty regular file of up to 4 KiB on Linux. |
+| `ClientSecret` | Development fallback through .NET user secrets when no file is configured. |
+| `CallbackPath` | `/signin-oidc` by default. |
+| `SignedOutCallbackPath` | `/signout-callback-oidc` by default. |
+| `RequireHttpsMetadata` | `true` by default. Use `false` only for an isolated HTTP test provider. |
+| `MetadataAddress` | Optional absolute discovery URL override, primarily for tests. |
+| `RoleClaimType`, `AdminRole` | Defaults are `roles` and `Admin`. The claim must contain flat role values. |
+| `NameClaimType` | Defaults to `preferred_username`, then uses `name` or `sub` for display. |
+| `ApiAudience` | Exact SkyMonitor access-token audience, for example `https://skymonitor.hualapaivalleyobservatory.org/api`. Setting it enables JWT authentication independently of browser sign-in. |
+
+In environment variables, use double underscores for nesting, for example
+`Oidc__ClientSecretFile=/run/secrets/hvo_skymonitor_oidc_client_secret`. Restart
+CameraAgent after changing these settings or rotating the secret. Keep the
+existing `DataProtection-Keys` directory under the CameraAgent content root on
+persistent, restricted storage so a restart preserves login state and cookies.
+
+Give Prometheus the public HTTPS origin, exact callback and post-logout callback
+URLs, desired API audience, and the approved users and service accounts for each
+permission. For `https://cameraagent01.hualapaivalleyobservatory.org`, register
+that origin with `/signin-oidc` and `/signout-callback-oidc` as the two callback
+paths. The confidential client uses Authorization Code with S256 PKCE. Map the
+client's `Admin` role into a flat multivalued `roles` claim on ID tokens for
+browser operators. Use an access-token audience mapper for the SkyMonitor API
+and grant service accounts only their required scopes. An access token with
+`hvo:sky:read` can read operations, `hvo:sky:write` can change operations, and
+`Admin` can do both. Configure both scopes for automation that needs both.
+Machine credentials are accepted on the operations API and metrics scrape.
+Browser pages, internal deployment endpoints, API key management, and owner
+bootstrap status require a browser owner session where owner access applies.
+The operations API and metrics scrape continue to accept
+`Authorization: Bearer <key>` for scoped API keys. With the Keycloak API audience
+configured, clients can also send `X-Api-Key: <key>`. Send one credential per request.
+
+For Caddy, use `ForwardedHeaders:Enabled=true` and configure indexed
+`AllowedHosts` entries with the public DNS names and indexed `KnownProxies`
+(IP addresses) or `KnownNetworks` (CIDRs) with the actual Caddy hop. For
+example, `ForwardedHeaders__AllowedHosts__0=cameraagent01.hualapaivalleyobservatory.org`
+sets the first allowed forwarded host. CameraAgent reads one hop and defaults
+to loopback trust and loopback forwarded hosts when those lists are empty.
+Preserve the original HTTPS scheme and public host at Caddy.
+
+When upgrading an installation that uses `FORWARDEDHEADERS_ENABLED` or
+`ReverseProxy`, add the public DNS name to `ForwardedHeaders:AllowedHosts`
+if the proxy sends a non-loopback `X-Forwarded-Host`. Without explicit
+`ForwardedHeaders:KnownProxies` or `ForwardedHeaders:KnownNetworks`, CameraAgent
+trusts loopback peers or the existing `ReverseProxy:TrustedProxies` fallback.
+The forwarded-host allowlist applies to `X-Forwarded-Host`. Configure the
+Caddy site or ASP.NET Core Host Filtering to restrict the original `Host`
+when CameraAgent receives it unchanged.
+
+Discovery and signing keys are retrieved when Keycloak credentials are used.
+A WAN outage can prevent new HVO sign-ins and JWT validation if verification
+keys are unavailable. Continue local administration through the password form
+and keep a scoped API key available for offline automation.
 
 ## Onboarding
 
@@ -74,8 +138,9 @@ path.
 
 ### Owner bootstrap status contract
 
-`GET /api/internal/owner-bootstrap/status` requires the configured local owner,
-including while that owner still requires password replacement, and returns only
+`GET /api/internal/owner-bootstrap/status` requires a configured local owner session,
+including while that owner still requires password replacement, or an HVO
+browser session with `Admin`, and returns only
 `state` and `passwordChangeRequired`. Other authenticated local users are denied.
 It is deliberately small and stable for installer issue #415. States are:
 
@@ -178,8 +243,10 @@ Each key belongs to the CameraAgent instance that issued it.
 2. Choose `Read` unless the client changes settings or runs operations, then
    create the key. Copy it from that page straight into the client's credential
    store; it is shown once and cannot be shown again.
-3. Send it only as `Authorization: Bearer <key>` to `/api/v1/operations/...` or `GET /metrics`.
-   A key in a URL is refused. Any other path ignores the key and uses the browser session.
+3. Send it as `Authorization: Bearer <key>` to `/api/v1/operations/...` or
+   `GET /metrics`. When the Keycloak API audience is configured, `X-Api-Key: <key>`
+   is also available on those routes. Send one credential per request. Keys
+   in URLs are ignored, and standalone API keys on other routes are ignored.
 4. Rotate make-before-break: create a new key, move each client to it, then
    revoke the old one on the same page. Revocation takes effect at the next
    request.

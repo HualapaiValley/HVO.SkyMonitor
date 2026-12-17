@@ -1,8 +1,13 @@
 using System.Security.Claims;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Data;
+using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.Common.Security;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Components.Endpoints;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Net.Http.Headers;
 
@@ -10,7 +15,8 @@ namespace HVO.SkyMonitor.CameraAgent.Authentication;
 
 /// <summary>
 /// Authenticates an owner-created API key on the operations API and the Prometheus scrape. A key is accepted only as
-/// <c>Authorization: Bearer hvo_sky_…</c> and only under <see cref="OperationsPath"/> or
+/// <c>Authorization: Bearer hvo_sky_…</c> or, with the Keycloak API audience configured, <c>X-Api-Key</c>.
+/// A key is accepted only under <see cref="OperationsPath"/> or
 /// <see cref="CameraAgentMetricsEndpoint.Path"/>; anywhere else, including the web UI, account and key management,
 /// and the internal endpoints, the header is ignored and the browser session decides. A key in the URL is ignored.
 /// </summary>
@@ -25,7 +31,8 @@ namespace HVO.SkyMonitor.CameraAgent.Authentication;
 /// </remarks>
 internal sealed partial class CameraAgentApiKeyAuthenticationMiddleware(
     RequestDelegate next,
-    ILogger<CameraAgentApiKeyAuthenticationMiddleware> logger)
+    ILogger<CameraAgentApiKeyAuthenticationMiddleware> logger,
+    OidcSettings? oidc = null)
 {
     /// <summary>The operations API prefix. The metrics scrape is the other exact path that accepts a key.</summary>
     internal const string OperationsPath = "/api/v1/operations";
@@ -39,13 +46,54 @@ internal sealed partial class CameraAgentApiKeyAuthenticationMiddleware(
         IUserClaimsPrincipalFactory<ApplicationUser> principalFactory,
         CameraAgentOperatorTelemetry telemetry)
     {
-        if (!IsApiKeyPath(context.Request.Path) || !PresentsApiKey(context.Request))
+        var keyPath = IsApiKeyPath(context.Request.Path);
+        var presentsKey = PresentsApiKey(context.Request);
+        var presentsBearer = PresentsBearer(context.Request);
+        var headerKeys = oidc?.ApiEnabled == true ? context.Request.Headers[ApiKeyAuthenticationOptions.HeaderName] : default;
+        var bearer = ReadSingleBearerToken(context.Request);
+
+        // Reject ambiguous bearer presentations even where a standalone API key would be ignored.
+        if (oidc?.ApiEnabled == true && presentsBearer && IsBearerAttemptBoundary(context))
+        {
+            if (headerKeys.Count != 0 || bearer is null || (presentsKey && !bearer.StartsWith(CameraAgentApiKeyToken.Prefix, StringComparison.Ordinal)))
+            {
+                await RejectBearerAsync(context).ConfigureAwait(false);
+                return;
+            }
+
+            // The reserved key prefix stays on the legacy path. Every other bearer attempt
+            // requires a machine endpoint before it can replace the browser principal.
+            if (!presentsKey)
+            {
+                if (!AllowsMachineBearer(context))
+                {
+                    await RejectBearerAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                var authentication = await context.AuthenticateAsync(CameraAgentOidcAuthentication.ApiScheme).ConfigureAwait(false);
+                if (!authentication.Succeeded || authentication.Principal is null)
+                {
+                    await RejectBearerAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                context.User = authentication.Principal;
+                if (context.Features.Get<IStatusCodePagesFeature>() is { } statusPages)
+                    statusPages.Enabled = false;
+                await next(context).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        if (!keyPath || (!presentsKey && headerKeys.Count == 0))
         {
             await next(context).ConfigureAwait(false);
             return;
         }
 
-        var token = ReadSingleBearerToken(context.Request);
+        var token = headerKeys.Count == 0 ? bearer
+            : headerKeys.Count == 1 && context.Request.Headers.Authorization.Count == 0 ? headerKeys[0] : null;
         if (token is null || !CameraAgentApiKeyToken.TryReadId(token, out var presentedId))
         {
             await RejectAsync(context, telemetry, "malformed", keyId: null).ConfigureAwait(false);
@@ -74,6 +122,50 @@ internal sealed partial class CameraAgentApiKeyAuthenticationMiddleware(
         }
 
         await next(context).ConfigureAwait(false);
+    }
+
+    internal static bool AllowsMachineBearer(HttpContext context)
+    {
+        if (!IsApiKeyPath(context.Request.Path) || context.GetEndpoint() is not { } endpoint
+            || endpoint.Metadata.GetMetadata<ComponentTypeMetadata>() is not null)
+            return false;
+
+        var policies = endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>();
+        return policies.Any(data => data.Policy is CameraAgentAuthorizationPolicyNames.OperationsReadV1
+                or CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+            && !policies.Any(data => IsSessionOnlyPolicy(data.Policy));
+    }
+
+    private static bool IsBearerAttemptBoundary(HttpContext context)
+        => CameraAgentMetricsEndpoint.PrefersAuthenticationStatusCode(context.Request.Path)
+            || context.Request.Path.StartsWithSegments("/_blazor", StringComparison.OrdinalIgnoreCase)
+            || context.GetEndpoint() is { } endpoint &&
+                (endpoint.Metadata.GetMetadata<ComponentTypeMetadata>() is not null
+                 || endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>().Any(data =>
+                     data.Policy is CameraAgentAuthorizationPolicyNames.OperationsReadV1
+                         or CameraAgentAuthorizationPolicyNames.OperationsMutateV1 || IsSessionOnlyPolicy(data.Policy)));
+
+    private static bool IsSessionOnlyPolicy(string? policy)
+        => policy is CameraAgentAuthorizationPolicyNames.ApiKeyManagementV1 or CameraAgentAuthorizationPolicyNames.OwnerBootstrapReadV1;
+
+    private static bool PresentsBearer(HttpRequest request)
+        => request.Headers.Authorization.SelectMany(value => value?.Split(',') ?? []).Any(value =>
+        {
+            var input = value.AsSpan().TrimStart();
+            return input.StartsWith(BearerScheme, StringComparison.OrdinalIgnoreCase)
+                && (input.Length == BearerScheme.Length || !IsAuthenticationSchemeCharacter(input[BearerScheme.Length]));
+        });
+
+    // An HTTP authentication scheme is a token. A malformed separator still presents Bearer.
+    private static bool IsAuthenticationSchemeCharacter(char value)
+        => char.IsAsciiLetterOrDigit(value) || "!#$%&'*+-.^`_|~".Contains(value);
+
+    private static Task RejectBearerAsync(HttpContext context)
+    {
+        if (context.Features.Get<IStatusCodePagesFeature>() is { } statusPages)
+            statusPages.Enabled = false;
+        context.Response.Headers.CacheControl = "no-store";
+        return context.ChallengeAsync(CameraAgentOidcAuthentication.ApiScheme);
     }
 
     private static bool IsApiKeyPath(PathString path)
@@ -124,7 +216,7 @@ internal sealed partial class CameraAgentApiKeyAuthenticationMiddleware(
         }
 
         var token = value[(BearerScheme.Length + 1)..].Trim();
-        return token.Length == 0 || token.Any(char.IsWhiteSpace) ? null : token;
+        return token.Length == 0 || token.Contains(',') || token.Any(char.IsWhiteSpace) ? null : token;
     }
 
     private static async Task<ClaimsPrincipal> CreatePrincipalAsync(

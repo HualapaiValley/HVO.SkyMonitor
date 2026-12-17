@@ -1,3 +1,4 @@
+@using HVO.SkyMonitor.CameraAgent.Authentication
 @using Microsoft.AspNetCore.Components.Routing
 @using Microsoft.AspNetCore.Components.Authorization
 
@@ -41,11 +42,18 @@
                                 </summary>
 
                                 <ul class="nav-account-menu">
+                                    @if (CameraAgentOidcAuthentication.IsBrowser(authState.User))
+                                    {
+                                        <AuthorizeView Policy="@HVO.SkyMonitor.CameraAgent.Authorization.CameraAgentAuthorizationPolicyNames.ApiKeyManagementV1" Context="keyAccess">
+                                            <li><a href="Account/Manage/ApiKeys">API keys</a></li>
+                                        </AuthorizeView>
+                                    }
+                                    else
+                                    {
+                                        <li><a href="Account/Manage">Account settings</a></li>
+                                    }
                                     <li>
-                                        <a href="Account/Manage">Account settings</a>
-                                    </li>
-                                    <li>
-                                        <form class="nav-logout-form" action="Account/Logout" method="post">
+                                        <form class="nav-logout-form" action="@(CameraAgentOidcAuthentication.IsBrowser(authState.User) ? "auth/logout" : "Account/Logout")" method="post">
                                             <AntiforgeryToken />
                                             <input type="hidden" name="returnUrl" value="@CurrentReturnUrl" />
                                             <button type="submit" class="nav-logout-button">Sign out</button>

@@ -41,6 +41,10 @@
                     <button type="submit" class="button primary">Log in</button>
                 </div>
             </EditForm>
+            @if (OidcEnabled)
+            {
+                <a class="button" href="@OidcLoginUrl" data-enhance-nav="false">Sign in with HVO</a>
+            }
             <footer class="login-recovery">
                 <a href="Account/Recovery">Recover owner access</a>
                 <span>Recovery requires local administrative access to this CameraAgent host.</span>
