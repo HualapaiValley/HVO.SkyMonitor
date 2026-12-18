@@ -37,11 +37,12 @@ internal sealed partial class SqliteCaptureProcessingStore
                 WHERE execution.execution_class IN ('Live', 'Replay') AND execution.capture_id = scene.capture_id
             ), (
                 SELECT json_group_array(DISTINCT consumer.artifact_id)
-                FROM processing_outputs consumer
+                FROM processing_outputs consumer INDEXED BY ix_processing_outputs_scene_consumers
                 WHERE consumer.capture_id = scene.capture_id AND consumer.artifact_id <> scene.artifact_id
                   AND COALESCE(consumer.product_schema_version, '') NOT IN ('projected-scene-v1', 'projected-scene-v2', 'projected-scene-v3')
             )
-            FROM processing_outputs scene LEFT JOIN raw_captures raw ON raw.capture_id = scene.capture_id
+            FROM processing_outputs scene INDEXED BY ix_processing_outputs_scene_lineage
+            LEFT JOIN raw_captures raw ON raw.capture_id = scene.capture_id
             WHERE scene.product_schema_version IN ('projected-scene-v1', 'projected-scene-v2', 'projected-scene-v3');
             """;
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

@@ -309,7 +309,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                     connection, transaction, cancellationToken).ConfigureAwait(false);
                 using var command = connection.CreateCommand();
                 command.Transaction = transaction;
-                command.CommandText = SchemaSql;
+                command.CommandText = SchemaSql + "\n" + ProcessingReadIndexSchema.CreateSql;
                 await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 await ValidateSchemaAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
                 _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeSchemaCommit, "schema");
@@ -317,7 +317,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             }
             else
             {
-                await ValidateSchemaAsync(connection, cancellationToken, verifyDatabase: false).ConfigureAwait(false);
+                if (!await ValidateSchemaAsync(connection, cancellationToken, verifyDatabase: false).ConfigureAwait(false))
+                    await InstallReadPerformanceIndexesAsync(connection, cancellationToken).ConfigureAwait(false);
             }
             await ConfigureConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
             if (currentSchemaRestart)
@@ -1199,11 +1200,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT SUM(CASE WHEN availability_state = 'Missing' THEN 1 ELSE 0 END),
-                   SUM(CASE WHEN availability_state = 'Quarantined' THEN 1 ELSE 0 END)
-            FROM processing_outputs;
-            """;
+        command.CommandText = AvailabilityInventorySql;
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
         return new(
@@ -1657,15 +1654,13 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         {
             command.CommandText = $"""
                 WITH role_ranked_outputs AS (
-                    SELECT output_identity_sha256, artifact_id, payload_relative_path, sidecar_relative_path,
-                           descriptor_json, capture_id, agent_id, node_id, role, variant, recipe_identity_sha256,
-                           algorithms_json, compatibility_json, total_integration_ticks, capture_sequence,
-                           product_kind, product_schema_version, content_identity_sha256,
-                               availability_state, availability_reason, frame_artifact_recipe_version,
+                    SELECT output_identity_sha256, capture_id, node_id, role, availability_state,
                             ROW_NUMBER() OVER (
                                 PARTITION BY capture_id, role ORDER BY
                                     CASE availability_state WHEN 'Available' THEN 0 ELSE 1 END,
-                                    gallery_preview_rank(descriptor_json, availability_state, role),
+                                    CASE WHEN availability_state = 'Available' AND
+                                              role IN ('Preview', 'AnnotatedPreview', 'Combined', 'Calibrated')
+                                         THEN gallery_preview_rank(descriptor_json, availability_state, role) ELSE 1 END,
                                     node_id,
                                     output_identity_sha256) AS role_rank
                     FROM processing_outputs AS output
@@ -1677,45 +1672,31 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                                         AND association.published_flag = 1))
                 ),
                 ranked_outputs AS (
-                    SELECT output_identity_sha256, artifact_id, payload_relative_path, sidecar_relative_path,
-                           descriptor_json, capture_id, agent_id, node_id, role, variant, recipe_identity_sha256,
-                           algorithms_json, compatibility_json, total_integration_ticks, capture_sequence,
-                           product_kind, product_schema_version, content_identity_sha256,
-                           availability_state, availability_reason, frame_artifact_recipe_version, role_rank,
+                    SELECT output_identity_sha256, capture_id,
                             ROW_NUMBER() OVER (
                                  PARTITION BY capture_id ORDER BY
                                      CASE availability_state WHEN 'Available' THEN 0 ELSE 1 END,
                                      role_rank,
                                      CASE role
                                          WHEN 'AnnotatedPreview' THEN 0
-                                        WHEN 'Preview' THEN 1
-                                        WHEN 'Combined' THEN 2
-                                        WHEN 'Calibrated' THEN 3
-                                        ELSE 4
+                                         WHEN 'Preview' THEN 1
+                                         WHEN 'Combined' THEN 2
+                                         WHEN 'Calibrated' THEN 3
+                                         ELSE 4
                                     END,
                                      node_id,
                                      output_identity_sha256) AS gallery_rank
                     FROM role_ranked_outputs
                 )
-                SELECT output_identity_sha256, artifact_id, payload_relative_path, sidecar_relative_path,
-                       descriptor_json, capture_id, agent_id, node_id, role, variant, recipe_identity_sha256,
-                         algorithms_json, compatibility_json, total_integration_ticks, capture_sequence,
-                         product_kind, product_schema_version, content_identity_sha256,
-                         availability_state, availability_reason, frame_artifact_recipe_version
-                FROM ranked_outputs
-                WHERE gallery_rank <= $maximum_outputs
-                ORDER BY capture_id,
-                    CASE availability_state WHEN 'Available' THEN 0 ELSE 1 END,
-                    role_rank,
-                    CASE role
-                        WHEN 'AnnotatedPreview' THEN 0
-                        WHEN 'Preview' THEN 1
-                        WHEN 'Combined' THEN 2
-                        WHEN 'Calibrated' THEN 3
-                        ELSE 4
-                    END,
-                    node_id,
-                    output_identity_sha256;
+                SELECT output.output_identity_sha256, output.artifact_id, output.payload_relative_path, output.sidecar_relative_path,
+                       output.descriptor_json, output.capture_id, output.agent_id, output.node_id, output.role, output.variant,
+                       output.recipe_identity_sha256, output.algorithms_json, output.compatibility_json, output.total_integration_ticks,
+                       output.capture_sequence, output.product_kind, output.product_schema_version, output.content_identity_sha256,
+                       output.availability_state, output.availability_reason, output.frame_artifact_recipe_version
+                FROM ranked_outputs ranked
+                CROSS JOIN processing_outputs output ON output.output_identity_sha256 = ranked.output_identity_sha256
+                WHERE ranked.gallery_rank <= $maximum_outputs
+                ORDER BY ranked.capture_id, ranked.gallery_rank;
                 """;
             AddCaptureParameters(command, captureIds);
             command.Parameters.AddWithValue("$maximum_outputs", maximumOutputsPerCapture + 1);
@@ -1931,31 +1912,9 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await PopulateLiveOutputWindowCandidateHoldsAsync(connection, cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT output.artifact_id,
-                   CASE WHEN (
-                       SELECT COUNT(*)
-                       FROM processing_outputs newer
-                       WHERE newer.agent_id = output.agent_id AND newer.node_id = output.node_id
-                         AND (newer.capture_sequence > output.capture_sequence OR
-                              (newer.capture_sequence = output.capture_sequence AND
-                               newer.output_identity_sha256 > output.output_identity_sha256))) < $maximum_outputs
-                     OR EXISTS (
-                       SELECT 1 FROM temp_live_output_window_candidates candidate
-                       WHERE candidate.artifact_id = output.artifact_id)
-                     OR EXISTS (
-                       SELECT 1
-                       FROM raw_captures raw
-                       JOIN capture_lane_work work ON work.raw_capture_row_id = raw.raw_capture_row_id
-                       WHERE raw.capture_id = output.capture_id AND work.lane_name = 'standard'
-                         AND work.state NOT IN ('completed', 'abandoned'))
-                   THEN 1 ELSE 0 END
-            FROM processing_outputs output
-            WHERE output.capture_id = $capture_id
-            LIMIT 129;
-            """;
+        command.CommandText = GalleryRetentionStatesSql;
         command.Parameters.AddWithValue("$capture_id", captureId.ToString("N"));
-        command.Parameters.AddWithValue("$maximum_outputs", ProcessingOutputRetentionCount);
+        command.Parameters.AddWithValue("$retention_offset", ProcessingOutputRetentionCount - 1);
         var values = new Dictionary<Guid, bool>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -2000,7 +1959,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             safety.CommandText = """
                 WITH RECURSIVE walk(root_artifact_id, artifact_id, path, depth, cycle) AS (
                     SELECT artifact_id, artifact_id, '/' || artifact_id || '/', 0, 0
-                    FROM processing_outputs
+                    FROM processing_outputs INDEXED BY ix_processing_outputs_retention_order
                     WHERE availability_state = 'Available'
                     UNION ALL
                     SELECT walk.root_artifact_id, source.source_artifact_id,
@@ -2025,7 +1984,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             WITH RECURSIVE ranked AS (
                 SELECT artifact_id, capture_id, availability_state,
                        ROW_NUMBER() OVER (PARTITION BY agent_id, node_id ORDER BY capture_sequence DESC, output_identity_sha256 DESC) AS rank
-                FROM processing_outputs
+                FROM processing_outputs INDEXED BY ix_processing_outputs_retention_order
                 WHERE availability_state = 'Available'
             ), raw_ranked AS (
                 SELECT raw_artifact_id,
@@ -2208,7 +2167,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                     ($storage_mismatch_reason, $scene_unavailable_reason) THEN 1 ELSE 0 END)
             FROM capture_lane_work AS work
             JOIN raw_captures AS raw ON raw.raw_capture_row_id = work.raw_capture_row_id
-            WHERE work.lane_name = 'standard';
+            WHERE work.lane_name = 'standard' AND work.state IN ('pending', 'leased', 'retry_wait', 'quarantined', 'abandoned');
             """;
         // Journal history can outlive raw retention. Warn for a bounded day after the durable abandonment,
         // without requiring operators to delete evidence or altering the original execution to clear health.
@@ -2659,7 +2618,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
     /// <see cref="CheckDatabaseAsync"/> also runs the whole-database checks on the supplied connection.
     /// Current-schema restart runs those checks separately on its writable connection.
     /// </summary>
-    private async ValueTask ValidateSchemaAsync(
+    private async ValueTask<bool> ValidateSchemaAsync(
         SqliteConnection connection,
         CancellationToken cancellationToken,
         SqliteTransaction? transaction = null,
@@ -2679,10 +2638,13 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             throw new InvalidDataException("Capture processing SQLite schema marker is invalid; fresh install required.");
         }
         var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-        if (!MatchesSchemaDefinitions(actual, CanonicalSchemaDefinitions.Value))
+        var required = CanonicalSchemaDefinitions.Value;
+        if (required.Any(item => !actual.TryGetValue(item.Key, out var definition) || definition != item.Value) ||
+            actual.Any(item => !required.ContainsKey(item.Key) && !IsReadPerformanceIndex(item.Key, item.Value)))
         {
             throw new InvalidDataException($"Capture processing SQLite schema is not the canonical schema {CurrentSchemaVersion} definition; fresh install required.");
         }
+        return actual.Count == SchemaWithReadPerformanceIndexes.Value.Count;
     }
 
     /// <summary>
@@ -2793,10 +2755,6 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             throw new InvalidDataException("Capture processing SQLite foreign-key validation failed.");
         }
     }
-
-    private static bool MatchesSchemaDefinitions(Dictionary<string, string> actual, Dictionary<string, string> expected)
-        => actual.Count == expected.Count && expected.All(item =>
-            actual.TryGetValue(item.Key, out var definition) && definition == item.Value);
 
     private static Dictionary<string, string> CreateCanonicalSchemaDefinitions() => CreateSchemaDefinitions(SchemaSql);
 

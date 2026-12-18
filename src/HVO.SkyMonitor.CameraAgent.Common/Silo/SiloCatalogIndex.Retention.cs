@@ -221,6 +221,8 @@ internal sealed partial class SiloCatalogIndex
             consumers = scene.ConsumerIds
         }));
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        // Start each existence probe with that scene's consumer IDs or raw dependency.
+        // Starting with all member locators makes the hold read scale with scenes times locators.
         using var command = CreateCommand(connection, null, """
             WITH scenes(id, raw, history_known, consumers) AS (
                 SELECT json_extract(value, '$.id'), json_extract(value, '$.raw'), json_extract(value, '$.known'),
@@ -228,16 +230,19 @@ internal sealed partial class SiloCatalogIndex
             )
             SELECT DISTINCT scene.id FROM scenes scene
             WHERE $unknown OR NOT scene.history_known OR scene.raw IS NULL OR EXISTS (
-                SELECT 1 FROM roles r JOIN locators l USING(kind, id, revision)
-                WHERE r.kind = 'member' AND l.eligible = 1 AND l.copy_state <> 'evicted'
-                    AND COALESCE(r.journaled, '') <> 'policy-expired' AND
-                    (r.id = scene.raw OR r.id IN (SELECT value FROM json_each(scene.consumers)))
+                SELECT 1
+                FROM (SELECT scene.raw AS id UNION ALL SELECT value FROM json_each(scene.consumers)) consumer
+                CROSS JOIN roles r ON r.kind = 'member' AND r.id = consumer.id
+                CROSS JOIN locators l USING(kind, id, revision)
+                WHERE l.eligible = 1 AND l.copy_state <> 'evicted'
+                    AND COALESCE(r.journaled, '') <> 'policy-expired'
             ) OR EXISTS (
-                SELECT 1 FROM dependencies d JOIN publication_members m USING(group_id, revision_id)
-                JOIN roles r ON r.kind = 'member' AND r.id = m.artifact_id AND r.revision = m.artifact_revision
-                JOIN locators l ON l.kind = r.kind AND l.id = r.id AND l.revision = r.revision
+                SELECT 1 FROM dependencies d
+                CROSS JOIN publication_members m USING(group_id, revision_id)
+                CROSS JOIN roles r ON r.kind = 'member' AND r.id = m.artifact_id AND r.revision = m.artifact_revision
+                CROSS JOIN locators l ON l.kind = r.kind AND l.id = r.id AND l.revision = r.revision
                 WHERE d.kind = 'compute' AND d.artifact_id = scene.raw AND m.artifact_id <> scene.id
-                    AND NOT EXISTS (SELECT 1 FROM scenes sibling WHERE sibling.id = m.artifact_id)
+                    AND m.artifact_id NOT IN (SELECT id FROM scenes WHERE id IS NOT NULL)
                     AND l.eligible = 1 AND l.copy_state <> 'evicted' AND COALESCE(r.journaled, '') <> 'policy-expired'
             );
             """, ("$scenes", lineage), ("$unknown", archiveHistoryUnknown));

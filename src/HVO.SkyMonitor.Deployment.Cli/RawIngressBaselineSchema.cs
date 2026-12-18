@@ -96,6 +96,8 @@ internal static class RawIngressBaselineSchema
             if (name == AstrometryJournalSchema.LookupIndexName && reader.GetString(0) == "index" &&
                 reader.GetString(2) == "processing_outputs" && reader.GetString(3) == AstrometryJournalSchema.LookupIndexDefinition)
                 continue;
+            if (ProcessingReadIndexSchema.ContainsExactDefinition(reader.GetString(0), name, reader.GetString(2), reader.GetString(3)))
+                continue;
             if (name == SiloAdmissionTable && reader.GetString(0) == "table" &&
                 reader.GetString(2) == SiloAdmissionTable && reader.GetString(3) == SiloAdmissionDefinition)
                 continue;

@@ -79,6 +79,7 @@
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/LinuxCustomScriptSandbox.cs" Link="Shared/LinuxCustomScriptSandbox.cs" />
     <!-- The agent owns the authenticated v1 ledger wire layout used during offline restore. -->
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/AstrometryJournalSchema.cs" Link="Shared/AstrometryJournalSchema.cs" />
+    <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/ProcessingReadIndexSchema.cs" Link="Shared/ProcessingReadIndexSchema.cs" />
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/InstallerPresentationGraph.cs" Link="Shared/InstallerPresentationGraph.cs" />
     <Compile Include="../HVO.SkyMonitor.CameraAgent.Common/DeploymentLocation/RetainedIntegrityFormat.cs" Link="Shared/RetainedIntegrityFormat.cs" />
   </ItemGroup>

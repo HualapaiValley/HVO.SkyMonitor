@@ -2235,7 +2235,8 @@ internal sealed partial class SqliteRawCaptureJournal(
         if (expectedDefinitions.Any(expected =>
                 !actual.TryGetValue(expected.Key, out var definition) ||
                 !string.Equals(definition, expected.Value, StringComparison.Ordinal)) ||
-            actual.Keys.Any(name => !expectedDefinitions.ContainsKey(name) && !SharedSchemaObjectNames.Contains(name)))
+            actual.Any(item => !expectedDefinitions.ContainsKey(item.Key) && !SharedSchemaObjectNames.Contains(item.Key) &&
+                !SqliteCaptureProcessingStore.IsReadPerformanceIndex(item.Key, item.Value)))
         {
             throw new InvalidDataException(
                 $"Raw ingress SQLite schema is not the canonical schema {CurrentSchemaVersion} definition; fresh install required.");
