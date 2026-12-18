@@ -62,7 +62,8 @@ internal static class SiloInfrastructureFixture
         }
     }
 
-    internal static IServiceCollection AddSiloTestInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    internal static IServiceCollection AddSiloTestInfrastructure(this IServiceCollection services, IConfiguration configuration,
+        Func<SiloTestStore, ISiloObjectStore>? localStore = null)
     {
         const string rootSetting = "CameraAgent:RawIngressRoot";
         if (configuration.GetSection("CameraAgent:Silo").Exists())
@@ -104,7 +105,7 @@ internal static class SiloInfrastructureFixture
             var clock = provider.GetRequiredService<TimeProvider>();
             var storage = new SiloInstalledStorage(installed, options, clock, provider.GetService<ISiloFaults>(),
                 provider.GetService<Func<ISiloObjectStore, ISiloObjectStore>>(),
-                new SiloInstalledStore(installed, bucket.Store, _ => ValueTask.FromResult(true)),
+                new SiloInstalledStore(installed, localStore?.Invoke(bucket.Store) ?? bucket.Store, _ => ValueTask.FromResult(true)),
                 payloadSpool: provider.GetService<ISiloPayloadSpool>(),
                 capacity: ResolveInMemoryCapacity(provider));
             try
@@ -177,12 +178,12 @@ internal static class SiloInfrastructureFixture
         return buffer.ToArray();
     }
 
-    internal static ServiceProvider OpenStore(string rawIngressRoot)
+    internal static ServiceProvider OpenStore(string rawIngressRoot, Func<SiloTestStore, ISiloObjectStore>? localStore = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSiloTestInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(
-            new Dictionary<string, string?> { ["CameraAgent:RawIngressRoot"] = rawIngressRoot }).Build());
+            new Dictionary<string, string?> { ["CameraAgent:RawIngressRoot"] = rawIngressRoot }).Build(), localStore);
         return services.BuildServiceProvider();
     }
 

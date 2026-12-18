@@ -164,10 +164,35 @@ public sealed partial class SqliteCameraAgentGalleryTests
         await ExplainAsync(catalog, SiloCatalogIndex.PolicyExpiredArtifactsSql, "SEARCH r USING INDEX sqlite_autoindex_roles_1 (kind=? AND id=?)",
             token, ("$artifacts", JsonSerializer.Serialize(new[] { previewId })), ("$raw", SiloArtifactStorage.RawEvidenceRevision),
             ("$product", SiloArtifactStorage.ProductEvidenceRevision)).ConfigureAwait(false);
-        await ExplainAsync(catalog, SiloCatalogIndex.SceneRetentionHoldsSql,
-            "SEARCH r USING INDEX sqlite_autoindex_roles_1 (kind=? AND id=?)", token,
+        await AssertScenePlanAsync().ConfigureAwait(false);
+
+        // With statistics for a high-fanout compute dependency, SQLite can drive the subquery
+        // from publication members if just the dependency-to-member join can be reordered.
+        using (var seed = catalog.CreateCommand())
+        {
+            seed.CommandText = """
+                WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM history WHERE n < 4000)
+                INSERT INTO dependencies
+                SELECT printf('history-%d', n), '1', 0, CASE WHEN n % 2 = 0 THEN $raw ELSE 'other-raw' END,
+                       '1', printf('%064x', n), 'compute', 1 FROM history;
+                INSERT INTO publication_members(group_id, revision_id, ordinal, artifact_id, artifact_revision,
+                    sha256, length, facts_sha256, required, store_id, bucket, key, version_id)
+                SELECT printf('history-%d', sequence), '1', 0, id, revision, sha256, length,
+                       facts_sha256, 1, 'test', 'bucket', id, '1' FROM roles
+                WHERE revision = 'payload' AND sequence <= 100;
+                ANALYZE dependencies;
+                ANALYZE publication_members;
+                """;
+            seed.Parameters.AddWithValue("$raw", raw.Descriptor.Artifact.ArtifactId.ToString("D"));
+            await seed.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }
+        await AssertScenePlanAsync().ConfigureAwait(false);
+
+        Task AssertScenePlanAsync() => ExplainAsync(catalog, SiloCatalogIndex.SceneRetentionHoldsSql,
+            ["SEARCH r USING INDEX sqlite_autoindex_roles_1 (kind=? AND id=?)",
+             "SEARCH d USING INDEX dependencies_artifact (artifact_id=?)"], token,
             ("$scenes", JsonSerializer.Serialize(new[] { new { id = previewId, raw = raw.Descriptor.Artifact.ArtifactId,
-                known = true, consumers = new[] { Guid.Empty } } })), ("$unknown", 0)).ConfigureAwait(false);
+                known = true, consumers = new[] { Guid.Empty } } })), ("$unknown", 0));
     }
 
     [TestMethod]
@@ -370,8 +395,11 @@ public sealed partial class SqliteCameraAgentGalleryTests
         Assert.AreEqual(7L, await count.ExecuteScalarAsync(TestContext.CancellationToken).ConfigureAwait(false));
     }
 
+    private static Task ExplainAsync(SqliteConnection connection, string sql, string expected, CancellationToken token,
+        params (string Name, object Value)[] parameters) => ExplainAsync(connection, sql, [expected], token, parameters);
+
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only fixed product SQL is explained.")]
-    private static async Task ExplainAsync(SqliteConnection connection, string sql, string expected, CancellationToken token,
+    private static async Task ExplainAsync(SqliteConnection connection, string sql, string[] expected, CancellationToken token,
         params (string Name, object Value)[] parameters)
     {
         using var command = connection.CreateCommand();
@@ -381,14 +409,20 @@ public sealed partial class SqliteCameraAgentGalleryTests
         await AssertPlanAsync(command, expected, token).ConfigureAwait(false);
     }
 
-    private static async Task AssertPlanAsync(SqliteCommand command, string index, CancellationToken token)
+    private static Task AssertPlanAsync(SqliteCommand command, string index, CancellationToken token) =>
+        AssertPlanAsync(command, [index], token);
+
+    private static async Task AssertPlanAsync(SqliteCommand command, string[] indexes, CancellationToken token)
     {
         var plan = new List<string>();
         using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
         while (await reader.ReadAsync(token).ConfigureAwait(false))
             plan.Add(reader.GetString(3));
-        Assert.IsTrue(plan.Any(line => line.Contains(index, StringComparison.Ordinal)), string.Join(Environment.NewLine, plan));
+        foreach (var index in indexes)
+            Assert.IsTrue(plan.Any(line => line.Contains(index, StringComparison.Ordinal)),
+                $"Expected {index}{Environment.NewLine}{string.Join(Environment.NewLine, plan)}");
         Assert.IsFalse(plan.Any(line => line is "SCAN processing_outputs" or "SCAN newer" or "SCAN output" or "SCAN raw" or "SCAN work" or "SCAN r" or "SCAN l"
+            or "SEARCH l USING INDEX sqlite_autoindex_locators_1 (kind=?)"
             || line.Contains("TEMP B-TREE FOR ORDER BY", StringComparison.Ordinal)),
             string.Join(Environment.NewLine, plan));
     }
