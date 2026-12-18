@@ -1339,7 +1339,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
             unavailableReason = availability is null ? "silo-binding-unverified" : "raw-evidence-not-visible";
         }
         catch (Exception exception) when (allowSiloUnavailable &&
-            exception is (SiloDataException or SiloConflictException or SqliteException or IOException))
+            exception is (SiloDataException or SiloConflictException or SqliteException or IOException or UnauthorizedAccessException))
         {
             unavailableReason = "silo-unavailable";
         }

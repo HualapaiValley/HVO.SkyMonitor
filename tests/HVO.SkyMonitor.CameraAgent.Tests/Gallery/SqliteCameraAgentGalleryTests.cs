@@ -163,6 +163,7 @@ public sealed class SqliteCameraAgentGalleryTests
     [DataRow("invalid")]
     [DataRow("foreign-binding")]
     [DataRow("busy")]
+    [DataRow("inaccessible")]
     public async Task SourceCaptureKeepsCommittedFactsWhenSiloIsUnavailable(string failure)
     {
         using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
@@ -187,6 +188,32 @@ public sealed class SqliteCameraAgentGalleryTests
         {
             using var replacement = SiloFileLease.Replace(indexPath);
             await AssertUnavailableAsync().ConfigureAwait(false);
+        }
+        else if (failure == "inaccessible")
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("Requires Unix file permissions.");
+                return;
+            }
+
+            var originalMode = File.GetUnixFileMode(indexPath);
+            try
+            {
+                File.SetUnixFileMode(indexPath, UnixFileMode.None);
+                try
+                {
+                    using var probe = File.OpenRead(indexPath);
+                    Assert.Inconclusive("The test process can bypass mode 000. Run as an unprivileged user.");
+                }
+                catch (UnauthorizedAccessException) { }
+
+                await AssertUnavailableAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                File.SetUnixFileMode(indexPath, originalMode);
+            }
         }
         else
         {
