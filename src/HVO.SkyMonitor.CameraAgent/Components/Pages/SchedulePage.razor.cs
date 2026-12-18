@@ -142,7 +142,7 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
     protected override async Task OnInitializedAsync()
     {
         await LoadAsync(resetEditor: true).ConfigureAwait(false);
-        if (string.Equals(Action, "override", StringComparison.Ordinal))
+        if (!_disposed && string.Equals(Action, "override", StringComparison.Ordinal))
         {
             OpenOverrideDialog();
         }
@@ -181,6 +181,10 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
         try
         {
             var result = await ScheduleService.GetAsync(CancellationToken.None).ConfigureAwait(false);
+            if (_disposed)
+            {
+                return;
+            }
             if (result.Kind == OperatorUiResultKind.Unauthorized)
             {
                 NavigationManager.NavigateTo("/Account/AccessDenied");
@@ -191,6 +195,10 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
                 _rigSelectionAvailable = false;
                 _rigSelection = null;
                 var rigResult = await NamedRigService.GetAsync(CancellationToken.None).ConfigureAwait(false);
+                if (_disposed)
+                {
+                    return;
+                }
                 if (rigResult.Kind == OperatorUiResultKind.Unauthorized)
                 {
                     NavigationManager.NavigateTo("/Account/AccessDenied");

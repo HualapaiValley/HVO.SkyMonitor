@@ -379,15 +379,31 @@ public sealed class CameraAgentGalleryPerformanceTests
             var renders = await Task.WhenAll(pages.Select(async page =>
             {
                 var timer = Stopwatch.StartNew();
-                await page.GotoAsync("/gallery?pageSize=50").ConfigureAwait(false);
-                await page.Locator(".capture-card").First.WaitForAsync().ConfigureAwait(false);
+                await page.GotoAsync(FormattableString.Invariant($"/gallery?pageSize={PageSize}")).ConfigureAwait(false);
+                // Prerendered cards can be replaced while the interactive page is loading.
+                // Sample the count and document size together at the first complete visible render.
+                var snapshot = await page.WaitForFunctionAsync("""
+                    size => {
+                        const cards = document.querySelectorAll('#galleryGrid .capture-card');
+                        if (cards.length !== size || !cards[0].getBoundingClientRect().height) return null;
+                        const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
+                        return {
+                            CardCount: cards.length,
+                            RenderedBytes: new TextEncoder().encode(doctype + document.documentElement.outerHTML).length
+                        };
+                    }
+                    """, PageSize, new() { Timeout = 45_000 }).ConfigureAwait(false);
                 timer.Stop();
-                var cardCount = await page.Locator(".capture-card").CountAsync().ConfigureAwait(false);
-                var content = await page.ContentAsync().ConfigureAwait(false);
-                return new BrowserRenderResult(
-                    timer.Elapsed.TotalMilliseconds,
-                    System.Text.Encoding.UTF8.GetByteCount(content),
-                    cardCount);
+                try
+                {
+                    var render = await snapshot.JsonValueAsync<JsonElement>().ConfigureAwait(false);
+                    return new BrowserRenderResult(timer.Elapsed.TotalMilliseconds,
+                        render.GetProperty("RenderedBytes").GetInt32(), render.GetProperty("CardCount").GetInt32());
+                }
+                finally
+                {
+                    await snapshot.DisposeAsync().ConfigureAwait(false);
+                }
             })).ConfigureAwait(false);
             overall.Stop();
             process.Refresh();
@@ -395,7 +411,8 @@ public sealed class CameraAgentGalleryPerformanceTests
             var rssAfter = ReadRssBytes();
             var cpuAfter = process.TotalProcessorTime;
             var allocationsAfter = GC.GetTotalAllocatedBytes(precise: true);
-            Assert.IsTrue(renders.All(static render => render.CardCount == PageSize));
+            CollectionAssert.AreEqual(Enumerable.Repeat(PageSize, concurrency).ToArray(),
+                renders.Select(static render => render.CardCount).ToArray());
             Assert.IsTrue(renders.All(static render => render.RenderedBytes <= MaximumRenderedPageBytes));
             var workingSetGrowth = Math.Max(0, workingSetAfter - workingSetBefore);
             var perSessionGrowth = workingSetGrowth / concurrency;
@@ -449,10 +466,6 @@ public sealed class CameraAgentGalleryPerformanceTests
         long sessionRssBefore,
         HostContention contention)
     {
-        foreach (var page in pages)
-        {
-            Assert.AreEqual(PageSize, await page.Locator(".capture-image img").CountAsync().ConfigureAwait(false));
-        }
         ForceCollection();
         using var process = Process.GetCurrentProcess();
         process.Refresh();
@@ -463,12 +476,17 @@ public sealed class CameraAgentGalleryPerformanceTests
         {
             var timer = Stopwatch.StartNew();
             await page.WaitForFunctionAsync("""
-                () => {
-                    document.querySelectorAll('.capture-image img')
-                        .forEach(image => image.dispatchEvent(new Event('error')));
-                    return document.querySelectorAll('.capture-image-placeholder').length === 50;
+                size => {
+                    if (window.previewErrorsDispatched)
+                        return document.querySelectorAll('.capture-image-placeholder').length === size;
+                    const images = document.querySelectorAll('.capture-image img');
+                    if (images.length === size && document.querySelector('.gallery-toolbar button[type=submit]:enabled')) {
+                        window.previewErrorsDispatched = true;
+                        images.forEach(image => image.dispatchEvent(new Event('error')));
+                    }
+                    return false;
                 }
-                """).ConfigureAwait(false);
+                """, PageSize).ConfigureAwait(false);
             timer.Stop();
             return timer.Elapsed.TotalMilliseconds;
         })).ConfigureAwait(false);
