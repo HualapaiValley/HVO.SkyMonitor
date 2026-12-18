@@ -8,6 +8,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using Microsoft.Data.Sqlite;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -37,6 +38,9 @@ internal sealed class SqliteCaptureLaneStore(
     private readonly ICaptureLaneFaultInjector _faultInjector = faultInjector;
     private readonly Action<TimeSpan>? _lockWaitRecorder = lockWaitRecorder;
     private bool _hasExecutionSchema;
+
+    // Each extra pass follows committed journal progress, such as live expiry of the sampled head.
+    private const int MaximumClaimSamplePasses = 8;
 
     public async ValueTask InitializeLanesAsync(CancellationToken cancellationToken)
     {
@@ -90,223 +94,350 @@ internal sealed class SqliteCaptureLaneStore(
         try
         {
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            using var transaction = BeginImmediate(connection);
-            var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lane.Name, cancellationToken)
-                .ConfigureAwait(false);
             if (!_hasExecutionSchema)
             {
-                _hasExecutionSchema = await HasExecutionSchemaAsync(connection, cancellationToken, transaction)
-                    .ConfigureAwait(false);
-            }
-            var now = _timeProvider.GetUtcNow();
-            if (_hasExecutionSchema && string.Equals(lane.Name, "standard", StringComparison.Ordinal))
-            {
-                await ExpireLiveExecutionsAsync(connection, transaction, now, cancellationToken).ConfigureAwait(false);
-            }
-            var candidate = await ReadCandidateAsync(
-                connection, transaction, lane, now, cancellationToken).ConfigureAwait(false);
-            if (candidate is null || !IsEligible(candidate, now))
-            {
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
-                return null;
+                _hasExecutionSchema = await HasExecutionSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
             }
 
-            var token = Guid.NewGuid().ToString("N");
-            CaptureLaneHandlerContext context;
-            bool siloEvidenceVisible;
-            try
+            // Each pass samples the head outside the writer. A pass whose writer transaction finds different
+            // work commits what it changed (such as expiry) and samples again, so expiry exposing an eligible
+            // successor does not return null. The writer still returns null after it settles its own head.
+            for (var pass = 1; ; pass++)
             {
-                var parsed = CaptureContractJson.ParseManifest(candidate.ManifestJson);
-                if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest)
+                // The Silo catalog can wait for inspection and SQLite connection configuration.
+                // Keep that wait outside the raw journal's single-writer transaction. The raw
+                // lifecycle gate still protects staging from reclaim until the lease is committed.
+                Candidate? sampledCandidate = null;
+                var siloEvidenceVisible = false;
+                ExceptionDispatchInfo? siloFault = null;
+                if (silo is not null)
                 {
-                    throw new InvalidDataException("Capture lane work references an invalid committed manifest.");
+                    var sampleTime = _timeProvider.GetUtcNow();
+                    sampledCandidate = await ReadCandidateAsync(connection, null, lane, sampleTime, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (sampledCandidate is null || !IsEligible(sampledCandidate, sampleTime))
+                    {
+                        sampledCandidate = null;
+                    }
+                    // Evidence the journal alone proves invalid is settled by the writer below without
+                    // contacting Silo, so a Silo-side fault cannot delay its durable disposition.
+                    else if (await ReadJournalVerifiedManifestAsync(
+                                 connection, lane, sampledCandidate, fallbackConfiguration, cancellationToken)
+                             .ConfigureAwait(false) is { } sampledManifest)
+                    {
+                        try
+                        {
+                            siloEvidenceVisible = await silo.HasRawEvidenceAsync(sampledManifest.Descriptor, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception exception) when (
+                            exception is IOException or InvalidDataException or UnauthorizedAccessException)
+                        {
+                            // A Silo catalog or retention-state fault says nothing about this valid journal
+                            // evidence. It is raised after the writer pass below, leaving the work pending.
+                            siloFault = ExceptionDispatchInfo.Capture(exception);
+                        }
+                    }
                 }
-                if (manifest.CenteredExposure is not null && lane.Name == "standard" &&
-                    (candidate.ExecutionId is null || candidate.ContextJson is null || candidate.ContextSha256 is null))
+
+                using var transaction = BeginImmediate(connection);
+                var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lane.Name, cancellationToken)
+                    .ConfigureAwait(false);
+                var now = _timeProvider.GetUtcNow();
+                if (_hasExecutionSchema && string.Equals(lane.Name, "standard", StringComparison.Ordinal))
+                {
+                    await ExpireLiveExecutionsAsync(connection, transaction, now, cancellationToken).ConfigureAwait(false);
+                }
+                var candidate = await ReadCandidateAsync(
+                    connection, transaction, lane, now, cancellationToken).ConfigureAwait(false);
+                if (candidate is null || !IsEligible(candidate, now))
                 {
                     await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
                     return null;
                 }
-                if (!string.Equals(
-                        CaptureContractJson.ComputeManifestSha256(candidate.ManifestJson),
-                        candidate.ManifestSha256,
-                        StringComparison.Ordinal))
+                if (silo is not null && !IsSameJournalEvidence(sampledCandidate, candidate))
                 {
-                    throw new InvalidDataException("Capture lane work references altered committed manifest bytes.");
-                }
-                var envelope = candidate.ContextJson is not null && candidate.ContextSha256 is not null
-                    ? CaptureLaneEnvelopeSerializer.Deserialize(candidate.ContextJson, candidate.ContextSha256)
-                    : CreateFallbackEnvelope(fallbackConfiguration, manifest.Descriptor);
-                if (manifest.CenteredExposure is { } centered &&
-                    manifest.Descriptor.CenteredAcquisition?.Module?.RequestedSetpoint is null)
-                {
-                    CaptureSetpoint request;
-                    try
+                    // Expiry or a concurrent journal change exposed different work. Keep the committed
+                    // change and sample the new head, rather than reporting an empty lane.
+                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                    if (pass < MaximumClaimSamplePasses)
                     {
-                        request = await SqliteRawCaptureJournal.ReadCenteredRequestAsync(connection, transaction,
-                            centered.Source, manifest.Descriptor.Capture.CaptureId, allowUnbound: false, cancellationToken)
-                            .ConfigureAwait(false);
+                        continue;
                     }
-                    catch (RawIngressConflictException exception)
-                    {
-                        throw new InvalidDataException("The predecessor lane request has no valid retained dispatch.", exception);
-                    }
-                    var submission = envelope.Submission;
-                    var controls = manifest.Descriptor.Controls;
-                    if (request.Exposure != controls.RequestedExposure || request.Gain != controls.RequestedGain ||
-                        submission.Request.RequestedSetpoint != request &&
-                        submission.Request.RequestedSetpoint != new CaptureSetpoint(
-                            controls.RequestedExposure, controls.RequestedGain, null, null))
-                        throw new InvalidDataException("The predecessor lane request differs from its retained dispatch.");
-                    envelope = envelope with
-                    {
-                        Submission = submission with
-                        {
-                            Request = submission.Request with { RequestedSetpoint = request }
-                        }
-                    };
+                    throw new IOException("Capture lane work changed during every bounded claim sample.");
                 }
-                var capturedRig = candidate.ContextJson is not null && candidate.ContextSha256 is not null
-                    ? JsonSerializer.Deserialize<CaptureLaneEnvelope>(candidate.ContextJson,
-                        EnvelopeJsonOptions)?.Configuration.Rig
-                    : envelope.Configuration.Rig;
-                if (capturedRig is null || !string.Equals(CameraRigProfileIdentity.ComputeSha256(capturedRig),
-                        manifest.Descriptor.Profiles.Rig.Sha256, StringComparison.OrdinalIgnoreCase))
+                if (siloFault is not null)
                 {
-                    throw new InvalidDataException("Capture lane rig differs from the committed manifest.");
+                    // Commit any expiry, then surface the Silo fault. The caller records lane-claim-failed and
+                    // retries after its poll interval; the journal evidence stays pending and unquarantined.
+                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                    siloFault.Throw();
                 }
-                // P4 can advance while the publisher has released the raw lifecycle gate. Take the
-                // lease's visibility sample from the local WAL index, without opening any S3 objects.
-                var stage = RawIngressFileStore.GetPaths(
-                    _root, manifest.Descriptor.Timing.ExposureStartedUtc, manifest.Descriptor.Artifact.ArtifactId);
-                siloEvidenceVisible = silo is not null &&
-                    await silo.HasRawEvidenceAsync(manifest.Descriptor, cancellationToken).ConfigureAwait(false);
-                if (!siloEvidenceVisible)
-                {
-                    RawIngressFileStore.EnsureNoSymbolicLinks(_root, stage.PayloadAbsolutePath);
-                    RawIngressFileStore.EnsureNoSymbolicLinks(_root, stage.SidecarAbsolutePath);
-                    if (!File.Exists(stage.PayloadAbsolutePath) || !File.Exists(stage.SidecarAbsolutePath))
-                    {
-                        if (silo is { BindingVerified: false })
-                        {
-                            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
-                            return null;
-                        }
-                        throw new FileNotFoundException("Capture lane evidence is no longer retained.");
-                    }
-                }
-                var stored = new StoredFrameReference(
-                    candidate.PayloadRelativePath,
-                    stage.PayloadAbsolutePath,
-                    manifest.Descriptor.Timing.ExposureStartedUtc,
-                    FrameArtifactRole.Raw);
-                var receipt = new RawCaptureReceipt(
-                    RawIngressOutcome.Existing,
-                    manifest,
-                    stored,
-                    candidate.ManifestSha256);
-                context = new CaptureLaneHandlerContext(
-                    lane.Name,
-                    candidate.AttemptCount + 1,
-                    envelope.Configuration,
-                    envelope.Submission,
-                    receipt,
-                    candidate.WorkId,
-                    token,
-                    string.Equals(lane.Name, "standard", StringComparison.Ordinal) && candidate.ExecutionId is { } executionId
-                        ? new ProcessingExecutionContext(
-                            executionId,
-                            ProcessingGraphExecutionClass.Live,
-                            candidate.GraphRevisionId!,
-                            candidate.LocalPlanIdentitySha256!,
-                             candidate.AllowAutomaticPublication,
-                             candidate.WorkId,
-                             token,
-                             owner,
-                             ResolveExecutionDeadline(candidate, now))
-                        : null);
-            }
-            catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
-            {
-                await MarkUnprocessableAsync(
-                    connection,
-                    transaction,
-                    candidate,
-                    candidate.Required ? "quarantined" : "abandoned",
-                    candidate.Required ? "evidence-invalid" : "evidence-expired",
-                    cancellationToken).ConfigureAwait(false);
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
-                if (candidate.Required) evidenceInvalidated?.Invoke();
-                return null;
-            }
 
-            var expires = now.AddSeconds(_options.LeaseSeconds);
-            using (var update = connection.CreateCommand())
-            {
-                update.Transaction = transaction;
-                update.CommandText = """
-                    UPDATE capture_lane_work
-                    SET state = 'leased', attempt_count = attempt_count + 1,
-                        lease_token = $token, lease_owner = $owner, lease_expires_unix_ms = $expires,
-                        updated_unix_ms = $now
-                    WHERE work_id = $work;
-                    """;
-                update.Parameters.AddWithValue("$token", token);
-                update.Parameters.AddWithValue("$owner", owner);
-                update.Parameters.AddWithValue("$expires", expires.ToUnixTimeMilliseconds());
-                update.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
-                update.Parameters.AddWithValue("$work", candidate.WorkId);
-                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+                var token = Guid.NewGuid().ToString("N");
+                CaptureLaneHandlerContext context;
+                try
                 {
-                    throw new InvalidOperationException("Capture lane claim did not update exactly one row.");
+                    // Revalidate the bytes read under the writer; the sample only selected the Silo lookup.
+                    var parsed = CaptureContractJson.ParseManifest(candidate.ManifestJson);
+                    if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest)
+                    {
+                        throw new InvalidDataException("Capture lane work references an invalid committed manifest.");
+                    }
+                    if (manifest.CenteredExposure is not null && lane.Name == "standard" &&
+                        (candidate.ExecutionId is null || candidate.ContextJson is null || candidate.ContextSha256 is null))
+                    {
+                        await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                        return null;
+                    }
+                    if (!string.Equals(
+                            CaptureContractJson.ComputeManifestSha256(candidate.ManifestJson),
+                            candidate.ManifestSha256,
+                            StringComparison.Ordinal))
+                    {
+                        throw new InvalidDataException("Capture lane work references altered committed manifest bytes.");
+                    }
+                    var envelope = candidate.ContextJson is not null && candidate.ContextSha256 is not null
+                        ? CaptureLaneEnvelopeSerializer.Deserialize(candidate.ContextJson, candidate.ContextSha256)
+                        : CreateFallbackEnvelope(fallbackConfiguration, manifest.Descriptor);
+                    envelope = await ApplyRetainedPredecessorRequestAsync(
+                        connection, transaction, manifest, envelope, cancellationToken).ConfigureAwait(false);
+                    var capturedRig = candidate.ContextJson is not null && candidate.ContextSha256 is not null
+                        ? JsonSerializer.Deserialize<CaptureLaneEnvelope>(candidate.ContextJson,
+                            EnvelopeJsonOptions)?.Configuration.Rig
+                        : envelope.Configuration.Rig;
+                    if (capturedRig is null || !string.Equals(CameraRigProfileIdentity.ComputeSha256(capturedRig),
+                            manifest.Descriptor.Profiles.Rig.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException("Capture lane rig differs from the committed manifest.");
+                    }
+                    var stage = RawIngressFileStore.GetPaths(
+                        _root, manifest.Descriptor.Timing.ExposureStartedUtc, manifest.Descriptor.Artifact.ArtifactId);
+                    if (!siloEvidenceVisible)
+                    {
+                        RawIngressFileStore.EnsureNoSymbolicLinks(_root, stage.PayloadAbsolutePath);
+                        RawIngressFileStore.EnsureNoSymbolicLinks(_root, stage.SidecarAbsolutePath);
+                        if (!File.Exists(stage.PayloadAbsolutePath) || !File.Exists(stage.SidecarAbsolutePath))
+                        {
+                            if (silo is { BindingVerified: false })
+                            {
+                                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                                return null;
+                            }
+                            throw new FileNotFoundException("Capture lane evidence is no longer retained.");
+                        }
+                    }
+                    var stored = new StoredFrameReference(
+                        candidate.PayloadRelativePath,
+                        stage.PayloadAbsolutePath,
+                        manifest.Descriptor.Timing.ExposureStartedUtc,
+                        FrameArtifactRole.Raw);
+                    var receipt = new RawCaptureReceipt(
+                        RawIngressOutcome.Existing,
+                        manifest,
+                        stored,
+                        candidate.ManifestSha256);
+                    context = new CaptureLaneHandlerContext(
+                        lane.Name,
+                        candidate.AttemptCount + 1,
+                        envelope.Configuration,
+                        envelope.Submission,
+                        receipt,
+                        candidate.WorkId,
+                        token,
+                        string.Equals(lane.Name, "standard", StringComparison.Ordinal) && candidate.ExecutionId is { } executionId
+                            ? new ProcessingExecutionContext(
+                                executionId,
+                                ProcessingGraphExecutionClass.Live,
+                                candidate.GraphRevisionId!,
+                                candidate.LocalPlanIdentitySha256!,
+                                 candidate.AllowAutomaticPublication,
+                                 candidate.WorkId,
+                                 token,
+                                 owner,
+                                 ResolveExecutionDeadline(candidate, now))
+                            : null);
                 }
-            }
-            if (candidate.ExecutionId is { } claimedExecutionId)
-            {
-                using var startExecution = connection.CreateCommand();
-                startExecution.Transaction = transaction;
-                startExecution.CommandText = """
-                    UPDATE processing_executions
-                    SET status = 'Running',
-                        deadline_unix_ms = CASE WHEN started_unix_ms IS NULL
-                            THEN $now + (deadline_unix_ms - accepted_unix_ms)
-                            ELSE deadline_unix_ms END,
-                        started_unix_ms = COALESCE(started_unix_ms, $now),
-                        completed_unix_ms = NULL,
-                        failure_reason = NULL,
-                        attempt_count = attempt_count + 1
-                    WHERE execution_id = $execution AND execution_class = 'Live';
-                    """;
-                startExecution.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
-                startExecution.Parameters.AddWithValue("$execution", claimedExecutionId.ToString("N"));
-                if (await startExecution.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+                catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
                 {
-                    throw new InvalidOperationException("Live processing execution claim did not update exactly one row.");
+                    await MarkUnprocessableAsync(
+                        connection,
+                        transaction,
+                        candidate,
+                        candidate.Required ? "quarantined" : "abandoned",
+                        candidate.Required ? "evidence-invalid" : "evidence-expired",
+                        cancellationToken).ConfigureAwait(false);
+                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                    if (candidate.Required) evidenceInvalidated?.Invoke();
+                    return null;
                 }
+
+                var expires = now.AddSeconds(_options.LeaseSeconds);
+                using (var update = connection.CreateCommand())
+                {
+                    update.Transaction = transaction;
+                    update.CommandText = """
+                        UPDATE capture_lane_work
+                        SET state = 'leased', attempt_count = attempt_count + 1,
+                            lease_token = $token, lease_owner = $owner, lease_expires_unix_ms = $expires,
+                            updated_unix_ms = $now
+                        WHERE work_id = $work;
+                        """;
+                    update.Parameters.AddWithValue("$token", token);
+                    update.Parameters.AddWithValue("$owner", owner);
+                    update.Parameters.AddWithValue("$expires", expires.ToUnixTimeMilliseconds());
+                    update.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+                    update.Parameters.AddWithValue("$work", candidate.WorkId);
+                    if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+                    {
+                        throw new InvalidOperationException("Capture lane claim did not update exactly one row.");
+                    }
+                }
+                if (candidate.ExecutionId is { } claimedExecutionId)
+                {
+                    using var startExecution = connection.CreateCommand();
+                    startExecution.Transaction = transaction;
+                    startExecution.CommandText = """
+                        UPDATE processing_executions
+                        SET status = 'Running',
+                            deadline_unix_ms = CASE WHEN started_unix_ms IS NULL
+                                THEN $now + (deadline_unix_ms - accepted_unix_ms)
+                                ELSE deadline_unix_ms END,
+                            started_unix_ms = COALESCE(started_unix_ms, $now),
+                            completed_unix_ms = NULL,
+                            failure_reason = NULL,
+                            attempt_count = attempt_count + 1
+                        WHERE execution_id = $execution AND execution_class = 'Live';
+                        """;
+                    startExecution.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+                    startExecution.Parameters.AddWithValue("$execution", claimedExecutionId.ToString("N"));
+                    if (await startExecution.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+                    {
+                        throw new InvalidOperationException("Live processing execution claim did not update exactly one row.");
+                    }
+                }
+                await SetRawRetentionHoldAsync(connection, transaction, candidate.RawRowId, hold: true, cancellationToken).ConfigureAwait(false);
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                _faultInjector.Inject(CaptureLaneFaultPoint.AfterClaimCommitted);
+                return new CaptureLaneLease(
+                    candidate.WorkId,
+                    lane.Name,
+                    candidate.Required,
+                    candidate.Ordered,
+                    candidate.AttemptCount + 1,
+                    token,
+                    owner,
+                    expires,
+                    context)
+                {
+                    SiloEvidenceVisibleAtClaim = siloEvidenceVisible,
+                    PreviousSiloWaitMilliseconds = candidate.PreviousSiloWaitMilliseconds
+                };
             }
-            await SetRawRetentionHoldAsync(connection, transaction, candidate.RawRowId, hold: true, cancellationToken).ConfigureAwait(false);
-            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
-            _faultInjector.Inject(CaptureLaneFaultPoint.AfterClaimCommitted);
-            return new CaptureLaneLease(
-                candidate.WorkId,
-                lane.Name,
-                candidate.Required,
-                candidate.Ordered,
-                candidate.AttemptCount + 1,
-                token,
-                owner,
-                expires,
-                context)
-            {
-                SiloEvidenceVisibleAtClaim = siloEvidenceVisible,
-                PreviousSiloWaitMilliseconds = candidate.PreviousSiloWaitMilliseconds
-            };
         }
         finally
         {
             lifecycleGate.Release();
         }
     }
+
+    // The journal-only checks the writer repeats before leasing: manifest bytes, unbound centered work, frozen
+    // context, a predecessor's retained dispatch, and rig. Returns null when the writer would settle the head
+    // without Silo evidence, so the Silo lookup is skipped and a Silo fault cannot delay that disposition.
+    private static async Task<ArtifactManifestV2?> ReadJournalVerifiedManifestAsync(
+        SqliteConnection connection,
+        CaptureLaneDefinition lane,
+        Candidate candidate,
+        CameraModuleConfig fallbackConfiguration,
+        CancellationToken cancellationToken)
+    {
+        var parsed = CaptureContractJson.ParseManifest(candidate.ManifestJson);
+        if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest)
+        {
+            return null;
+        }
+        if (manifest.CenteredExposure is not null && lane.Name == "standard" &&
+            (candidate.ExecutionId is null || candidate.ContextJson is null || candidate.ContextSha256 is null))
+        {
+            return null;
+        }
+        if (!string.Equals(CaptureContractJson.ComputeManifestSha256(candidate.ManifestJson), candidate.ManifestSha256,
+                StringComparison.Ordinal))
+        {
+            return null;
+        }
+        try
+        {
+            CaptureLaneEnvelope envelope;
+            CameraRigConfig? rig;
+            if (candidate.ContextJson is not null && candidate.ContextSha256 is not null)
+            {
+                envelope = CaptureLaneEnvelopeSerializer.Deserialize(candidate.ContextJson, candidate.ContextSha256);
+                rig = JsonSerializer.Deserialize<CaptureLaneEnvelope>(candidate.ContextJson, EnvelopeJsonOptions)?.Configuration.Rig;
+            }
+            else
+            {
+                envelope = CreateFallbackEnvelope(fallbackConfiguration, manifest.Descriptor);
+                rig = envelope.Configuration.Rig;
+            }
+            _ = await ApplyRetainedPredecessorRequestAsync(connection, null, manifest, envelope, cancellationToken)
+                .ConfigureAwait(false);
+            return rig is not null && string.Equals(CameraRigProfileIdentity.ComputeSha256(rig),
+                manifest.Descriptor.Profiles.Rig.Sha256, StringComparison.OrdinalIgnoreCase)
+                ? manifest
+                : null;
+        }
+        catch (Exception exception) when (exception is InvalidDataException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    // A supported predecessor centered manifest omits its requested setpoint. Its bound dispatch is read from
+    // the raw journal; a missing, malformed or contradictory dispatch is invalid evidence.
+    private static async Task<CaptureLaneEnvelope> ApplyRetainedPredecessorRequestAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        ArtifactManifestV2 manifest,
+        CaptureLaneEnvelope envelope,
+        CancellationToken cancellationToken)
+    {
+        if (manifest.CenteredExposure is not { } centered ||
+            manifest.Descriptor.CenteredAcquisition?.Module?.RequestedSetpoint is not null)
+        {
+            return envelope;
+        }
+        CaptureSetpoint request;
+        try
+        {
+            request = await SqliteRawCaptureJournal.ReadCenteredRequestAsync(connection, transaction,
+                centered.Source, manifest.Descriptor.Capture.CaptureId, allowUnbound: false, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (RawIngressConflictException exception)
+        {
+            throw new InvalidDataException("The predecessor lane request has no valid retained dispatch.", exception);
+        }
+        var submission = envelope.Submission;
+        var controls = manifest.Descriptor.Controls;
+        if (request.Exposure != controls.RequestedExposure || request.Gain != controls.RequestedGain ||
+            submission.Request.RequestedSetpoint != request &&
+            submission.Request.RequestedSetpoint != new CaptureSetpoint(
+                controls.RequestedExposure, controls.RequestedGain, null, null))
+            throw new InvalidDataException("The predecessor lane request differs from its retained dispatch.");
+        return envelope with
+        {
+            Submission = submission with
+            {
+                Request = submission.Request with { RequestedSetpoint = request }
+            }
+        };
+    }
+
+    private static bool IsSameJournalEvidence(Candidate? sampled, Candidate current) =>
+        sampled is not null && sampled.WorkId == current.WorkId &&
+        string.Equals(sampled.ManifestSha256, current.ManifestSha256, StringComparison.Ordinal) &&
+        sampled.ManifestJson.AsSpan().SequenceEqual(current.ManifestJson);
 
     private async Task MarkUnprocessableAsync(
         SqliteConnection connection,
@@ -459,6 +590,16 @@ internal sealed class SqliteCaptureLaneStore(
         await lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var reason = NormalizeReason(result.Reason);
+            var evidenceFailure = reason is "evidence-unavailable" or "evidence-invalid";
+            var publishedEvidenceFailed = evidenceFailure && (lease.SiloEvidenceVisibleAtClaim || result.PublishedSiloEvidenceFailed);
+            var requestedOutcome = publishedEvidenceFailed ? CaptureLaneHandlerOutcome.TerminalFailure : result.Outcome;
+            var deferred = requestedOutcome == CaptureLaneHandlerOutcome.Deferred;
+            var abandoned = requestedOutcome == CaptureLaneHandlerOutcome.Abandoned;
+            var retry = deferred || requestedOutcome == CaptureLaneHandlerOutcome.RetryableFailure && lease.Attempt < _options.MaximumAttempts;
+            // Only a lease issued before visibility may recover from missing staging.
+            var siloVisibleNow = publishedEvidenceFailed || !retry && !abandoned && evidenceFailure && silo is not null &&
+                await silo.HasRawEvidenceAsync(lease.Context.RawCapture.Manifest.Descriptor, cancellationToken).ConfigureAwait(false);
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = BeginImmediate(connection);
             var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lease.Lane, cancellationToken)
@@ -475,19 +616,6 @@ internal sealed class SqliteCaptureLaneStore(
                 throw new CaptureLaneLeaseLostException($"Capture lane '{lease.Lane}' lease ownership was lost.");
             }
             EnsureOwned(lease, current, _timeProvider.GetUtcNow());
-            var reason = NormalizeReason(result.Reason);
-            var evidenceFailure = reason is "evidence-unavailable" or "evidence-invalid";
-            var publishedEvidenceFailed = evidenceFailure && (lease.SiloEvidenceVisibleAtClaim || result.PublishedSiloEvidenceFailed);
-            var requestedOutcome = publishedEvidenceFailed ? CaptureLaneHandlerOutcome.TerminalFailure : result.Outcome;
-            var deferred = requestedOutcome == CaptureLaneHandlerOutcome.Deferred;
-            // Abandoned work is finished without output and never retried; unlike quarantine it leaves the lane and
-            // ingress moving, while required sibling lanes keep the raw held until they complete.
-            var abandoned = requestedOutcome == CaptureLaneHandlerOutcome.Abandoned;
-            var retry = deferred || requestedOutcome == CaptureLaneHandlerOutcome.RetryableFailure && lease.Attempt < _options.MaximumAttempts;
-            // Only a lease issued before visibility may recover from missing staging. The indexed
-            // visibility bit alone says nothing about the integrity of an already-published pair.
-            var siloVisibleNow = publishedEvidenceFailed || !retry && !abandoned && evidenceFailure && silo is not null &&
-                await silo.HasRawEvidenceAsync(lease.Context.RawCapture.Manifest.Descriptor, cancellationToken).ConfigureAwait(false);
             var restorationStage = !publishedEvidenceFailed && siloVisibleNow
                 ? FormattableString.Invariant($"raw-evidence-silo-restored.lane.{lease.WorkId}")
                 : null;

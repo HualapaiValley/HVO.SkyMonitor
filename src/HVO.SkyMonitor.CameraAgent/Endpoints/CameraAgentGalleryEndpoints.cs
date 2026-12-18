@@ -12,66 +12,66 @@ internal static class CameraAgentGalleryEndpoints
     internal static IEndpointRouteBuilder MapCameraAgentGalleryEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var gallery = endpoints.MapGroup("/api/v1/operations/gallery")
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithTags("CameraAgent Gallery");
+        var reads = gallery.MapGroup("").RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
 
-        gallery.MapScientificExports();
-        gallery.MapGet("/", GetPageAsync)
+        reads.MapScientificExports();
+        reads.MapGet("/", GetPageAsync)
             .WithName("GetCameraAgentGalleryPage")
             .Produces<CameraAgentGalleryPage>()
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
-        gallery.MapGet("/current", GetCurrentAsync)
+        reads.MapGet("/current", GetCurrentAsync)
             .WithName("GetCameraAgentCurrentImagePresentation")
             .Produces<CameraAgentCurrentImagePresentation>()
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
-        gallery.MapGet("/calendar", GetCalendarAsync)
+        reads.MapGet("/calendar", GetCalendarAsync)
             .WithName("GetCameraAgentGalleryCalendar")
             .Produces<CameraAgentGalleryCalendar>()
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status422UnprocessableEntity)
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
-        gallery.MapGet("/products", GetProductPageAsync)
+        reads.MapGet("/products", GetProductPageAsync)
             .WithName("GetCameraAgentProductPage")
             .Produces<CameraAgentProductPage>()
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
-        gallery.MapGet("/products/{artifactId:guid}", GetProductAsync)
+        reads.MapGet("/products/{artifactId:guid}", GetProductAsync)
             .WithName("GetCameraAgentProduct")
             .Produces<CameraAgentProductDetail>()
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden)
             .Produces(StatusCodes.Status404NotFound);
-        gallery.MapGet("/{captureId:guid}/thumbnail", RedirectToThumbnailAsync)
+        reads.MapGet("/{captureId:guid}/thumbnail", RedirectToThumbnailAsync)
             .WithName("GetCameraAgentGalleryThumbnail")
             .Produces(StatusCodes.Status302Found)
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden)
             .Produces(StatusCodes.Status404NotFound);
-        gallery.MapGet("/{captureId:guid}", GetCaptureAsync)
+        reads.MapGet("/{captureId:guid}", GetCaptureAsync)
             .WithName("GetCameraAgentGalleryCapture")
             .Produces<CameraAgentGalleryCapture>()
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden)
             .Produces(StatusCodes.Status404NotFound);
-        gallery.MapMethods("/{captureId:guid}/presentation.svg", [HttpMethods.Get, HttpMethods.Head], WritePresentationAsync)
+        reads.MapMethods("/{captureId:guid}/presentation.svg", [HttpMethods.Get, HttpMethods.Head], WritePresentationAsync)
             .WithName("GetCameraAgentGalleryPresentation")
             .Produces(StatusCodes.Status200OK, contentType: "image/svg+xml")
             .Produces(StatusCodes.Status304NotModified)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict)
             .ProducesProblem(StatusCodes.Status413PayloadTooLarge);
-        gallery.MapGet("/{captureId:guid}/presentation", GetPresentationAsync)
+        reads.MapGet("/{captureId:guid}/presentation", GetPresentationAsync)
             .WithName("GetCameraAgentGalleryPresentationDescriptor")
             .Produces(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict)
             .ProducesProblem(StatusCodes.Status413PayloadTooLarge);
-        gallery.MapGet("/{captureId:guid}/astrometry", static async (Guid captureId,
+        reads.MapGet("/{captureId:guid}/astrometry", static async (Guid captureId,
             ICameraAgentRetainedAstrometryService service, CancellationToken token) =>
                 Results.Ok(await service.GetAsync(captureId, token).ConfigureAwait(false)))
             .WithName("GetCameraAgentCaptureAstrometry")
@@ -388,9 +388,8 @@ internal static class CameraAgentGalleryEndpoints
         EndpointFilterInvocationContext context,
         EndpointFilterDelegate next)
     {
-        if (CameraAgentCredentialAccess.IsApiKey(context.HttpContext.User))
+        if (CameraAgentCredentialAccess.IsForgeryProtected(context.HttpContext))
         {
-            // An API key travels only in the Authorization header, which a cross-site request cannot carry.
             return await next(context).ConfigureAwait(false);
         }
 

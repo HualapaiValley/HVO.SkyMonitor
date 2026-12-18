@@ -3611,7 +3611,7 @@ public sealed partial class ProcessingGraphOperationsTests
         }
     }
 
-    private static CameraModuleConfig CreateConfiguration()
+    internal static CameraModuleConfig CreateConfiguration()
         => new(
             new ObservatoryLocation(0, 0, 0, "UTC"),
             new CameraModuleDescriptor("Test"),
@@ -3659,7 +3659,7 @@ public sealed partial class ProcessingGraphOperationsTests
         return services.BuildServiceProvider();
     }
 
-    private static CaptureLoopSubmission CreateSubmission(
+    internal static CaptureLoopSubmission CreateSubmission(
         int sequenceOffset = 0,
         CameraPixelFormat pixelFormat = CameraPixelFormat.Mono8,
         DateTimeOffset? capturedUtc = null)
