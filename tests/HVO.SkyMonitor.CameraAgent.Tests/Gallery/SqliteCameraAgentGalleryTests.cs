@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Tests.Contracts;
@@ -29,7 +30,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 [TestCategory("Unit")]
 [TestProperty("Area", "Gallery")]
 [DoNotParallelize]
-public sealed class SqliteCameraAgentGalleryTests
+public sealed partial class SqliteCameraAgentGalleryTests
 {
     [TestMethod]
     public async Task FullDetailResolvesCapturedLocationWhileSourceReadRemainsRawOnly()
@@ -759,8 +760,21 @@ public sealed class SqliteCameraAgentGalleryTests
         var assessment = CreateCloudAssessment(raw, status, includeMask);
         await fixture.AddCloudAssessmentAsync(raw, assessment).ConfigureAwait(false);
 
-        var detail = await fixture.Gallery.GetCaptureAsync(
-            raw.Descriptor.Capture.CaptureId, CancellationToken.None).ConfigureAwait(false);
+        // Keep a publication lease held until the reader completes. The former exclusive gallery
+        // acquisition waits for the lease to drain and reaches the cancellation deadline instead.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var publication = StorageLifecycleLock.ForRoot(fixture.Root);
+        await publication.WaitSharedAsync("capture-storage", null, deadline.Token).ConfigureAwait(false);
+        CameraAgentGalleryCapture? detail;
+        try
+        {
+            detail = await fixture.Gallery.GetCaptureAsync(raw.Descriptor.Capture.CaptureId, deadline.Token)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            publication.ReleaseShared();
+        }
 
         var cloud = detail!.Detail!.CloudAssessment;
         Assert.AreEqual("Available", cloud.Availability);
@@ -1552,6 +1566,17 @@ public sealed class SqliteCameraAgentGalleryTests
             _siloProvider = siloProvider;
         }
 
+        internal IServiceProvider SiloServices => _siloProvider!;
+
+        internal CameraAgentArtifactService OpenArtifactService() =>
+            new(CreateOptions(Root), _processingStore, new CameraAgentPreviewEncoder(),
+                silo: SiloServices.GetRequiredService<SiloArtifactStorage>());
+
+        internal ValueTask PublishRawForPreviewAsync(ArtifactManifestV2 raw, CancellationToken token) =>
+            SiloInfrastructureFixture.PublishArtifactAsync(SiloServices.GetRequiredService<SiloArtifactStorage>(), raw.Descriptor,
+                CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor), new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 },
+                SiloArtifactStorage.RawEvidenceRevision, CaptureContractJson.Serialize(raw), token);
+
         internal string Root { get; }
 
         internal string? SecondaryRoot { get; private init; }
@@ -1682,7 +1707,8 @@ public sealed class SqliteCameraAgentGalleryTests
             string sourceId,
             SceneProvenance? scene,
             CameraModuleConfig? configuration = null,
-            CaptureLocationProvenance? location = null)
+            CaptureLocationProvenance? location = null,
+            string? rawMediaType = null)
         {
             var payload = new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 };
             var captureId = Guid.NewGuid();
@@ -1707,7 +1733,8 @@ public sealed class SqliteCameraAgentGalleryTests
                 {
                     ArtifactId = identity.ArtifactId,
                     SourceId = sourceId,
-                    CreatedUtc = timing.ReadoutCompletedUtc
+                    CreatedUtc = timing.ReadoutCompletedUtc,
+                    MediaType = rawMediaType ?? template.Descriptor.Artifact.MediaType
                 }
             };
             if (configuration is not null)
@@ -2050,7 +2077,7 @@ public sealed class SqliteCameraAgentGalleryTests
             await command.ExecuteNonQueryAsync().ConfigureAwait(false);
         }
 
-        private async Task<SqliteConnection> OpenAsync()
+        internal async Task<SqliteConnection> OpenAsync()
         {
             var connection = new SqliteConnection($"Data Source={Path.Combine(Root, "journal", "raw-ingress.db")}");
             await connection.OpenAsync().ConfigureAwait(false);

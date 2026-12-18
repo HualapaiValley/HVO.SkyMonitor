@@ -33,6 +33,7 @@ internal sealed class SiloPublisher(
     // Admission to the active set shares the gate with the durable retention fence. The set also serializes
     // mutations of each revision while allowing independent revisions to perform object I/O concurrently.
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _readFenceGate = new(1, 1);
     private readonly ConcurrentDictionary<(string GroupId, string RevisionId), TaskCompletionSource> _activeGroups = new();
 
     private ISiloObjectStore Local => journal.Store;
@@ -807,7 +808,7 @@ internal sealed class SiloPublisher(
         }
     }
 
-    // Retention controls and read pins serialize with the check that installs a new delete fence.
+    // Retention controls serialize with publication and installation of a new delete fence.
     internal async ValueTask<T> WithPublicationLockAsync<T>(Func<ValueTask<T>> action, CancellationToken cancellationToken,
         bool measureArchiveWait = false)
     {
@@ -824,9 +825,25 @@ internal sealed class SiloPublisher(
         }
     }
 
+    // Immutable reads only synchronize with the final pin check and installation of a delete fence.
+    // A retention writer takes this gate inside the publication gate. Readers only take this gate.
+    internal async ValueTask<T> WithReadFenceLockAsync<T>(Func<ValueTask<T>> action, CancellationToken cancellationToken)
+    {
+        await _readFenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            _readFenceGate.Release();
+        }
+    }
+
     public void Dispose()
     {
         RetentionSweepGate.Dispose();
         _gate.Dispose();
+        _readFenceGate.Dispose();
     }
 }

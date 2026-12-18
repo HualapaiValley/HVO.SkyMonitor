@@ -447,10 +447,11 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     private async ValueTask<SiloProbe> ReadLocalMemberAsync(SiloRoleStatus role, Stream? destination, CancellationToken cancellationToken)
     {
         var store = storage.Catalog.Stores.Local;
-        var (versions, fencedCopy) = await storage.Publisher.WithPublicationLockAsync(async () =>
+        var (versions, fencedCopy) = await storage.Publisher.WithReadFenceLockAsync(async () =>
         {
-            var current = await storage.Index.ReadRoleAsync(role.Role, cancellationToken).ConfigureAwait(false);
+            // Read the fence first. If settlement has cleared it, the fresh catalog read sees its outcome.
             var fenced = storage.Retention.ReadUnsettledTarget();
+            var current = await storage.Index.ReadRoleAsync(role.Role, cancellationToken).ConfigureAwait(false);
             if (current?.Journaled == SiloDisposition.PolicyExpired)
                 throw new FileNotFoundException("The exact Silo member was expired by policy.");
             var eligible = (current?.Locators ?? []).Where(candidate => candidate.Eligible && candidate.CopyState == "active" &&

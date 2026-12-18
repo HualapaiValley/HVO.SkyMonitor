@@ -20,11 +20,11 @@ internal sealed class SiloRetention(
     private int _orphanOffset;
     private const string Abandoned = "confirmed-abandoned";
 
-    // Called under the publication gate, including on process restart before any P1–P4 work resumes.
+    // Read under the publication or read-fence gate. Settlement clears the fence after the catalog records the outcome.
     internal SiloExactLocator? ReadUnsettledTarget() =>
         SiloRetentionState.Read(root).Attempt is { DispositionCommitted: false } attempt ? attempt.Target : null;
 
-    // The caller pins under the publication gate after checking the current role and the durable delete fence.
+    // The caller pins under the read-fence gate after checking the current role and the durable delete fence.
     // The pin is needed only for this process's active transfer. A crash ends the transfer before recovery runs.
     internal void PinLocalRead(SiloExactLocator[] versions)
     {
@@ -274,8 +274,17 @@ internal sealed class SiloRetention(
                 if (writer.Position != cutoff || writer.Sha256 != sha ||
                     await state.ReadPendingAsync(cancellationToken).ConfigureAwait(false) is not null) return null;
                 var fenced = attempt with { Intents = attempt.Intents.Select(intent => intent with { HoldEvaluationCutoff = cutoff }).ToArray() };
-                await (saved with { Attempt = fenced }).WriteAsync(root, cancellationToken).ConfigureAwait(false);
-                return fenced;
+                return await publisher.WithReadFenceLockAsync<SiloRetentionAttempt?>(async () =>
+                {
+                    // A reader may have pinned a version since PlanAsync took its hold snapshot.
+                    skipReason = "local-read-pinned";
+                    lock (_localReadGate)
+                    {
+                        if (_localReads.Any(versions => versions.Contains(fenced.Target))) return null;
+                    }
+                    await (saved with { Attempt = fenced }).WriteAsync(root, cancellationToken).ConfigureAwait(false);
+                    return fenced;
+                }, cancellationToken).ConfigureAwait(false);
             }, cancellationToken).ConfigureAwait(false);
             return fencedAttempt is null ? (null, skipReason) : (fencedAttempt, null);
         }

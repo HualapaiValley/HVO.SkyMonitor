@@ -555,7 +555,7 @@ internal sealed partial class SqliteCaptureProcessingStore
         var row = await ReadRegistryRowAsync(connection, null, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("The processing graph registry has not been initialized.");
         using var command = connection.CreateCommand();
-        command.CommandText = RevisionSelectSql + " ORDER BY created_unix_ms, revision_id;";
+        command.CommandText = RevisionStateColumns + " FROM processing_graph_revisions ORDER BY created_unix_ms, revision_id;";
         var revisions = new List<ProcessingGraphRevisionState>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -961,6 +961,11 @@ internal sealed partial class SqliteCaptureProcessingStore
         }
     }
 
+    internal const string RecentExecutionsSql = ExecutionSelectSql +
+        " FROM processing_executions ORDER BY accepted_unix_ms DESC, execution_id DESC LIMIT $limit;";
+    internal const string RecentExecutionsByClassSql = ExecutionSelectSql +
+        " FROM processing_executions WHERE execution_class = $class ORDER BY accepted_unix_ms DESC, execution_id DESC LIMIT $limit;";
+
     internal async ValueTask<IReadOnlyList<ProcessingGraphExecutionState>> ReadExecutionsAsync(
         ProcessingGraphExecutionClass? executionClass,
         int maximumCount,
@@ -970,13 +975,15 @@ internal sealed partial class SqliteCaptureProcessingStore
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = ExecutionSelectSql + " " + """
-            FROM processing_executions
-            WHERE ($class IS NULL OR execution_class = $class)
-            ORDER BY accepted_unix_ms DESC, execution_id DESC
-            LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$class", executionClass?.ToString() ?? (object)DBNull.Value);
+        if (executionClass is { } selectedClass)
+        {
+            command.CommandText = RecentExecutionsByClassSql;
+            command.Parameters.AddWithValue("$class", selectedClass.ToString());
+        }
+        else
+        {
+            command.CommandText = RecentExecutionsSql;
+        }
         command.Parameters.AddWithValue("$limit", maximumCount);
         var results = new List<ProcessingGraphExecutionState>(maximumCount);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -1763,11 +1770,14 @@ internal sealed partial class SqliteCaptureProcessingStore
     private const string LegacyReferenceAstrometryCreateCommand = "create-reference-astrometry";
     private const string ReferenceAstrometryCreateCommand = "create-reference-astrometry-v2";
 
-    private const string RevisionSelectSql = """
+    private const string RevisionStateColumns = """
         SELECT revision_id, graph_name, revision_name, lifecycle,
                definition_identity_sha256, shared_plan_identity_sha256, local_plan_identity_sha256,
-               created_unix_ms, validated_unix_ms, activated_unix_ms, retired_unix_ms,
-               pipeline_json, definition_json, frozen_plan_json, nodes_json
+               created_unix_ms, validated_unix_ms, activated_unix_ms, retired_unix_ms
+        """;
+
+    private const string RevisionSelectSql = RevisionStateColumns + """
+        , pipeline_json, definition_json, frozen_plan_json, nodes_json
         FROM processing_graph_revisions
         """;
 
