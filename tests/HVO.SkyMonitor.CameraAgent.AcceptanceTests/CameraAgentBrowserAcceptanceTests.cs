@@ -31,6 +31,14 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 {
     private const float DefaultTimeoutMilliseconds = 45_000;
     private const string OwnerRecoveryAttestationPurpose = "HVO.SkyMonitor.CameraAgent.OwnerRecovery.Attestation.v1";
+    private static readonly ViewportSize[] ResponsiveViewports =
+    [
+        new() { Width = 1440, Height = 900 },
+        new() { Width = 820, Height = 1180 },
+        new() { Width = 390, Height = 844 },
+        new() { Width = 844, Height = 390 },
+        new() { Width = 320, Height = 700 }
+    ];
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -290,7 +298,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 .ConfigureAwait(false);
             await page.Locator(".ops-config-card").First.WaitForAsync().ConfigureAwait(false);
             Assert.AreEqual(4, await page.Locator(".ops-config-card").CountAsync().ConfigureAwait(false));
-            Assert.AreEqual(4, await page.Locator(".ops-lane").CountAsync().ConfigureAwait(false));
+            await Assertions.Expect(page.Locator(".ops-lane")).ToHaveCountAsync(3).ConfigureAwait(false);
             Assert.IsFalse(await page.EvaluateAsync<bool>(
                 "() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1")
                 .ConfigureAwait(false), $"Horizontal overflow at {width}px.");
@@ -545,6 +553,11 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             oldCredentialPage,
             "/Account/Login",
             new ViewportSize { Width = 1280, Height = 720 }).ConfigureAwait(false);
+        foreach (var viewport in ResponsiveViewports)
+        {
+            await oldCredentialPage.SetViewportSizeAsync(viewport.Width, viewport.Height).ConfigureAwait(false);
+            await AssertComputedContrastAsync(oldCredentialPage, "/Account/Login", viewport).ConfigureAwait(false);
+        }
 
         await using var replacementCredentialContext = await diagnostics.NewContextAsync(new BrowserNewContextOptions
         {
@@ -1136,14 +1149,15 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await LoginAsync(page, CameraAgentKestrelFixture.OwnerEmail, CameraAgentKestrelFixture.OwnerPassword)
             .ConfigureAwait(false);
         await AssertCurrentSkyAsync(page).ConfigureAwait(false);
-        foreach (var viewport in new[]
+        const string stageArtifact = ".stage-display-policy code";
+        // Measure the rendered identifier before navigation starts another capture presentation.
+        foreach (var viewport in ResponsiveViewports)
         {
-            new ViewportSize { Width = 1440, Height = 900 },
-            new ViewportSize { Width = 820, Height = 1180 },
-            new ViewportSize { Width = 390, Height = 844 },
-            new ViewportSize { Width = 844, Height = 390 },
-            new ViewportSize { Width = 320, Height = 700 }
-        })
+            await page.SetViewportSizeAsync(viewport.Width, viewport.Height).ConfigureAwait(false);
+            await VisibleAsync(page.Locator(stageArtifact)).ConfigureAwait(false);
+            await AssertComputedContrastAsync(page, "/", viewport, stageArtifact).ConfigureAwait(false);
+        }
+        foreach (var viewport in ResponsiveViewports)
         {
             await page.SetViewportSizeAsync(viewport.Width, viewport.Height).ConfigureAwait(false);
             await page.GotoAsync("/").ConfigureAwait(false);
@@ -1952,14 +1966,14 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             .ConfigureAwait(false);
         await desiredGraph.Locator("li:has(strong:text-is('Telemetry'))")
             .GetByRole(AriaRole.Button, new() { Name = "Enable" }).ClickAsync().ConfigureAwait(false);
-        await desiredGraph.Locator("li:has(strong:text-is('Calibration'))")
-            .GetByRole(AriaRole.Button, new() { Name = "Disable" }).ClickAsync().ConfigureAwait(false);
+        var calibrationToggle = desiredGraph.Locator("li:has(strong:text-is('Calibration'))")
+            .GetByRole(AriaRole.Button, new() { Name = "Disable" });
+        await calibrationToggle.ClickAsync().ConfigureAwait(false);
         var alert = editorDialog.Locator(".schedule-message[role='alert']");
         await VisibleAsync(alert).ConfigureAwait(false);
-        StringAssert.Contains(
-            await alert.InnerTextAsync().ConfigureAwait(false),
-            "depends on the disabled node",
-            StringComparison.OrdinalIgnoreCase);
+        await Assertions.Expect(alert).ToHaveTextAsync(
+            "Disabled node 'Calibration' is required by: LocalStorage, Preview, Telemetry.").ConfigureAwait(false);
+        await VisibleAsync(calibrationToggle).ConfigureAwait(false);
 
         await editorDialog.Locator("nav.schedule-steps button:has-text('Review')").ClickAsync().ConfigureAwait(false);
         var preview = editorDialog.GetByRole(AriaRole.Button, new() { Name = "Validate and preview" });
