@@ -295,6 +295,44 @@ public sealed class OperationsPageTests
 
     [TestMethod]
     [DoNotParallelize]
+    public async Task DisposalDuringInitialRefresh_DoesNotStartPollingAsync()
+    {
+        using var context = new BunitContext();
+        var clock = new ManualTimeProvider(OperatorUiTestData.Now);
+        var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentOperationsView>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = Configure(context);
+        context.Services.AddSingleton<TimeProvider>(clock);
+        service.OperationsHandler = async token =>
+        {
+            using var registration = token.Register(() => canceled.TrySetResult());
+            return await pending.Task.ConfigureAwait(false);
+        };
+
+        var cut = context.Render<OperationsPage>();
+        var loadingRenderCount = cut.RenderCount;
+        var disposal = cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask());
+        try
+        {
+            await canceled.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        }
+        finally
+        {
+            pending.TrySetResult(OperatorUiResult<CameraAgentOperationsView>.Success(OperatorUiTestData.Operations()));
+        }
+        await disposal.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+
+        cut.WaitForAssertion(() =>
+        {
+            // The refresh renders the result and the completed initialization renders again.
+            Assert.IsGreaterThanOrEqualTo(loadingRenderCount + 2, cut.RenderCount);
+            Assert.AreEqual(0, clock.CreatedTimers);
+        });
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
     public async Task Disposal_CancelsAndAwaitsPendingCommandAsync()
     {
         using var context = new BunitContext();
@@ -903,6 +941,8 @@ public sealed class OperationsPageTests
         private readonly List<ManualTimer> _timers = [];
         private DateTimeOffset _now = start;
 
+        internal int CreatedTimers { get; private set; }
+
         public override DateTimeOffset GetUtcNow()
         {
             lock (_gate)
@@ -913,6 +953,7 @@ public sealed class OperationsPageTests
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
+            CreatedTimers++;
             var timer = new ManualTimer(this, callback, state);
             timer.Change(dueTime, period);
             return timer;

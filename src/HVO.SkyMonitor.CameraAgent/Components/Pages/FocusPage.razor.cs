@@ -329,14 +329,16 @@ public sealed partial class FocusPage : SiteTimeComponent, IAsyncDisposable
     {
         _focuserRegistered = ServiceProvider.GetService<IServiceProviderIsService>()?.IsService(typeof(IMotorizedFocuser)) == true;
         _lifetime = new CancellationTokenSource();
-        await RefreshAsync(_lifetime.Token);
-        if (_denied)
+        var token = _lifetime.Token;
+        await RefreshAsync(token);
+        if (_denied || Volatile.Read(ref _disposeStarted) != 0 || token.IsCancellationRequested)
         {
             return;
         }
-        await LoadSavedAsync(_lifetime.Token);
+        await LoadSavedAsync(token);
+        if (Volatile.Read(ref _disposeStarted) != 0 || token.IsCancellationRequested) return;
         _timer = new PeriodicTimer(RefreshInterval, TimeProvider);
-        _pollTask = PollAsync(_lifetime.Token);
+        _pollTask = PollAsync(token);
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)

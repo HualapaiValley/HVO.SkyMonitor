@@ -237,9 +237,11 @@ public sealed partial class CurrentSkyPage : SiteTimeComponent, IAsyncDisposable
         _lifetime = new CancellationTokenSource();
         if (IsArchived) return;
         SubscribeCenteredPublisher();
-        await RequestRefreshAsync(_lifetime.Token);
+        var token = _lifetime.Token;
+        await RequestRefreshAsync(token);
+        if (_accessDenied || Volatile.Read(ref _disposeStarted) != 0 || token.IsCancellationRequested) return;
         _timer = new PeriodicTimer(RefreshInterval, TimeProvider);
-        _pollTask = PollAsync(_lifetime.Token);
+        _pollTask = PollAsync(token);
     }
 
     private async Task PollAsync(CancellationToken cancellationToken)

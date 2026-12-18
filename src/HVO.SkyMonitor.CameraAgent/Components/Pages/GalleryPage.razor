@@ -72,12 +72,12 @@
             <button id="gridView" class="@(_compact ? "" : "active")" type="button" aria-label="Grid view" aria-pressed="@(_compact ? "false" : "true")" title="Grid view" @onclick="() => SetCompact(false)"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="5" height="5"></rect><rect x="12" y="3" width="5" height="5"></rect><rect x="3" y="12" width="5" height="5"></rect><rect x="12" y="12" width="5" height="5"></rect></svg></button>
             <button id="compactView" class="@(_compact ? "active" : "")" type="button" aria-label="Compact view" aria-pressed="@(_compact ? "true" : "false")" title="Compact view" @onclick="() => SetCompact(true)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5h10M7 10h10M7 15h10"></path><circle cx="3.5" cy="5" r=".7"></circle><circle cx="3.5" cy="10" r=".7"></circle><circle cx="3.5" cy="15" r=".7"></circle></svg></button>
         </div>
-        <div class="toolbar-actions"><button type="submit" class="button secondary small">Apply</button><button type="button" class="button secondary small" @onclick="ClearFilters">Clear</button></div>
+        <div class="toolbar-actions"><button type="submit" class="button secondary small" disabled="@(!CanApplyFilters)">Apply</button><button type="button" class="button secondary small" @onclick="ClearFilters">Clear</button></div>
     </form>
 
     <details class="advanced-filters" open="@HasAdvancedFilters">
         <summary>Advanced filters</summary>
-        <div class="advanced-filters__grid">
+        <fieldset class="advanced-filters__grid" disabled="@(!CanApplyFilters)">
             <div><label for="gallery-origin">Evidence origin</label><select id="gallery-origin" @bind="_draftOrigin"><option value="">Any origin</option><option value="Simulated">Simulated</option><option value="DeveloperFixture">Developer fixture</option><option value="Unknown">Unknown</option></select></div>
             <div><label for="gallery-role">Artifact role</label><select id="gallery-role" @bind="_draftRole"><option value="">Any role</option>@foreach (var role in Enum.GetValues<FrameArtifactRole>()) { <option value="@role">@OperationsPage.SplitWords(role.ToString())</option> }</select></div>
             <div><label for="gallery-recipe">Recipe name</label><input id="gallery-recipe" maxlength="128" @bind="_draftRecipe" /></div>
@@ -86,7 +86,7 @@
             <div><label for="gallery-min-sequence">Minimum sequence</label><input id="gallery-min-sequence" type="number" min="1" step="1" @bind="_draftMinimumSequence" /></div>
             <div><label for="gallery-max-sequence">Maximum sequence</label><input id="gallery-max-sequence" type="number" min="1" step="1" @bind="_draftMaximumSequence" /></div>
             <div><label for="gallery-size">Page size</label><select id="gallery-size" @bind="_draftPageSize"><option value="24">24</option><option value="50">50</option><option value="100">100</option></select></div>
-        </div>
+        </fieldset>
     </details>
 
     @if (_isLoading)
@@ -130,8 +130,8 @@
     <footer class="gallery-pagination">
         <span>@(_page is null ? "No bounded page loaded" : $"Showing {VisibleItems.Count} of {_page.Items.Count} loaded capture{(_page.Items.Count == 1 ? string.Empty : "s")}")</span>
         <div>
-            <button class="button secondary small" type="button" disabled="@(string.IsNullOrWhiteSpace(Cursor))" @onclick="ShowNewest">Newer</button>
-            <button class="button secondary small" type="button" disabled="@(_page?.NextCursor is null)" @onclick="ShowNext">Older captures</button>
+            <button class="button secondary small" type="button" disabled="@(_isLoading || string.IsNullOrWhiteSpace(Cursor))" @onclick="ShowNewest">Newer</button>
+            <button class="button secondary small" type="button" disabled="@(_isLoading || _page?.NextCursor is null)" @onclick="ShowNext">Older captures</button>
         </div>
     </footer>
 </div>

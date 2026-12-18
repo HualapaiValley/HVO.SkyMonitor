@@ -59,7 +59,7 @@
 
 .advanced-filters { margin-bottom: .75rem; border: 1px solid var(--border); border-radius: .5rem; background: rgba(9, 15, 24, .7); }
 .advanced-filters > summary { min-height: 2.8rem; display: flex; align-items: center; padding: .6rem .8rem; color: var(--blue); font-size: .68rem; font-weight: 750; cursor: pointer; }
-.advanced-filters__grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .6rem; padding: 0 .8rem .8rem; }
+.advanced-filters__grid { display: grid; min-inline-size: 0; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .6rem; padding: 0 .8rem .8rem; margin: 0; border: 0; }
 .advanced-filters__grid label { display: block; margin-bottom: .25rem; color: var(--muted); font-size: .56rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
 .advanced-filters__grid input, .advanced-filters__grid select { width: 100%; min-height: 2.2rem; padding: .4rem .5rem; border: 1px solid var(--border); border-radius: .35rem; color: var(--text); background: var(--surface); }
 

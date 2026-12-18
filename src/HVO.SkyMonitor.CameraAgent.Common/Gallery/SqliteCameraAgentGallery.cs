@@ -123,18 +123,25 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     public async ValueTask<CameraAgentGalleryCapture?> GetSourceCaptureAsync(Guid captureId, CancellationToken cancellationToken)
     {
         if (captureId == Guid.Empty) return null;
-        using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = $"""
-            {RawSelectSql}
-            WHERE raw.capture_id = $capture_id
-            LIMIT 1;
-            """;
-        command.Parameters.AddWithValue("$capture_id", captureId.ToString("N"));
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
-        var row = await ReadRawRowAsync(reader, cancellationToken).ConfigureAwait(false);
-        var capture = ProjectCapture(row, [], false, false, true, "Unavailable");
+        cancellationToken.ThrowIfCancellationRequested();
+
+        RawGalleryRow row;
+        using (var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false))
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = $"""
+                {RawSelectSql}
+                WHERE raw.capture_id = $capture_id
+                LIMIT 1;
+                """;
+            command.Parameters.AddWithValue("$capture_id", captureId.ToString("N"));
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+            row = await ReadRawRowAsync(reader, cancellationToken).ConfigureAwait(false);
+        }
+        var capture = (await ApplySiloAvailabilityAsync(
+            [ProjectCapture(row, [], false, false, true, "Unavailable")], cancellationToken,
+            allowSiloUnavailable: true).ConfigureAwait(false))[0];
         return capture with { Detail = ProjectRawDetail(row, TryReadTrustedManifest(row), [], [], UnavailableCloudAssessment("NotRead")) };
     }
 
@@ -1305,16 +1312,43 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
             unavailable,
             canonicalSceneQueryUnavailable ? "ProjectionUnavailable" :
                 CanonicalSceneAvailability(row.CaptureId, nodesByCapture[row.CaptureId], canonicalScenes))).ToArray();
+        return await ApplySiloAvailabilityAsync(captures, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<CameraAgentGalleryCapture>> ApplySiloAvailabilityAsync(
+        CameraAgentGalleryCapture[] captures, CancellationToken cancellationToken, bool allowSiloUnavailable = false)
+    {
         if (_silo is null || captures.Length == 0) return captures;
 
-        var expired = await _silo.ReadPolicyExpiredArtifactsAsync(captures.SelectMany(static capture =>
-            capture.Artifacts.Select(static artifact => artifact.ArtifactId)).ToArray(), cancellationToken).ConfigureAwait(false);
-        if (expired.Count == 0) return captures;
+        var rawIds = captures
+            .Where(static capture => capture.RawState == "committed")
+            .Select(static capture => capture.Artifacts[0].ArtifactId).ToArray();
+        var expiryCandidates = captures.SelectMany(static capture => capture.Artifacts
+            .Where(artifact => artifact.Role != FrameArtifactRole.Raw || capture.RawState == "committed")
+            .Select(static artifact => artifact.ArtifactId)).ToArray();
+        if (rawIds.Length == 0 && expiryCandidates.Length == 0) return captures;
+
+        (IReadOnlySet<Guid> VisibleRaw, IReadOnlySet<Guid> Expired)? availability = null;
+        string unavailableReason;
+        try
+        {
+            availability = await _silo.ReadGalleryAvailabilityAsync(rawIds, expiryCandidates, cancellationToken).ConfigureAwait(false);
+            unavailableReason = availability is null ? "silo-binding-unverified" : "raw-evidence-not-visible";
+        }
+        catch (Exception exception) when (allowSiloUnavailable &&
+            exception is (SiloDataException or SiloConflictException or SqliteException or IOException or UnauthorizedAccessException))
+        {
+            unavailableReason = "silo-unavailable";
+        }
+        cancellationToken.ThrowIfCancellationRequested();
 
         return captures.Select(capture => capture with
         {
-            Artifacts = capture.Artifacts.Select(artifact => expired.Contains(artifact.ArtifactId)
+            Artifacts = capture.Artifacts.Select(artifact => availability?.Expired.Contains(artifact.ArtifactId) == true
                 ? artifact with { Availability = "Expired", AvailabilityReason = "policy-expired" }
+                : artifact.Role == FrameArtifactRole.Raw && capture.RawState == "committed" &&
+                    availability?.VisibleRaw.Contains(artifact.ArtifactId) != true
+                    ? artifact with { Availability = "Unavailable", AvailabilityReason = unavailableReason }
                 : artifact).ToArray()
         }).ToArray();
     }

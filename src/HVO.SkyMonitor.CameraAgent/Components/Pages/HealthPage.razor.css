@@ -1,0 +1,5 @@
+@media (max-width: 480px) {
+    section[aria-labelledby="health-checks-heading"] { grid-template-columns: minmax(0, 1fr); }
+    section[aria-labelledby="health-checks-heading"] .ops-panel-heading { flex-wrap: wrap; gap: .35rem; }
+    section[aria-labelledby="health-checks-heading"] .ops-panel-heading > span { white-space: normal; overflow-wrap: anywhere; }
+}

@@ -312,12 +312,16 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
 
     private async Task LoadAsync()
     {
+        if (_lifetime.IsCancellationRequested) return;
+        var token = _lifetime.Token;
         _presetRefreshVersion++;
         _loading = true;
         try
         {
-            var automation = await AutomationService.GetAsync(_lifetime.Token);
-            var calendar = await ScheduleService.GetCalendarAsync(CalendarNights, _lifetime.Token);
+            var automation = await AutomationService.GetAsync(token);
+            if (token.IsCancellationRequested) return;
+            var calendar = await ScheduleService.GetCalendarAsync(CalendarNights, token);
+            if (token.IsCancellationRequested) return;
             if (automation.Kind == OperatorUiResultKind.Unauthorized ||
                 calendar.Kind == OperatorUiResultKind.Unauthorized)
             {
@@ -356,7 +360,7 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
             ApplyCalendar(calendar);
             SeedForm();
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         finally

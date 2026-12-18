@@ -14,19 +14,21 @@
 
 <PageTitle>Observatory &amp; location</PageTitle>
 
-<OperationsPageHeading Eyebrow="Setup / geometry authority" Title="@("Observatory & location")" HeadingId="site-heading"
-                       Description="Manage the observer coordinates, site profile, and local sky preview.">
-    <Actions>
-        <a class="button secondary" href="/operations/pipeline/scene-settings">Pipeline → Scene settings</a>
-        @* An icon keeps the prototype's two-action heading on one line with the title; the label names it for assistive technology. *@
-        <button type="button" class="icon-button" aria-label="Refresh" title="Refresh" disabled="@(_loading || _busy)" @onclick="LoadAsync">
-            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
-        </button>
-        <a class="button secondary" href="/operations/site#site-history-heading">View revision history</a>
-        <button id="@LocationTriggerId" type="button" class="button primary" disabled="@(_loading || _busy || _manual is not { Supported: true } || _state is null)"
-                title="@(_manual is { Supported: true } ? null : "This CameraAgent's location owner does not accept local drafts.")" @onclick="OpenLocationDialog">Create local draft</button>
-    </Actions>
-</OperationsPageHeading>
+<div class="site-heading">
+    <OperationsPageHeading Eyebrow="Setup / geometry authority" Title="@("Observatory & location")" HeadingId="site-heading"
+                           Description="Manage the observer coordinates, site profile, and local sky preview.">
+        <Actions>
+            <a class="button secondary" href="/operations/pipeline/scene-settings">Pipeline → Scene settings</a>
+            @* An icon keeps the prototype's two-action heading on one line with the title; the label names it for assistive technology. *@
+            <button type="button" class="icon-button" aria-label="Refresh" title="Refresh" disabled="@(_loading || _busy)" @onclick="LoadAsync">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
+            </button>
+            <a class="button secondary" href="/operations/site#site-history-heading">View revision history</a>
+            <button id="@LocationTriggerId" type="button" class="button primary" disabled="@(_loading || _busy || _manual is not { Supported: true } || _state is null)"
+                    title="@(_manual is { Supported: true } ? null : "This CameraAgent's location owner does not accept local drafts.")" @onclick="OpenLocationDialog">Create local draft</button>
+        </Actions>
+    </OperationsPageHeading>
+</div>
 
 @if (_notice is not null && _dialog == SiteDialog.None)
 {

@@ -149,6 +149,7 @@ public sealed class GalleryPageTests
             OperatorUiResult<CameraAgentGalleryPage>.Success(new([OperatorUiTestData.Capture()], null)));
         var cut = context.Render<GalleryPage>();
         cut.WaitForAssertion(() => Assert.HasCount(1, cut.FindAll(".capture-card")));
+        var navigation = context.Services.GetRequiredService<Microsoft.AspNetCore.Components.NavigationManager>();
 
         var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentGalleryPage>>(
@@ -158,15 +159,29 @@ public sealed class GalleryPageTests
             requestStarted.TrySetResult();
             return new ValueTask<OperatorUiResult<CameraAgentGalleryPage>>(pending.Task);
         };
-        context.Services.GetRequiredService<Microsoft.AspNetCore.Components.NavigationManager>()
-            .NavigateTo("/gallery?cursor=next");
+        navigation.NavigateTo("/gallery?cursor=next");
         await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
 
-        cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "Loading gallery page", StringComparison.Ordinal));
-        pending.SetResult(OperatorUiResult<CameraAgentGalleryPage>.Failure(
-            OperatorUiResultKind.Unavailable,
-            "The gallery is temporarily unavailable."));
-        cut.WaitForAssertion(() => Assert.AreEqual("alert", cut.Find(".gallery-state--error").GetAttribute("role")));
+        try
+        {
+            cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "Loading gallery page", StringComparison.Ordinal));
+            Assert.IsTrue(cut.Find("button[type='submit']").HasAttribute("disabled"));
+            Assert.IsTrue(cut.Find("fieldset.advanced-filters__grid").HasAttribute("disabled"));
+            await cut.Find("form.gallery-toolbar").SubmitAsync().ConfigureAwait(false);
+            Assert.IsTrue(navigation.Uri.EndsWith("/gallery?cursor=next", StringComparison.Ordinal));
+        }
+        finally
+        {
+            pending.TrySetResult(OperatorUiResult<CameraAgentGalleryPage>.Failure(
+                OperatorUiResultKind.Unavailable,
+                "The gallery is temporarily unavailable."));
+        }
+        cut.WaitForAssertion(() =>
+        {
+            Assert.AreEqual("alert", cut.Find(".gallery-state--error").GetAttribute("role"));
+            Assert.IsFalse(cut.Find("button[type='submit']").HasAttribute("disabled"));
+            Assert.IsFalse(cut.Find("fieldset.advanced-filters__grid").HasAttribute("disabled"));
+        });
     }
 
     [TestMethod]

@@ -8,7 +8,7 @@
 .result-count { padding: .25rem .65rem; border: 1px solid var(--hvo-border-stronger); border-radius: 999px; color: var(--hvo-muted); white-space: nowrap; }
 .source-nav, .alias-nav { margin-bottom: .8rem; padding: .7rem; border: 1px solid var(--hvo-border-muted); background: rgba(15, 23, 42, .62); }
 .source-nav a, .alias-nav a { display: inline-flex; min-height: 44px; align-items: center; padding: .35rem .7rem; border: 1px solid transparent; text-decoration: none; }
-.source-nav a.active, .alias-nav a.active { border-color: var(--hvo-info-strong); color: var(--hvo-info-fg); background: var(--hvo-info-bg); }
+.source-nav a.active, .alias-nav a.active { border-color: var(--hvo-info-strong); color: var(--hvo-body-color); background: var(--hvo-info-bg); }
 .alias-nav > span { color: var(--hvo-muted); font-size: .72rem; font-weight: 700; text-transform: uppercase; }
 .page-state { display: flex; justify-content: space-between; align-items: center; gap: 1rem; min-height: 7rem; padding: 1rem; border: 1px solid var(--hvo-border-muted); background: var(--hvo-surface-elevated); }
 .page-state--error { border-color: var(--hvo-danger-strong); background: var(--hvo-danger-bg); }

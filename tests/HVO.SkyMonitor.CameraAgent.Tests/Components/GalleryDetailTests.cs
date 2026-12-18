@@ -562,15 +562,13 @@ public sealed class GalleryDetailTests
         {
             Assert.AreEqual("false", Toggle().GetAttribute("aria-expanded"));
             Assert.IsTrue(cut.FindAll(".download-menu ul")[0].HasAttribute("hidden"));
-            Assert.IsEmpty(cut.FindAll(".download-menu-backdrop"));
         }
 
         AssertClosed();
         Toggle().Click();
         Assert.AreEqual("true", Toggle().GetAttribute("aria-expanded"));
         Assert.IsFalse(cut.FindAll(".download-menu ul")[0].HasAttribute("hidden"));
-        Assert.HasCount(1, cut.FindAll(".download-menu-backdrop"));
-        cut.Find(".download-menu-backdrop").Click();
+        cut.Find(".detail-page").Click();
         AssertClosed();
 
         Toggle().Click();
