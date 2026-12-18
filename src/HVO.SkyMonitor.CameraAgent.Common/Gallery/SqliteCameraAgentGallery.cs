@@ -134,7 +134,8 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
         var row = await ReadRawRowAsync(reader, cancellationToken).ConfigureAwait(false);
-        var capture = ProjectCapture(row, [], false, false, true, "Unavailable");
+        var capture = (await ApplySiloAvailabilityAsync(
+            [ProjectCapture(row, [], false, false, true, "Unavailable")], cancellationToken).ConfigureAwait(false))[0];
         return capture with { Detail = ProjectRawDetail(row, TryReadTrustedManifest(row), [], [], UnavailableCloudAssessment("NotRead")) };
     }
 
@@ -1308,16 +1309,27 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
             unavailable,
             canonicalSceneQueryUnavailable ? "ProjectionUnavailable" :
                 CanonicalSceneAvailability(row.CaptureId, nodesByCapture[row.CaptureId], canonicalScenes))).ToArray();
+        return await ApplySiloAvailabilityAsync(captures, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<CameraAgentGalleryCapture>> ApplySiloAvailabilityAsync(
+        CameraAgentGalleryCapture[] captures, CancellationToken cancellationToken)
+    {
         if (_silo is null || captures.Length == 0) return captures;
 
+        var visibleRawEvidence = await _silo.ReadVisibleRawEvidenceAsync(captures
+            .Where(static capture => capture.RawState == "committed")
+            .Select(static capture => capture.Artifacts[0].ArtifactId).ToArray(), cancellationToken).ConfigureAwait(false);
         var expired = await _silo.ReadPolicyExpiredArtifactsAsync(captures.SelectMany(static capture =>
             capture.Artifacts.Select(static artifact => artifact.ArtifactId)).ToArray(), cancellationToken).ConfigureAwait(false);
-        if (expired.Count == 0) return captures;
 
         return captures.Select(capture => capture with
         {
             Artifacts = capture.Artifacts.Select(artifact => expired.Contains(artifact.ArtifactId)
                 ? artifact with { Availability = "Expired", AvailabilityReason = "policy-expired" }
+                : artifact.Role == FrameArtifactRole.Raw && capture.RawState == "committed" &&
+                    !visibleRawEvidence.Contains(artifact.ArtifactId)
+                    ? artifact with { Availability = "Unavailable", AvailabilityReason = "raw-evidence-not-visible" }
                 : artifact).ToArray()
         }).ToArray();
     }

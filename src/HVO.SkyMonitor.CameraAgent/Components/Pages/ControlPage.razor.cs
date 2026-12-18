@@ -125,20 +125,22 @@ public sealed partial class ControlPage : SiteTimeComponent, IAsyncDisposable
 
     protected override async Task OnInitializedAsync()
     {
+        var token = _lifetime.Token;
         await LoadAsync();
-        _lifecycleRefresh = RefreshLifecycleAsync();
+        if (_disposed || token.IsCancellationRequested) return;
+        _lifecycleRefresh = RefreshLifecycleAsync(token);
     }
 
-    private async Task RefreshLifecycleAsync()
+    private async Task RefreshLifecycleAsync(CancellationToken cancellationToken)
     {
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
-            while (await timer.WaitForNextTickAsync(_lifetime.Token))
+            while (await timer.WaitForNextTickAsync(cancellationToken))
                 if (_lifecycle?.Receipts.Any(item => !item.IsTerminal) == true)
                     await InvokeAsync(async () => { await LoadAsync(); StateHasChanged(); });
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -175,17 +177,20 @@ public sealed partial class ControlPage : SiteTimeComponent, IAsyncDisposable
 
     private async Task LoadAsync()
     {
+        if (_disposed) return;
+        var token = _lifetime.Token;
         _loading = true;
         try
         {
-            if (!await ReadStateAsync())
+            if (!await ReadStateAsync() || _disposed)
             {
                 return;
             }
-            var lifecycle = await SystemService.GetLifecycleAsync(_lifetime.Token);
+            var lifecycle = await SystemService.GetLifecycleAsync(token);
+            if (_disposed) return;
             if (lifecycle.Kind == OperatorUiResultKind.Unauthorized) { DenyAccess(); return; }
             _lifecycle = lifecycle.IsSuccess ? lifecycle.Value : null;
-            var receipts = await SystemService.GetControlReceiptsAsync(CameraAgentSystemUiService.MaxReceipts, _lifetime.Token);
+            var receipts = await SystemService.GetControlReceiptsAsync(CameraAgentSystemUiService.MaxReceipts, token);
             if (_disposed)
             {
                 return;
@@ -198,7 +203,7 @@ public sealed partial class ControlPage : SiteTimeComponent, IAsyncDisposable
             _receipts = receipts.IsSuccess ? receipts.Value : null;
             _receiptsError = receipts.IsSuccess ? null : receipts.Message ?? "Control receipts could not be read.";
 
-            var restart = await RigService.GetRestartStatusAsync(_lifetime.Token);
+            var restart = await RigService.GetRestartStatusAsync(token);
             if (_disposed)
             {
                 return;
@@ -209,7 +214,7 @@ public sealed partial class ControlPage : SiteTimeComponent, IAsyncDisposable
             // Read admission after the receipt so the page cannot stop polling with an earlier Running snapshot.
             if (_lifecycle?.Receipts.Count > 0) await ReadStateAsync();
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         finally

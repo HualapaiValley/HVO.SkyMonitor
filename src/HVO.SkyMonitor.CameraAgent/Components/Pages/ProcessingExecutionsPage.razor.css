@@ -17,7 +17,7 @@
 .execution-row--active td { background: rgba(29, 78, 216, .08); }
 .state-chip { display: inline-flex; align-items: center; min-height: 1.7rem; padding: .2rem .65rem; border: 1px solid var(--hvo-border-stronger); border-radius: 999px; font-size: .68rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
 .state-chip--completed { color: var(--hvo-success-fg); background: var(--hvo-success-bg); }
-.state-chip--running { color: var(--hvo-info-fg); background: var(--hvo-info-bg); }
+.state-chip--running { color: var(--hvo-body-color); background: var(--hvo-info-bg); }
 .state-chip--pending { color: var(--hvo-warning-fg); background: var(--hvo-warning-bg); }
 .state-chip--failed { color: var(--hvo-danger-fg); background: var(--hvo-danger-bg); }
 .muted, .empty-copy { color: var(--hvo-muted); }

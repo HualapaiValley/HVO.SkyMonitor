@@ -1334,6 +1334,44 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
+    public async Task DisposalDuringInitialProjection_DoesNotStartPollingAsync()
+    {
+        using var context = new BunitContext();
+        var service = Configure(context);
+        var clock = new ManualTimeProvider(OperatorUiTestData.Now);
+        context.Services.AddSingleton<TimeProvider>(clock);
+        var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentCurrentSkyView>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.CurrentSkyHandler = async token =>
+        {
+            using var registration = token.Register(() => canceled.TrySetResult());
+            return await pending.Task.ConfigureAwait(false);
+        };
+
+        var cut = context.Render<CurrentSkyPage>();
+        var loadingRenderCount = cut.RenderCount;
+        var disposal = cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask());
+        try
+        {
+            await canceled.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        }
+        finally
+        {
+            var head = CenteredExposure(1, OperatorUiTestData.Now);
+            var view = CenteredSkyView(null, head, CenteredViewLiveState.Warming, OperatorUiTestData.Now);
+            pending.TrySetResult(OperatorUiResult<CameraAgentCurrentSkyView>.Success(view));
+        }
+        await disposal.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.IsGreaterThan(loadingRenderCount, cut.RenderCount);
+            Assert.IsFalse(clock.HasTimer(TimeSpan.FromSeconds(15)));
+        });
+    }
+
+    [TestMethod]
     [DataRow("product")]
     [DataRow("source")]
     public async Task LateLineageResponsesCannotStartMoreSourceReadsAfterRevocation(string pendingStage)

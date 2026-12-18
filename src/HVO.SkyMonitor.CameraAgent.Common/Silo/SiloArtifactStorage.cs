@@ -136,6 +136,13 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
             ? storage.Index.ReadPolicyExpiredArtifactsAsync(artifacts, cancellationToken)
             : ValueTask.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>());
 
+    // Publication visibility is independent of local copies. The byte reader can restore cold members.
+    internal ValueTask<IReadOnlySet<Guid>> ReadVisibleRawEvidenceAsync(
+        IReadOnlyList<Guid> artifacts, CancellationToken cancellationToken)
+        => storage.BindingVerified && artifacts.Count > 0
+            ? storage.Index.ReadVisibleRawEvidenceAsync(artifacts, cancellationToken)
+            : ValueTask.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>());
+
     internal async ValueTask<bool> VerifyRetainedLocalPayloadAsync(Guid artifactId, string sha256, CancellationToken cancellationToken)
     {
         if (!storage.BindingVerified) return false;

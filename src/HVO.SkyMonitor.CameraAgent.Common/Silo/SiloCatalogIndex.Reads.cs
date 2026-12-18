@@ -468,6 +468,27 @@ internal sealed partial class SiloCatalogIndex
         return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
     }
 
+    internal async ValueTask<IReadOnlySet<Guid>> ReadVisibleRawEvidenceAsync(
+        IReadOnlyList<Guid> artifactIds, CancellationToken cancellationToken)
+    {
+        using var connection = await _database.OpenExistingAsync(cancellationToken, readOnly: true).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT requested.value FROM json_each($artifacts) requested
+            WHERE EXISTS (
+                SELECT 1 FROM publication_members m
+                JOIN publications p ON p.group_id = m.group_id AND p.revision_id = m.revision_id
+                JOIN roles r ON r.kind = 'member' AND r.id = m.artifact_id AND r.revision = m.artifact_revision
+                WHERE m.artifact_id = requested.value AND m.artifact_revision = $revision AND p.state = 'visible'
+                    AND COALESCE(r.journaled, '') <> 'policy-expired');
+            """, ("$artifacts", System.Text.Json.JsonSerializer.Serialize(artifactIds)),
+            ("$revision", SiloArtifactStorage.RawEvidenceRevision));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var visible = new HashSet<Guid>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            visible.Add(Guid.ParseExact(reader.GetString(0), "D"));
+        return visible;
+    }
+
     internal async ValueTask<bool> HasReadableLocalMembersAsync(string artifactId, string revision, string? evidenceRevision,
         SiloExactLocator? fenced, CancellationToken cancellationToken)
     {

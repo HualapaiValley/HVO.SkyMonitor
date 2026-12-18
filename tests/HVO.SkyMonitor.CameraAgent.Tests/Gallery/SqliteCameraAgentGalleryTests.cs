@@ -32,6 +32,84 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 public sealed class SqliteCameraAgentGalleryTests
 {
     [TestMethod]
+    public async Task RawPreviewRequiresVisibleSiloEvidenceAndSupportsColdCopies()
+    {
+        using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
+        var token = CancellationToken.None;
+        var raw = await fixture.AddRawAsync(Utc(1), "Physical", null,
+            mediaType: "application/x-skymonitor-mono16").ConfigureAwait(false);
+        var descriptor = raw.Descriptor;
+        var id = descriptor.Artifact.ArtifactId;
+        var revision = CaptureContractJson.ComputeDescriptorSha256(descriptor);
+        var storage = fixture.SiloServices.GetRequiredService<SiloInstalledStorage>();
+        var artifacts = fixture.SiloServices.GetRequiredService<SiloArtifactStorage>();
+        var payload = new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 };
+        var evidence = CaptureContractJson.Serialize(raw);
+        var stage = storage.PhysicalState.Resolve(RawIngressFileStore.AdmissionStagePath(id, ".bin"));
+        Directory.CreateDirectory(Path.GetDirectoryName(stage)!);
+        await File.WriteAllBytesAsync(stage, payload, token).ConfigureAwait(false);
+        await File.WriteAllBytesAsync(storage.PhysicalState.Resolve(RawIngressFileStore.AdmissionStagePath(id, ".json")),
+            evidence, token).ConfigureAwait(false);
+        Assert.IsTrue(await artifacts.HasLiveRawEvidenceAsync(descriptor, token).ConfigureAwait(false));
+
+        await AssertProjectedAvailabilityAsync("Unavailable").ConfigureAwait(false);
+        await SiloInfrastructureFixture.PublishArtifactAsync(artifacts, descriptor, revision, payload,
+            SiloArtifactStorage.RawEvidenceRevision, evidence, token).ConfigureAwait(false);
+        await AssertProjectedAvailabilityAsync("Available").ConfigureAwait(false);
+
+        var now = fixture.SiloServices.GetRequiredService<TimeProvider>().GetUtcNow();
+        var rawMembers = new[] { revision, SiloArtifactStorage.RawEvidenceRevision }
+            .Select(memberRevision => new SiloRoleKey(SiloIdentityKind.Member, id.ToString("D"), memberRevision)).ToArray();
+        foreach (var key in rawMembers)
+        {
+            var role = await storage.Index.ReadRoleAsync(key, token).ConfigureAwait(false);
+            Assert.IsNotNull(role);
+            var local = Assert.ContainsSingle(role.Locators).Locator;
+            var cold = local with { StoreId = "fixture-cold", Bucket = "cold-bucket" };
+            var identity = new SiloObjectIdentity(key.Kind, key.Id, key.Revision, role.Sha256, role.Length);
+            await storage.ArchiveJournal.AppendAsync([
+                new SiloCopyRecord(identity, cold, SiloStoreClass.Cold, SiloRetrieval.RestoreRequired,
+                    "cold-replica", now, SiloFormats.ExactGetSha256),
+                new SiloAvailabilityRecord(SiloAvailabilityScope.Copy, identity, SiloAvailabilityState.Missing,
+                    now, "local version is absent", local)
+            ], $"fixture-cold:{key.Revision}", token).ConfigureAwait(false);
+            fixture.SiloServices.GetRequiredService<SiloTestStore>().Delete(local);
+        }
+        await storage.Catalog.CatchUpAsync(await storage.State.ReadWriterEvidenceAsync(token).ConfigureAwait(false),
+            null, token).ConfigureAwait(false);
+        foreach (var key in rawMembers)
+        {
+            var role = await storage.Index.ReadRoleAsync(key, token).ConfigureAwait(false);
+            Assert.IsNotNull(role);
+            var retained = Assert.ContainsSingle(role.Locators.Where(static copy => copy.Eligible && copy.CopyState == "active"));
+            Assert.AreEqual("fixture-cold", retained.Locator.StoreId);
+        }
+        File.Delete(stage);
+        File.Delete(storage.PhysicalState.Resolve(RawIngressFileStore.AdmissionStagePath(id, ".json")));
+        Assert.IsFalse(await artifacts.HasLiveRawEvidenceAsync(descriptor, token).ConfigureAwait(false));
+        await AssertProjectedAvailabilityAsync("Available").ConfigureAwait(false);
+
+        async Task AssertProjectedAvailabilityAsync(string expected)
+        {
+            var page = await fixture.Gallery.GetPageAsync(new CameraAgentGalleryQuery(), token).ConfigureAwait(false);
+            var listed = Assert.ContainsSingle(page.Items);
+            var detail = await fixture.Gallery.GetCaptureAsync(descriptor.Capture.CaptureId, token).ConfigureAwait(false);
+            var source = await fixture.Gallery.GetSourceCaptureAsync(descriptor.Capture.CaptureId, token).ConfigureAwait(false);
+            var projector = new CameraAgentCapturePresentationProjector(Options.Create(new CameraAgentHostOptions()));
+            foreach (var capture in new[] { listed, detail, source })
+            {
+                Assert.IsNotNull(capture);
+                var artifact = Assert.ContainsSingle(capture.Artifacts);
+                Assert.AreEqual(id, artifact.ArtifactId);
+                Assert.AreEqual(expected, artifact.Availability);
+                var slot = projector.Project(capture).Stages.Single(static slot => slot.Stage == CameraAgentPresentationStage.Raw);
+                Assert.AreEqual(expected == "Available" ? $"/api/v1/operations/artifacts/{id:D}/preview" : null,
+                    slot.PreviewUrl?.OriginalString, slot.Reason);
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task FullDetailResolvesCapturedLocationWhileSourceReadRemainsRawOnly()
     {
         var captured = DeploymentLocationSnapshot.Create("recorded-site", 7, "manual", null,
@@ -1558,6 +1636,8 @@ public sealed class SqliteCameraAgentGalleryTests
 
         internal SqliteCameraAgentGallery Gallery { get; }
 
+        internal IServiceProvider SiloServices => _siloProvider!;
+
         internal ValueTask<DurableProcessingOutput?> ReadStoredOutputAsync(Guid artifactId)
             => _processingStore.ReadOutputByArtifactIdAsync(artifactId, CancellationToken.None);
 
@@ -1682,7 +1762,8 @@ public sealed class SqliteCameraAgentGalleryTests
             string sourceId,
             SceneProvenance? scene,
             CameraModuleConfig? configuration = null,
-            CaptureLocationProvenance? location = null)
+            CaptureLocationProvenance? location = null,
+            string? mediaType = null)
         {
             var payload = new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 };
             var captureId = Guid.NewGuid();
@@ -1707,7 +1788,8 @@ public sealed class SqliteCameraAgentGalleryTests
                 {
                     ArtifactId = identity.ArtifactId,
                     SourceId = sourceId,
-                    CreatedUtc = timing.ReadoutCompletedUtc
+                    CreatedUtc = timing.ReadoutCompletedUtc,
+                    MediaType = mediaType ?? template.Descriptor.Artifact.MediaType
                 }
             };
             if (configuration is not null)

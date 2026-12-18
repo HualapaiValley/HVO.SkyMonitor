@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
@@ -18,6 +19,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Playwright;
 
 namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests;
@@ -939,6 +941,16 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             ViewportSize = new ViewportSize { Width = 390, Height = 844 }
         }).ConfigureAwait(false);
         var page = await context.NewPageAsync().ConfigureAwait(false);
+        var unavailablePreviews = new List<string>();
+        page.Response += (_, response) =>
+        {
+            var path = new Uri(response.Url).AbsolutePath;
+            if (response.Status == 503 && path.StartsWith("/api/v1/operations/artifacts/", StringComparison.Ordinal) &&
+                path.EndsWith("/preview", StringComparison.Ordinal))
+            {
+                unavailablePreviews.Add(path);
+            }
+        };
         await LoginAsync(page, CameraAgentKestrelFixture.OwnerEmail, CameraAgentKestrelFixture.OwnerPassword).ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await page.Locator("button[aria-controls='shell-menu-panel']").ClickAsync().ConfigureAwait(false);
@@ -1010,13 +1022,15 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 var bounds = await page.Locator(".archive-subnav").BoundingBoxAsync().ConfigureAwait(false);
                 Assert.IsNotNull(bounds);
                 var expectedX = width == 1440 ? 37.44f : 10.4f;
-                var expectedY = route == "/gallery" ? width == 1440 ? 102.44f : 80f : width == 1440 ? 65f : 64f;
+                var expectedY = width == 1440 ? 65f : 64f;
+                TestContext.WriteLine($"{route} at {width}px: archive navigation ({bounds.X}, {bounds.Y}, {bounds.Width}, {bounds.Height})");
                 Assert.AreEqual(expectedX, bounds.X, .1f, route);
                 Assert.AreEqual(expectedY, bounds.Y, .1f, route);
                 Assert.IsFalse(await page.EvaluateAsync<bool>("() => document.documentElement.scrollWidth > innerWidth").ConfigureAwait(false));
             }
         }
         Assert.IsFalse(await page.Locator("#blazor-error-ui").IsVisibleAsync().ConfigureAwait(false));
+        Assert.IsEmpty(unavailablePreviews, string.Join(Environment.NewLine, unavailablePreviews));
         await diagnostics.CompleteAsync().ConfigureAwait(false);
     }
 
@@ -1028,7 +1042,8 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
 
-        await using var host = await CameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false);
+        await using var host = await CameraAgentKestrelFixture.CreateAsync(prepareRoot: ConfigureLiveArchiveCadenceAsync).ConfigureAwait(false);
+        await WaitForLiveArchiveAsync(host, pageSize: 24).ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
 
@@ -1179,7 +1194,8 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
 
-        await using var host = await CameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false);
+        await using var host = await CameraAgentKestrelFixture.CreateAsync(prepareRoot: ConfigureLiveArchiveCadenceAsync).ConfigureAwait(false);
+        await WaitForLiveArchiveAsync(host, pageSize: 24).ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await AssertAnonymousAndNonOwnerAuthorizationAsync(diagnostics, host.BaseAddress).ConfigureAwait(false);
@@ -1209,15 +1225,11 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 
         await LoginAsync(page, CameraAgentKestrelFixture.OwnerEmail, CameraAgentKestrelFixture.OwnerPassword)
             .ConfigureAwait(false);
-        await WaitForGalleryCapturesAsync(page, minimumCards: 24).ConfigureAwait(false);
-        await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = "Captures", Level = 1 })).ConfigureAwait(false);
+        await page.GotoAsync("/gallery").ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
+        await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = "Captures", Level = 1 })).ConfigureAwait(false);
         var advanced = page.Locator(".advanced-filters");
         Assert.IsFalse(await advanced.EvaluateAsync<bool>("details => details.open").ConfigureAwait(false));
-        var firstCard = page.Locator(".capture-card")
-            .Filter(new LocatorFilterOptions { HasText = "Processed" })
-            .First;
-
         await CollapsibleSection.EnsureOpenAsync(advanced, page.GetByLabel("Evidence origin")).ConfigureAwait(false);
         await page.GetByLabel("Evidence origin").SelectOptionAsync("Simulated").ConfigureAwait(false);
         await page.GetByRole(AriaRole.Button, new() { Name = "Apply" }).ClickAsync().ConfigureAwait(false);
@@ -1227,13 +1239,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await page.GetByRole(AriaRole.Button, new() { Name = "Older captures" }).ClickAsync().ConfigureAwait(false);
         await page.WaitForURLAsync(url => new Uri(url).Query.Contains("origin=Simulated", StringComparison.Ordinal) &&
             new Uri(url).Query.Contains("cursor=", StringComparison.Ordinal)).ConfigureAwait(false);
-        await page.WaitForFunctionAsync(
-            "() => decodeURIComponent(document.querySelector('.capture-image')?.getAttribute('href') || '').includes('cursor=')")
-            .ConfigureAwait(false);
-        var detailUrl = await page.Locator(".capture-image").First.GetAttributeAsync("href").ConfigureAwait(false);
-        Assert.IsNotNull(detailUrl);
-        StringAssert.Contains(Uri.UnescapeDataString(detailUrl), "origin=Simulated", StringComparison.Ordinal);
-        StringAssert.Contains(Uri.UnescapeDataString(detailUrl), "cursor=", StringComparison.Ordinal);
+        var (resultsUrl, detailUrl) = await ReadGalleryResultsLinkAsync(page).ConfigureAwait(false);
+        TestContext.WriteLine($"Older capture results: {resultsUrl}; encoded detail link: {detailUrl}");
+        var compactResultsUrl = QueryHelpers.AddQueryString(resultsUrl, "view", "compact");
 
         foreach (var viewport in new[]
         {
@@ -1244,11 +1252,18 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         })
         {
             await page.SetViewportSizeAsync(viewport.Width, viewport.Height).ConfigureAwait(false);
-            foreach (var view in new[] { "grid", "compact" })
+            foreach (var compact in new[] { false, true })
             {
-                await page.GotoAsync($"/gallery?pageSize=24&view={view}").ConfigureAwait(false);
-                await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
-                var image = page.Locator(".capture-card .capture-image img").First;
+                var expectedUrl = compact ? compactResultsUrl : resultsUrl;
+                var view = compact ? "Compact" : "Grid";
+                var viewButton = page.GetByRole(AriaRole.Button, new() { Name = $"{view} view", Exact = true });
+                await viewButton.ClickAsync().ConfigureAwait(false);
+                await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == expectedUrl).ConfigureAwait(false);
+                var (_, viewDetailUrl) = await ReadGalleryResultsLinkAsync(page).ConfigureAwait(false);
+                Assert.AreEqual(new Uri(new Uri(page.Url), detailUrl).AbsolutePath,
+                    new Uri(new Uri(page.Url), viewDetailUrl).AbsolutePath);
+                var viewClass = compact ? ".compact" : ":not(.compact)";
+                var image = page.Locator($"#galleryGrid{viewClass} .capture-card a.capture-image[href=\"{viewDetailUrl}\"] img");
                 await VisibleAsync(image).ConfigureAwait(false);
                 await image.ScrollIntoViewIfNeededAsync().ConfigureAwait(false);
                 await image.EvaluateAsync("""
@@ -1273,9 +1288,11 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 Assert.IsFalse(await page.EvaluateAsync<bool>(
                     "() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1").ConfigureAwait(false),
                     $"archive {view} overflowed at {viewport.Width}x{viewport.Height}");
+                var bounds = await image.BoundingBoxAsync().ConfigureAwait(false);
+                Assert.IsNotNull(bounds);
+                TestContext.WriteLine($"{page.Url} at {viewport.Width}x{viewport.Height}: image ({bounds.X}, {bounds.Y}, {bounds.Width}, {bounds.Height})");
             }
-            await page.GotoAsync("/gallery?pageSize=24").ConfigureAwait(false);
-            await AssertComputedContrastAsync(page, "/gallery?pageSize=24", viewport).ConfigureAwait(false);
+            await AssertComputedContrastAsync(page, compactResultsUrl, viewport).ConfigureAwait(false);
         }
 
         Assert.IsEmpty(browserErrors, string.Join(Environment.NewLine, browserErrors));
@@ -1553,7 +1570,8 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
 
-        await using var host = await CameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false);
+        await using var host = await CameraAgentKestrelFixture.CreateAsync(prepareRoot: ConfigureLiveArchiveCadenceAsync).ConfigureAwait(false);
+        await WaitForLiveArchiveAsync(host, pageSize: 6).ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new BrowserNewContextOptions
@@ -1582,17 +1600,37 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 
         await LoginAsync(page, CameraAgentKestrelFixture.OwnerEmail, CameraAgentKestrelFixture.OwnerPassword)
             .ConfigureAwait(false);
-        await WaitForGalleryCapturesAsync(page, minimumCards: 3).ConfigureAwait(false);
-        var detailLink = page.Locator(".capture-card a[aria-label^='Open capture']").Nth(1);
-        var detailUrl = await detailLink.GetAttributeAsync("href").ConfigureAwait(false);
+        await page.GotoAsync("/gallery").ConfigureAwait(false);
+        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
+        var returnUrl = new Uri(page.Url).PathAndQuery;
+        var detailLinks = page.Locator(".capture-card a[aria-label^='Open capture']");
+        await VisibleAsync(detailLinks.Nth(3)).ConfigureAwait(false);
+        var hrefs = await detailLinks.EvaluateAllAsync<string[]>(
+            "anchors => anchors.slice(3).map(anchor => anchor.getAttribute('href'))").ConfigureAwait(false);
+        var gallery = host.Services.GetRequiredService<ICameraAgentGallery>();
+        var retained = await gallery.GetPageAsync(
+            new CameraAgentGalleryQuery(PageSize: 24, EvidenceOrigin: GalleryEvidenceOrigin.Simulated,
+                ProcessingRole: HVO.SkyMonitor.AgentCore.FrameArtifactRole.Preview), TestContext.CancellationToken).ConfigureAwait(false);
+        var readyIds = retained.Items
+            .Where(candidate => candidate.Artifacts.Any(static artifact =>
+                artifact.Role == HVO.SkyMonitor.AgentCore.FrameArtifactRole.Raw && artifact.Availability == "Available")
+                && candidate.Artifacts.Any(static artifact =>
+                    artifact.Role == HVO.SkyMonitor.AgentCore.FrameArtifactRole.Preview && artifact.Availability == "Available"))
+            .Select(static candidate => $"/gallery/{candidate.CaptureId:D}").ToHashSet(StringComparer.Ordinal);
+        var detailUrl = hrefs.FirstOrDefault(href => readyIds.Contains(new Uri(new Uri(page.Url), href).AbsolutePath));
         Assert.IsNotNull(detailUrl);
         var capture = await ReadGalleryCaptureAsync(page, detailUrl).ConfigureAwait(false);
-        // Pin the resolved capture: a live list rerender must not retarget this nth-card locator.
+        // Pin a capture whose real Raw and Processed stages have both been published.
         await page.GotoAsync(detailUrl).ConfigureAwait(false);
         await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = $"Capture #{capture.CaptureSequence}", Level = 1, Exact = true }))
             .ConfigureAwait(false);
+        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         var image = page.Locator(".sky-image-stage img");
         await VisibleAsync(image).ConfigureAwait(false);
+        await image.EvaluateAsync("image => image.decode()").ConfigureAwait(false);
+        var initialStage = page.Locator(".stage-switcher button[aria-pressed='true']");
+        await VisibleAsync(initialStage).ConfigureAwait(false);
+        TestContext.WriteLine($"Capture #{capture.CaptureSequence} at {page.Url}: decoded initial stage {await initialStage.GetAttributeAsync("title").ConfigureAwait(false)} from {await image.GetAttributeAsync("src").ConfigureAwait(false)}.");
         Assert.AreEqual("true", await page.Locator("#evidence-tab-Overview").GetAttributeAsync("aria-selected")
             .ConfigureAwait(false));
         await VisibleAsync(page.Locator(".current-sky-summary")).ConfigureAwait(false);
@@ -1629,6 +1667,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         Assert.AreEqual(capture.Detail.Layout.Width, await image.EvaluateAsync<int>("image => image.naturalWidth").ConfigureAwait(false));
         Assert.AreEqual(capture.Detail.Layout.Height, await image.EvaluateAsync<int>("image => image.naturalHeight").ConfigureAwait(false));
         Assert.AreEqual("true", await rawStage.GetAttributeAsync("aria-pressed").ConfigureAwait(false));
+        TestContext.WriteLine($"Decoded raw preview {selectedSource} at {capture.Detail.Layout.Width}x{capture.Detail.Layout.Height}.");
 
         var trigger = page.Locator("#current-sky-view-large");
         var figure = page.Locator("figure.sky-figure");
@@ -1734,6 +1773,15 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await page.Locator("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
         await page.Locator("#evidence-panel-Artifacts .download-menu__toggle").First.ClickAsync().ConfigureAwait(false);
         await VisibleAsync(page.Locator("#evidence-panel-Artifacts a[download][data-format='original']").First).ConfigureAwait(false);
+        var backLink = page.GetByRole(AriaRole.Link, new() { Name = "Back to gallery results", Exact = true });
+        Assert.AreEqual(returnUrl, await backLink.GetAttributeAsync("href").ConfigureAwait(false));
+        await backLink.PressAsync("Enter").ConfigureAwait(false);
+        await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == returnUrl).ConfigureAwait(false);
+        await page.GoBackAsync().ConfigureAwait(false);
+        await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == archivedPathAndQuery).ConfigureAwait(false);
+        await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = $"Capture #{capture.CaptureSequence}", Level = 1, Exact = true }))
+            .ConfigureAwait(false);
+        TestContext.WriteLine($"Keyboard followed the return link to {returnUrl}; browser history restored {archivedPathAndQuery}.");
         await page.GotoAsync($"/gallery/{Guid.NewGuid():D}").ConfigureAwait(false);
         await VisibleAsync(page.GetByText("Capture unavailable", new() { Exact = true })).ConfigureAwait(false);
 
@@ -2484,8 +2532,12 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 
         var image = page.Locator(".capture-image img");
         await VisibleAsync(image).ConfigureAwait(false);
-        Assert.IsTrue(await image.EvaluateAsync<bool>(
-            "element => element.complete && element.naturalWidth > 0 && element.naturalHeight > 0").ConfigureAwait(false));
+        await page.WaitForFunctionAsync("""
+            () => {
+                const image = document.querySelector('.capture-image img');
+                return image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0;
+            }
+            """).ConfigureAwait(false);
         // The selector re-renders while the first captures settle, so assert the settled shape in one evaluation.
         await page.WaitForFunctionAsync(
             """
@@ -2512,12 +2564,13 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             .ConfigureAwait(false);
     }
 
-    private static async Task<string> AssertGalleryAsync(
+    private async Task<string> AssertGalleryAsync(
         IPage page,
         IBrowserContext ownerContext,
         CameraAgentKestrelFixture host)
     {
-        await WaitForGalleryCapturesAsync(page, minimumCards: 24).ConfigureAwait(false);
+        await page.GotoAsync("/gallery").ConfigureAwait(false);
+        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await AssertPageStructureAsync(page, "/gallery").ConfigureAwait(false);
         var productLabel = page.Locator(".capture-card-heading > div > span").First;
         await VisibleAsync(productLabel).ConfigureAwait(false);
@@ -2525,7 +2578,6 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             "Every Archive card identifies its display product.");
         await VisibleAsync(page.GetByText("Older captures", new() { Exact = true })).ConfigureAwait(false);
 
-        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         var advanced = page.Locator(".advanced-filters");
         await CollapsibleSection.EnsureOpenAsync(advanced, page.GetByLabel("Evidence origin")).ConfigureAwait(false);
         await page.GetByLabel("Evidence origin").SelectOptionAsync("Simulated").ConfigureAwait(false);
@@ -2533,23 +2585,26 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await page.GetByRole(AriaRole.Button, new() { Name = "Apply" }).ClickAsync().ConfigureAwait(false);
         await page.WaitForURLAsync(url => new Uri(url).Query.Contains("origin=Simulated", StringComparison.Ordinal))
             .ConfigureAwait(false);
-        await VisibleAsync(page.Locator(".capture-card").First).ConfigureAwait(false);
+        await ReadGalleryResultsLinkAsync(page).ConfigureAwait(false);
         await AssertVisibleImagesDecodeAsync(page).ConfigureAwait(false);
         await page.GetByRole(AriaRole.Button, new() { Name = "Older captures" }).ClickAsync().ConfigureAwait(false);
         await page.WaitForURLAsync(url => new Uri(url).Query.Contains("origin=Simulated", StringComparison.Ordinal) &&
             new Uri(url).Query.Contains("cursor=", StringComparison.Ordinal)).ConfigureAwait(false);
 
-        var detailLink = page.Locator(".capture-card a[aria-label^='Open capture']").First;
-        var detailUrl = await detailLink.GetAttributeAsync("href").ConfigureAwait(false);
-        Assert.IsNotNull(detailUrl);
-        StringAssert.Contains(detailUrl, "returnUrl=", StringComparison.Ordinal);
+        var (resultsUrl, detailUrl) = await ReadGalleryResultsLinkAsync(page).ConfigureAwait(false);
         var capture = await ReadGalleryCaptureAsync(page, detailUrl).ConfigureAwait(false);
+        var detailLink = page.Locator($".capture-card a.capture-image[href=\"{detailUrl}\"]");
         await detailLink.ClickAsync().ConfigureAwait(false);
+        await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == detailUrl).ConfigureAwait(false);
         await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = $"Capture #{capture.CaptureSequence}", Level = 1, Exact = true }))
             .ConfigureAwait(false);
+        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await page.Locator("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
-        await page.Locator("#evidence-panel-Artifacts .download-menu__toggle").First.ClickAsync().ConfigureAwait(false);
-        await VisibleAsync(page.Locator("#evidence-panel-Artifacts a[download][data-format='original']").First).ConfigureAwait(false);
+        var toggle = page.Locator("#evidence-panel-Artifacts .download-menu__toggle").First;
+        var download = page.Locator("#evidence-panel-Artifacts a[download][data-format='original']").First;
+        await AssertKeyboardDownloadMenuAsync(page, toggle, download).ConfigureAwait(false);
+        await toggle.ClickAsync().ConfigureAwait(false);
+        await VisibleAsync(download).ConfigureAwait(false);
 
         var image = page.Locator(".sky-image-stage img");
         await VisibleAsync(image).ConfigureAwait(false);
@@ -2559,7 +2614,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             .ConfigureAwait(false));
 
         var previewUrl = await image.GetAttributeAsync("src").ConfigureAwait(false);
-        var contentUrl = await page.Locator("#evidence-panel-Artifacts a[download][data-format='original']").First.GetAttributeAsync("href").ConfigureAwait(false);
+        var contentUrl = await download.GetAttributeAsync("href").ConfigureAwait(false);
         Assert.IsNotNull(previewUrl);
         Assert.IsNotNull(contentUrl);
         await AssertCookieProtectedContentAsync(ownerContext, previewUrl, "image/jpeg").ConfigureAwait(false);
@@ -2579,10 +2634,101 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             Assert.IsFalse(bodyText.Contains(prohibited, StringComparison.OrdinalIgnoreCase), prohibited);
         }
 
-        await page.GetByRole(AriaRole.Link, new() { Name = "Back to gallery results", Exact = true }).ClickAsync().ConfigureAwait(false);
-        await page.WaitForURLAsync(url => new Uri(url).Query.Contains("origin=Simulated", StringComparison.Ordinal) &&
-            new Uri(url).Query.Contains("cursor=", StringComparison.Ordinal)).ConfigureAwait(false);
+        var backLink = page.GetByRole(AriaRole.Link, new() { Name = "Back to gallery results", Exact = true });
+        Assert.AreEqual(resultsUrl, await backLink.GetAttributeAsync("href").ConfigureAwait(false));
+        await backLink.ClickAsync().ConfigureAwait(false);
+        await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == resultsUrl).ConfigureAwait(false);
+        TestContext.WriteLine($"Desktop pointer opened {detailUrl} (capture #{capture.CaptureSequence}, preview {previewUrl}) and returned to {resultsUrl} with the download menu open.");
+
+        await page.SetViewportSizeAsync(390, 844).ConfigureAwait(false);
+        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
+        await detailLink.PressAsync("Enter").ConfigureAwait(false);
+        await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == detailUrl).ConfigureAwait(false);
+        await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = $"Capture #{capture.CaptureSequence}", Level = 1, Exact = true }))
+            .ConfigureAwait(false);
+        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
+        await page.Locator("#evidence-tab-Artifacts").PressAsync("Enter").ConfigureAwait(false);
+        await AssertKeyboardDownloadMenuAsync(page, toggle, download).ConfigureAwait(false);
+        await toggle.ClickAsync().ConfigureAwait(false);
+        await VisibleAsync(download).ConfigureAwait(false);
+        await backLink.ClickAsync().ConfigureAwait(false);
+        await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == resultsUrl).ConfigureAwait(false);
+        TestContext.WriteLine($"At 390x844, keyboard reopened {detailUrl}, tabbed to its download, and Escape restored toggle focus. Pointer returned to {resultsUrl} with the menu reopened.");
+        await page.SetViewportSizeAsync(1440, 900).ConfigureAwait(false);
         return detailUrl;
+    }
+
+    private static async Task AssertKeyboardDownloadMenuAsync(IPage page, ILocator toggle, ILocator download)
+    {
+        // PressAsync can target the button while its Artifacts panel is still hidden.
+        await VisibleAsync(toggle).ConfigureAwait(false);
+        await OpenMenuWithKeyboardAsync(toggle).ConfigureAwait(false);
+        await VisibleAsync(download).ConfigureAwait(false);
+        var menuId = await toggle.GetAttributeAsync("aria-controls").ConfigureAwait(false);
+        Assert.IsNotNull(menuId);
+        var firstDownload = page.Locator($"#{menuId} a[download]").First;
+        await page.Keyboard.PressAsync("Tab").ConfigureAwait(false);
+        await WaitForFocusAsync(page, firstDownload).ConfigureAwait(false);
+        await page.Keyboard.PressAsync("Escape").ConfigureAwait(false);
+        await download.WaitForAsync(new() { State = WaitForSelectorState.Hidden }).ConfigureAwait(false);
+        await WaitForFocusAsync(page, toggle).ConfigureAwait(false);
+    }
+
+    private static async Task ConfigureLiveArchiveCadenceAsync(string root)
+    {
+        // Keep acquisition and rendering concurrent without saturating the fixture's
+        // projected-scene staging before the retained archive can be exercised.
+        var path = Path.Combine(root, "cameraagent.browser.json");
+        var configuration = JsonNode.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false))!;
+        const string interval = "00:00:00.5000000";
+        configuration["rig"]!["pipeline"]!["captureInterval"] = interval;
+        configuration["schedule"]!["setpointProfiles"]![0]!["captureInterval"] = interval;
+        await File.WriteAllTextAsync(path, configuration.ToJsonString()).ConfigureAwait(false);
+    }
+
+    private static async Task WaitForLiveArchiveAsync(CameraAgentKestrelFixture host, int pageSize)
+    {
+        // Seed a full page of processed captures plus an older page before opening the
+        // browser. Acquisition continues while navigation and rendering are exercised.
+        var gallery = host.Services.GetRequiredService<ICameraAgentGallery>();
+        var query = new CameraAgentGalleryQuery(PageSize: pageSize, EvidenceOrigin: GalleryEvidenceOrigin.Simulated,
+            ProcessingRole: HVO.SkyMonitor.AgentCore.FrameArtifactRole.Preview);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(DefaultTimeoutMilliseconds));
+        try
+        {
+            while (true)
+            {
+                var results = await gallery.GetPageAsync(query, deadline.Token).ConfigureAwait(false);
+                if (results.Items.Count == pageSize && results.NextCursor is not null)
+                {
+                    return;
+                }
+                await Task.Delay(500, deadline.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            Assert.Fail($"VirtualSky did not publish more than {pageSize} processed captures within 45 seconds.");
+        }
+    }
+
+    private static async Task<(string ResultsUrl, string DetailUrl)> ReadGalleryResultsLinkAsync(IPage page)
+    {
+        var resultsUrl = new Uri(page.Url).PathAndQuery;
+        // The URL changes before the new page's cards have rendered. Select a link whose
+        // decoded return target belongs to these results, including the complete cursor.
+        var link = await page.WaitForFunctionAsync("""
+            results => {
+                const anchor = document.querySelector('#galleryGrid .capture-card a.capture-image');
+                if (!anchor) return false;
+                const url = new URL(anchor.href);
+                return url.searchParams.get('returnUrl') === results && anchor.getAttribute('href');
+            }
+            """, resultsUrl).ConfigureAwait(false);
+        var detailUrl = await link.JsonValueAsync<string>().ConfigureAwait(false);
+        await link.DisposeAsync().ConfigureAwait(false);
+        Assert.AreEqual(resultsUrl, QueryHelpers.ParseQuery(new Uri(new Uri(page.Url), detailUrl).Query)["returnUrl"].ToString());
+        return (resultsUrl, detailUrl);
     }
 
     private static async Task<CameraAgentGalleryCapture> ReadGalleryCaptureAsync(IPage page, string detailUrl)
@@ -2637,7 +2783,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await AssertPageStructureAsync(page, "/system").ConfigureAwait(false);
     }
 
-    private static async Task AssertResponsiveAndAccessibleAsync(IPage page, string detailUrl)
+    private async Task AssertResponsiveAndAccessibleAsync(IPage page, string detailUrl)
     {
         var capture = await ReadGalleryCaptureAsync(page, detailUrl).ConfigureAwait(false);
         var viewports = new[]
@@ -2657,7 +2803,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             ("/", "Current sky"),
             ("/operations", "Operations"),
             ("/operations/quarantine?kind=RawEvidence", "Quarantine and retry browser"),
-            ("/gallery?pageSize=24", "Archive"),
+            ("/gallery?pageSize=24", "Captures"),
             (detailUrl, $"Capture #{capture.CaptureSequence}"),
             ("/schedule", "Schedule"),
             ("/calibration", "Calibration"),
@@ -2696,6 +2842,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 await page.GotoAsync(route).ConfigureAwait(false);
                 if (string.Equals(route, detailUrl, StringComparison.Ordinal))
                 {
+                    await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
                     await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = heading, Level = 1, Exact = true }))
                         .ConfigureAwait(false);
                 }
@@ -2723,6 +2870,15 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 await AssertPageStructureAsync(page, route)
                     .ConfigureAwait(false);
                 await AssertComputedContrastAsync(page, route, viewport).ConfigureAwait(false);
+                if (route == "/operations/quarantine?kind=RawEvidence")
+                {
+                    const string activeSource = ".source-nav a[aria-current='page']";
+                    var link = page.Locator(activeSource);
+                    Assert.AreEqual("Raw evidence quarantine and releases", await link.InnerTextAsync().ConfigureAwait(false));
+                    var ratio = await AssertComputedContrastAsync(page, route, viewport, activeSource).ConfigureAwait(false);
+                    TestContext.WriteLine(FormattableString.Invariant(
+                        $"Quarantine active Raw evidence link at {viewport.Width}x{viewport.Height}: {ratio:F4}:1"));
+                }
                 if (string.Equals(route, "/", StringComparison.Ordinal))
                 {
                     await AssertCurrentSkyResponsiveAsync(page, viewport).ConfigureAwait(false);
@@ -2961,6 +3117,12 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 
     private static async Task AssertVisibleImagesDecodeAsync(IPage page)
     {
+        // Lazy thumbnails below the viewport have layout boxes before a request
+        // starts. Scroll through the rendered cards so every image is exercised.
+        foreach (var image in await page.Locator(".capture-card img").AllAsync().ConfigureAwait(false))
+        {
+            await image.ScrollIntoViewIfNeededAsync().ConfigureAwait(false);
+        }
         await page.WaitForFunctionAsync("""
             () => {
               const images = [...document.querySelectorAll('.capture-card img')]
@@ -2970,7 +3132,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             """).ConfigureAwait(false);
     }
 
-    private static async Task AssertComputedContrastAsync(IPage page, string route, ViewportSize viewport, string? selector = null)
+    private static async Task<double> AssertComputedContrastAsync(IPage page, string route, ViewportSize viewport, string? selector = null)
     {
         var result = await page.EvaluateAsync<string>("""
             selector => {
@@ -3045,6 +3207,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             $"Visible primary text, status, and control pairs require deterministic 4.5:1 contrast. " +
             $"Route {route} at {viewport.Width}x{viewport.Height}; {element}: '{text}'; " +
             $"foreground {foreground}, background {background}, composited backdrop rgb({backdrop}).");
+        return minimum;
     }
 
     private static async Task OpenDialogAsync(ILocator trigger, ILocator dialog)

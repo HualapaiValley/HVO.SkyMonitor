@@ -25,9 +25,11 @@ public sealed partial class ProcessingExecutionsPage : SiteTimeComponent, IAsync
     protected override async Task OnInitializedAsync()
     {
         _lifetime = new CancellationTokenSource();
-        await RefreshAsync(_lifetime.Token).ConfigureAwait(false);
+        var token = _lifetime.Token;
+        await RefreshAsync(token);
+        if (token.IsCancellationRequested) return;
         _timer = new PeriodicTimer(RefreshInterval, TimeProvider);
-        _pollTask = PollAsync(_lifetime.Token);
+        _pollTask = PollAsync(token);
     }
 
     // The timer only re-reads while an execution is pending or running, so an idle journal costs nothing.

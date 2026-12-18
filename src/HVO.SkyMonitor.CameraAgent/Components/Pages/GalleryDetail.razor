@@ -9,7 +9,7 @@
 
 <PageTitle>Capture detail</PageTitle>
 
-<div class="detail-page">
+<div class="detail-page" @onclick="CloseDownloadMenu">
     @if (_isLoading)
     {
         <PageHeader Title="Capture detail" />
@@ -46,11 +46,6 @@
             </ArchiveNavigation>
             <Evidence>
                 <section id="technical-evidence" class="capture-evidence" tabindex="-1" aria-labelledby="capture-evidence-heading">
-                    @if (_openDownloadMenu is not null)
-                    {
-                        @* Transparent click-catcher: any click outside the open menu closes it. *@
-                        <div class="download-menu-backdrop" aria-hidden="true" @onclick="CloseDownloadMenu"></div>
-                    }
                     <header class="capture-evidence__header">
                         <div><p class="eyebrow">Retained capture</p><h2 id="capture-evidence-heading">Evidence and downloads</h2></div>
                         <div class="evidence-tabs" role="tablist" aria-label="Capture evidence views">
@@ -94,7 +89,7 @@
                                             <div class="evidence-row__actions">
                                                 @if (IsProjectedArtifact(artifact.ArtifactId)) { <a href="@GalleryPage.PreviewUrl(artifact.ArtifactId)" target="_blank" rel="noopener" aria-label="Open @name preview">Preview</a> }
                                                 @{ var menuOpen = _openDownloadMenu == artifact.ArtifactId; var menuId = $"download-menu-{artifact.ArtifactId:N}"; }
-                                                <div class="download-menu @(menuOpen ? "download-menu--open" : "")" @onkeydown="args => CloseDownloadMenuOnEscapeAsync(args, artifact.ArtifactId)">
+                                                <div class="download-menu @(menuOpen ? "download-menu--open" : "")" @onclick:stopPropagation @onkeydown="args => CloseDownloadMenuOnEscapeAsync(args, artifact.ArtifactId)">
                                                     <button type="button" class="download-menu__toggle" aria-label="Download @name" aria-haspopup="true" aria-expanded="@(menuOpen ? "true" : "false")" aria-controls="@menuId" @ref="_downloadMenuButtons[artifact.ArtifactId]" @onclick="() => ToggleDownloadMenu(artifact.ArtifactId)">Download <i class="bi bi-chevron-down" aria-hidden="true"></i></button>
                                                     <ul id="@menuId" hidden="@(!menuOpen)" aria-label="@name download formats">
                                                         @foreach (var option in DownloadOptions(artifact))

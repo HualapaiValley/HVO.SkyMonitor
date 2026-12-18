@@ -72,13 +72,14 @@ public sealed partial class OperationsPage : SiteTimeComponent, IAsyncDisposable
     protected override async Task OnInitializedAsync()
     {
         _lifetime = new CancellationTokenSource();
-        await RequestRefreshAsync(_lifetime.Token);
-        if (_unauthorized)
+        var token = _lifetime.Token;
+        await RequestRefreshAsync(token);
+        if (_unauthorized || Volatile.Read(ref _disposeStarted) != 0 || token.IsCancellationRequested)
         {
             return;
         }
         _timer = new PeriodicTimer(RefreshInterval, TimeProvider);
-        _pollTask = PollAsync(_lifetime.Token);
+        _pollTask = PollAsync(token);
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
