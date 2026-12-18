@@ -14,6 +14,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using System.Net;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
@@ -95,122 +96,135 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         string? productionCatalogRoot = null,
         IReadOnlyDictionary<string, string?>? settingsOverrides = null,
         bool reloadConfigurationOnChange = true,
-        SiloInfrastructureFixture.Bucket? installedBucket = null)
+        SiloInfrastructureFixture.Bucket? installedBucket = null,
+        CancellationToken startupCancellation = default)
     {
+        startupCancellation.ThrowIfCancellationRequested();
         var temporaryRoot = useCalibrationLibrary && Directory.Exists("/dev/shm")
             ? "/dev/shm"
             : Path.GetTempPath();
         var rootName = scratchRoot is null ? $"hvo-cameraagent-browser-{Guid.NewGuid():N}" : $"iv-{Guid.NewGuid():N}";
         var root = Path.Combine(scratchRoot ?? temporaryRoot, rootName);
         Directory.CreateDirectory(root);
-        var catalog = CatalogFixtureInstallation.Create(
-            Path.Combine(AppContext.BaseDirectory, "Fixtures", "hyg-v44-subset.sqlite"),
-            Path.Combine(root, "catalog"));
-        var configPath = Path.Combine(root, "cameraagent.browser.json");
-        var template = await File.ReadAllTextAsync(
-            Path.Combine(AppContext.BaseDirectory, "Fixtures", "cameraagent.browser.json")).ConfigureAwait(false);
-        var configured = template.Replace("__STORAGE_ROOT__", JsonSerializer.Serialize(root), StringComparison.Ordinal);
-        if (useCalibrationLibrary)
-        {
-            var document = JsonNode.Parse(configured)?.AsObject()
-                ?? throw new InvalidDataException("The browser calibration fixture configuration is invalid.");
-            document["module"] = JsonNode.Parse("""
-                {
-                  "type": "VirtualSky",
-                  "options": { "seed": 208, "maximumResults": 10 }
-                }
-                """);
-            var sensor = document["rig"]!["sensor"]!.AsObject();
-            sensor["name"] = "BrowserFixtureMono16";
-            sensor["pixelFormat"] = "Mono16";
-            sensor["strideBytes"] = 320;
-            sensor["sensorRecipeVersion"] = "browser-fixture-mono16-v1";
-            document["rig"]!["pipeline"]!["captureInterval"] = "00:00:10";
-            document["rig"]!["readout"] = JsonNode.Parse("""
-                {
-                  "roi": { "x": 0, "y": 0, "width": 160, "height": 120 },
-                  "binX": 1,
-                  "binY": 1,
-                  "binningAlgorithm": "IdentityV1",
-                  "pixelFormat": "Mono16",
-                  "sampleDepthBits": 16,
-                  "containerDepthBits": 16,
-                  "packing": "ByteAligned",
-                  "storedCodeTransform": "RightAlignedV1",
-                  "levelCodeSpace": "NativeSample",
-                  "blackLevel": 0,
-                  "whiteLevel": 65535,
-                  "strideBytes": 320,
-                  "byteOrder": "LittleEndian",
-                  "cfaPattern": "None"
-                }
-                """);
-            configured = document.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        }
-        await File.WriteAllTextAsync(configPath, configured).ConfigureAwait(false);
-        var provisioningRoot = Path.Combine(root, "provisioning");
-
-        var overrides = new Dictionary<string, string?>
-        {
-            ["LocalIdentity:AdminEmail"] = OwnerEmail,
-            ["LocalIdentity:AdminPassword"] = ownerPassword,
-            ["LocalIdentity:AdminPasswordFile"] = string.Empty,
-            ["LocalIdentity:AllowMissingAdminPassword"] = "false",
-            ["LocalIdentity:DatabasePath"] = Path.Combine(root, "identity", "cameraagent_identity.db"),
-            ["LocalIdentity:CookieName"] = "CameraAgent.Browser106.Auth",
-            ["InstallationVerification:Token"] = InstallationVerificationToken,
-            ["LifecycleControl:Token"] = LifecycleControlToken,
-            ["Catalog:Root"] = catalog.Root,
-            ["Catalog:RequiredCatalogId"] = "hyg-v44-fixture",
-            ["Catalog:RequiredPackageKind"] = "Fixture",
-            ["CameraAgent:ConfigFilePath"] = configPath,
-            ["CameraAgent:RawIngressRoot"] = root,
-            ["CameraAgent:RawIngressReserveBytes"] = "0",
-            ["CameraAgent:TransientDetection:Mode"] = useTransientEvidence ? "Edge" : "Off",
-            ["DeviceProvisioning:StateDirectory"] = provisioningRoot,
-            ["Logging:LogLevel:Default"] = "Warning",
-            ["Serilog:MinimumLevel:Default"] = "Warning"
-        };
-
-        if (settingsOverrides is not null)
-            foreach (var setting in settingsOverrides) overrides[setting.Key] = setting.Value;
-
-        if (productionCatalogRoot is not null)
-        {
-            overrides["Catalog:Root"] = productionCatalogRoot;
-            overrides["Catalog:RequiredCatalogId"] = "hyg-v44-production";
-            overrides["Catalog:RequiredPackageKind"] = "Production";
-        }
-
-        if (useEnvironmentalAcquisition)
-        {
-            // One on-demand-capable source, so the closed local automation registry publishes a target.
-            // Every browser test builds its own root, config, and host, so this affects only its caller.
-            var environmentalSettingsPath = Path.Combine(root, "cameraagent.browser.environmental.json");
-            await WriteEnvironmentalSettingsAsync(environmentalSettingsPath).ConfigureAwait(false);
-            overrides[EnvironmentalSettingsKey] = environmentalSettingsPath;
-        }
-
-        var fixture = new CameraAgentKestrelFixture(root, catalog, overrides, configureServices, installedBucket)
-        {
-            _preserveRoot = preserveRoot,
-            _reloadConfigurationOnChange = reloadConfigurationOnChange
-        };
+        CameraAgentKestrelFixture? fixture = null;
+        CatalogFixtureInstallation? catalog = null;
         try
         {
+            catalog = CatalogFixtureInstallation.Create(
+                Path.Combine(AppContext.BaseDirectory, "Fixtures", "hyg-v44-subset.sqlite"),
+                Path.Combine(root, "catalog"));
+            var configPath = Path.Combine(root, "cameraagent.browser.json");
+            var template = await File.ReadAllTextAsync(
+                Path.Combine(AppContext.BaseDirectory, "Fixtures", "cameraagent.browser.json"), startupCancellation).ConfigureAwait(false);
+            var configured = template.Replace("__STORAGE_ROOT__", JsonSerializer.Serialize(root), StringComparison.Ordinal);
+            if (useCalibrationLibrary)
+            {
+                var document = JsonNode.Parse(configured)?.AsObject()
+                    ?? throw new InvalidDataException("The browser calibration fixture configuration is invalid.");
+                document["module"] = JsonNode.Parse("""
+                    {
+                      "type": "VirtualSky",
+                      "options": { "seed": 208, "maximumResults": 10 }
+                    }
+                    """);
+                var sensor = document["rig"]!["sensor"]!.AsObject();
+                sensor["name"] = "BrowserFixtureMono16";
+                sensor["pixelFormat"] = "Mono16";
+                sensor["strideBytes"] = 320;
+                sensor["sensorRecipeVersion"] = "browser-fixture-mono16-v1";
+                document["rig"]!["pipeline"]!["captureInterval"] = "00:00:10";
+                document["rig"]!["readout"] = JsonNode.Parse("""
+                    {
+                      "roi": { "x": 0, "y": 0, "width": 160, "height": 120 },
+                      "binX": 1,
+                      "binY": 1,
+                      "binningAlgorithm": "IdentityV1",
+                      "pixelFormat": "Mono16",
+                      "sampleDepthBits": 16,
+                      "containerDepthBits": 16,
+                      "packing": "ByteAligned",
+                      "storedCodeTransform": "RightAlignedV1",
+                      "levelCodeSpace": "NativeSample",
+                      "blackLevel": 0,
+                      "whiteLevel": 65535,
+                      "strideBytes": 320,
+                      "byteOrder": "LittleEndian",
+                      "cfaPattern": "None"
+                    }
+                    """);
+                configured = document.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            }
+            await File.WriteAllTextAsync(configPath, configured, startupCancellation).ConfigureAwait(false);
+            var provisioningRoot = Path.Combine(root, "provisioning");
+
+            var overrides = new Dictionary<string, string?>
+            {
+                ["LocalIdentity:AdminEmail"] = OwnerEmail,
+                ["LocalIdentity:AdminPassword"] = ownerPassword,
+                ["LocalIdentity:AdminPasswordFile"] = string.Empty,
+                ["LocalIdentity:AllowMissingAdminPassword"] = "false",
+                ["LocalIdentity:DatabasePath"] = Path.Combine(root, "identity", "cameraagent_identity.db"),
+                ["LocalIdentity:CookieName"] = "CameraAgent.Browser106.Auth",
+                ["InstallationVerification:Token"] = InstallationVerificationToken,
+                ["LifecycleControl:Token"] = LifecycleControlToken,
+                ["Catalog:Root"] = catalog.Root,
+                ["Catalog:RequiredCatalogId"] = "hyg-v44-fixture",
+                ["Catalog:RequiredPackageKind"] = "Fixture",
+                ["CameraAgent:ConfigFilePath"] = configPath,
+                ["CameraAgent:RawIngressRoot"] = root,
+                ["CameraAgent:RawIngressReserveBytes"] = "0",
+                ["CameraAgent:TransientDetection:Mode"] = useTransientEvidence ? "Edge" : "Off",
+                ["DeviceProvisioning:StateDirectory"] = provisioningRoot,
+                ["Logging:LogLevel:Default"] = "Warning",
+                ["Serilog:MinimumLevel:Default"] = "Warning"
+            };
+
+            if (settingsOverrides is not null)
+                foreach (var setting in settingsOverrides) overrides[setting.Key] = setting.Value;
+
+            if (productionCatalogRoot is not null)
+            {
+                overrides["Catalog:Root"] = productionCatalogRoot;
+                overrides["Catalog:RequiredCatalogId"] = "hyg-v44-production";
+                overrides["Catalog:RequiredPackageKind"] = "Production";
+            }
+
+            if (useEnvironmentalAcquisition)
+            {
+                // One on-demand-capable source, so the closed local automation registry publishes a target.
+                // Every browser test builds its own root, config, and host, so this affects only its caller.
+                var environmentalSettingsPath = Path.Combine(root, "cameraagent.browser.environmental.json");
+                await WriteEnvironmentalSettingsAsync(environmentalSettingsPath).ConfigureAwait(false);
+                overrides[EnvironmentalSettingsKey] = environmentalSettingsPath;
+            }
+
+            fixture = new CameraAgentKestrelFixture(root, catalog, overrides, configureServices, installedBucket)
+            {
+                _preserveRoot = preserveRoot,
+                _reloadConfigurationOnChange = reloadConfigurationOnChange
+            };
             if (prepareRoot is not null) await prepareRoot(root).ConfigureAwait(false);
-            await fixture.StartHostAsync().ConfigureAwait(false);
+            startupCancellation.ThrowIfCancellationRequested();
+            await fixture.StartHostAsync(startupCancellation).ConfigureAwait(false);
+            startupCancellation.ThrowIfCancellationRequested();
             if (!requireOwnerPasswordReplacement)
             {
                 await CompleteOwnerBootstrapForExistingAcceptanceTestsAsync(fixture.Services, overrides["LocalIdentity:AdminEmail"]!)
                     .ConfigureAwait(false);
             }
             await SeedNonOwnerAsync(fixture.Services).ConfigureAwait(false);
+            startupCancellation.ThrowIfCancellationRequested();
             return fixture;
         }
         catch
         {
-            await fixture.DisposeAsync().ConfigureAwait(false);
+            if (fixture is not null)
+                await fixture.DisposeAsync().ConfigureAwait(false);
+            else
+            {
+                catalog?.Dispose();
+                await DeleteWithRetriesAsync(root).ConfigureAwait(false);
+            }
             throw;
         }
     }
@@ -237,9 +251,10 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         await StartHostAsync().ConfigureAwait(false);
     }
 
-    private async Task StartHostAsync()
+    private async Task StartHostAsync(CancellationToken startupCancellation = default)
     {
-        var factory = new BrowserWebApplicationFactory(_root, _overrides, _silo, _configureServices, _reloadConfigurationOnChange);
+        using var startup = new FixtureStartupCancellation(startupCancellation);
+        var factory = new BrowserWebApplicationFactory(_root, _overrides, _silo, _configureServices, _reloadConfigurationOnChange, startup);
         factory.UseKestrel(options =>
         {
             options.Listen(IPAddress.Loopback, _restartPort);
@@ -433,7 +448,8 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         IReadOnlyDictionary<string, string?> overrides,
         SiloInfrastructureFixture.Bucket silo,
         Action<IServiceCollection>? configureServices,
-        bool reloadConfigurationOnChange) : WebApplicationFactory<Program>
+        bool reloadConfigurationOnChange,
+        FixtureStartupCancellation startup) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -474,9 +490,42 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
                 services.RemoveAll<ICameraAgentStorageResolver>();
                 services.AddSingleton<ICameraAgentStorageResolver>(
                     new FixedStorageResolver(new CameraAgentStorageLocation("raw-ingress", root)));
+                if (startup.CanBeCanceled)
+                {
+                    // Warm-up owns a deadline and joins cooperative teardown before reporting expiry.
+                    services.PostConfigure<HostOptions>(static options =>
+                    {
+                        var shutdownBound = TimeSpan.FromSeconds(5);
+                        if (options.ShutdownTimeout == Timeout.InfiniteTimeSpan || options.ShutdownTimeout > shutdownBound)
+                            options.ShutdownTimeout = shutdownBound;
+                    });
+                    services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(provider =>
+                    {
+                        startup.Attach(provider.GetRequiredService<IHostApplicationLifetime>());
+                        return startup;
+                    }));
+                }
                 configureServices?.Invoke(services);
             });
         }
+    }
+
+    // The generic host links ApplicationStopping to its startup token. Release the registration
+    // as soon as CreateClient returns so shutdown remains owned by the fixture.
+    private sealed class FixtureStartupCancellation(CancellationToken deadline) : IHostedService, IDisposable
+    {
+        private CancellationTokenRegistration _registration;
+
+        internal bool CanBeCanceled => deadline.CanBeCanceled;
+
+        internal void Attach(IHostApplicationLifetime lifetime) =>
+            _registration = deadline.UnsafeRegister(static state => ((IHostApplicationLifetime)state!).StopApplication(), lifetime);
+
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public void Dispose() => _registration.Dispose();
     }
 
     private static async Task WriteEnvironmentalSettingsAsync(string path)

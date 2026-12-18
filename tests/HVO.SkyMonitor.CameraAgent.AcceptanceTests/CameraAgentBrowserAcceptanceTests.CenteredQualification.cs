@@ -47,14 +47,19 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
     [DataRow("Mono16-Full", CameraPixelFormat.Mono16, 0, 0)]
     [DataRow("BayerRGGB16-Full", CameraPixelFormat.BayerRggb16, 0, 0)]
     [DataRow("BayerRGGB16-OddOrigin-BGGR", CameraPixelFormat.BayerRggb16, 1, 1)]
-    public async Task CenteredPipelineQualificationCurrentSkyArchiveAndOperationsAsync(
-        string modeName, CameraPixelFormat pixelFormat, int cfaOriginX, int cfaOriginY)
+    public Task CenteredPipelineQualificationCurrentSkyArchiveAndOperationsAsync(
+        string modeName, CameraPixelFormat pixelFormat, int cfaOriginX, int cfaOriginY) =>
+        RunCenteredQualificationAsync(modeName, pixelFormat, cfaOriginX, cfaOriginY, expirePublicationWait: false);
+
+    internal async Task RunCenteredQualificationAsync(
+        string modeName, CameraPixelFormat pixelFormat, int cfaOriginX, int cfaOriginY, bool expirePublicationWait)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
         var token = deadline.Token;
-        using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
-        await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
+        using var playwright = expirePublicationWait ? null : await Playwright.CreateAsync().ConfigureAwait(false);
+        if (playwright is not null)
+            await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
 
         ArgumentException.ThrowIfNullOrWhiteSpace(modeName);
         var bayer = pixelFormat == CameraPixelFormat.BayerRggb16;
@@ -255,8 +260,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 
         async Task<string> WaitForLayerAsync(CenteredViewArchiveBase stack, CenteredQualificationPublication publication)
         {
+            using var forcedDeadline = expirePublicationWait ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
             var revision = await publication.WaitForVisibleRevisionAsync(stack.Base.BaseId, ReadLatestAsync,
-                TestContext.CancellationToken, token).ConfigureAwait(false);
+                TestContext.CancellationToken, forcedDeadline?.Token ?? token).ConfigureAwait(false);
             TestContext.WriteLine($"{modeName} {publication.Key.Kind} from {publication.Key.SourceCaptureId} " +
                 $"with evidence {publication.Evidence.ArtifactId} visible on {stack.Base.BaseId}/{revision}.");
             return revision;
@@ -272,6 +278,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                     .ConfigureAwait(false);
                 if (view is null) return null;
                 Assert.AreEqual(latest.LatestRevisionId, view.Revision.RevisionId);
+                // Expire after the real archive and exact revision reads, before accepting visibility.
+                if (forcedDeadline is not null)
+                    await forcedDeadline.CancelAsync().ConfigureAwait(false);
                 return view.Revision;
             }
         }
@@ -324,13 +333,27 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             persistence, layerProducer, admitted[3].Key, admitted[3].Descriptor, stack4.Base.BaseId, layout, refMarker4, token)
             .ConfigureAwait(false);
 
+        if (expirePublicationWait)
+        {
+            var exception = await Assert.ThrowsExactlyAsync<TimeoutException>(() => WaitForLayerAsync(stack3, marker3))
+                .ConfigureAwait(false);
+            StringAssert.Contains(exception.Message, $"Waiting for ready {marker3.Key.Kind}", StringComparison.Ordinal);
+            StringAssert.Contains(exception.Message, $"capture {admitted[2].Key.CaptureId} on base {stack3.Base.BaseId}", StringComparison.Ordinal);
+            Assert.IsNotNull(marker3.RevisionId);
+            StringAssert.Contains(exception.Message, $"revision {marker3.RevisionId}, evidence {marker3.Evidence.ArtifactId}", StringComparison.Ordinal);
+            StringAssert.Contains(exception.Message, $"Last visible revision: {marker3.RevisionId}.", StringComparison.Ordinal);
+            CenteredFixtureLifecycleTests.AssertPublicDiagnostic(exception.Message, host.Root);
+            TestContext.WriteLine(exception.Message);
+            return;
+        }
+
         var stack3InitialRevId = await WaitForLayerAsync(stack3, marker3).ConfigureAwait(false);
         var stack4InitialRevId = await WaitForLayerAsync(stack4, marker4).ConfigureAwait(false);
 
         // Select Single #3 live first, then advance to Stack #3 (pre-trail), then Partial Stack #4.
         Assert.IsNotNull(await views.SelectLiveAsync(stream, single3.Base.BaseId, token).ConfigureAwait(false));
 
-        await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
+        await using var browser = await playwright!.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new()
         {

@@ -20,18 +20,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var token = deadline.Token;
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
-        try
-        {
-            await WarmUpCenteredCaptureAsync(token).ConfigureAwait(false);
-            // Creation and disposal have no cancellation overload. Always await cleanup and
-            // do not start a measured host if the deadline elapsed during disposal.
-            token.ThrowIfCancellationRequested();
-        }
-        catch (OperationCanceledException exception) when (token.IsCancellationRequested && !TestContext.CancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException(
-                $"Waiting for the first VirtualSky acquisition and warm-up shutdown for {CenteredOperationsFixture.CameraId}.", exception);
-        }
+        await WarmUpCenteredCaptureAsync(token, testCancellation: TestContext.CancellationToken).ConfigureAwait(false);
 
         var fixture = new CenteredOperationsFixture();
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
@@ -149,16 +138,51 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
     // As in #1928, prime the first VirtualSky dispatch in a disposable host. Cold startup can
     // exceed the 50 ms shutter tolerance. The measured host still has exactly five attempts
     // and its own camera, journal and Silo, with no replacement for a late exposure.
-    private static async Task WarmUpCenteredCaptureAsync(CancellationToken token)
+    private static Task WarmUpCenteredCaptureAsync(CancellationToken deadline, CancellationToken testCancellation = default) =>
+        WarmUpCenteredCaptureAsync(null, null, null, deadline, testCancellation);
+
+    internal static async Task WarmUpCenteredCaptureAsync(
+        string? scratchRoot,
+        Action<IServiceCollection>? configureServices,
+        Action<CameraAgentKestrelFixture>? hostStarted,
+        CancellationToken deadline,
+        CancellationToken testCancellation)
     {
         var fixture = new CenteredOperationsFixture();
-        await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
-            prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
-        await fixture.StartAsync(host.Root, token).ConfigureAwait(false);
-        var reader = host.Services.GetRequiredService<ICenteredExposureRuntimeReader>();
-        while ((await reader.ReadCurrentAsync(fixture.Camera, token).ConfigureAwait(false)).AcquisitionHead is null)
-            await Task.Delay(100, token).ConfigureAwait(false);
+        var phase = "host creation";
+        var pending = $"camera {CenteredOperationsFixture.CameraId}";
+        try
+        {
+            await using (var host = await CameraAgentKestrelFixture.CreateAsync(services =>
+            {
+                fixture.Register(services);
+                configureServices?.Invoke(services);
+            }, prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: scratchRoot ?? Path.GetTempPath(),
+                startupCancellation: deadline).ConfigureAwait(false))
+            {
+                hostStarted?.Invoke(host);
+                phase = "first acquisition";
+                pending = $"camera {CenteredOperationsFixture.CameraId}, capture sequence 101";
+                try
+                {
+                    await fixture.StartAsync(host.Root, deadline).ConfigureAwait(false);
+                    var reader = host.Services.GetRequiredService<ICenteredExposureRuntimeReader>();
+                    while ((await reader.ReadCurrentAsync(fixture.Camera, deadline).ConfigureAwait(false)).AcquisitionHead is null)
+                        await Task.Delay(100, deadline).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException exception) when (deadline.IsCancellationRequested && !testCancellation.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"VirtualSky warm-up {phase} expired with pending {pending}.", exception);
+                }
+                phase = "host shutdown";
+                pending = $"camera {CenteredOperationsFixture.CameraId}";
+            }
+            deadline.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException exception) when (deadline.IsCancellationRequested && !testCancellation.IsCancellationRequested)
+        {
+            throw new TimeoutException($"VirtualSky warm-up {phase} expired with pending {pending}.", exception);
+        }
     }
 
     private static string RevisionLink(CenteredView view) => CenteredViewLinks.Revision(
