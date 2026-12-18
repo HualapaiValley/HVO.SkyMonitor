@@ -17,7 +17,6 @@
     --muted: var(--hvo-muted);
     --muted-strong: var(--hvo-muted-strong);
     --blue: #58a6ff;
-    --blue-strong: #2f81f7;
     --blue-soft: rgba(47, 129, 247, .16);
     --green: #3fb950;
     --green-soft: rgba(63, 185, 80, .15);
@@ -154,8 +153,8 @@
 .operations-layout ::deep .button:disabled { cursor: not-allowed; opacity: .55; }
 .operations-layout ::deep .button.secondary { color: var(--text); background: var(--surface-raised); }
 .operations-layout ::deep .button.secondary:hover:not(:disabled) { background: var(--surface-hover); }
-.operations-layout ::deep .button.primary { border-color: #3c8df2; color: white; background: var(--blue-strong); }
-.operations-layout ::deep .button.primary:hover:not(:disabled) { background: #388bfd; }
+.operations-layout ::deep .button.primary { border-color: #3c8df2; color: white; background: var(--hvo-accent-strong); }
+.operations-layout ::deep .button.primary:hover:not(:disabled) { background: var(--hvo-accent-stronger); }
 /* :where() keeps this below the hvo-dark coarse-pointer 44px rule, which is the single place for touch targets. */
 .operations-layout ::deep .button:where(.small) { min-height: 2.1rem; padding: .4rem .65rem; font-size: .68rem; }
 
