@@ -17,6 +17,7 @@
     --muted: var(--hvo-muted);
     --muted-strong: var(--hvo-muted-strong);
     --blue: #58a6ff;
+    --blue-strong: #2f81f7;
     --blue-soft: rgba(47, 129, 247, .16);
     --green: #3fb950;
     --green-soft: rgba(63, 185, 80, .15);

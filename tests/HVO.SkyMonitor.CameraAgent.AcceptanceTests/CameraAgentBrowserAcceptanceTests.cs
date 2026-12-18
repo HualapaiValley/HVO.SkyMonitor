@@ -1970,6 +1970,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             .GetByRole(AriaRole.Button, new() { Name = "Disable" });
         await calibrationToggle.ClickAsync().ConfigureAwait(false);
         var alert = editorDialog.Locator(".schedule-message[role='alert']");
+        await VisibleAsync(alert).ConfigureAwait(false);
         await Assertions.Expect(alert).ToHaveTextAsync(
             "Disabled node 'Calibration' is required by: LocalStorage, Preview, Telemetry.").ConfigureAwait(false);
         await VisibleAsync(calibrationToggle).ConfigureAwait(false);
