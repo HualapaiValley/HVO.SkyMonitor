@@ -381,11 +381,15 @@ public sealed class CameraAgentGalleryPerformanceTests
                 var timer = Stopwatch.StartNew();
                 await page.GotoAsync(FormattableString.Invariant($"/gallery?pageSize={PageSize}")).ConfigureAwait(false);
                 // Prerendered cards can be replaced while the interactive page is loading.
-                // Sample the count and document size together at the first complete visible render.
+                // The wait enforces PageSize (50 cards) and samples the count and bytes in the same render.
                 var snapshot = await page.WaitForFunctionAsync("""
                     size => {
                         const cards = document.querySelectorAll('#galleryGrid .capture-card');
-                        if (cards.length !== size || !cards[0].getBoundingClientRect().height) return null;
+                        if (cards.length !== size) return null;
+                        const rect = cards[0].getBoundingClientRect();
+                        const style = getComputedStyle(cards[0]);
+                        if (!(rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
+                            && style.display !== 'none' && parseFloat(style.opacity) > 0)) return null;
                         const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
                         return {
                             CardCount: cards.length,
@@ -474,6 +478,7 @@ public sealed class CameraAgentGalleryPerformanceTests
         var overall = Stopwatch.StartNew();
         var latencies = await Task.WhenAll(pages.Select(async page =>
         {
+            // Include hydration in the preview-failure timer so the error events reach the interactive page.
             var timer = Stopwatch.StartNew();
             await page.WaitForFunctionAsync("""
                 size => {

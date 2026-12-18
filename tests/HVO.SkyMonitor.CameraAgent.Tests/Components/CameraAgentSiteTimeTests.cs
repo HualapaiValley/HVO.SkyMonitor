@@ -111,53 +111,87 @@ public sealed class CameraAgentSiteTimeTests
     [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
-    public async Task Footer_ReportsDisposedDependenciesOnlyWhileRunning(bool stopping)
+    public async Task Footer_StopsOnHostShutdownOrComponentDisposalIndependently(bool stopHost)
     {
         using var context = new BunitContext();
         using var stop = new CancellationTokenSource();
-        var lifetime = new Mock<IHostApplicationLifetime>();
-        lifetime.SetupGet(host => host.ApplicationStopping).Returns(stop.Token);
         var time = new FakeTimeProvider();
         var logger = new FooterLogger();
-        var attemptedRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reads = 0;
-        var calendar = new MutableCalendarProvider();
-        context.Services.AddSingleton(lifetime.Object);
-        context.Services.AddSingleton<TimeProvider>(time);
-        context.Services.AddSingleton<ILogger<MainLayoutFooter>>(logger);
-        context.Services.AddSingleton<IObservingDayCalendarProvider>(calendar);
-        context.Render<MainLayoutFooter>();
+        var footer = RenderFooter(context, time, logger, new MutableCalendarProvider
+        {
+            Read = () =>
+            {
+                Interlocked.Increment(ref reads);
+                return ObservingDayCalendar.Utc;
+            }
+        }, stop.Token);
 
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        await provider.DisposeAsync().ConfigureAwait(false);
-        calendar.Read = () =>
+        if (stopHost)
         {
-            Interlocked.Increment(ref reads);
-            if (stopping)
-            {
-                stop.Cancel();
-            }
-            try
-            {
-                return provider.GetRequiredService<IObservingDayCalendarProvider>().Current;
-            }
-            finally
-            {
-                attemptedRead.TrySetResult();
-            }
-        };
-        time.Advance(TimeSpan.FromSeconds(1));
-        await attemptedRead.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-        if (!stopping)
-        {
-            Assert.IsInstanceOfType<ObjectDisposedException>(
-                await logger.Error.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+            await stop.CancelAsync().ConfigureAwait(false);
+            await footer.ClockCompletion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }
-        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        else
+        {
+            await context.DisposeComponentsAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.IsFalse(stop.IsCancellationRequested);
+            Assert.IsTrue(footer.ClockCompletion.IsCompletedSuccessfully);
+        }
 
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.AreEqual(1, Volatile.Read(ref reads));
-        Assert.AreEqual(!stopping, logger.Error.Task.IsCompleted);
+        Assert.IsFalse(logger.Error.Task.IsCompleted);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Footer_LogsDisposedDependencyEvenWhenShutdownRacesTheTick(bool stopDuringRead)
+    {
+        using var context = new BunitContext();
+        using var stop = new CancellationTokenSource();
+        var time = new FakeTimeProvider();
+        var logger = new FooterLogger();
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        await provider.DisposeAsync().ConfigureAwait(false);
+        var reads = 0;
+        var footer = RenderFooter(context, time, logger, new MutableCalendarProvider
+        {
+            Read = () =>
+            {
+                if (Interlocked.Increment(ref reads) == 1)
+                    return ObservingDayCalendar.Utc;
+
+                if (stopDuringRead)
+                    stop.Cancel();
+
+                return provider.GetRequiredService<IObservingDayCalendarProvider>().Current;
+            }
+        }, stop.Token);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+
+        if (stopDuringRead)
+        {
+            await footer.ClockCompletion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.IsTrue(logger.Error.Task.IsCompletedSuccessfully, "The in-flight dependency failure was lost.");
+        }
+        Assert.IsInstanceOfType<ObjectDisposedException>(
+            await logger.Error.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+        Assert.AreEqual(2, Volatile.Read(ref reads));
+    }
+
+    private static MainLayoutFooter RenderFooter(BunitContext context, TimeProvider time, FooterLogger logger,
+        IObservingDayCalendarProvider calendar, CancellationToken stopping)
+    {
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(host => host.ApplicationStopping).Returns(stopping);
+        context.Services.AddSingleton(lifetime.Object);
+        context.Services.AddSingleton(time);
+        context.Services.AddSingleton<ILogger<MainLayoutFooter>>(logger);
+        context.Services.AddSingleton(calendar);
+        return context.Render<MainLayoutFooter>().Instance;
     }
 
     private sealed class MutableCalendarProvider : IObservingDayCalendarProvider

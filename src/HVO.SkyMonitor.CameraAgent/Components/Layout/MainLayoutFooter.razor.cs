@@ -34,6 +34,8 @@ public sealed partial class MainLayoutFooter : SiteTimeComponent, IAsyncDisposab
 
     private string LocalTimeTooltip => _localTimeTooltip;
 
+    internal Task ClockCompletion => _clockTask ?? Task.CompletedTask;
+
     protected override void OnInitialized()
     {
         base.OnInitialized();
@@ -51,18 +53,9 @@ public sealed partial class MainLayoutFooter : SiteTimeComponent, IAsyncDisposab
             try
             {
                 await Task.Delay(ClockInterval, TimeProvider, cancellationToken).ConfigureAwait(false);
-                await InvokeAsync(() =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    UpdateLocalTime();
-                    StateHasChanged();
-                }).ConfigureAwait(false);
+                await DispatchClockTickAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
             {
                 break;
             }
@@ -70,6 +63,32 @@ public sealed partial class MainLayoutFooter : SiteTimeComponent, IAsyncDisposab
             {
                 Logger?.LogError(ex, "Failed to update footer clock display.");
             }
+        }
+    }
+
+    private async Task DispatchClockTickAsync(CancellationToken cancellationToken)
+    {
+        var dependencyDisposed = false;
+        try
+        {
+            await InvokeAsync(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    UpdateLocalTime();
+                }
+                catch (ObjectDisposedException)
+                {
+                    dependencyDisposed = true;
+                    throw;
+                }
+                StateHasChanged();
+            }).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested && !dependencyDisposed)
+        {
+            // The renderer or dispatcher can close while a tick is being dispatched.
         }
     }
 
