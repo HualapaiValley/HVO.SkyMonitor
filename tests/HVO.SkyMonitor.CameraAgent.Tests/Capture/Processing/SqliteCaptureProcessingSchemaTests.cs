@@ -61,7 +61,8 @@ public sealed partial class SqliteCaptureProcessingSchemaTests
         Assert.AreEqual(1L, await ScalarAsync(
             connection,
             "SELECT COUNT(*) FROM processing_nodes WHERE node_id = 'retained-wal';").ConfigureAwait(false));
-        Assert.AreEqual(91L, await ScalarAsync(connection, """
+        // The baseline processing schema has 91 objects and the schema-1 read upgrade adds seven indexes.
+        Assert.AreEqual(98L, await ScalarAsync(connection, """
             SELECT COUNT(*) FROM sqlite_schema
             WHERE name = 'capture_processing_schema'
                OR name LIKE 'processing_%'

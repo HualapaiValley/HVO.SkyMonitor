@@ -2235,7 +2235,8 @@ internal sealed partial class SqliteRawCaptureJournal(
         if (expectedDefinitions.Any(expected =>
                 !actual.TryGetValue(expected.Key, out var definition) ||
                 !string.Equals(definition, expected.Value, StringComparison.Ordinal)) ||
-            actual.Keys.Any(name => !expectedDefinitions.ContainsKey(name) && !SharedSchemaObjectNames.Contains(name)))
+            actual.Any(item => !expectedDefinitions.ContainsKey(item.Key) && !SharedSchemaObjectNames.Contains(item.Key) &&
+                !ProcessingReadIndexSchema.ContainsDefinition(item.Key, item.Value)))
         {
             throw new InvalidDataException(
                 $"Raw ingress SQLite schema is not the canonical schema {CurrentSchemaVersion} definition; fresh install required.");
@@ -2285,78 +2286,12 @@ internal sealed partial class SqliteRawCaptureJournal(
     }
 
     private static string ReadSchemaDefinitionRow(SqliteDataReader reader)
-    {
-        var definition = new System.Text.StringBuilder();
-        foreach (var ordinal in new[] { 0, 2 })
-        {
-            var value = reader.GetString(ordinal);
-            definition.Append(value.Length).Append(':').Append(value);
-        }
-        var sql = NormalizeSchemaSql(reader.GetString(3));
-        definition.Append(sql.Length).Append(':').Append(sql);
-        return definition.ToString();
-    }
+        => ProcessingReadIndexSchema.EncodeDefinition(reader.GetString(0), reader.GetString(2), reader.GetString(3));
 
-    internal static string NormalizeSchemaSql(string sql)
-    {
-        var tokens = new List<string>();
-        for (var index = 0; index < sql.Length;)
-        {
-            if (char.IsWhiteSpace(sql[index]))
-            {
-                index++;
-                continue;
-            }
-            if (sql[index] is '\'' or '"' or '`' or '[')
-            {
-                var start = index;
-                var closing = sql[index] == '[' ? ']' : sql[index];
-                index++;
-                while (index < sql.Length)
-                {
-                    if (sql[index] != closing)
-                    {
-                        index++;
-                        continue;
-                    }
-                    index++;
-                    if (index < sql.Length && sql[index] == closing)
-                    {
-                        index++;
-                        continue;
-                    }
-                    break;
-                }
-                tokens.Add(sql[start..index]);
-                continue;
-            }
-            if (char.IsLetterOrDigit(sql[index]) || sql[index] is '_' or '$')
-            {
-                var start = index++;
-                while (index < sql.Length &&
-                       (char.IsLetterOrDigit(sql[index]) || sql[index] is '_' or '$'))
-                {
-                    index++;
-                }
-                tokens.Add(sql[start..index].ToUpperInvariant());
-                continue;
-            }
-            tokens.Add(sql[index++].ToString());
-        }
+    internal static string NormalizeSchemaSql(string sql) => ProcessingReadIndexSchema.NormalizeSchemaSql(sql);
 
-        var normalized = new System.Text.StringBuilder();
-        for (var index = 0; index < tokens.Count; index++)
-        {
-            if (index + 2 < tokens.Count &&
-                tokens[index] == "IF" && tokens[index + 1] == "NOT" && tokens[index + 2] == "EXISTS")
-            {
-                index += 2;
-                continue;
-            }
-            normalized.Append(tokens[index].Length).Append(':').Append(tokens[index]);
-        }
-        return normalized.ToString();
-    }
+
+
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only internal constant schema and PRAGMA statements are passed to this helper.")]
     private static async Task<object?> ExecuteScalarAsync(SqliteConnection connection, string sql, CancellationToken cancellationToken)

@@ -292,7 +292,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
             return UnavailableCloudAssessment("Malformed");
         }
         var lifecycleGate = StorageLifecycleLock.ForRoot(_root);
-        await StorageLifecycleLock.WaitAsync(lifecycleGate, "gallery", _logger, cancellationToken).ConfigureAwait(false);
+        await lifecycleGate.WaitSharedAsync("gallery", _logger, cancellationToken).ConfigureAwait(false);
         try
         {
             var payload = _silo is null ? null :
@@ -334,7 +334,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         }
         finally
         {
-            lifecycleGate.Release();
+            lifecycleGate.ReleaseShared();
         }
     }
 
@@ -364,10 +364,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         if (cursor is not null)
         {
             sql.AppendLine("""
-                AND (
-                    raw.capture_sequence < $cursor_sequence
-                    OR (raw.capture_sequence = $cursor_sequence AND raw.raw_capture_row_id < $cursor_row)
-                )
+                AND (raw.capture_sequence, raw.raw_capture_row_id) < ($cursor_sequence, $cursor_row)
                 """);
             command.Parameters.AddWithValue("$cursor_sequence", cursor.CaptureSequence);
             command.Parameters.AddWithValue("$cursor_row", cursor.RawRowId);

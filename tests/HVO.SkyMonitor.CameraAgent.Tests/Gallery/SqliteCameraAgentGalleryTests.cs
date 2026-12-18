@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Tests.Contracts;
@@ -29,7 +30,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 [TestCategory("Unit")]
 [TestProperty("Area", "Gallery")]
 [DoNotParallelize]
-public sealed class SqliteCameraAgentGalleryTests
+public sealed partial class SqliteCameraAgentGalleryTests
 {
     [TestMethod]
     public async Task RawPreviewRequiresVisibleSiloEvidenceAndSupportsColdCopies()
@@ -37,7 +38,7 @@ public sealed class SqliteCameraAgentGalleryTests
         using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
         var token = CancellationToken.None;
         var raw = await fixture.AddRawAsync(Utc(1), "Physical", null,
-            mediaType: "application/x-skymonitor-mono16").ConfigureAwait(false);
+            rawMediaType: "application/x-skymonitor-mono16").ConfigureAwait(false);
         var descriptor = raw.Descriptor;
         var id = descriptor.Artifact.ArtifactId;
         var revision = CaptureContractJson.ComputeDescriptorSha256(descriptor);
@@ -115,7 +116,7 @@ public sealed class SqliteCameraAgentGalleryTests
         using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
         var token = CancellationToken.None;
         var raw = await fixture.AddRawAsync(Utc(1), "Physical", null).ConfigureAwait(false);
-        await fixture.PublishRawAsync(raw).ConfigureAwait(false);
+        await fixture.PublishRawForPreviewAsync(raw, token).ConfigureAwait(false);
         var captureId = raw.Descriptor.Capture.CaptureId;
         var indexPath = fixture.SiloServices.GetRequiredService<SiloInstalledStorage>().Index.Path;
         var directory = Path.GetDirectoryName(indexPath)!;
@@ -169,8 +170,8 @@ public sealed class SqliteCameraAgentGalleryTests
         using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
         var token = CancellationToken.None;
         var raw = await fixture.AddRawAsync(Utc(1), "Physical", null,
-            mediaType: "application/x-skymonitor-mono16").ConfigureAwait(false);
-        await fixture.PublishRawAsync(raw).ConfigureAwait(false);
+            rawMediaType: "application/x-skymonitor-mono16").ConfigureAwait(false);
+        await fixture.PublishRawForPreviewAsync(raw, token).ConfigureAwait(false);
         var captureId = raw.Descriptor.Capture.CaptureId;
         var storage = fixture.SiloServices.GetRequiredService<SiloInstalledStorage>();
         var indexPath = storage.Index.Path;
@@ -285,7 +286,7 @@ public sealed class SqliteCameraAgentGalleryTests
     {
         using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
         var visible = await fixture.AddRawAsync(Utc(1), "Physical", null).ConfigureAwait(false);
-        await fixture.PublishRawAsync(visible).ConfigureAwait(false);
+        await fixture.PublishRawForPreviewAsync(visible, CancellationToken.None).ConfigureAwait(false);
         var staged = await fixture.AddRawAsync(Utc(2), "Physical", null).ConfigureAwait(false);
 
         var page = await fixture.Gallery.GetPageAsync(new CameraAgentGalleryQuery(), CancellationToken.None).ConfigureAwait(false);
@@ -1062,8 +1063,21 @@ public sealed class SqliteCameraAgentGalleryTests
         var assessment = CreateCloudAssessment(raw, status, includeMask);
         await fixture.AddCloudAssessmentAsync(raw, assessment).ConfigureAwait(false);
 
-        var detail = await fixture.Gallery.GetCaptureAsync(
-            raw.Descriptor.Capture.CaptureId, CancellationToken.None).ConfigureAwait(false);
+        // Keep a publication lease held until the reader completes. The former exclusive gallery
+        // acquisition waits for the lease to drain and reaches the cancellation deadline instead.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var publication = StorageLifecycleLock.ForRoot(fixture.Root);
+        await publication.WaitSharedAsync("capture-storage", null, deadline.Token).ConfigureAwait(false);
+        CameraAgentGalleryCapture? detail;
+        try
+        {
+            detail = await fixture.Gallery.GetCaptureAsync(raw.Descriptor.Capture.CaptureId, deadline.Token)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            publication.ReleaseShared();
+        }
 
         var cloud = detail!.Detail!.CloudAssessment;
         Assert.AreEqual("Available", cloud.Availability);
@@ -1855,21 +1869,25 @@ public sealed class SqliteCameraAgentGalleryTests
             _siloProvider = siloProvider;
         }
 
+        internal IServiceProvider SiloServices => _siloProvider!;
+
+        internal CameraAgentArtifactService OpenArtifactService() =>
+            new(CreateOptions(Root), _processingStore, new CameraAgentPreviewEncoder(),
+                silo: SiloServices.GetRequiredService<SiloArtifactStorage>());
+
+        internal ValueTask PublishRawForPreviewAsync(ArtifactManifestV2 raw, CancellationToken token) =>
+            SiloInfrastructureFixture.PublishArtifactAsync(SiloServices.GetRequiredService<SiloArtifactStorage>(), raw.Descriptor,
+                CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor), new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 },
+                SiloArtifactStorage.RawEvidenceRevision, CaptureContractJson.Serialize(raw), token);
+
         internal string Root { get; }
 
         internal string? SecondaryRoot { get; private init; }
 
         internal SqliteCameraAgentGallery Gallery { get; }
 
-        internal IServiceProvider SiloServices => _siloProvider!;
-
         internal ValueTask<DurableProcessingOutput?> ReadStoredOutputAsync(Guid artifactId)
             => _processingStore.ReadOutputByArtifactIdAsync(artifactId, CancellationToken.None);
-
-        internal ValueTask PublishRawAsync(ArtifactManifestV2 raw) =>
-            SiloInfrastructureFixture.PublishArtifactAsync(SiloServices.GetRequiredService<SiloArtifactStorage>(),
-                raw.Descriptor, CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor), new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 },
-                SiloArtifactStorage.RawEvidenceRevision, CaptureContractJson.Serialize(raw), CancellationToken.None);
 
         internal async Task ExpireSiloArtifactsAsync(Guid rawId, Guid productId)
         {
@@ -1993,7 +2011,7 @@ public sealed class SqliteCameraAgentGalleryTests
             SceneProvenance? scene,
             CameraModuleConfig? configuration = null,
             CaptureLocationProvenance? location = null,
-            string? mediaType = null)
+            string? rawMediaType = null)
         {
             var payload = new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 };
             var captureId = Guid.NewGuid();
@@ -2019,7 +2037,7 @@ public sealed class SqliteCameraAgentGalleryTests
                     ArtifactId = identity.ArtifactId,
                     SourceId = sourceId,
                     CreatedUtc = timing.ReadoutCompletedUtc,
-                    MediaType = mediaType ?? template.Descriptor.Artifact.MediaType
+                    MediaType = rawMediaType ?? template.Descriptor.Artifact.MediaType
                 }
             };
             if (configuration is not null)
@@ -2362,7 +2380,7 @@ public sealed class SqliteCameraAgentGalleryTests
             await command.ExecuteNonQueryAsync().ConfigureAwait(false);
         }
 
-        private async Task<SqliteConnection> OpenAsync()
+        internal async Task<SqliteConnection> OpenAsync()
         {
             var connection = new SqliteConnection($"Data Source={Path.Combine(Root, "journal", "raw-ingress.db")}");
             await connection.OpenAsync().ConfigureAwait(false);

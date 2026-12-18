@@ -413,8 +413,9 @@ internal sealed partial class SiloCatalogIndex
         };
     }
 
-    private const string PolicyExpiredArtifactsSql = """
-        SELECT r.id FROM json_each($artifacts) a JOIN roles r ON r.kind = 'member' AND r.id = a.value
+    // Drive catalog lookups from the requested IDs in both the standalone query and the Gallery CTE.
+    internal const string PolicyExpiredArtifactsSql = """
+        SELECT r.id FROM json_each($artifacts) a CROSS JOIN roles r ON r.kind = 'member' AND r.id = a.value
         WHERE r.revision NOT IN ($raw, $product)
         GROUP BY r.id HAVING MIN(COALESCE(r.journaled = 'policy-expired', 0)) = 1
         """;
