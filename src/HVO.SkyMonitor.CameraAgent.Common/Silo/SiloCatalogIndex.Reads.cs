@@ -413,15 +413,18 @@ internal sealed partial class SiloCatalogIndex
         };
     }
 
+    private const string PolicyExpiredArtifactsSql = """
+        SELECT r.id FROM json_each($artifacts) a JOIN roles r ON r.kind = 'member' AND r.id = a.value
+        WHERE r.revision NOT IN ($raw, $product)
+        GROUP BY r.id HAVING MIN(COALESCE(r.journaled = 'policy-expired', 0)) = 1
+        """;
+
     internal async ValueTask<IReadOnlySet<Guid>> ReadPolicyExpiredArtifactsAsync(
         IReadOnlyList<Guid> artifactIds, CancellationToken cancellationToken)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var command = CreateCommand(connection, null, """
-            SELECT r.id FROM json_each($artifacts) a JOIN roles r ON r.kind = 'member' AND r.id = a.value
-            WHERE r.revision NOT IN ($raw, $product)
-            GROUP BY r.id HAVING MIN(COALESCE(r.journaled = 'policy-expired', 0)) = 1;
-            """, ("$artifacts", System.Text.Json.JsonSerializer.Serialize(artifactIds)),
+        using var command = CreateCommand(connection, null, PolicyExpiredArtifactsSql,
+            ("$artifacts", System.Text.Json.JsonSerializer.Serialize(artifactIds)),
             ("$raw", SiloArtifactStorage.RawEvidenceRevision), ("$product", SiloArtifactStorage.ProductEvidenceRevision));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var expired = new HashSet<Guid>();
@@ -468,25 +471,33 @@ internal sealed partial class SiloCatalogIndex
         return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
     }
 
-    internal async ValueTask<IReadOnlySet<Guid>> ReadVisibleRawEvidenceAsync(
-        IReadOnlyList<Guid> artifactIds, CancellationToken cancellationToken)
+    internal async ValueTask<(IReadOnlySet<Guid> VisibleRaw, IReadOnlySet<Guid> Expired)> ReadGalleryAvailabilityAsync(
+        IReadOnlyList<Guid> rawIds, IReadOnlyList<Guid> expiryCandidates, CancellationToken cancellationToken)
     {
-        using var connection = await _database.OpenExistingAsync(cancellationToken, readOnly: true).ConfigureAwait(false);
-        using var command = CreateCommand(connection, null, """
-            SELECT requested.value FROM json_each($artifacts) requested
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, $"""
+            WITH expired(id) AS ({PolicyExpiredArtifactsSql})
+            SELECT id, 1 FROM expired
+            UNION ALL
+            SELECT requested.value, 0 FROM json_each($rawArtifacts) requested
             WHERE EXISTS (
                 SELECT 1 FROM publication_members m
                 JOIN publications p ON p.group_id = m.group_id AND p.revision_id = m.revision_id
                 JOIN roles r ON r.kind = 'member' AND r.id = m.artifact_id AND r.revision = m.artifact_revision
-                WHERE m.artifact_id = requested.value AND m.artifact_revision = $revision AND p.state = 'visible'
+                WHERE m.artifact_id = requested.value AND m.artifact_revision = $raw AND p.state = 'visible'
                     AND COALESCE(r.journaled, '') <> 'policy-expired');
-            """, ("$artifacts", System.Text.Json.JsonSerializer.Serialize(artifactIds)),
-            ("$revision", SiloArtifactStorage.RawEvidenceRevision));
+            """, ("$rawArtifacts", System.Text.Json.JsonSerializer.Serialize(rawIds)),
+            ("$artifacts", System.Text.Json.JsonSerializer.Serialize(expiryCandidates)),
+            ("$raw", SiloArtifactStorage.RawEvidenceRevision), ("$product", SiloArtifactStorage.ProductEvidenceRevision));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var visible = new HashSet<Guid>();
+        var expired = new HashSet<Guid>();
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            visible.Add(Guid.ParseExact(reader.GetString(0), "D"));
-        return visible;
+        {
+            var artifacts = reader.GetBoolean(1) ? expired : visible;
+            artifacts.Add(Guid.ParseExact(reader.GetString(0), "D"));
+        }
+        return (visible, expired);
     }
 
     internal async ValueTask<bool> HasReadableLocalMembersAsync(string artifactId, string revision, string? evidenceRevision,

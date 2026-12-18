@@ -1291,8 +1291,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 var bounds = await image.BoundingBoxAsync().ConfigureAwait(false);
                 Assert.IsNotNull(bounds);
                 TestContext.WriteLine($"{page.Url} at {viewport.Width}x{viewport.Height}: image ({bounds.X}, {bounds.Y}, {bounds.Width}, {bounds.Height})");
+                var contrast = await AssertComputedContrastAsync(page, expectedUrl, viewport).ConfigureAwait(false);
+                TestContext.WriteLine($"Archive {view} at {viewport.Width}x{viewport.Height}: minimum contrast {contrast:F4}:1");
             }
-            await AssertComputedContrastAsync(page, compactResultsUrl, viewport).ConfigureAwait(false);
         }
 
         Assert.IsEmpty(browserErrors, string.Join(Environment.NewLine, browserErrors));
