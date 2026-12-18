@@ -44,7 +44,7 @@ internal sealed class NormalizationPlanException : InvalidOperationException
 internal sealed partial class SqliteCaptureProcessingStore
 {
     /// <summary>The frozen execution JSON member that holds each node's normalization plan.</summary>
-    private const string NormalizationPlansMember = "normalizationPlans";
+    internal const string NormalizationPlansMember = "normalizationPlans";
 
     /// <summary>The <c>processing_executions.frozen_plan_json</c> column bound.</summary>
     private const int MaximumFrozenExecutionPlanBytes = 2 * 1024 * 1024;
@@ -265,7 +265,6 @@ internal sealed partial class SqliteCaptureProcessingStore
         using var transaction = connection.BeginTransaction(deferred: true);
 #pragma warning restore CA1849
         // The literal member name finds every plan the reader accepts, which rejects an escaped one.
-        var member = Encoding.UTF8.GetBytes($"\"{NormalizationPlansMember}\"");
         var heldNodes = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         using (var command = connection.CreateCommand())
         {

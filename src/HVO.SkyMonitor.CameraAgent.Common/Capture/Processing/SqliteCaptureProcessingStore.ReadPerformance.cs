@@ -5,30 +5,28 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 
 internal sealed partial class SqliteCaptureProcessingStore
 {
-    private static readonly Lazy<Dictionary<string, string>> SchemaWithReadPerformanceIndexes =
-        new(() => CreateSchemaDefinitions(SchemaSql + "\n" + ProcessingReadIndexSchema.CreateSql));
-
-    // Schema 1 predates these indexes. Admit only these exact optional definitions during inspection,
-    // then install missing indexes atomically. Tables, evidence and version markers stay intact.
-    internal static bool IsReadPerformanceIndex(string name, string definition)
-        => name.StartsWith("ix_processing_", StringComparison.Ordinal) &&
-           !CanonicalSchemaDefinitions.Value.ContainsKey(name) &&
-           SchemaWithReadPerformanceIndexes.Value.TryGetValue(name, out var expected) &&
-           definition == expected;
-
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "Each statement comes from the constant schema definition.")]
     private async ValueTask InstallReadPerformanceIndexesAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
+        var existing = await ReadSchemaDefinitionsAsync(connection, cancellationToken).ConfigureAwait(false);
+        foreach (var index in ProcessingReadIndexSchema.Indexes)
+        {
+            if (existing.ContainsKey(index.Name)) continue;
+            cancellationToken.ThrowIfCancellationRequested();
 #pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
-        using var transaction = connection.BeginTransaction(deferred: false);
+            using var transaction = connection.BeginTransaction(deferred: false);
 #pragma warning restore CA1849
-        await SqliteRawCaptureJournal.ValidateCanonicalSchemaDefinitionsAsync(connection, transaction, cancellationToken)
-            .ConfigureAwait(false);
-        await ValidateSchemaAsync(connection, cancellationToken, transaction, verifyDatabase: false).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = ProcessingReadIndexSchema.CreateSql;
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            await SqliteRawCaptureJournal.ValidateCanonicalSchemaDefinitionsAsync(connection, transaction, cancellationToken)
+                .ConfigureAwait(false);
+            await ValidateSchemaAsync(connection, cancellationToken, transaction, verifyDatabase: false).ConfigureAwait(false);
+            _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeReadIndexCreation, index.Name);
+            using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = index.Create;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     internal const string AvailabilityInventorySql = """

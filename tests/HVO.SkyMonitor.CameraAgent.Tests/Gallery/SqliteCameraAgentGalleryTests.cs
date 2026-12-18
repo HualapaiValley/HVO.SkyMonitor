@@ -1566,6 +1566,17 @@ public sealed partial class SqliteCameraAgentGalleryTests
             _siloProvider = siloProvider;
         }
 
+        internal IServiceProvider SiloServices => _siloProvider!;
+
+        internal CameraAgentArtifactService OpenArtifactService() =>
+            new(CreateOptions(Root), _processingStore, new CameraAgentPreviewEncoder(),
+                silo: SiloServices.GetRequiredService<SiloArtifactStorage>());
+
+        internal ValueTask PublishRawForPreviewAsync(ArtifactManifestV2 raw, CancellationToken token) =>
+            SiloInfrastructureFixture.PublishArtifactAsync(SiloServices.GetRequiredService<SiloArtifactStorage>(), raw.Descriptor,
+                CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor), new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 },
+                SiloArtifactStorage.RawEvidenceRevision, CaptureContractJson.Serialize(raw), token);
+
         internal string Root { get; }
 
         internal string? SecondaryRoot { get; private init; }
@@ -1696,7 +1707,8 @@ public sealed partial class SqliteCameraAgentGalleryTests
             string sourceId,
             SceneProvenance? scene,
             CameraModuleConfig? configuration = null,
-            CaptureLocationProvenance? location = null)
+            CaptureLocationProvenance? location = null,
+            string? rawMediaType = null)
         {
             var payload = new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 };
             var captureId = Guid.NewGuid();
@@ -1721,7 +1733,8 @@ public sealed partial class SqliteCameraAgentGalleryTests
                 {
                     ArtifactId = identity.ArtifactId,
                     SourceId = sourceId,
-                    CreatedUtc = timing.ReadoutCompletedUtc
+                    CreatedUtc = timing.ReadoutCompletedUtc,
+                    MediaType = rawMediaType ?? template.Descriptor.Artifact.MediaType
                 }
             };
             if (configuration is not null)

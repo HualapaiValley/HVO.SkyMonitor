@@ -961,6 +961,11 @@ internal sealed partial class SqliteCaptureProcessingStore
         }
     }
 
+    internal const string RecentExecutionsSql = ExecutionSelectSql +
+        " FROM processing_executions ORDER BY accepted_unix_ms DESC, execution_id DESC LIMIT $limit;";
+    internal const string RecentExecutionsByClassSql = ExecutionSelectSql +
+        " FROM processing_executions WHERE execution_class = $class ORDER BY accepted_unix_ms DESC, execution_id DESC LIMIT $limit;";
+
     internal async ValueTask<IReadOnlyList<ProcessingGraphExecutionState>> ReadExecutionsAsync(
         ProcessingGraphExecutionClass? executionClass,
         int maximumCount,
@@ -970,11 +975,15 @@ internal sealed partial class SqliteCaptureProcessingStore
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = ExecutionSelectSql + (executionClass is null
-            ? " FROM processing_executions ORDER BY accepted_unix_ms DESC, execution_id DESC LIMIT $limit;"
-            : " FROM processing_executions WHERE execution_class = $class ORDER BY accepted_unix_ms DESC, execution_id DESC LIMIT $limit;");
         if (executionClass is { } selectedClass)
+        {
+            command.CommandText = RecentExecutionsByClassSql;
             command.Parameters.AddWithValue("$class", selectedClass.ToString());
+        }
+        else
+        {
+            command.CommandText = RecentExecutionsSql;
+        }
         command.Parameters.AddWithValue("$limit", maximumCount);
         var results = new List<ProcessingGraphExecutionState>(maximumCount);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

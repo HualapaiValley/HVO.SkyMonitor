@@ -2150,25 +2150,27 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    internal const string LaneHealthSql = """
+        SELECT
+            SUM(CASE WHEN work.state IN ('pending', 'leased', 'retry_wait') THEN 1 ELSE 0 END),
+            SUM(CASE WHEN work.state = 'retry_wait' THEN 1 ELSE 0 END),
+            SUM(CASE WHEN work.state = 'quarantined' THEN 1 ELSE 0 END),
+            MIN(CASE WHEN work.state IN ('pending', 'leased', 'retry_wait') THEN raw.exposure_started_unix_ms END),
+            SUM(CASE WHEN work.state = 'leased' THEN 1 ELSE 0 END),
+            SUM(CASE WHEN work.state = 'abandoned' AND work.updated_unix_ms >= $storage_skip_since AND work.failure_reason IN
+                ($storage_mismatch_reason, $scene_unavailable_reason) THEN 1 ELSE 0 END)
+        FROM capture_lane_work AS work
+        JOIN raw_captures AS raw ON raw.raw_capture_row_id = work.raw_capture_row_id
+        WHERE work.lane_name = 'standard' AND work.state IN ('pending', 'leased', 'retry_wait', 'quarantined', 'abandoned');
+        """;
+
     internal async ValueTask<CaptureProcessingOperationalState> ReadOperationalStateAsync(
         CancellationToken cancellationToken)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT
-                SUM(CASE WHEN work.state IN ('pending', 'leased', 'retry_wait') THEN 1 ELSE 0 END),
-                SUM(CASE WHEN work.state = 'retry_wait' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN work.state = 'quarantined' THEN 1 ELSE 0 END),
-                MIN(CASE WHEN work.state IN ('pending', 'leased', 'retry_wait') THEN raw.exposure_started_unix_ms END),
-                SUM(CASE WHEN work.state = 'leased' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN work.state = 'abandoned' AND work.updated_unix_ms >= $storage_skip_since AND work.failure_reason IN
-                    ($storage_mismatch_reason, $scene_unavailable_reason) THEN 1 ELSE 0 END)
-            FROM capture_lane_work AS work
-            JOIN raw_captures AS raw ON raw.raw_capture_row_id = work.raw_capture_row_id
-            WHERE work.lane_name = 'standard' AND work.state IN ('pending', 'leased', 'retry_wait', 'quarantined', 'abandoned');
-            """;
+        command.CommandText = LaneHealthSql;
         // Journal history can outlive raw retention. Warn for a bounded day after the durable abandonment,
         // without requiring operators to delete evidence or altering the original execution to clear health.
         command.Parameters.AddWithValue("$storage_mismatch_reason", CaptureStoragePolicy.LiveMismatchLaneReason);
@@ -2640,11 +2642,11 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
         var required = CanonicalSchemaDefinitions.Value;
         if (required.Any(item => !actual.TryGetValue(item.Key, out var definition) || definition != item.Value) ||
-            actual.Any(item => !required.ContainsKey(item.Key) && !IsReadPerformanceIndex(item.Key, item.Value)))
+            actual.Any(item => !required.ContainsKey(item.Key) && !ProcessingReadIndexSchema.ContainsDefinition(item.Key, item.Value)))
         {
             throw new InvalidDataException($"Capture processing SQLite schema is not the canonical schema {CurrentSchemaVersion} definition; fresh install required.");
         }
-        return actual.Count == SchemaWithReadPerformanceIndexes.Value.Count;
+        return actual.Count == required.Count + ProcessingReadIndexSchema.Indexes.Count;
     }
 
     /// <summary>
@@ -2819,17 +2821,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
     }
 
     private static string ReadSchemaDefinitionRow(SqliteDataReader reader)
-    {
-        var definition = new System.Text.StringBuilder();
-        foreach (var ordinal in new[] { 0, 2 })
-        {
-            var value = reader.GetString(ordinal);
-            definition.Append(value.Length).Append(':').Append(value);
-        }
-        var sql = SqliteRawCaptureJournal.NormalizeSchemaSql(reader.GetString(3));
-        definition.Append(sql.Length).Append(':').Append(sql);
-        return definition.ToString();
-    }
+        => ProcessingReadIndexSchema.EncodeDefinition(reader.GetString(0), reader.GetString(2), reader.GetString(3));
+
 
     private static async ValueTask<long> CountProcessingSchemaObjectsAsync(
         SqliteConnection connection,

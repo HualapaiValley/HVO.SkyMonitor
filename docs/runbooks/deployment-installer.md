@@ -2187,6 +2187,57 @@ Manual rollback skips the upgrade disk-pressure preflight so it remains availabl
 emergency. During an active disk-pressure hold, verify there is enough free space for
 the rollback checkpoint and recovery writes before running the command.
 
+### Rolling back from 0.10.0-beta.7 to 0.10.0-beta.6
+
+Beta.7 adds seven optional read-performance indexes to the Schema 1 raw journal.
+Beta.6 requires its original Schema 1 object set. After draining capture and
+stopping the container, the beta.7 installer validates the live journal and
+removes those indexes in one SQLite transaction before starting the retained
+image. The installer checks the resulting beta.6 raw and processing definitions,
+the processing version marker, database integrity, and foreign keys before
+committing. Captures and their processing and Silo references written since
+the upgrade stay in the live state. A repeated rollback can run with the
+indexes already absent. A beta.7 image constructs them again during startup
+before opening capture admission.
+
+For an offline rollback when the automatic procedure is unavailable, use the
+instance's live `raw/journal/raw-ingress.db` under its state root. Pause and drain
+capture, stop all containers and other writers that can open the journal, and
+take a verified offline backup including the current Silo state. Use the runtime
+account for SQLite access. Keep any SQLite WAL and journal sidecars with their
+database throughout the operation. Before executing the SQL, confirm that
+`PRAGMA user_version` is `1`, `PRAGMA application_id` is `1213616713` (hex
+`0x48565249`), and that each present index in the list has the expected
+[beta.7 definition](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/ProcessingReadIndexSchema.cs).
+Compare the remaining definitions and the `capture_processing_schema` marker
+against a known-good beta.6 Schema 1 journal. Record the capture, processing,
+and Silo references needed to verify the rollback, including captures written
+after the upgrade.
+
+Run the following in an interactive SQLite session with `.bail on`. Keep the
+transaction open while checking the results.
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS main.ix_processing_executions_recent;
+DROP INDEX IF EXISTS main.ix_processing_executions_recent_by_class;
+DROP INDEX IF EXISTS main.ix_processing_executions_normalization_plans;
+DROP INDEX IF EXISTS main.ix_processing_outputs_retention_order;
+DROP INDEX IF EXISTS main.ix_processing_outputs_unavailable_state;
+DROP INDEX IF EXISTS main.ix_processing_outputs_scene_consumers;
+DROP INDEX IF EXISTS main.ix_processing_outputs_scene_lineage;
+PRAGMA integrity_check;
+PRAGMA foreign_key_check;
+```
+
+Verify that the only schema differences are the listed indexes, that
+`integrity_check` returns `ok`, that `foreign_key_check` returns no rows, and
+that the recorded capture and processing references still agree. Run
+`COMMIT;` if every check passes, or `ROLLBACK;` if any check fails. Close SQLite,
+start the retained beta.6 image, and check readiness and capture continuity.
+Open a post-upgrade capture and its retained preview or product to verify the
+Silo references before resuming capture.
+
 ### Upgrade notes and older targets
 
 An upgrade from a release reads the release's `release.json` (install contract sections 4 and 6). Before it changes

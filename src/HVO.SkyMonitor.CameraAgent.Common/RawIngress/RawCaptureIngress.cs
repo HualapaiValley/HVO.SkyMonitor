@@ -193,6 +193,10 @@ internal sealed partial class RawCaptureIngress :
                     inspectionSourceOpenedSeam: null,
                     cancellationToken).ConfigureAwait(false);
                 await _journal.InitializeAsync(_lanePolicy.Definitions, cancellationToken).ConfigureAwait(false);
+                // Existing journals can need index builds. Complete them under the startup lease before any
+                // accept can reach its SQLite writer, regardless of how long one index takes to build.
+                if (_processingStore is not null)
+                    await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 Volatile.Write(ref _journalValidated, true);
                 initializationActivity?.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
                 using var reconciliationActivity = RawIngressTelemetry.ActivitySource.StartActivity("raw-ingress.reconcile");
