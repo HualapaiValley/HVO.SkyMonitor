@@ -492,6 +492,13 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
                     new FixedStorageResolver(new CameraAgentStorageLocation("raw-ingress", root)));
                 if (startup.CanBeCanceled)
                 {
+                    // Warm-up owns a deadline and joins cooperative teardown before reporting expiry.
+                    services.PostConfigure<HostOptions>(static options =>
+                    {
+                        var shutdownBound = TimeSpan.FromSeconds(5);
+                        if (options.ShutdownTimeout == Timeout.InfiniteTimeSpan || options.ShutdownTimeout > shutdownBound)
+                            options.ShutdownTimeout = shutdownBound;
+                    });
                     services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(provider =>
                     {
                         startup.Attach(provider.GetRequiredService<IHostApplicationLifetime>());

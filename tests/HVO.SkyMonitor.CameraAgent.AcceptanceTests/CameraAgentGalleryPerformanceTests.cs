@@ -387,9 +387,12 @@ public sealed class CameraAgentGalleryPerformanceTests
                         const cards = document.querySelectorAll('#galleryGrid .capture-card');
                         if (cards.length !== size) return null;
                         const rect = cards[0].getBoundingClientRect();
-                        const style = getComputedStyle(cards[0]);
-                        if (!(rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
-                            && style.display !== 'none' && parseFloat(style.opacity) > 0)) return null;
+                        if (!(rect.width > 0 && rect.height > 0)) return null;
+                        for (let element = cards[0]; element; element = element.parentElement) {
+                            const style = getComputedStyle(element);
+                            if (style.visibility !== 'visible' || style.display === 'none'
+                                || !(parseFloat(style.opacity) > 0)) return null;
+                        }
                         const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
                         return {
                             CardCount: cards.length,

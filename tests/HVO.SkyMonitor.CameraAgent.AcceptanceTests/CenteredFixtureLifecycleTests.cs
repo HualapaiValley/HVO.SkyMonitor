@@ -5,6 +5,8 @@ using System.Net.Sockets;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -25,45 +27,41 @@ public sealed class CenteredFixtureLifecycleTests
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
         var scratch = Directory.CreateTempSubdirectory("warm-");
-        var phaseProbe = new WarmUpExpiry(deadline, expireDuringStartup);
-        int? port = null;
-        Task? captureWorker = null;
-        var stopped = default(CancellationToken);
+        WarmUpExpiry? phaseProbe = null;
         var timer = Stopwatch.StartNew();
         try
         {
             var exception = await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
                 CameraAgentBrowserAcceptanceTests.WarmUpCenteredCaptureAsync(
-                    scratch.FullName, services => services.AddSingleton<IHostedService>(phaseProbe),
-                    host =>
-                    {
-                        port = host.BaseAddress.Port;
-                        captureWorker = host.Services.GetServices<IHostedService>().OfType<CameraCaptureService>().Single().ExecuteTask;
-                        stopped = host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopped;
-                    }, deadline.Token, TestContext.CancellationToken)).ConfigureAwait(false);
+                    scratch.FullName, services => services.AddSingleton<IHostedService>(provider =>
+                        phaseProbe = new WarmUpExpiry(provider, deadline, expireDuringStartup)),
+                    null, deadline.Token, TestContext.CancellationToken)).ConfigureAwait(false);
 
-            Assert.IsTrue(phaseProbe.Expired.IsCompletedSuccessfully);
-            Assert.IsTrue(phaseProbe.Exited.IsCompletedSuccessfully);
-            var afterExpiry = Stopwatch.GetElapsedTime(await phaseProbe.Expired.ConfigureAwait(false));
-            Assert.IsLessThan(TimeSpan.FromSeconds(30), afterExpiry);
-            StringAssert.Contains(exception.Message, $"VirtualSky warm-up {phase} expired", StringComparison.Ordinal);
-            StringAssert.Contains(exception.Message, CenteredOperationsFixture.CameraId, StringComparison.Ordinal);
+            Assert.IsNotNull(phaseProbe);
+            Assert.IsNotNull(phaseProbe.ExpiredAt);
+            var afterExpiry = Stopwatch.GetElapsedTime(phaseProbe.ExpiredAt.Value);
+            Assert.IsLessThan(TimeSpan.FromSeconds(10), afterExpiry);
+            Assert.IsTrue(phaseProbe.CancellationObserved);
+            Assert.AreEqual($"VirtualSky warm-up {phase} expired with pending camera {CenteredOperationsFixture.CameraId}.",
+                exception.Message);
             AssertPublicDiagnostic(exception.Message, scratch.FullName);
             Assert.IsEmpty(scratch.EnumerateFileSystemInfos().ToArray());
 
-            if (port is { } closedPort)
-            {
-                Assert.IsNotNull(captureWorker);
-                Assert.IsTrue(captureWorker.IsCompleted);
-                Assert.IsTrue(stopped.IsCancellationRequested);
-                using var socket = new TcpClient();
-                await Assert.ThrowsExactlyAsync<SocketException>(() =>
-                    socket.ConnectAsync(IPAddress.Loopback, closedPort, TestContext.CancellationToken).AsTask()).ConfigureAwait(false);
-            }
+            Assert.IsNotNull(phaseProbe.Listener);
+            Assert.IsNotNull(phaseProbe.CaptureWorker);
+            Assert.IsTrue(phaseProbe.CaptureWorker.IsCompleted);
+            Assert.IsTrue(phaseProbe.Disposed);
+            // The partially started host disposes its services without reaching ApplicationStopped.
+            if (!expireDuringStartup)
+                Assert.IsTrue(phaseProbe.ApplicationStopped.IsCancellationRequested);
+            using var socket = new TcpClient();
+            var refused = await Assert.ThrowsExactlyAsync<SocketException>(() =>
+                socket.ConnectAsync(IPAddress.Loopback, phaseProbe.Listener.Port, TestContext.CancellationToken).AsTask()).ConfigureAwait(false);
+            Assert.AreEqual(SocketError.ConnectionRefused, refused.SocketErrorCode);
 
             TestContext.WriteLine(exception.Message);
             TestContext.WriteLine(FormattableString.Invariant(
-                $"total_ms={timer.Elapsed.TotalMilliseconds:F1} after_expiry_ms={afterExpiry.TotalMilliseconds:F1} phase_worker_exited=true listener={(port is null ? "never published" : "closed")} scratch_empty=true"));
+                $"total_ms={timer.Elapsed.TotalMilliseconds:F1} after_expiry_ms={afterExpiry.TotalMilliseconds:F1} phase_canceled_and_joined=true listener=bound_then_refused capture_worker_completed=true host_disposed=true application_stopped={phaseProbe.ApplicationStopped.IsCancellationRequested} scratch_empty=true diagnostic_private_values=0"));
         }
         finally
         {
@@ -81,6 +79,7 @@ public sealed class CenteredFixtureLifecycleTests
         foreach (var privateValue in new[]
         {
             fixtureRoot, CameraAgentKestrelFixture.OwnerEmail, CameraAgentKestrelFixture.OwnerPassword,
+            CameraAgentKestrelFixture.NonOwnerEmail, CameraAgentKestrelFixture.NonOwnerPassword,
             CameraAgentKestrelFixture.InstallationVerificationToken, CameraAgentKestrelFixture.LifecycleControlToken
         })
         {
@@ -88,44 +87,51 @@ public sealed class CenteredFixtureLifecycleTests
         }
     }
 
-    private sealed class WarmUpExpiry(CancellationTokenSource deadline, bool duringStartup) : IHostedService
+    private sealed class WarmUpExpiry(IServiceProvider services, CancellationTokenSource deadline, bool duringStartup) : IHostedService, IDisposable
     {
-        private readonly TaskCompletionSource<long> _expired = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal long? ExpiredAt { get; private set; }
+        internal bool CancellationObserved { get; private set; }
+        internal Uri? Listener { get; private set; }
+        internal Task? CaptureWorker { get; private set; }
+        internal CancellationToken ApplicationStopped { get; private set; }
+        internal bool Disposed { get; private set; }
 
-        internal Task<long> Expired => _expired.Task;
-        internal Task Exited => _exited.Task;
+        public void Dispose() => Disposed = true;
 
         public async Task StartAsync(CancellationToken cancellationToken)
         {
+            var server = services.GetRequiredService<IServer>();
+            var addresses = server.Features.Get<IServerAddressesFeature>()!.Addresses;
+            Listener = new Uri(addresses.Single(static address =>
+                Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Host == "127.0.0.1"));
+            CaptureWorker = services.GetServices<IHostedService>().OfType<CameraCaptureService>().Single().ExecuteTask;
+            Assert.IsNotNull(CaptureWorker);
+            Assert.IsFalse(CaptureWorker.IsCompleted);
+            ApplicationStopped = services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopped;
+
+            using (var socket = new TcpClient())
+            {
+                await socket.ConnectAsync(IPAddress.Loopback, Listener.Port, cancellationToken).ConfigureAwait(false);
+            }
+
             if (!duringStartup)
                 return;
 
-            Expire();
-            try
-            {
-                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                _exited.SetResult();
-            }
+            await HoldUntilCanceledAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
-        public Task StopAsync(CancellationToken cancellationToken)
-        {
-            if (!duringStartup)
-            {
-                Expire();
-                _exited.TrySetResult();
-            }
-            return Task.CompletedTask;
-        }
+        public Task StopAsync(CancellationToken cancellationToken) =>
+            duringStartup ? Task.CompletedTask : HoldUntilCanceledAsync(cancellationToken);
 
-        private void Expire()
+        private async Task HoldUntilCanceledAsync(CancellationToken cancellationToken)
         {
-            if (_expired.TrySetResult(Stopwatch.GetTimestamp()))
-                deadline.Cancel();
+            var held = Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            Assert.IsFalse(held.IsCompleted);
+            ExpiredAt = Stopwatch.GetTimestamp();
+            await deadline.CancelAsync().ConfigureAwait(false);
+            await held.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            CancellationObserved = held.IsCanceled;
         }
     }
 }
