@@ -174,12 +174,8 @@ internal static class RawIngressBaselineSchema
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        // Regular installer preflight retains its established fingerprint filter. The beta.6 rollback
-        // check uses the retained runtime's literal SQLite-object prefix.
-        if (allowReadPerformanceIndexes)
-            command.CommandText = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name;";
-        else
-            command.CommandText = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name;";
+        // Match the journal's literal SQLite-object prefix for both preflight and rollback.
+        command.CommandText = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name;";
         using var reader = command.ExecuteReader();
         var definition = new StringBuilder();
         while (reader.Read())
