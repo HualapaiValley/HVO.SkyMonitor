@@ -1,4 +1,11 @@
+extern alias InstallerRuntime;
+
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -6,6 +13,7 @@ using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.Deployment;
 using Microsoft.Data.Sqlite;
+using Installer = InstallerRuntime::HVO.SkyMonitor.Deployment;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.RawIngress;
 
@@ -113,41 +121,248 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
-    [DataRow(false, "CREATE TABLE sqliteXforeign(value TEXT);")]
-    [DataRow(false, "CREATE TABLE application_data(value TEXT);")]
-    [DataRow(true, "CREATE TABLE sqliteXforeign(value TEXT);")]
-    [DataRow(true, "CREATE TABLE application_data(value TEXT);")]
-    public async Task SchemaInspection_LiteralPrefixKeepsBothForeignTablesVisible(bool baseline, string sql)
+    [OSCondition(OperatingSystems.Linux)]
+    [SupportedOSPlatform("linux")]
+    [DataRow(0, null, "closed")]
+    [DataRow(0, "application_data", "closed")]
+    [DataRow(0, "sqliteXforeign", "closed")]
+    [DataRow(1, null, "closed")]
+    [DataRow(1, null, "indexed")]
+    [DataRow(1, "application_data", "closed")]
+    [DataRow(1, "sqliteXforeign", "closed")]
+    [DataRow(1, "sqliteXforeign", "private-wal")]
+    [DataRow(1, "sqliteXforeign", "live-wal")]
+    [DataRow(1, "sqliteXforeign", "checkpointed")]
+    [DataRow(1, "sqliteXforeign", "stray-shm")]
+    [DataRow(1, "SQLiteXforeign", "closed")]
+    [DataRow(1, "SQLiteXforeign", "private-wal")]
+    [DataRow(1, "SQLiteXforeign", "live-wal")]
+    [DataRow(1, "SQLiteXforeign", "checkpointed")]
+    [DataRow(1, "SQLiteXforeign", "stray-shm")]
+    public async Task SchemaInspection_PreflightThenJournalStartupOnTheSamePath(int version, string? foreignTable, string shape)
     {
         var root = CreateRoot();
+        var path = Path.Combine(root, "journal", "raw-ingress.db");
+        var source = shape == "private-wal" ? Path.Combine(root, "journal", "writer.db") : path;
+        var token = TestContext.CancellationToken;
         try
         {
-            var path = Path.Combine(root, "journal", "raw-ingress.db");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            if (baseline)
-                await new SqliteRawCaptureJournal(path, 1).InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            using (var setup = await OpenJournalAsync(root).ConfigureAwait(false))
-                await ExecuteTestSqlAsync(setup, sql).ConfigureAwait(false);
-            SqliteConnection.ClearAllPools();
-            var before = ReadDatabaseFiles(path);
-            var transactions = new List<string>();
-            var journal = new SqliteRawCaptureJournal(path, 1, transactionRecorder: (name, _) => transactions.Add(name));
-            var initialize = () => journal.InitializeAsync(CancellationToken.None);
-
-            if (baseline)
+            if (version == 1)
+                await new SqliteRawCaptureJournal(source, 1).InitializeAsync(token).ConfigureAwait(false);
+            if (shape == "indexed")
             {
-                var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(initialize).ConfigureAwait(false);
-                Assert.AreEqual("Raw ingress SQLite schema is not the canonical schema 1 definition; fresh install required.", error.Message);
+                using var processing = new SqliteCaptureProcessingStore(Options.Create(new CameraAgentHostOptions { RawIngressRoot = root }));
+                await processing.InitializeAsync(token).ConfigureAwait(false);
             }
+            SqliteConnection.ClearAllPools();
+            using var writer = new SqliteConnection($"Data Source={source};Pooling=False");
+            await writer.OpenAsync(token).ConfigureAwait(false);
+            if (version == 1)
+                await ExecuteTestSqlAsync(writer, "INSERT INTO raw_capture_sequences VALUES ('keep-agent', 37);").ConfigureAwait(false);
+            if (shape != "closed" && shape != "indexed")
+            {
+                await ExecuteTestSqlAsync(writer, "PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);")
+                    .ConfigureAwait(false);
+            }
+            if (foreignTable is not null)
+                await ExecuteTestSqlAsync(writer, $"BEGIN; CREATE TABLE {foreignTable}(value TEXT); INSERT INTO {foreignTable} VALUES ('keep-foreign'); COMMIT;")
+                    .ConfigureAwait(false);
+            if (shape == "checkpointed")
+                await ExecuteTestSqlAsync(writer, "PRAGMA wal_checkpoint(TRUNCATE);").ConfigureAwait(false);
+            if (shape == "private-wal")
+            {
+                File.Copy(source, path);
+                File.Copy(source + "-wal", path + "-wal");
+            }
+            if (shape != "live-wal")
+                await writer.CloseAsync().ConfigureAwait(false);
+            if (shape == "stray-shm")
+                await File.WriteAllTextAsync(path + "-shm", "stray", token).ConfigureAwait(false);
+
+            var hasWal = shape is "private-wal" or "live-wal";
+            Assert.AreEqual(hasWal, File.Exists(path + "-wal"));
+            Assert.AreEqual(shape is "live-wal" or "stray-shm", File.Exists(path + "-shm"));
+            var probePath = Path.Combine(root, "probe.db");
+            var before = InspectSchemaCopy(path, probePath);
+            WriteSchemaEvidence("before", path, before);
+            Assert.AreEqual(version, before.Version);
+            Assert.AreEqual(version == 1 ? SqliteRawCaptureJournal.ApplicationId : 0, before.ApplicationId);
+            Assert.AreEqual(version == 1 ? "keep-agent:37" : null, before.Sequence);
+            Assert.AreEqual(foreignTable is null ? null : $"CREATE TABLE {foreignTable}(value TEXT)", before.ForeignSql);
+            Assert.AreEqual(foreignTable is null ? null : "keep-foreign", before.ForeignRow);
+            Assert.AreEqual(shape == "indexed" ? 7 : 0, before.ReadIndexes);
+            if (hasWal)
+                Assert.IsNull(InspectSchemaCopy(path, probePath, includeWal: false).ForeignSql, "The foreign table must be visible only through WAL replay.");
+
+            var instance = Guid.NewGuid();
+            var contract = Installer.CameraAgentStateContract.Current;
+            var durableFiles = ReadDatabaseFiles(path);
+            var shm = File.Exists(path + "-shm");
+            var report = Installer.CameraAgentStatePreflight.Evaluate(
+                Installer.InstallationPaths.Create(root, instance, "hyg-v44-production"), instance, null, null,
+                new(contract, null, 1, null), contract, 1000, 1000,
+                HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.InProcess,
+                new(Path.Combine(root, "identity.db"), path));
+            var finding = report.Findings.SingleOrDefault(item => item.Boundary == "raw-ingress");
+            TestContext.WriteLine($"preflight: {finding?.Code ?? "compatible"} | {finding?.Observed} | {finding?.Remediation}");
+            var afterPreflight = ReadDatabaseFiles(path);
+            Assert.HasCount(durableFiles.Count, afterPreflight);
+            AssertDatabaseFilesUnchanged(durableFiles, afterPreflight);
+            Assert.AreEqual(shm, File.Exists(path + "-shm"));
+            if (shape == "stray-shm")
+                Assert.AreEqual("stray", await File.ReadAllTextAsync(path + "-shm", token).ConfigureAwait(false));
+            WriteSchemaEvidence("after preflight", path, before);
+
+            var transactions = new List<(string Name, bool Committed)>();
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                var journal = new SqliteRawCaptureJournal(path, 1,
+                    transactionRecorder: (operation, committed) => transactions.Add((operation, committed)));
+                var initialize = () => journal.InitializeAsync(token);
+                if (foreignTable is null)
+                {
+                    await initialize().ConfigureAwait(false);
+                    TestContext.WriteLine($"startup {attempt}: initialized");
+                }
+                else if (version == 0)
+                {
+                    var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(initialize).ConfigureAwait(false);
+                    TestContext.WriteLine($"startup {attempt}: {error.Message}");
+                    Assert.AreEqual("Raw ingress SQLite schema 0 is unsupported (application ID 0); fresh install required.", error.Message);
+                }
+                else
+                {
+                    var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(initialize).ConfigureAwait(false);
+                    TestContext.WriteLine($"startup {attempt}: {error.Message}");
+                    Assert.AreEqual("Raw ingress SQLite schema is not the canonical schema 1 definition; fresh install required.", error.Message);
+                }
+
+                var after = InspectSchemaCopy(path, probePath);
+                WriteSchemaEvidence($"after startup {attempt}", path, after);
+                if (version == 1 || foreignTable is not null)
+                    Assert.AreEqual(before, after);
+                else
+                {
+                    Assert.AreEqual(1, after.Version);
+                    Assert.AreEqual(SqliteRawCaptureJournal.ApplicationId, after.ApplicationId);
+                    Assert.IsNull(after.ForeignSql);
+                }
+                if (foreignTable is not null)
+                    AssertDatabaseFilesUnchanged(durableFiles, ReadDatabaseFiles(path));
+            }
+
+            SqliteConnection.ClearAllPools();
+            if (shape == "live-wal")
+            {
+                AssertDatabaseFilesUnchanged(durableFiles, ReadDatabaseFiles(path));
+                await writer.CloseAsync().ConfigureAwait(false);
+            }
+            var reopened = InspectSchemaCopy(path, probePath);
+            WriteSchemaEvidence("reopened after last close", path, reopened);
+            if (version == 1 || foreignTable is not null)
+                Assert.AreEqual(before, reopened);
+            else
+                Assert.AreEqual(1, reopened.Version);
+
+            var creations = transactions.Where(transaction => transaction.Name == "schema-initialization").ToArray();
+            Assert.HasCount(version == 0 && foreignTable is null ? 1 : 0, creations);
+            if (creations.Length == 1)
+                Assert.IsTrue(creations[0].Committed);
+            if (foreignTable is null)
+                Assert.IsNull(finding);
             else
             {
-                var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(initialize).ConfigureAwait(false);
-                Assert.AreEqual("Raw ingress SQLite schema 0 is unsupported (application ID 0); fresh install required.", error.Message);
+                Assert.IsEmpty(transactions);
+                Assert.IsNotNull(finding);
+                Assert.IsTrue(finding.Blocking);
+                Assert.AreEqual("raw-ingress-schema", finding.Code);
+                Assert.AreEqual(path, finding.Path);
+                Assert.AreEqual(version == 1 ? "1" : "0", finding.Observed);
+                Assert.AreEqual("1", finding.Expected);
+                Assert.AreEqual(version == 1
+                    ? "Restore a verified CameraAgent checkpoint or backup to repair the raw journal."
+                    : Installer.CameraAgentStateContract.FreshInstallRequired, finding.Remediation);
             }
-            Assert.IsEmpty(transactions);
-            AssertDatabaseFilesUnchanged(before, ReadDatabaseFiles(path));
         }
-        finally { DeleteRoot(root); }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            DeleteRoot(root);
+        }
+    }
+
+    private sealed record SchemaEvidence(int Version, int ApplicationId, string SchemaSha256,
+        int ReadIndexes, string? Sequence, string? ForeignSql, string? ForeignRow);
+
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Fixed fixture queries only.")]
+    private static SchemaEvidence InspectSchemaCopy(string path, string probePath, bool includeWal = true)
+    {
+        File.Copy(path, probePath, overwrite: true);
+        if (includeWal && File.Exists(path + "-wal"))
+            File.Copy(path + "-wal", probePath + "-wal");
+        try
+        {
+            using var connection = new SqliteConnection($"Data Source={probePath};Pooling=False");
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA user_version;";
+            var version = Convert.ToInt32((long)command.ExecuteScalar()!);
+            command.CommandText = "PRAGMA application_id;";
+            var applicationId = Convert.ToInt32((long)command.ExecuteScalar()!);
+            command.CommandText = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name;";
+            var schema = new List<string?[]>();
+            var indexes = 0;
+            using (var rows = command.ExecuteReader())
+            {
+                while (rows.Read())
+                {
+                    var name = rows.GetString(1);
+                    schema.Add([rows.GetString(0), name, rows.GetString(2), rows.IsDBNull(3) ? null : rows.GetString(3)]);
+                    if (ProcessingReadIndexSchema.Indexes.Any(index => index.Name == name))
+                        indexes++;
+                }
+            }
+            var schemaHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(schema))));
+            string? sequence = null;
+            if (version == 1)
+            {
+                command.CommandText = "SELECT agent_id || ':' || last_sequence FROM raw_capture_sequences;";
+                sequence = command.ExecuteScalar() as string;
+            }
+            var foreign = schema.SingleOrDefault(row => row[1] is "application_data" or "sqliteXforeign" or "SQLiteXforeign");
+            string? foreignRow = null;
+            if (foreign is not null)
+            {
+                command.CommandText = foreign[1] == "application_data"
+                    ? "SELECT value FROM application_data;"
+                    : "SELECT value FROM sqliteXforeign;";
+                foreignRow = command.ExecuteScalar() as string;
+            }
+            return new(version, applicationId, schemaHash, indexes, sequence, foreign?[3], foreignRow);
+        }
+        finally
+        {
+            File.Delete(probePath);
+        }
+    }
+
+    private void WriteSchemaEvidence(string phase, string path, SchemaEvidence evidence)
+    {
+        var files = new[] { path, path + "-wal", path + "-shm", path + "-journal" }.Select(DescribeFile);
+        TestContext.WriteLine($"{phase}: {evidence} | {string.Join(" ", files)}");
+
+        static string DescribeFile(string file)
+        {
+            var name = Path.GetFileName(file);
+            if (!File.Exists(file))
+                return $"{name}=absent";
+            var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(file)));
+            if (!OperatingSystem.IsLinux())
+                return $"{name}={hash}";
+            var identity = Installer.NativeLinux.GetNodeIdentity(file);
+            return $"{name}={hash}({identity.Uid}:{identity.Gid}/{Convert.ToString((int)identity.Mode & 0xFFF, 8)})";
+        }
     }
 
     [TestMethod]
