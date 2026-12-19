@@ -189,7 +189,7 @@ public sealed class PathProgramsTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public void Recovery_RejectsAmbiguousSourceLayout()
     {
-        var locations = PathPrograms.Locations.Production();
+        var locations = PathPrograms.Locations.Production("/home/deployer/.local/bin");
         var hash = new string('a', 64);
         var set = new PathProgramSet("sha256:" + hash, "1.2.0",
         [
@@ -352,6 +352,7 @@ public sealed class PathProgramsTests
     [DataRow("different-previous-hashes")]
     [DataRow("cache-after-recovery")]
     [DataRow("untrusted-folder")]
+    [DataRow("untrusted-production-home")]
     [DataRow("linked-target")]
     [DataRow("changed-target")]
     [DataRow("unowned-previous")]
@@ -376,7 +377,8 @@ public sealed class PathProgramsTests
         var token = CancellationToken.None;
         var production = scenario == "production-source" ? source.Root : InstallRequest.DefaultProductRoot;
         var target = InstallationPaths.Create(root.Root, source.InstanceId, source.Manifest.Catalog.CatalogId);
-        var from = PathPrograms.Locations.For(source.Paths, production);
+        var userProfile = Path.Combine(source.Root, "deployer");
+        var from = PathPrograms.Locations.For(source.Paths, production, userProfile);
         var to = PathPrograms.Locations.For(target, production);
         const string foreignBin = "/home/hvo-source-deployer/.local/bin";
         var home = Path.Combine(source.Root, "foreign-home");
@@ -422,7 +424,7 @@ public sealed class PathProgramsTests
             new("hvo-sky-install", from.MachineInstaller, content.Sha256)
         ]);
         await SafeFileSystem.WriteJsonAtomicAsync(rollback, set, DeploymentJsonContext.Default.PathProgramSet, token);
-        var host = PathPrograms.Locations.Production();
+        var host = PathPrograms.Locations.Production(Path.Combine(userProfile, ".local", "bin"));
         var publication = set with { ImageId = scenario == "wrong-current" ? rollbackId : source.Manifest.Image.ImageId };
         if (scenario == "different-previous-hashes")
             publication = publication with
@@ -451,6 +453,19 @@ public sealed class PathProgramsTests
             inventory.Add(new(BackupArchive.InstancePrefix + Path.GetRelativePath(instance, file), BackupArchiveEntry.FileType,
                 "0600", new FileInfo(file).Length, await PathPrograms.HashAsync(file, token)));
 
+        if (scenario == "untrusted-production-home")
+        {
+            using var accounts = new PathProgramAccountScope(privateGroup: false);
+            var local = Directory.CreateDirectory(Path.Combine(userProfile, ".local")).FullName;
+            File.SetUnixFileMode(local, PathPrograms.ProgramMode | UnixFileMode.GroupWrite);
+            var refusal = await Assert.ThrowsExactlyAsync<InstallerException>(() => PathPrograms.PlanRecoveryAsync(
+                stage, instance, source.Manifest, target, target.ProductRoot, resolvedId, inventory, token, userProfile));
+            Assert.IsTrue(refusal.IsRefusal);
+            StringAssert.Contains(refusal.Message, $"PATH program folder '{local}'", StringComparison.Ordinal);
+            Assert.IsTrue(File.Exists(current));
+            Assert.IsFalse(Directory.Exists(target.InstanceRoot));
+            return;
+        }
         Task<PathPrograms.RecoveryPlan> PlanAsync() => PathPrograms.PlanRecoveryAsync(stage, instance, source.Manifest,
             target, production, resolvedId, inventory, token);
         if (scenario == "unsearchable-home")

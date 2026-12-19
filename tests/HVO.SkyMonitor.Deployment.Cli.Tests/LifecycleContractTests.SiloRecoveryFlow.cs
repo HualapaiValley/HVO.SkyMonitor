@@ -135,10 +135,10 @@ public sealed partial class LifecycleContractTests
     }
 
     private static async Task<(string[] Source, string[] Destination)> RecordProductionTargetsAsync(
-        LifecycleFixture fixture, string scenario, string foreignBin)
+        LifecycleFixture fixture, string scenario, string foreignBin, string userProfile)
     {
         // Keep publication inside the fixture. Only the two archived records name host paths.
-        var locations = PathPrograms.Locations.Production();
+        var locations = PathPrograms.Locations.Production(Path.Combine(userProfile, ".local", "bin"));
         var sourceBin = scenario == "production-roots" ? locations.UserBin : foreignBin;
         if (scenario != "production-roots")
             Assert.AreNotEqual(locations.UserBin, sourceBin);
@@ -372,8 +372,11 @@ public sealed partial class LifecycleContractTests
         if (contradictory)
             await ContradictActiveSetAsync(fixture, programScenario!);
         var productionRoots = programScenario?.StartsWith("production-", StringComparison.Ordinal) == true;
-        (string[] sourceTargets, string[] destinationTargets) = productionRoots
-            ? await RecordProductionTargetsAsync(fixture, programScenario!, foreignBin) : ([], []);
+        // Activation only plans these paths. Use an absent home directly under / so neither
+        // the runner's .local nor a world-writable temporary ancestor participates in trust checks.
+        var userProfile = productionRoots ? $"/hvo-recovery-{Guid.NewGuid():N}" : null;
+        (string[] sourceTargets, string[] destinationTargets) = userProfile is not null
+            ? await RecordProductionTargetsAsync(fixture, programScenario!, foreignBin, userProfile) : ([], []);
         var hostTargets = sourceTargets.Union(destinationTargets).ToArray();
         var hostBefore = hostTargets.Select(NativeLinux.TryGetNodeIdentity).ToArray();
         var publicationId = manifest.Image.ImageId;
@@ -822,7 +825,8 @@ public sealed partial class LifecycleContractTests
                 {
                     Assert.AreEqual(target.CatalogRoot, paths.CatalogRoot);
                     Assert.AreEqual(manifest.Catalog with { InstallRoot = target.CatalogRoot }, catalog);
-                }, installRecord: productionRoots ? InstallRecordLocation.For(target.ProductRoot, InstallRequest.DefaultProductRoot) : null);
+                }, installRecord: productionRoots ? InstallRecordLocation.For(target.ProductRoot, InstallRequest.DefaultProductRoot) : null,
+                userProfile: userProfile);
 
             async Task CheckDetachedModelsAsync()
             {

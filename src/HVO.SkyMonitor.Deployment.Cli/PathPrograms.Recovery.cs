@@ -56,7 +56,7 @@ internal static partial class PathPrograms
     // may occupy its old slot, and the current publication slot must stay empty.
     internal static async Task<RecoveryPlan> PlanRecoveryAsync(
         string stage, string instance, InstanceManifest source, InstallationPaths target, string productionRoot,
-        string imageId, IReadOnlyList<BackupArchiveEntry> inventory, CancellationToken cancellationToken)
+        string imageId, IReadOnlyList<BackupArchiveEntry> inventory, CancellationToken cancellationToken, string? userProfile = null)
     {
         const string prefix = BackupArchive.InstancePrefix + "state/deployment/";
         var directory = Path.Combine(instance, "state", "deployment");
@@ -67,7 +67,7 @@ internal static partial class PathPrograms
         Locations? sourceLayout = null;
         PathProgramSet? publication = null;
         CameraAgentImageReleaseEvidence? historyRelease = null;
-        var to = Locations.For(target, productionRoot);
+        var to = Locations.For(target, productionRoot, userProfile);
         var entries = inventory.Where(entry => entry.Path.StartsWith(prefix, StringComparison.Ordinal))
             .ToDictionary(entry => entry.Path[prefix.Length..], StringComparer.Ordinal);
         var records = new List<RecoveryRecord>();
