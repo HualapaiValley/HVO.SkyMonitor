@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Reflection;
 using System.Text.Json;
 using Bunit;
@@ -10,13 +11,20 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
+using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using TestContext = Microsoft.VisualStudio.TestTools.UnitTesting.TestContext;
 
@@ -31,6 +39,122 @@ public sealed class CenteredPipelineEvidenceTests
     private static readonly string Checksum = new('A', 64);
     private static readonly CenteredViewStream Stream = new(new("test-agent", "sky"), new Guid("00000000-0000-0000-0000-000000000001"), Checksum);
     private const string Satellites = "predicted-satellites";
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RunningPipelineRedirectsOnlyForLiveOwnerDenial(bool stop)
+    {
+        using var stopping = new CancellationTokenSource();
+        using var context = new BunitContext();
+        var decision = new TaskCompletionSource<AuthorizationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ConfigureRunningPage(context, new FakeTimeProvider(), null!, () => decision.Task, stopping.Token);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var original = navigation.Uri;
+        var page = context.Render<RunningPipelinePage>();
+        var renders = page.RenderCount;
+        if (stop) await stopping.CancelAsync().ConfigureAwait(false);
+        decision.SetResult(AuthorizationResult.Failed());
+        page.WaitForState(() => page.RenderCount > renders);
+        Assert.AreEqual(stop ? original : navigation.ToAbsoluteUri("/Account/AccessDenied").AbsoluteUri, navigation.Uri);
+    }
+
+    [TestMethod]
+    [DataRow("live", false)]
+    [DataRow("stopped", false)]
+    [DataRow("callback pending", false)]
+    [DataRow("stopped", true)]
+    [DataRow("callback pending", true)]
+    public async Task PeriodicRefreshClearsDeniedEvidenceAndDiscardsLateSuccess(string phase, bool success)
+    {
+        using var stopping = new CancellationTokenSource();
+        var clock = new FakeTimeProvider();
+        using var schedule = new CaptureScheduleRuntimeCoordinator(null!, null!, null!, null!, null!, clock);
+        using var context = new BunitContext();
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var decision = new TaskCompletionSource<AuthorizationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        ConfigureRunningPage(context, clock, schedule, () =>
+        {
+            if (++reads == 1) return Task.FromResult(AuthorizationResult.Success());
+            pending.TrySetResult();
+            return decision.Task;
+        }, stopping.Token);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var navigations = 0;
+        navigation.LocationChanged += (_, _) => navigations++;
+        var page = context.Render<RunningPipelinePage>();
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var snapshot = typeof(RunningPipelinePage).GetField("_snapshot", flags)!;
+        var loop = (Task)typeof(RunningPipelinePage).GetField("_refreshLoop", flags)!.GetValue(page.Instance)!;
+        var head = Exposures(false)[4];
+        var original = new CenteredPipelineRunningSnapshot(Stream.Camera,
+            Acquisition: Runtime(head, CenteredRuntimeEvidenceBasis.ActiveAcquisition), Head: head.Input);
+        snapshot.SetValue(page.Instance, original);
+        page.Render();
+        Assert.Contains("Capture #105", page.Markup, StringComparison.Ordinal);
+        var renders = page.RenderCount;
+        var timeout = TimeSpan.FromSeconds(10);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await pending.Task.WaitAsync(timeout, TestContext.CancellationToken).ConfigureAwait(false);
+
+        // Cancellation callbacks run newest first. Hold the host signal ahead of the linked poll token.
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var registration = stopping.Token.Register(() =>
+        {
+            entered.SetResult();
+            if (phase == "callback pending" && !release.Wait(timeout))
+                throw new TimeoutException("The host stop callback was never released.");
+        });
+        var stop = phase == "live" ? Task.CompletedTask : stopping.CancelAsync();
+        try
+        {
+            if (phase != "live")
+            {
+                await entered.Task.WaitAsync(timeout, TestContext.CancellationToken).ConfigureAwait(false);
+                Assert.IsTrue(stopping.IsCancellationRequested);
+                if (phase == "stopped") await stop.ConfigureAwait(false);
+                else Assert.IsFalse(stop.IsCompleted);
+            }
+            decision.SetResult(success ? AuthorizationResult.Success() : AuthorizationResult.Failed());
+            page.WaitForState(() => page.RenderCount > renders, timeout);
+            Assert.AreEqual(phase == "live" ? 1 : 0, navigations);
+            if (phase == "live")
+                Assert.AreEqual(navigation.ToAbsoluteUri("/Account/AccessDenied").AbsoluteUri, navigation.Uri);
+        }
+        finally
+        {
+            release.Set();
+            await stop.ConfigureAwait(false);
+        }
+
+        if (phase == "live") await stopping.CancelAsync().ConfigureAwait(false);
+        await loop.WaitAsync(timeout, TestContext.CancellationToken).ConfigureAwait(false);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(2, reads);
+        Assert.AreEqual(phase == "live" ? 1 : 0, navigations);
+        Assert.AreSame(success ? original : null, snapshot.GetValue(page.Instance));
+        Assert.AreEqual(success, page.Markup.Contains("Capture #105", StringComparison.Ordinal));
+    }
+
+    private static void ConfigureRunningPage(BunitContext context, TimeProvider clock,
+        CaptureScheduleRuntimeCoordinator schedule, Func<Task<AuthorizationResult>> authorize, CancellationToken stopping)
+    {
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(host => host.ApplicationStopping).Returns(stopping);
+        context.Services.AddSingleton(lifetime.Object);
+        context.Services.AddSingleton<TimeProvider>(clock);
+        var authentication = new Mock<AuthenticationStateProvider>();
+        authentication.Setup(service => service.GetAuthenticationStateAsync())
+            .ReturnsAsync(new AuthenticationState(new ClaimsPrincipal()));
+        var authorization = new Mock<IAuthorizationService>();
+        authorization.Setup(service => service.AuthorizeAsync(It.IsAny<ClaimsPrincipal>(), null,
+            It.IsAny<string>())).Returns(authorize);
+        // An uninitialized schedule returns a successful snapshot without touching any readers.
+        context.Services.AddSingleton(new CenteredPipelineUiService(authentication.Object, authorization.Object,
+            schedule, null!, null!, null!, null!, null!, null!, null!, null!, NullLogger<CenteredPipelineUiService>.Instance));
+    }
 
     [TestMethod]
     [DataRow(false, "Mono16 (mono)")]

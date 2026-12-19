@@ -191,6 +191,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     /// <summary>Verify the installed binding and at most one committed journal version. Tail recovery is separate.</summary>
     public async ValueTask VerifyReadinessAsync(CancellationToken cancellationToken)
     {
+        using var operation = new SiloCatalogIndex.Operation(Index);
         await _initialization.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -394,11 +395,17 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Index.Close(DisposeResources)) DisposeResources();
+    }
+
+    // The index owns shutdown admission. Its final operation releases the store clients
+    // and exclusive State root only after both catalog gates and initialization drain.
+    private void DisposeResources()
+    {
         Restore.Dispose();
         RestoreCache.Dispose();
         Publisher.Dispose();
         _journal.Dispose();
-        Index.Dispose();
         _installed.Dispose();
         _archiveReads?.Dispose();
         _initialization.Dispose();

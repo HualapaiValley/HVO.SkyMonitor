@@ -81,8 +81,9 @@ internal sealed partial class SiloCatalogIndex
     /// revision to P4 with no loss recorded.
     /// </summary>
     public async ValueTask<int> EvaluatePublicationsAsync(
-        SiloStoreSet stores, SiloFreshEvidence? fresh, bool retryClosed, CancellationToken cancellationToken)
+        SiloStoreSet stores, SiloFreshEvidence? fresh, bool retryClosed, CancellationToken cancellationToken, Operation? catchUp = null)
     {
+        using var operation = new Operation(this, catchUp);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -126,6 +127,7 @@ internal sealed partial class SiloCatalogIndex
     {
         var awaitingFirstP4 = writer?.AwaitingFirstP4 ?? SiloWriterEvidence.Empty.AwaitingFirstP4;
         var anchored = (anchoredP4 ?? []).Select(static publication => (publication.GroupId, publication.RevisionId)).ToHashSet();
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -170,6 +172,7 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<string?> ConfirmP4Async(
         SiloStoreSet stores, string groupId, string revisionId, SiloFreshEvidence fresh, CancellationToken cancellationToken)
     {
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -533,6 +536,7 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<int> VerifyRolesAsync(SiloStoreSet stores, int limit, CancellationToken cancellationToken, bool includeAvailable = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -596,6 +600,7 @@ internal sealed partial class SiloCatalogIndex
     internal async ValueTask<CameraAgentSiloVerificationResult> VerifyHistoryAsync(
         SiloStoreSet stores, SiloJournalPosition cutoff, CancellationToken cancellationToken)
     {
+        using var operation = new Operation(this);
         const int batchSize = 16;
         VerificationRow? after = null;
         long verified = 0, unavailable = 0, expired = 0, failed = 0, damaged = 0, missing = 0;
@@ -661,6 +666,7 @@ internal sealed partial class SiloCatalogIndex
         SiloStoreSet stores, string groupId, string revisionId, (string StreamId, string ReferenceCaptureId)? link,
         CancellationToken cancellationToken)
     {
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
