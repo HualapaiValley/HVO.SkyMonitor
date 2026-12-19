@@ -274,9 +274,11 @@ public sealed partial class ProjectedSceneStagingStoreTests
             Directory.CreateDirectory(directory);
             var active = Path.Combine(directory, new string('A', 64) + ".json");
             var completed = Path.Combine(directory, new string('B', 64) + ".completed.json");
-            const string json = """{"schemaVersion":"projected-scene-stage-v2","futureShape":[1,2]}""";
-            await File.WriteAllTextAsync(active, json).ConfigureAwait(false);
-            await File.WriteAllTextAsync(completed, json).ConfigureAwait(false);
+            var nested = new string('[', 70) + "0" + new string(']', 70) + "}";
+            var stage = """{"schemaVersion":"projected-scene-stage-v2","futureShape":""" + nested;
+            var marker = """{"schema":"projected-scene-cleanup-marker-v2","futureShape":""" + nested;
+            await File.WriteAllTextAsync(active, stage).ConfigureAwait(false);
+            await File.WriteAllTextAsync(completed, marker).ConfigureAwait(false);
 
             await store.MarkCompletedAsync(new string('A', 64), CancellationToken.None).ConfigureAwait(false);
             await store.DeleteCompletedAsync(new string('B', 64), CancellationToken.None).ConfigureAwait(false);
@@ -284,8 +286,51 @@ public sealed partial class ProjectedSceneStagingStoreTests
                 .ConfigureAwait(false);
 
             Assert.AreEqual(new ProjectedSceneStageReconciliationResult(2, 0, 0), result);
-            Assert.AreEqual(json, await File.ReadAllTextAsync(active).ConfigureAwait(false));
-            Assert.AreEqual(json, await File.ReadAllTextAsync(completed).ConfigureAwait(false));
+            Assert.AreEqual(stage, await File.ReadAllTextAsync(active).ConfigureAwait(false));
+            Assert.AreEqual(marker, await File.ReadAllTextAsync(completed).ConfigureAwait(false));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(".json", false)]
+    [DataRow(".completed.json", false)]
+    [DataRow(".json", true)]
+    [DataRow(".completed.json", true)]
+    public async Task ReconcileAsync_ReclaimsOversizedDebrisAndRestoresStageAdmission(string suffix, bool truncatedJson)
+    {
+        var root = CreateRoot();
+        try
+        {
+            using var store = new ProjectedSceneStagingStore(
+                Options.Create(new CameraAgentHostOptions
+                {
+                    RawIngressRoot = root,
+                    ProjectedSceneStaging = new ProjectedSceneStagingOptions { MaximumTotalBytes = ProjectedSceneJson.MaximumPayloadBytes }
+                }));
+            var directory = Path.Combine(root, "staging", "projected-scenes");
+            Directory.CreateDirectory(directory);
+            var debris = Path.Combine(directory, new string('A', 64) + suffix);
+            using (var file = File.Create(debris))
+            {
+                if (truncatedJson) file.Write("""{"schemaVersion":"debris","invalid":"""u8);
+                file.SetLength(ProjectedSceneJson.MaximumPayloadBytes + 1L);
+            }
+            var scene = await CreateSceneAsync(DateTimeOffset.UnixEpoch, 10).ConfigureAwait(false);
+            var stageKey = new string('B', 64);
+            var sceneId = new string('C', 64);
+            var token = CancellationToken.None;
+            await Assert.ThrowsExactlyAsync<IOException>(async () =>
+                await store.StageAsync(stageKey, sceneId, scene, token).ConfigureAwait(false)).ConfigureAwait(false);
+
+            Assert.AreEqual(1, (await store.ReconcileAsync(new HashSet<string>(), token).ConfigureAwait(false)).Deleted);
+
+            Assert.IsFalse(File.Exists(debris));
+            await store.StageAsync(stageKey, sceneId, scene, token).ConfigureAwait(false);
+            Assert.IsNotNull(await store.ReadAsync(stageKey, token).ConfigureAwait(false));
         }
         finally
         {

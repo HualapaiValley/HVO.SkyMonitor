@@ -271,30 +271,47 @@ internal class ProjectedSceneCaptureProcessingStep(
                 ProjectedSceneStageKey: { Length: 64 } stageKey
             }) return;
         // A snapshot restore can rewind this node. Both the live cleanup and reconciliation honor the pause barrier.
-        using var maintenanceLease = maintenance?.TryEnterIfInitialized();
-        if (maintenance is not null && maintenanceLease is null)
+        using var maintenanceEntry = maintenance?.EnterIfInitialized() ?? default;
+        if (maintenanceEntry.Held)
         {
             if (stageLifecycle is not null) stageLifecycle.RequestReconciliation();
-            else maintenance.DeferUntilRunning(token => RemoveStageAsync(stageKey, token));
+            else maintenance!.DeferUntilRunning(token => RemoveStageAsync(stageKey, token));
             return;
         }
 
-        using var stageLease = stageLifecycle is null
-            ? null
-            : await stageLifecycle.AcquireReconciliationLeaseAsync(cancellationToken).ConfigureAwait(false);
-        if (stageLease is not null)
+        if (stageLifecycle is null)
         {
-            // Keep the established completion marker for an interrupted cleanup, but only reclaim after
-            // checking every other durable owner and the in-flight registrations under the same lease.
-            var owners = services?.GetService<IProjectedSceneStageOwnerProvider>();
-            if (owners is null || stageLease.PendingStageKeys.Contains(stageKey) ||
-                (await owners.GetOwnedStageKeysAsync(cancellationToken).ConfigureAwait(false)).Contains(stageKey))
+            await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var owners = services?.GetService<IProjectedSceneStageOwnerProvider>();
+        if (owners is null)
+        {
+            stageLifecycle.RequestReconciliation();
+            return;
+        }
+
+        using var interruption = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, maintenanceEntry.InterruptionToken);
+        try
+        {
+            using var stageLease = await stageLifecycle.AcquireReconciliationLeaseAsync(
+                owners.GetOwnedStageKeysAsync, interruption.Token).ConfigureAwait(false);
+            if (stageLease is null || stageLease.ProtectedStageKeys.Contains(stageKey))
             {
-                stageLifecycle!.RequestReconciliation();
+                stageLifecycle.RequestReconciliation();
                 return;
             }
+
+            interruption.Token.ThrowIfCancellationRequested();
+            await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
         }
-        await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
+        catch (OperationCanceledException) when (maintenanceEntry.InterruptionToken.IsCancellationRequested &&
+            !cancellationToken.IsCancellationRequested)
+        {
+            stageLifecycle.RequestReconciliation();
+        }
     }
 
     private async ValueTask RemoveStageAsync(string stageKey, CancellationToken cancellationToken)

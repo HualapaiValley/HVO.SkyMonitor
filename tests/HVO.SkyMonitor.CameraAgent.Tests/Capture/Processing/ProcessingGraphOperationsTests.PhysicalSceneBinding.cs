@@ -496,6 +496,8 @@ public sealed partial class ProcessingGraphOperationsTests
             var startupStager = new CaptureProjectedSceneStager(provider.GetRequiredService<IProjectedSceneStagingStore>(), catalog);
             var startupStaged = await startupStager.StageAsync(config, submission, CancellationToken.None).ConfigureAwait(false);
             var startupProvenance = startupStaged.Result.Frame!.Metadata.Scene!;
+            await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>()
+                .ResolvePendingAsync(startupProvenance.ProjectedSceneStageKey!).ConfigureAwait(false);
             var stage = await provider.GetRequiredService<IProjectedSceneStagingReader>().ReadAsync(startupProvenance.ProjectedSceneStageKey!, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNotNull(stage);
             await PhysicalHost(provider, config, catalog).PublishAsync(submission, CancellationToken.None).ConfigureAwait(false);
@@ -578,9 +580,13 @@ public sealed partial class ProcessingGraphOperationsTests
             await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
             await Assert.ThrowsExactlyAsync<IOException>(async () => await PhysicalHost(provider, config, new PhysicalSceneCatalog())
                 .PublishAsync(PhysicalQuerySubmission(0), CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+            using var lease = await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().AcquireReconciliationLeaseAsync(
+                provider.GetRequiredService<IProjectedSceneStageOwnerProvider>().GetOwnedStageKeysAsync,
+                CancellationToken.None).ConfigureAwait(false);
+            Assert.IsEmpty(lease!.ProtectedStageKeys);
+            await provider.GetRequiredService<IProjectedSceneStagingReconciler>()
+                .ReconcileAsync(lease.ProtectedStageKeys, CancellationToken.None).ConfigureAwait(false);
             Assert.IsEmpty(Directory.EnumerateFiles(Path.Combine(root, "staging", "projected-scenes"), "*.json"));
-            using var lease = await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().AcquireReconciliationLeaseAsync(CancellationToken.None).ConfigureAwait(false);
-            Assert.IsEmpty(lease.PendingStageKeys);
         }
         finally { DeletePhysicalQueryRoot(root); }
     }

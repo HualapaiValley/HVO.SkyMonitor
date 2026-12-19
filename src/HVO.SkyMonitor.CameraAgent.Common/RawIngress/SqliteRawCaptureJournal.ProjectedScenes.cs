@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -32,6 +33,14 @@ internal sealed partial class SqliteRawCaptureJournal
                        AND EXISTS (SELECT 1 FROM centered_exposure_attempts a WHERE a.capture_id = n.capture_id)))
         """;
 
+    private const string RecoverableRawEvidence = """
+        r.state IN ('committed', 'missing_evidence', 'quarantined')
+        AND NOT EXISTS (
+            SELECT 1 FROM raw_capture_stage_events disposition
+            WHERE disposition.raw_capture_row_id = r.raw_capture_row_id AND disposition.candidate_id = ''
+              AND disposition.stage_key = 'raw-evidence-written-off')
+        """;
+
     /// <summary>
     /// Inventory only references that cannot be found via a runnable consumer or an outstanding standard
     /// quarantine. Run once during serialized initialization, outside the projected-scene lifecycle lease.
@@ -44,14 +53,7 @@ internal sealed partial class SqliteRawCaptureJournal
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var snapshot = BeginStageReadSnapshot(connection);
         var (hasExecutions, _) = await ReadStageSchemaAsync(connection, snapshot, cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.Transaction = snapshot;
-        command.CommandText = $"""
-            SELECT r.capture_id, r.manifest_sha256, r.manifest_json,
-                   ({(hasExecutions ? NoLiveExecution : "1")} AND NOT EXISTS (
-                       SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id AND w.lane_name = 'standard'))
-            FROM raw_captures r;
-            """;
+        using var command = CreateStageExceptionInventoryCommand(connection, snapshot, hasExecutions);
         var exceptions = new ConcurrentDictionary<string, StageException>(StringComparer.Ordinal);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -63,6 +65,55 @@ internal sealed partial class SqliteRawCaptureJournal
                 exceptions[captureId] = reference;
         }
         Volatile.Write(ref _stageExceptions, exceptions);
+    }
+
+    [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
+    internal static SqliteCommand CreateStageExceptionInventoryCommand(
+        SqliteConnection connection, SqliteTransaction? snapshot, bool hasExecutions)
+    {
+        var command = connection.CreateCommand();
+        command.Transaction = snapshot;
+        // Ordinary manifests with consumer metadata are handled by the recurring indexed candidate
+        // query. Keep malformed JSON, unknown schemas and legacy rows in the slower inventory.
+        // CASE keeps JSON functions off invalid inputs. Check the digest of otherwise ordinary rows
+        // so corruption of a retained manifest cannot bypass the full exception validator.
+        connection.CreateFunction("stage_manifest_digest_matches",
+            static (byte[] bytes, string hash) => CaptureContractJson.ComputeManifestSha256(bytes) == hash,
+            isDeterministic: true);
+        command.CommandText = $"""
+            SELECT r.capture_id, r.manifest_sha256, r.manifest_json, lacks_consumer
+            FROM (
+                SELECT r.*, ({(hasExecutions ? NoLiveExecution : "1")} AND NOT EXISTS (
+                    SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id AND w.lane_name = 'standard'))
+                    AS lacks_consumer
+                FROM raw_captures r
+            ) r
+            WHERE CASE
+                WHEN substr(r.manifest_json, 1, length($header)) IS NOT $header THEN 1
+                WHEN NOT json_valid(CAST(r.manifest_json AS TEXT)) THEN 1
+                WHEN json_type(CAST(r.manifest_json AS TEXT), '$.descriptor') IS NOT 'object'
+                  OR json_type(CAST(r.manifest_json AS TEXT), '$.relativeArtifactPath') IS NOT 'text'
+                  OR replace(lower(json_extract(CAST(r.manifest_json AS TEXT), '$.descriptor.capture.captureId')), '-', '')
+                    IS NOT r.capture_id THEN 1
+                WHEN EXISTS (
+                    SELECT 1 FROM json_each(CAST(r.manifest_json AS TEXT)) property
+                    WHERE (property.key = 'schemaVersion' COLLATE NOCASE AND property.value IS NOT $manifest_schema)
+                       OR (property.key = 'scene' COLLATE NOCASE AND CASE property.type
+                            WHEN 'null' THEN 0
+                            WHEN 'object' THEN EXISTS (
+                                SELECT 1 FROM json_each(property.value) scene
+                                WHERE scene.key = 'projectedSceneStageSchemaVersion' COLLATE NOCASE
+                                  AND scene.value IS NOT NULL AND scene.value IS NOT $stage_schema)
+                            ELSE 1 END)) THEN 1
+                WHEN lacks_consumer THEN 1
+                ELSE NOT stage_manifest_digest_matches(r.manifest_json, r.manifest_sha256)
+            END;
+            """;
+        command.Parameters.AddWithValue("$header", System.Text.Encoding.UTF8.GetBytes(
+            $"{{\"schemaVersion\":\"{ArtifactManifestV2.CurrentSchemaVersion}\","));
+        command.Parameters.AddWithValue("$manifest_schema", ArtifactManifestV2.CurrentSchemaVersion);
+        command.Parameters.AddWithValue("$stage_schema", StagedProjectedSceneDocument.CurrentSchemaVersion);
+        return command;
     }
 
     private void TrackStageAdmission(RawIngressJournalEntry entry, bool hasLiveExecution, IReadOnlyList<CaptureLaneDefinition> lanes)
@@ -110,34 +161,48 @@ internal sealed partial class SqliteRawCaptureJournal
         // Admission records exceptions before publishing their immutable row. The snapshot above is
         // already pinned, so every exception visible to it has been registered. Match the hash to
         // ignore registrations left by an interrupted transaction.
-        using var lookup = connection.CreateCommand();
+        if (!exceptions.IsEmpty)
+        {
+            using var lookup = CreateStageExceptionLookupCommand(connection, snapshot, hasExecutions, hasNodes);
+            lookup.Parameters.AddWithValue("$exceptions", JsonSerializer.Serialize(exceptions.Select(static pair => new
+            {
+                capture = pair.Key,
+                hash = pair.Value.ManifestSha256,
+                unconditional = pair.Value.UnknownSchema || pair.Value.InvalidManifest,
+                key = pair.Value.StageKey
+            })));
+            using var reader = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (await reader.IsDBNullAsync(0, cancellationToken).ConfigureAwait(false))
+                    throw new InvalidDataException("A retained raw manifest prevents projected-scene stage ownership verification.");
+                owned.Add(reader.GetString(0));
+            }
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        return owned;
+    }
+
+    [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
+    internal static SqliteCommand CreateStageExceptionLookupCommand(
+        SqliteConnection connection, SqliteTransaction? snapshot, bool hasExecutions, bool hasNodes)
+    {
+        var lookup = connection.CreateCommand();
         lookup.Transaction = snapshot;
         lookup.CommandText = $"""
-            SELECT 1 FROM raw_captures r
-            WHERE r.capture_id = $capture AND r.manifest_sha256 = $hash AND r.state = 'committed'
-              AND ($unconditional OR (
+            SELECT json_extract(exception.value, '$.key')
+            FROM json_each($exceptions) exception
+            CROSS JOIN raw_captures r ON r.capture_id = json_extract(exception.value, '$.capture')
+            WHERE r.manifest_sha256 = json_extract(exception.value, '$.hash') AND {RecoverableRawEvidence}
+              AND (json_extract(exception.value, '$.unconditional') OR (
                    {(hasExecutions ? NoLiveExecution : "1")} AND {(hasNodes ? NoCanonicalCompletion : "1")}
                    AND NOT EXISTS (
                         SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id
                             AND w.lane_name = 'standard' AND w.state IN ('completed', 'abandoned'))));
             """;
-        var capture = lookup.Parameters.Add("$capture", SqliteType.Text);
-        var hash = lookup.Parameters.Add("$hash", SqliteType.Text);
-        var unconditional = lookup.Parameters.Add("$unconditional", SqliteType.Integer);
         if (hasNodes) BindCanonicalSceneParameters(lookup);
-        foreach (var (captureId, reference) in exceptions)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            capture.Value = captureId;
-            hash.Value = reference.ManifestSha256;
-            unconditional.Value = reference.UnknownSchema || reference.InvalidManifest;
-            if (await lookup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null) continue;
-            if (reference.StageKey is not { } key)
-                throw new InvalidDataException("A retained raw manifest prevents projected-scene stage ownership verification.");
-            owned.Add(key);
-        }
-        cancellationToken.ThrowIfCancellationRequested();
-        return owned;
+        return lookup;
     }
 
     [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
@@ -169,7 +234,7 @@ internal sealed partial class SqliteRawCaptureJournal
             SELECT r.capture_id, r.manifest_sha256, r.manifest_json
             FROM candidates c
             CROSS JOIN raw_captures r ON r.raw_capture_row_id = c.id
-            WHERE r.state = 'committed' AND {(hasNodes ? NoCanonicalCompletion : "1")};
+            WHERE {RecoverableRawEvidence} AND {(hasNodes ? NoCanonicalCompletion : "1")};
             """;
         if (hasNodes) BindCanonicalSceneParameters(command);
         return command;

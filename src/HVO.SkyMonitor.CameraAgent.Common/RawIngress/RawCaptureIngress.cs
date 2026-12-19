@@ -246,13 +246,11 @@ internal sealed partial class RawCaptureIngress :
                         {
                             var lifecycle = _projectedSceneLifecycle
                                 ?? throw new InvalidOperationException("Projected-scene startup reconciliation requires a lifecycle coordinator.");
-                            using var stageLease = await lifecycle.AcquireReconciliationLeaseAsync(stageInterruption.Token).ConfigureAwait(false);
-                            var ownedStageKeys = await GetOwnedStageKeysAsync(stageInterruption.Token).ConfigureAwait(false);
-                            var protectedStageKeys = new HashSet<string>(ownedStageKeys, StringComparer.Ordinal);
-                            protectedStageKeys.UnionWith(stageLease.PendingStageKeys);
-                            var staged = await _projectedSceneStaging.ReconcileAsync(
-                                protectedStageKeys, cancellationToken, stageInterruption.Token).ConfigureAwait(false);
-                            projectedSceneBacklog = staged.BacklogCount;
+                            using var stageLease = await lifecycle.AcquireReconciliationLeaseAsync(
+                                GetOwnedStageKeysAsync, stageInterruption.Token).ConfigureAwait(false);
+                            projectedSceneBacklog = stageLease is null ? 1 :
+                                (await _projectedSceneStaging.ReconcileAsync(
+                                    stageLease.ProtectedStageKeys, cancellationToken, stageInterruption.Token).ConfigureAwait(false)).BacklogCount;
                             stagesHeld = stageInterruption.IsCancellationRequested;
                         }
                         catch (OperationCanceledException) when (stageInterruption.IsCancellationRequested && !cancellationToken.IsCancellationRequested)

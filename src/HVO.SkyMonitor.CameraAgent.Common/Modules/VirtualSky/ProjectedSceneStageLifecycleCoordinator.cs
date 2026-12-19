@@ -3,11 +3,96 @@ using System.Threading.Channels;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 
-public sealed class ProjectedSceneStageLifecycleCoordinator : IDisposable
+public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timeProvider = null) : IDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly HashSet<string> _pending = new(StringComparer.Ordinal);
+    private readonly ProjectedScenePendingRegistrations _pending = new();
     private long _gateHoldTicks;
+
+    internal TimeSpan GateHoldDuration => TimeSpan.FromTicks(Interlocked.Read(ref _gateHoldTicks));
+
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
+    private readonly object _timing = new();
+    private long? _activeHoldStart;
+
+    internal (TimeSpan Total, TimeSpan Active) ReadGateTiming()
+    {
+        lock (_timing)
+        {
+            var active = _activeHoldStart is { } start ? _timeProvider.GetElapsedTime(start) : TimeSpan.Zero;
+            return (GateHoldDuration, active);
+        }
+    }
+
+    private void RecordAcquired()
+    {
+        lock (_timing)
+        {
+            Debug.Assert(_activeHoldStart is null);
+            _activeHoldStart = _timeProvider.GetTimestamp();
+        }
+    }
+
+    private void Release(long waitStarted)
+    {
+        lock (_timing)
+        {
+            Debug.Assert(_activeHoldStart is not null);
+            Interlocked.Add(ref _gateHoldTicks, _timeProvider.GetElapsedTime(waitStarted).Ticks);
+            _activeHoldStart = null;
+        }
+        _gate.Release();
+    }
+
+    internal async ValueTask<bool> RegisterPendingAsync(string stageKey, CancellationToken cancellationToken)
+    {
+        var started = _timeProvider.GetTimestamp();
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        RecordAcquired();
+        try
+        {
+            return _pending.Add(stageKey);
+        }
+        finally
+        {
+            Release(started);
+        }
+    }
+
+    internal async ValueTask ResolvePendingAsync(string stageKey)
+    {
+        var started = _timeProvider.GetTimestamp();
+        await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        RecordAcquired();
+        try
+        {
+            _pending.Remove(stageKey);
+        }
+        finally
+        {
+            Release(started);
+        }
+    }
+
+    internal async ValueTask<ReconciliationLease> AcquireReconciliationLeaseAsync(
+        CancellationToken cancellationToken)
+    {
+        var started = _timeProvider.GetTimestamp();
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        RecordAcquired();
+        try
+        {
+            return new ReconciliationLease(this, new HashSet<string>(_pending, StringComparer.Ordinal), started);
+        }
+        catch
+        {
+            Release(started);
+            throw;
+        }
+    }
+
+    public void Dispose() => _gate.Dispose();
+
     private readonly Channel<bool> _reconciliationWake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
     {
         FullMode = BoundedChannelFullMode.DropWrite,
@@ -31,47 +116,36 @@ public sealed class ProjectedSceneStageLifecycleCoordinator : IDisposable
         }
     }
 
-    internal TimeSpan GateHoldDuration => TimeSpan.FromTicks(Interlocked.Read(ref _gateHoldTicks));
-
-    internal async ValueTask<bool> RegisterPendingAsync(string stageKey, CancellationToken cancellationToken)
-    {
-        var started = Stopwatch.GetTimestamp();
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            return _pending.Add(stageKey);
-        }
-        finally
-        {
-            Interlocked.Add(ref _gateHoldTicks, Stopwatch.GetElapsedTime(started).Ticks);
-            _gate.Release();
-        }
-    }
-
-    internal async ValueTask ResolvePendingAsync(string stageKey)
-    {
-        var started = Stopwatch.GetTimestamp();
-        await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-        try
-        {
-            _pending.Remove(stageKey);
-        }
-        finally
-        {
-            Interlocked.Add(ref _gateHoldTicks, Stopwatch.GetElapsedTime(started).Ticks);
-            _gate.Release();
-        }
-    }
-
-    internal async ValueTask<ReconciliationLease> AcquireReconciliationLeaseAsync(
+    internal async ValueTask<ReconciliationLease?> AcquireReconciliationLeaseAsync(
+        Func<CancellationToken, ValueTask<IReadOnlySet<string>>> readOwners,
         CancellationToken cancellationToken)
     {
-        var started = Stopwatch.GetTimestamp();
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return new ReconciliationLease(this, new HashSet<string>(_pending, StringComparer.Ordinal), started);
+        // A capture may register, publish and resolve while SQLite is reading. The observer protects
+        // that key even if neither the database snapshot nor the final pending set contains it.
+        using var snapshot = _pending.BeginSnapshot();
+        var owned = await readOwners(cancellationToken).ConfigureAwait(false);
+        var protectedKeys = new HashSet<string>(owned, StringComparer.Ordinal);
+        var lease = await AcquireReconciliationLeaseAsync(cancellationToken).ConfigureAwait(false);
+        var handedOff = false;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (snapshot.Overflowed)
+            {
+                RequestReconciliation();
+                return null;
+            }
+            snapshot.Protect(protectedKeys);
+            protectedKeys.UnionWith(lease.ProtectedStageKeys);
+            lease.ProtectedStageKeys = protectedKeys;
+            handedOff = true;
+            return lease;
+        }
+        finally
+        {
+            if (!handedOff) lease.Dispose();
+        }
     }
-
-    public void Dispose() => _gate.Dispose();
 
     internal sealed class ReconciliationLease : IDisposable
     {
@@ -84,18 +158,17 @@ public sealed class ProjectedSceneStageLifecycleCoordinator : IDisposable
             long started)
         {
             _owner = owner;
-            PendingStageKeys = pendingStageKeys;
+            ProtectedStageKeys = pendingStageKeys;
             _started = started;
         }
 
-        internal IReadOnlySet<string> PendingStageKeys { get; }
+        internal IReadOnlySet<string> ProtectedStageKeys { get; set; }
 
         public void Dispose()
         {
             var owner = Interlocked.Exchange(ref _owner, null);
             if (owner is null) return;
-            Interlocked.Add(ref owner._gateHoldTicks, Stopwatch.GetElapsedTime(_started).Ticks);
-            owner._gate.Release();
+            owner.Release(_started);
         }
     }
 }

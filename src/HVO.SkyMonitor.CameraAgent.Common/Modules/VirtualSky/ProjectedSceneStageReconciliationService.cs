@@ -87,11 +87,10 @@ internal sealed class ProjectedSceneStageReconciliationService(
         var passToken = interruption.Token;
         try
         {
-            using var lease = await lifecycle.AcquireReconciliationLeaseAsync(passToken).ConfigureAwait(false);
-            var owned = await ownerProvider.GetOwnedStageKeysAsync(passToken).ConfigureAwait(false);
-            var protectedKeys = new HashSet<string>(owned, StringComparer.Ordinal);
-            protectedKeys.UnionWith(lease.PendingStageKeys);
-            var result = await reconciler.ReconcileAsync(protectedKeys, cancellationToken, maintenance.InterruptionToken).ConfigureAwait(false);
+            using var lease = await lifecycle.AcquireReconciliationLeaseAsync(
+                ownerProvider.GetOwnedStageKeysAsync, passToken).ConfigureAwait(false);
+            if (lease is null) return new(0, 0, 1);
+            var result = await reconciler.ReconcileAsync(lease.ProtectedStageKeys, cancellationToken, maintenance.InterruptionToken).ConfigureAwait(false);
             telemetry.RecordProjectedSceneReconciliation(result);
             state.SetProjectedSceneBacklog(result.BacklogCount);
             return result;
