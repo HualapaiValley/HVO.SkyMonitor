@@ -189,7 +189,7 @@ public sealed class PathProgramsTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public void Recovery_RejectsAmbiguousSourceLayout()
     {
-        var locations = PathPrograms.Locations.Isolated("/fixture");
+        var locations = PathPrograms.Locations.Production();
         var hash = new string('a', 64);
         var set = new PathProgramSet("sha256:" + hash, "1.2.0",
         [
@@ -199,7 +199,7 @@ public sealed class PathProgramsTests
         ]);
         // Both layouts fit every recorded role, even though their unused shared bins differ.
         Assert.ThrowsExactly<InstallerException>(() =>
-            PathPrograms.SourceLayout(set, locations, locations with { SharedBin = "/other/bin" }));
+            PathPrograms.SourceLayout(set, locations with { SharedBin = "/other/bin" }));
     }
 
     [TestMethod]
@@ -207,6 +207,10 @@ public sealed class PathProgramsTests
     [DataRow("previous-only")]
     [DataRow("consecutive-image-only")]
     [DataRow("wrong-history")]
+    [DataRow("conflicting-history-version")]
+    [DataRow("conflicting-older-version")]
+    [DataRow("conflicting-predecessor")]
+    [DataRow("resolved-release")]
     [DataRow("changed-history")]
     [DataRow("unlisted-history")]
     [DataRow("unlisted-current-release")]
@@ -227,6 +231,7 @@ public sealed class PathProgramsTests
         var active = source.Manifest.Image;
         var previous = active with { ImageId = "sha256:" + new string('d', 64) };
         var manifest = source.Manifest with { PreviousImage = previous };
+        var other = active with { ImageId = "sha256:" + new string('e', 64) };
         var acquired = await ReleaseAcquirer.AcquireImageAsync(release.Folder, ReleaseImageSource.Registry, active.Architecture, token);
         Assert.IsNotNull(acquired);
         await ReleaseRecords.SettleAsync(paths, acquired, previous, token);
@@ -245,11 +250,33 @@ public sealed class PathProgramsTests
         {
             case "previous-only": File.Delete(history); break;
             case "consecutive-image-only":
-                manifest = manifest with { PreviousImage = active with { ImageId = "sha256:" + new string('e', 64) } };
+                manifest = manifest with { PreviousImage = other };
+                break;
+            case "conflicting-history-version":
+            case "conflicting-older-version":
+            case "conflicting-predecessor":
+            case "resolved-release":
+                var records = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(history, token),
+                    DeploymentJsonContext.Default.CameraAgentImageReleaseRecords)!;
+                var evidence = records.Records.Single();
+                if (scenario == "conflicting-history-version")
+                    evidence = evidence with { ReleaseVersion = "1.1.0" };
+                else
+                {
+                    evidence = evidence with { ImageId = other.ImageId };
+                    if (scenario != "resolved-release")
+                        await SafeFileSystem.WriteJsonAtomicAsync(Path.Combine(directory, $"path-programs-{other.ImageId[7..]}.json"),
+                            set with { ImageId = other.ImageId, Version = scenario == "conflicting-older-version" ? "1.1.0" : set.Version },
+                            DeploymentJsonContext.Default.PathProgramSet, token);
+                    if (scenario == "conflicting-predecessor")
+                        manifest = manifest with { PreviousImage = other };
+                }
+                await SafeFileSystem.WriteJsonAtomicAsync(history, records with { Records = [evidence] },
+                    DeploymentJsonContext.Default.CameraAgentImageReleaseRecords, token);
                 break;
             case "wrong-history":
                 await ReleaseRecords.SettleAsync(paths, acquired, active, token);
-                await ReleaseRecords.SettleAsync(paths, null, previous with { ImageId = "sha256:" + new string('e', 64) }, token);
+                await ReleaseRecords.SettleAsync(paths, null, other, token);
                 break;
             case "missing-image-set": File.Delete(image); break;
             case "conflicting-active-set":
@@ -281,7 +308,7 @@ public sealed class PathProgramsTests
         if (scenario == "unlisted-current-release")
             SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ReleaseRecords.CurrentFileName), "unlisted");
         Task<PathPrograms.RecoveryPlan> PlanAsync() => PathPrograms.PlanRecoveryAsync(root.Root, paths.InstanceRoot,
-            manifest, target, production, active.ImageId, inventory, token);
+            manifest, target, production, scenario == "resolved-release" ? other.ImageId : active.ImageId, inventory, token);
         if (scenario is "previous-only" or "consecutive-image-only")
         {
             var plan = await PlanAsync();
@@ -298,7 +325,16 @@ public sealed class PathProgramsTests
     [DataRow("user")]
     [DataRow("shared")]
     [DataRow("production-source")]
+    [DataRow("foreign-home")]
+    [DataRow("foreign-home-shared")]
+    [DataRow("mixed-homes")]
+    [DataRow("mixed-isolated-user")]
+    [DataRow("non-local-bin")]
+    [DataRow("relative-home")]
+    [DataRow("unnormalized-home")]
+    [DataRow("linked-home")]
     [DataRow("resolved-image")]
+    [DataRow("different-previous-hashes")]
     [DataRow("cache-after-recovery")]
     [DataRow("untrusted-folder")]
     [DataRow("linked-target")]
@@ -327,13 +363,27 @@ public sealed class PathProgramsTests
         var target = InstallationPaths.Create(root.Root, source.InstanceId, source.Manifest.Catalog.CatalogId);
         var from = PathPrograms.Locations.For(source.Paths, production);
         var to = PathPrograms.Locations.For(target, production);
-        var shared = scenario == "shared";
+        const string foreignBin = "/home/hvo-source-deployer/.local/bin";
+        var linkedHome = Path.Combine(source.Root, "linked-home");
+        if (scenario == "linked-home")
+            Directory.CreateSymbolicLink(linkedHome, Directory.CreateDirectory(Path.Combine(source.Root, "actual-home")).FullName);
+        from = scenario switch
+        {
+            "foreign-home" or "foreign-home-shared" or "mixed-homes" => PathPrograms.Locations.Production(foreignBin),
+            "mixed-isolated-user" => PathPrograms.Locations.Production(from.UserBin),
+            "non-local-bin" => PathPrograms.Locations.Production("/home/hvo-source-deployer/bin"),
+            "relative-home" => PathPrograms.Locations.Production("relative/.local/bin"),
+            "unnormalized-home" => PathPrograms.Locations.Production("/home/other/../deployer/.local/bin"),
+            "linked-home" => PathPrograms.Locations.Production(Path.Combine(linkedHome, ".local", "bin")),
+            _ => from
+        };
+        var shared = scenario is "shared" or "foreign-home-shared" or "mixed-homes";
         var stage = Path.Combine(target.OperationsRoot, "stage");
         var instance = Path.Combine(stage, "instance");
         var directory = Path.Combine(instance, "state", "deployment");
         var current = Path.Combine(directory, PathPrograms.RecordName);
         var resolved = scenario == "resolved-image";
-        var rollbackId = resolved ? source.Manifest.Image.ImageId : "sha256:" + new string('e', 64);
+        var rollbackId = resolved || scenario == "different-previous-hashes" ? source.Manifest.Image.ImageId : "sha256:" + new string('e', 64);
         var resolvedId = resolved ? "sha256:" + new string('d', 64) : source.Manifest.Image.ImageId;
         var retainedId = resolved ? resolvedId : rollbackId;
         var imageName = $"path-programs-{rollbackId[7..]}.json";
@@ -357,6 +407,17 @@ public sealed class PathProgramsTests
         await SafeFileSystem.WriteJsonAtomicAsync(rollback, set, DeploymentJsonContext.Default.PathProgramSet, token);
         var host = PathPrograms.Locations.Production();
         var publication = set with { ImageId = scenario == "wrong-current" ? rollbackId : source.Manifest.Image.ImageId };
+        if (scenario == "different-previous-hashes")
+            publication = publication with
+            {
+                Programs = set.Programs.Reverse().Select(program => program with { PreviousSha256 = null }).ToArray()
+            };
+        if (scenario == "mixed-homes")
+            publication = publication with
+            {
+                Programs = set.Programs.Select(program => program.Target == Path.Combine(foreignBin, "hvo-sky-install")
+                    ? program with { Target = "/home/other/.local/bin/hvo-sky-install" } : program).ToArray()
+            };
         if (scenario is "mixed-roles" or "mixed-records")
             publication = publication with
             {
@@ -388,6 +449,7 @@ public sealed class PathProgramsTests
             case "changed-record": await File.AppendAllTextAsync(rollback, " ", token); break;
         }
         if (scenario is "missing-cache" or "changed-cache" or "linked-cache" or "linked-record" or
+            "mixed-homes" or "mixed-isolated-user" or "non-local-bin" or "relative-home" or "unnormalized-home" or "linked-home" or
             "changed-record" or "wrong-current" or "wrong-image" or "foreign-role" or "mixed-roles" or "mixed-records" or "untrusted-folder")
         {
             await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync);
@@ -456,7 +518,7 @@ public sealed class PathProgramsTests
         await PathPrograms.SettleAsync(target, production, null, retainedId, token);
         Assert.AreEqual(content.Sha256, await PathPrograms.HashAsync(client, token));
         Assert.AreEqual(3, (await PathPrograms.ProjectAsync(target, token)).Count);
-        if (shared) Assert.AreEqual(content.Path, new FileInfo(sourceClient).LinkTarget);
+        if (scenario == "shared") Assert.AreEqual(content.Path, new FileInfo(sourceClient).LinkTarget);
     }
 
     private sealed class ProgramFixture : IDisposable

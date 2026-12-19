@@ -17,8 +17,9 @@ internal static partial class PathPrograms
             => paths.ProductRoot == productionRoot ? Production() : Isolated(paths.ProductRoot);
 
         internal static Locations Production()
-            => new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"),
-                "/usr/local/bin", SystemInstaller);
+            => Production(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"));
+
+        internal static Locations Production(string userBin) => new(userBin, "/usr/local/bin", SystemInstaller);
 
         internal static Locations Isolated(string root)
             => new(Path.Combine(root, "programs", "home", ".local", "bin"),

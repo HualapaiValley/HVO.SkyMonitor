@@ -44,6 +44,10 @@ public sealed partial class LifecycleContractTests
     [DataRow("no-records")]
     [DataRow("same-root")]
     [DataRow("image-only-upgrade")]
+    [DataRow("revisit-evicted")]
+    [DataRow("revisit-retained")]
+    [DataRow("revisit-evicted-then-next")]
+    [DataRow("revisit-retained-then-next")]
     public Task SiloReplacementPathOwnershipAllowsNormalUninstall(string scenario)
         => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: scenario);
 
@@ -56,6 +60,9 @@ public sealed partial class LifecycleContractTests
     [TestMethod]
     [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("active-hash")]
+    [DataRow("active-version")]
+    [DataRow("active-role")]
     [DataRow("foreign-saved")]
     [DataRow("substituted-current")]
     public Task SiloReplacementRefusesUnboundPathRecordsBeforeOpening(string scenario)
@@ -64,15 +71,47 @@ public sealed partial class LifecycleContractTests
     [TestMethod]
     [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public Task SiloReplacementAcceptsDifferentProductionRootsWithoutPublishingPrograms()
-        => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: "production-roots");
+    [DataRow("production-roots")]
+    [DataRow("production-foreign-user")]
+    [DataRow("production-foreign-shared")]
+    public Task SiloReplacementAcceptsDifferentProductionRootsWithoutPublishingPrograms(string scenario)
+        => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: scenario);
 
-    private static async Task<string[]> RecordProductionTargetsAsync(LifecycleFixture fixture)
+    private static async Task ContradictActiveSetAsync(LifecycleFixture fixture, string scenario)
+    {
+        var file = Path.Combine(fixture.Paths.DeploymentStateRoot, $"path-programs-{fixture.Manifest.Image.ImageId[7..]}.json");
+        var set = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(file), DeploymentJsonContext.Default.PathProgramSet)!;
+        var installer = set.Programs.First(program => program.Name == "hvo-sky-install");
+        var client = set.Programs.Single(program => program.Name == "hvo-sky");
+        Assert.AreNotEqual(installer.Sha256, client.Sha256);
+        var shared = PathPrograms.Locations.Isolated(fixture.Root).SharedBin;
+        var changed = scenario switch
+        {
+            "active-hash" => client with { Sha256 = installer.Sha256 },
+            "active-role" => client with { Target = Path.Combine(shared, client.Name) },
+            _ => client
+        };
+        await SafeFileSystem.WriteJsonAtomicAsync(file, set with
+        {
+            Version = scenario == "active-version" ? "1.1.0" : set.Version,
+            Programs = set.Programs.Select(program => program == client ? changed : program).ToArray()
+        }, DeploymentJsonContext.Default.PathProgramSet, CancellationToken.None);
+    }
+
+    private static async Task<(string[] Source, string[] Destination)> RecordProductionTargetsAsync(
+        LifecycleFixture fixture, string scenario)
     {
         // Keep publication inside the fixture. Only the two archived records name host paths.
-        var locations = PathPrograms.Locations.For(fixture.Paths, fixture.Root);
-        string[] targets = [Path.Combine(locations.UserBin, "hvo-sky"),
-            Path.Combine(locations.UserBin, "hvo-sky-install"), locations.MachineInstaller];
+        var locations = PathPrograms.Locations.Production();
+        var sourceBin = scenario == "production-roots" ? locations.UserBin : "/home/hvo-source-deployer/.local/bin";
+        if (scenario != "production-roots")
+            Assert.AreNotEqual(locations.UserBin, sourceBin);
+        string[] Targets(string bin) =>
+        [
+            Path.Combine(scenario == "production-foreign-shared" ? locations.SharedBin : bin, "hvo-sky"),
+            Path.Combine(bin, "hvo-sky-install"), locations.MachineInstaller
+        ];
+        var targets = Targets(sourceBin);
         var image = $"path-programs-{fixture.Manifest.Image.ImageId[7..]}.json";
         foreach (var name in new[] { PathPrograms.RecordName, image })
         {
@@ -82,7 +121,7 @@ public sealed partial class LifecycleContractTests
             await SafeFileSystem.WriteJsonAtomicAsync(file, set with { Programs = programs },
                 DeploymentJsonContext.Default.PathProgramSet, CancellationToken.None);
         }
-        return targets;
+        return (targets, Targets(locations.UserBin));
     }
 
     private static async Task<InstanceManifest> UpgradeWithoutReleaseAsync(LifecycleFixture fixture, ReleaseFixture release)
@@ -106,6 +145,63 @@ public sealed partial class LifecycleContractTests
         Assert.AreEqual(2, retained.Count);
         Assert.IsTrue(retained.All(program => program.Name == "hvo-sky-install"));
         return manifest;
+    }
+
+    private static async Task<(InstanceManifest Manifest, string PublicationId)> RevisitReleaseAsync(
+        LifecycleFixture fixture, bool evicted, bool subsequentUpgrade)
+    {
+        var token = CancellationToken.None;
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
+        var running = fixture.Manifest.Image;
+        var releases = new List<(string Version, string Reference, string Id)>();
+        foreach (var version in new[] { "1.2.0-dev.1", "1.2.0-dev.2", "1.2.0-dev.3" })
+        {
+            using var release = CandidateRelease(fixture, out var id, version: version);
+            await UpgradeAsync(fixture.Request(LifecycleOperationKind.Upgrade) with { Release = release.Folder }, id, id);
+            releases.Add((version, release.DigestReference, id));
+        }
+
+        // Release history holds C and B. Both A and B still have their own PATH set.
+        var (a, b, c) = (releases[0], releases[1], releases[2]);
+        Assert.IsNull(await ReleaseRecords.VersionOfAsync(fixture.Paths, a.Id, token));
+        Assert.AreEqual(b.Version, await ReleaseRecords.VersionOfAsync(fixture.Paths, b.Id, token));
+        var revisit = evicted ? a : b;
+        fixture.Runner.CandidateLabels["org.opencontainers.image.version"] = revisit.Version;
+        await UpgradeAsync(UpgradeRequest(fixture) with { ImageReference = revisit.Reference }, revisit.Reference, revisit.Id);
+        Assert.AreEqual(3, (await PathPrograms.ProjectAsync(fixture.Paths, token)).Count);
+
+        fixture.Runner.CandidateLabels.Clear();
+        await UpgradeAsync(UpgradeRequest(fixture), CandidateReference, CandidateImageId);
+        if (subsequentUpgrade)
+        {
+            var reference = "ghcr.io/example/cameraagent@sha256:" + new string('6', 64);
+            await UpgradeAsync(UpgradeRequest(fixture) with { ImageReference = reference }, reference, "sha256:" + new string('7', 64));
+        }
+        var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+        Assert.AreEqual(subsequentUpgrade ? CandidateImageId : revisit.Id, manifest.PreviousImage!.ImageId);
+        Assert.AreEqual(running.ImageId, manifest.Image.ImageId);
+        var directory = fixture.Paths.DeploymentStateRoot;
+        var history = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(Path.Combine(directory, ReleaseRecords.RecordsFileName), token),
+            DeploymentJsonContext.Default.CameraAgentImageReleaseRecords)!;
+        Assert.AreEqual(evicted ? c.Id : b.Id, history.Records.Single().ImageId);
+        var publication = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(Path.Combine(directory, PathPrograms.RecordName), token),
+            DeploymentJsonContext.Default.PathProgramSet)!;
+        Assert.AreEqual(revisit.Id, publication.ImageId);
+        Assert.AreEqual(revisit.Version, publication.Version);
+        var retained = await PathPrograms.ProjectAsync(fixture.Paths, token);
+        Assert.AreEqual(2, retained.Count);
+        Assert.IsTrue(retained.All(program => program.Name == "hvo-sky-install"));
+        return (manifest, revisit.Id);
+
+        async Task UpgradeAsync(LifecycleRequest request, string reference, string id)
+        {
+            fixture.Runner.ConfigureRuntime(fixture.Paths, running.ImmutableReference, running.ImageId,
+                reference, id, fixture.Uid, fixture.Gid);
+            var upgraded = await RunSiloLifecycleAsync(fixture, new FakeLifecycleClient(), request);
+            Assert.AreEqual("completed", upgraded.Outcome);
+            Assert.AreEqual(id, upgraded.Image!.ImageId);
+            running = upgraded.Image;
+        }
     }
 
     private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false,
@@ -196,16 +292,26 @@ public sealed partial class LifecycleContractTests
             await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result with { ComposeModelSha256 = archived.ComposeModelSha256 },
                 DeploymentJsonContext.Default.InstallationResult, token);
         }
-        var imageOnly = programScenario == "image-only-upgrade";
-        using var release = installPrograms ? ReleaseFixture.Create(archivePlatforms: imageOnly ? [] : null) : null;
+        var revisit = programScenario?.StartsWith("revisit-", StringComparison.Ordinal) == true;
+        var imageOnly = revisit || programScenario == "image-only-upgrade";
+        using var release = installPrograms && !revisit ? ReleaseFixture.Create(archivePlatforms: imageOnly ? [] : null) : null;
         if (release is not null)
             await PathPrograms.SettleAsync(fixture.Paths, InstallRequest.DefaultProductRoot, release.Folder, manifest.Image.ImageId, token);
         if (programScenario == "missing-cache")
             File.Delete(Directory.EnumerateFiles(Path.Combine(fixture.Paths.DeploymentStateRoot, "programs")).First());
-        var productionRoots = programScenario == "production-roots";
-        string[] hostTargets = productionRoots ? await RecordProductionTargetsAsync(fixture) : [];
+        var contradictory = programScenario is "active-hash" or "active-version" or "active-role";
+        if (contradictory)
+            await ContradictActiveSetAsync(fixture, programScenario!);
+        var productionRoots = programScenario?.StartsWith("production-", StringComparison.Ordinal) == true;
+        (string[] sourceTargets, string[] destinationTargets) = productionRoots
+            ? await RecordProductionTargetsAsync(fixture, programScenario!) : ([], []);
+        var hostTargets = sourceTargets.Union(destinationTargets).ToArray();
         var hostBefore = hostTargets.Select(NativeLinux.TryGetNodeIdentity).ToArray();
-        if (imageOnly)
+        var publicationId = manifest.Image.ImageId;
+        if (revisit)
+            (manifest, publicationId) = await RevisitReleaseAsync(fixture,
+                programScenario!.Contains("evicted", StringComparison.Ordinal), programScenario.EndsWith("-then-next", StringComparison.Ordinal));
+        else if (imageOnly)
             manifest = await UpgradeWithoutReleaseAsync(fixture, release!);
         using var cutoffFixture = fixture.WithManifest(manifest);
         var backup = await SealSiloFixtureAsync(cutoffFixture, vault, 50, token, rotated: true, baselineIngress: imageOnly);
@@ -373,11 +479,12 @@ public sealed partial class LifecycleContractTests
             var saved = Path.Combine(stage, "source-" + PathPrograms.RecordName);
             if (programScenario == "foreign-saved")
                 SafeFileSystem.WriteTextAtomic(saved, "foreign publication");
-            if (programScenario is "missing-cache" or "foreign-saved")
+            if (contradictory || programScenario is "missing-cache" or "foreign-saved")
             {
                 var before = FileSystemActivity.Snapshot(stage);
                 var invalidPrograms = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
                 Assert.Contains("PATH", invalidPrograms.Message, StringComparison.Ordinal);
+                Assert.IsFalse(File.Exists(Path.Combine(stage, "activation.json")));
                 Assert.IsFalse(Directory.Exists(target.InstanceRoot));
                 Assert.AreEqual(0, openings);
                 Assert.AreEqual(0, fencesWritten);
@@ -493,7 +600,7 @@ public sealed partial class LifecycleContractTests
                 Assert.AreNotEqual(fixture.Root, target.ProductRoot);
                 var image = Path.Combine(target.DeploymentStateRoot, $"path-programs-{completed.Image.ImageId[7..]}.json");
                 var set = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(image, token), DeploymentJsonContext.Default.PathProgramSet)!;
-                CollectionAssert.AreEquivalent(hostTargets, set.Programs.Select(program => program.Target).ToArray());
+                CollectionAssert.AreEquivalent(destinationTargets, set.Programs.Select(program => program.Target).ToArray());
                 CollectionAssert.AreEqual(hostBefore, hostTargets.Select(NativeLinux.TryGetNodeIdentity).ToArray());
                 Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, PathPrograms.RecordName)));
                 Assert.IsEmpty(await PathPrograms.ProjectAsync(target, token));
@@ -513,12 +620,16 @@ public sealed partial class LifecycleContractTests
             {
                 if (imageOnly)
                 {
-                    Assert.AreEqual(CandidateImageId, completed.Image.ImageId);
-                    Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, $"path-programs-{completed.Image.ImageId[7..]}.json")));
-                    Assert.IsNull(await ReleaseRecords.VersionOfAsync(target, completed.Image.ImageId, token));
-                    var previousId = completed.PreviousImage!.ImageId;
-                    Assert.IsTrue(File.Exists(Path.Combine(target.DeploymentStateRoot, $"path-programs-{previousId[7..]}.json")));
-                    await PathPrograms.VerifyRollbackAsync(target, InstallRequest.DefaultProductRoot, previousId, token);
+                    Assert.AreEqual(manifest.Image.ImageId, completed.Image.ImageId);
+                    Assert.AreEqual(manifest.PreviousImage!.ImageId, completed.PreviousImage!.ImageId);
+                    Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, ReleaseRecords.CurrentFileName)));
+                    foreach (var id in new[] { CandidateImageId, completed.Image.ImageId }.Distinct(StringComparer.Ordinal))
+                    {
+                        Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, $"path-programs-{id[7..]}.json")));
+                        Assert.IsNull(await ReleaseRecords.VersionOfAsync(target, id, token));
+                    }
+                    Assert.IsTrue(File.Exists(Path.Combine(target.DeploymentStateRoot, $"path-programs-{publicationId[7..]}.json")));
+                    await PathPrograms.VerifyRollbackAsync(target, InstallRequest.DefaultProductRoot, publicationId, token);
                     RecordChangedPause(target, "paused", "first-boot", 2);
                 }
                 else

@@ -63,10 +63,10 @@ internal static partial class PathPrograms
         SafeFileSystem.EnsureSafeExistingAncestors(directory);
         SafeFileSystem.EnsureSafeExistingAncestors(stage);
         var staged = instance != target.InstanceRoot;
-        var production = Locations.Production();
         var isolated = Locations.Isolated(source.ProductRoot);
         Locations? sourceLayout = null;
-        PathProgramSet? retainedPublication = null;
+        PathProgramSet? publication = null;
+        CameraAgentImageReleaseEvidence? historyRelease = null;
         var to = Locations.For(target, productionRoot);
         var entries = inventory.Where(entry => entry.Path.StartsWith(prefix, StringComparison.Ordinal))
             .ToDictionary(entry => entry.Path[prefix.Length..], StringComparer.Ordinal);
@@ -89,7 +89,7 @@ internal static partial class PathPrograms
             var (set, identity) = await ReadRecoveryRecordAsync(path, entries[name], DeploymentJsonContext.Default.PathProgramSet,
                 cancellationToken).ConfigureAwait(false);
             PinIdentity(identity);
-            var from = SourceLayout(set, production, isolated);
+            var from = SourceLayout(set, isolated);
             sourceLayout ??= from;
             if (sourceLayout != from)
                 throw InvalidRecovery();
@@ -104,24 +104,25 @@ internal static partial class PathPrograms
             if (!detached) expected.Add(name);
             if (current)
             {
+                publication = set;
                 if (set.ImageId != source.Image.ImageId)
-                {
-                    await RequireInstallerHistoryAsync(set).ConfigureAwait(false);
-                    retainedPublication = set;
-                }
+                    historyRelease = await RequireInstallerHistoryAsync(set).ConfigureAwait(false);
                 records.Add(new(original, saved, identity, null, null));
                 continue;
             }
 
-            // Settle writes the image record before publication. Only the previous-file
-            // hashes can change as it publishes the three commands.
-            if (retainedPublication?.ImageId == set.ImageId)
+            if (historyRelease?.ImageId == set.ImageId && historyRelease.ReleaseVersion != set.Version)
+                throw InvalidRecovery();
+
+            // Current is read first. Settle writes the image record before publication.
+            // Only previous-file hashes may differ, even for the active image.
+            if (publication?.ImageId == set.ImageId)
             {
-                if (retainedPublication.Version != set.Version || !set.Programs.All(program =>
-                        retainedPublication.Programs.Any(published => published.Name == program.Name &&
+                if (publication.Version != set.Version || !set.Programs.All(program =>
+                        publication.Programs.Any(published => published.Name == program.Name &&
                             published.Target == program.Target && published.Sha256 == program.Sha256)))
                     throw InvalidRecovery();
-                retainedPublication = null;
+                publication = null;
             }
             var desired = set with
             {
@@ -139,7 +140,7 @@ internal static partial class PathPrograms
             }
             records.Add(new(original, saved, identity, destination, desired));
         }
-        if (retainedPublication is not null)
+        if (publication is not null && publication.ImageId != source.Image.ImageId)
             throw InvalidRecovery();
         if (!expected.SetEquals(Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).OfType<string>().Where(IsRecord)))
             throw InvalidRecovery();
@@ -160,7 +161,7 @@ internal static partial class PathPrograms
 
         // An image-only change removes the client but leaves the last release's
         // publication record for maintenance. It cannot also have an active release set.
-        async Task RequireInstallerHistoryAsync(PathProgramSet publication)
+        async Task<CameraAgentImageReleaseEvidence?> RequireInstallerHistoryAsync(PathProgramSet retained)
         {
             bool HasSet(string id) => entries.ContainsKey(Path.GetFileName(ImageRecord(target, id)));
             if (HasSet(source.Image.ImageId) || HasSet(imageId) || entries.ContainsKey(ReleaseRecords.CurrentFileName) ||
@@ -173,21 +174,26 @@ internal static partial class PathPrograms
             {
                 // Without separate release evidence only the manifest's immediate
                 // predecessor can corroborate the image-bound PATH set.
-                if (previous != publication.ImageId || NativeLinux.TryGetNodeIdentity(historyPath) is not null)
+                if (previous != retained.ImageId || NativeLinux.TryGetNodeIdentity(historyPath) is not null)
                     throw InvalidRecovery();
-                return;
+                return null;
             }
 
-            // Consecutive image-only upgrades can put the last release further back
-            // than PreviousImage. Settlement keeps that one release in the history.
+            // ReleaseRecords keeps only two releases. Reusing an evicted image by
+            // digest restores its PATH set but leaves an unrelated release in history.
+            // A later image-only predecessor with no set leaves that publication intact.
             var (history, identity) = await ReadRecoveryRecordAsync(historyPath, entry,
                 DeploymentJsonContext.Default.CameraAgentImageReleaseRecords, cancellationToken).ConfigureAwait(false);
             PinIdentity(identity);
             if (history.SchemaVersion != DeploymentSchemaVersions.ImageReleaseRecords ||
                 history.Records is not [{ SchemaVersion: DeploymentSchemaVersions.ImageReleaseEvidence } release] ||
-                release.ImageId != publication.ImageId || release.ReleaseVersion != publication.Version ||
-                previous is not null && previous != publication.ImageId && HasSet(previous))
+                release.ImageId is not { Length: 71 } id || !id.StartsWith("sha256:", StringComparison.Ordinal) ||
+                !ReleaseManifest.Sha256Pattern().IsMatch(id[7..]) || !ProductVersion.IsValid(release.ReleaseVersion) ||
+                id == source.Image.ImageId || id == imageId ||
+                previous is not null && previous != retained.ImageId && HasSet(previous) ||
+                previous is null && id != retained.ImageId)
                 throw InvalidRecovery();
+            return release;
         }
 
         void PinIdentity(UnixNodeIdentity identity)
@@ -214,14 +220,46 @@ internal static partial class PathPrograms
 
     // The replacement policy identifies only the destination. Require one complete
     // supported source layout, never a union of individually acceptable paths.
-    internal static Locations SourceLayout(PathProgramSet set, Locations production, Locations isolated)
+    internal static Locations SourceLayout(PathProgramSet set, Locations isolated)
     {
         ValidateSet(set, locations: null);
-        var matchesProduction = set.Programs.All(program => Allowed(program, production));
         var matchesIsolated = set.Programs.All(program => Allowed(program, isolated));
-        if (matchesProduction == matchesIsolated)
+        if (!set.Programs.Any(static program => program.Name == "hvo-sky-install" && program.Target == SystemInstaller))
+            return matchesIsolated ? isolated : throw InvalidRecovery();
+
+        // The machine installer fixes the production layout. Its companion identifies
+        // the source user's bin even when the client was published in the shared bin.
+        var installer = set.Programs.Single(static program => program.Name == "hvo-sky-install" && program.Target != SystemInstaller);
+        var userBin = Path.GetDirectoryName(installer.Target);
+        if (matchesIsolated || userBin is null || userBin == isolated.UserBin ||
+            !userBin.EndsWith("/.local/bin", StringComparison.Ordinal))
             throw InvalidRecovery();
-        return matchesProduction ? production : isolated;
+        var production = Locations.Production(userBin);
+        if (!set.Programs.All(program => Allowed(program, production)))
+            throw InvalidRecovery();
+        foreach (var program in set.Programs)
+            RequireUnlinkedRole(program.Target);
+        return production;
+    }
+
+    // Foreign homes need not exist here. Never follow a local alias for a recorded role.
+    private static void RequireUnlinkedRole(string target)
+    {
+        var parent = NativeLinux.OpenDirectoryNoFollow("/");
+        try
+        {
+            foreach (var name in Path.GetDirectoryName(target)!.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (NativeLinux.TryGetNodeIdentityAt(parent, name) is null)
+                    return;
+                var child = NativeLinux.TryOpenDirectoryAt(parent, name) ?? throw InvalidRecovery();
+                parent.Dispose();
+                parent = child;
+            }
+            if (NativeLinux.TryGetNodeIdentityAt(parent, Path.GetFileName(target)) is { Type: not NativeLinux.RegularFileNodeType })
+                throw InvalidRecovery();
+        }
+        finally { parent.Dispose(); }
     }
 
     private static async Task<(T Record, UnixNodeIdentity Identity)> ReadRecoveryRecordAsync<T>(
