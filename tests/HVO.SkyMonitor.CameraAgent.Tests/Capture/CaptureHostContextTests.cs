@@ -110,6 +110,14 @@ public sealed class CaptureHostContextTests
                     .ConfigureAwait(false)).ConfigureAwait(false);
 
             Assert.IsNotNull(ingress.StageKey);
+            if (!retained)
+            {
+                await lifecycle.WaitForReconciliationRequestAsync(TimeSpan.FromSeconds(5), TimeProvider.System, CancellationToken.None)
+                    .ConfigureAwait(false);
+                using var cleanup = await lifecycle.AcquireReconciliationLeaseAsync(
+                    _ => ValueTask.FromResult<IReadOnlySet<string>>(new HashSet<string>()), CancellationToken.None).ConfigureAwait(false);
+                await staging.ReconcileAsync(cleanup!.ProtectedStageKeys, CancellationToken.None).ConfigureAwait(false);
+            }
             Assert.AreEqual(retained,
                 await staging.ReadAsync(ingress.StageKey!, CancellationToken.None).ConfigureAwait(false) is not null);
         }
@@ -156,8 +164,9 @@ public sealed class CaptureHostContextTests
 
         AssertOptionalStagingFailure(ingress, original, "storage-unavailable");
         Assert.AreEqual(0, staging.DeleteCount);
-        using var lease = await lifecycle.AcquireReconciliationLeaseAsync(CancellationToken.None).ConfigureAwait(false);
-        Assert.IsEmpty(lease.PendingStageKeys);
+        using var lease = await lifecycle.AcquireReconciliationLeaseAsync(
+                _ => ValueTask.FromResult<IReadOnlySet<string>>(new HashSet<string>()), CancellationToken.None).ConfigureAwait(false);
+        Assert.IsEmpty(lease!.ProtectedStageKeys);
         Assert.IsFalse(staging.StageExists);
     }
 
@@ -179,8 +188,9 @@ public sealed class CaptureHostContextTests
 
         AssertOptionalStagingFailure(ingress, original, "cancelled");
         Assert.IsFalse(ingress.ObservedCancellationRequested);
-        using var lease = await lifecycle.AcquireReconciliationLeaseAsync(CancellationToken.None).ConfigureAwait(false);
-        Assert.IsEmpty(lease.PendingStageKeys);
+        using var lease = await lifecycle.AcquireReconciliationLeaseAsync(
+                _ => ValueTask.FromResult<IReadOnlySet<string>>(new HashSet<string>()), CancellationToken.None).ConfigureAwait(false);
+        Assert.IsEmpty(lease!.ProtectedStageKeys);
         Assert.IsFalse(staging.StageExists);
     }
 
@@ -612,7 +622,7 @@ public sealed class CaptureHostContextTests
         public async ValueTask StageAsync(
             string stageKey, string sceneId, VisibleScene scene, CancellationToken cancellationToken)
         {
-            var registered = await lifecycle.RegisterPendingAsync(stageKey, cancellationToken).ConfigureAwait(false);
+            await lifecycle.RegisterPendingAsync(stageKey, cancellationToken).ConfigureAwait(false);
             try
             {
                 StageExists = true;
@@ -621,7 +631,7 @@ public sealed class CaptureHostContextTests
             finally
             {
                 StageExists = false;
-                if (registered) await lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
+                await lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
             }
         }
 
@@ -645,7 +655,7 @@ public sealed class CaptureHostContextTests
         public async ValueTask StageAsync(
             string stageKey, string sceneId, VisibleScene scene, CancellationToken cancellationToken)
         {
-            var registered = await lifecycle.RegisterPendingAsync(stageKey, cancellationToken).ConfigureAwait(false);
+            await lifecycle.RegisterPendingAsync(stageKey, cancellationToken).ConfigureAwait(false);
             try
             {
                 StageExists = true;
@@ -655,7 +665,7 @@ public sealed class CaptureHostContextTests
             finally
             {
                 StageExists = false;
-                if (registered) await lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
+                await lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
             }
         }
 

@@ -118,10 +118,13 @@ public sealed partial class RawCaptureIngressTests
     }
 
     /// <summary>A committed capture whose manifest names <paramref name="stageKey"/> in the stage schema this release writes.</summary>
-    private static async Task<(CameraModuleConfig Configuration, CaptureLoopSubmission Submission, RawCaptureReceipt Accepted)>
-        CommitSceneCaptureAsync(string root, string stageKey)
+    internal static async Task<(CameraModuleConfig Configuration, CaptureLoopSubmission Submission, RawCaptureReceipt Accepted)>
+        CommitSceneCaptureAsync(string root, string stageKey, int second = 9,
+            string stageSchema = StagedProjectedSceneDocument.CurrentSchemaVersion, long sequence = 1,
+            RawCaptureIngress? ingress = null, CameraModuleConfig? configuration = null)
     {
-        var submission = CreateSubmission(Timestamp(9), [9, 8, 7, 6]);
+        configuration ??= CreateConfiguration();
+        var submission = CreateSubmission(Timestamp(second), [9, 8, 7, 6]);
         var frame = submission.Result.Frame!;
         submission = submission with
         {
@@ -131,20 +134,20 @@ public sealed partial class RawCaptureIngressTests
                 {
                     Metadata = frame.Metadata with
                     {
+                        SourceId = configuration.ModuleType,
                         Scene = new SceneProvenance(
                             new string('B', 64), "rig-v1", "catalog", "1", new string('C', 64),
                             "EquidistantFisheye", "projection-v1", "astronomy-v1", "sensor-v1",
-                            ProjectedSceneStageSchemaVersion: StagedProjectedSceneDocument.CurrentSchemaVersion,
+                            ProjectedSceneStageSchemaVersion: stageSchema,
                             ProjectedSceneStageKey: stageKey, CatalogId: "test-catalog")
                     }
                 }
             }
         };
         // Seeded as the capture loop's producer leaves it, as OwnedStageKeys_AcceptsValidManifestReferenceFromNewerStageSchema does.
-        var configuration = CreateConfiguration();
         var ids = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission);
         var descriptor = RawCaptureDescriptorFactory.Create(configuration, submission,
-            new RawCaptureIdentity(configuration.AgentId!, 1, ids.CaptureId, ids.ArtifactId),
+            new RawCaptureIdentity(configuration.AgentId!, sequence, ids.CaptureId, ids.ArtifactId),
             PayloadChecksum.ComputeSha256(frame.PixelData.Span), DateTimeOffset.UtcNow);
         var files = new RawIngressFileStore(root, new NullRawIngressFaultInjector());
         var paths = files.GetPaths(descriptor.Timing.ExposureStartedUtc, ids.ArtifactId);
@@ -153,13 +156,14 @@ public sealed partial class RawCaptureIngressTests
         await files.PublishPayloadAsync(paths, frame.PixelData, CancellationToken.None).ConfigureAwait(false);
         await files.PublishSidecarAsync(paths, CaptureContractJson.Serialize(retained), CancellationToken.None).ConfigureAwait(false);
         RawCaptureReceipt accepted;
-        using (var ingress = CreateIngress(root, new RawIngressState(TimeProvider.System)))
+        using (var ownedIngress = ingress is null ? CreateIngress(root, new RawIngressState(TimeProvider.System)) : null)
         {
-            accepted = (await ingress.AcceptAsync(configuration, submission, CancellationToken.None).ConfigureAwait(false))!;
+            var publisher = ingress ?? ownedIngress!;
+            accepted = (await publisher.AcceptAsync(configuration, submission, CancellationToken.None).ConfigureAwait(false))!;
             // The committed record names the stage, so it is owned until its node consumes it.
-            Assert.IsTrue((await ingress.GetOwnedStageKeysAsync(CancellationToken.None).ConfigureAwait(false)).Contains(stageKey));
+            Assert.IsTrue((await publisher.GetOwnedStageKeysAsync(CancellationToken.None).ConfigureAwait(false)).Contains(stageKey));
         }
-        SqliteConnection.ClearAllPools();
+        if (ingress is null) SqliteConnection.ClearAllPools();
         // Processing reads the committed record, scene included.
         return (configuration, submission, accepted with { Manifest = accepted.Manifest with { Scene = retained.Scene } });
     }

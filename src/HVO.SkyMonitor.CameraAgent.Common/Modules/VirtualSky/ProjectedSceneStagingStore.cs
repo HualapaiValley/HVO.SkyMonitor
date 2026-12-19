@@ -129,6 +129,7 @@ internal sealed class ProjectedSceneStagingStore :
     private readonly string _cursorPath;
     private readonly ProjectedSceneStagingOptions _options;
     private readonly ProjectedSceneStageLifecycleCoordinator _lifecycle;
+    internal ProjectedSceneStageLifecycleCoordinator Lifecycle => _lifecycle;
     private readonly Func<CancellationToken, ValueTask>? _beforeNonLinuxPublish;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -226,7 +227,7 @@ internal sealed class ProjectedSceneStagingStore :
             scene = scene.WithObjectLimit(nextLimit);
         }
 
-        var registered = await _lifecycle.RegisterPendingAsync(stageKey, cancellationToken).ConfigureAwait(false);
+        await _lifecycle.RegisterPendingAsync(stageKey, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -234,7 +235,8 @@ internal sealed class ProjectedSceneStagingStore :
         }
         catch
         {
-            if (registered) await _lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
+            await _lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
+            _lifecycle.RequestReconciliation();
             throw;
         }
         return scene;
@@ -254,7 +256,12 @@ internal sealed class ProjectedSceneStagingStore :
                 throw new InvalidDataException("Projected-scene stage conflicts with existing capture geometry.");
             }
             var files = new DirectoryInfo(_root).EnumerateFiles("*.json", SearchOption.TopDirectoryOnly).ToArray();
-            if (files.Length >= _options.MaximumFileCount || files.Sum(static file => file.Length) + bytes.Length > _options.MaximumTotalBytes)
+            var totalBytes = files.Sum(static file => file.Length);
+            // Request as capacity approaches the hard limit, including unsuccessful writes.
+            if (files.Length + 1 >= _options.MaximumFileCount - _options.MaximumFileCount / 8 ||
+                totalBytes + bytes.Length >= _options.MaximumTotalBytes - _options.MaximumTotalBytes / 8)
+                _lifecycle.RequestReconciliation();
+            if (files.Length >= _options.MaximumFileCount || totalBytes + bytes.Length > _options.MaximumTotalBytes)
                 throw new IOException("Projected-scene staging capacity is exhausted.");
             var temporary = Path.Combine(_root, $".{stageKey}.{Guid.NewGuid():N}.tmp");
             // Native rename/link publication bypasses the managed filesystem adapter.
@@ -422,7 +429,10 @@ internal sealed class ProjectedSceneStagingStore :
                     SyncLinuxDirectory(directory);
                     return;
                 }
+                EnsureLinuxRegularFile(active);
+                if (RandomAccess.GetLength(active) > ProjectedSceneJson.MaximumPayloadBytes) return;
                 var activeBytes = await ReadBoundedHandleAsync(active, cancellationToken).ConfigureAwait(false);
+                if (!ProjectedSceneStageSchemaReader.CanReclaim(activeBytes)) return;
                 using var integrity = RetainedIntegrityLedger.BeginPublication(
                     Path.Combine(_root, activeName), Path.Combine(_root, completedName), activeBytes);
                 if (!TryRenameNoReplace(directory, activeName, completedName, out var exists))
@@ -447,7 +457,8 @@ internal sealed class ProjectedSceneStagingStore :
                 if (File.Exists(completedPath)) EnsurePhysicalFile(completedPath);
                 return;
             }
-            EnsurePhysicalFile(activePath);
+            var activeContent = await ReadBoundedFileAsync(activePath, cancellationToken, skipOversized: true).ConfigureAwait(false);
+            if (activeContent is null || !ProjectedSceneStageSchemaReader.CanReclaim(activeContent)) return;
             try
             {
                 RetainedFileMutations.Move(activePath, completedPath);
@@ -455,9 +466,8 @@ internal sealed class ProjectedSceneStagingStore :
             catch (IOException) when (File.Exists(completedPath))
             {
                 EnsurePhysicalFile(completedPath);
-                var activeBytes = await ReadBoundedFileAsync(activePath, cancellationToken).ConfigureAwait(false);
                 var completedBytes = await ReadBoundedFileAsync(completedPath, cancellationToken).ConfigureAwait(false);
-                if (activeBytes is null || completedBytes is null || !activeBytes.AsSpan().SequenceEqual(completedBytes))
+                if (completedBytes is null || !activeContent.AsSpan().SequenceEqual(completedBytes))
                     throw new InvalidDataException("Projected-scene completion marker conflicts with active evidence.");
                 RetainedFileMutations.Delete(activePath);
             }
@@ -481,8 +491,14 @@ internal sealed class ProjectedSceneStagingStore :
                 using var directory = OpenLinuxStageDirectory(create: false);
                 if (directory is not null)
                 {
-                    using var integrity = RetainedIntegrityLedger.BeginDelete(Path.Combine(_root, name));
-                    _ = LinuxUnlink(directory, name);
+                    using var completed = LinuxOpenAtFile(directory, name);
+                    if (completed is not null)
+                    {
+                        EnsureLinuxRegularFile(completed);
+                        if (!await ProjectedSceneStageSchemaReader.CanReclaimAsync(completed, cancellationToken).ConfigureAwait(false)) return;
+                        using var integrity = RetainedIntegrityLedger.BeginDelete(Path.Combine(_root, name));
+                        _ = LinuxUnlink(directory, name);
+                    }
                     SyncLinuxDirectory(directory);
                 }
                 return;
@@ -490,7 +506,7 @@ internal sealed class ProjectedSceneStagingStore :
             var path = Path.Combine(_root, name);
             EnsureAncestorChainHasNoLinks(_root);
             if (!File.Exists(path)) return;
-            EnsurePhysicalFile(path);
+            if (!await CanReclaimFileAsync(path, cancellationToken).ConfigureAwait(false)) return;
             RetainedFileMutations.Delete(path);
             RawIngressFileStore.SyncDirectory(_root);
         }
@@ -544,12 +560,6 @@ internal sealed class ProjectedSceneStagingStore :
                 var name = Path.GetFileName(entries[index]);
                 lastName = name;
                 inspected++;
-                if (IsCompletedMarker(name))
-                {
-                    DeleteEntry(name);
-                    deleted++;
-                    continue;
-                }
                 if (name.EndsWith(".tmp", StringComparison.Ordinal) && name.StartsWith('.'))
                 {
                     DeleteEntry(name);
@@ -557,34 +567,22 @@ internal sealed class ProjectedSceneStagingStore :
                     continue;
                 }
                 if (!name.EndsWith(".json", StringComparison.Ordinal)) continue;
-                var stageKey = name[..^5];
-                if (stageKey.Length != 64 || stageKey.Any(static value => !Uri.IsHexDigit(value)))
-                {
-                    DeleteEntry(name);
-                    deleted++;
+                var completed = IsCompletedMarker(name);
+                var stageKey = completed ? name[..^".completed.json".Length] : name[..^5];
+                if (!completed && ownedStageKeys.Contains(stageKey))
                     continue;
-                }
-                if (ownedStageKeys.Contains(stageKey))
-                    continue;
-                try
+                // Both unowned v1 evidence and debris are reclaimable. A future schema need not
+                // deserialize or validate as a v1 stage, even under a completion marker name.
+                if (!await CanReclaimFileAsync(entries[index], cancellationToken).ConfigureAwait(false)) continue;
+                if (interruptionToken.IsCancellationRequested)
                 {
-                    var bytes = await ReadBoundedFileAsync(entries[index], cancellationToken).ConfigureAwait(false);
-                    if (bytes is null) continue;
-                    var document = JsonSerializer.Deserialize<StagedProjectedSceneDocument>(bytes, SerializerOptions);
-                    if (document is null || document.StageKey != stageKey ||
-                        document.SchemaVersion != StagedProjectedSceneDocument.CurrentSchemaVersion ||
-                        !bytes.AsSpan().SequenceEqual(Serialize(document)) ||
-                        !string.Equals(document.StageIdentitySha256, ComputeIdentity(document), StringComparison.Ordinal))
-                        throw new InvalidDataException("Projected-scene stage identity is invalid.");
-                    ValidateSemanticIdentity(document);
-                    DeleteEntry(name);
-                    deleted++;
+                    // Retry this entry on resume. No physical mutation started.
+                    inspected--;
+                    lastName = offset == 0 ? cursor?.LastName : Path.GetFileName(entries[(start + offset - 1) % entries.Length]);
+                    break;
                 }
-                catch (Exception exception) when (exception is JsonException or InvalidDataException or ArgumentException)
-                {
-                    DeleteEntry(name);
-                    deleted++;
-                }
+                DeleteEntry(name);
+                deleted++;
             }
             remaining = Math.Max(0, remaining - inspected);
             WriteCursor(new ReconciliationCursor(lastName, remaining));
@@ -595,6 +593,14 @@ internal sealed class ProjectedSceneStagingStore :
         {
             _gate.Release();
         }
+    }
+
+    private async ValueTask<bool> CanReclaimFileAsync(string path, CancellationToken cancellationToken)
+    {
+        using var file = OpenStageFile(path);
+        if (file is null) return false;
+        if (OperatingSystem.IsLinux()) EnsureLinuxRegularFile(file);
+        return await ProjectedSceneStageSchemaReader.CanReclaimAsync(file, cancellationToken).ConfigureAwait(false);
     }
 
     private static bool IsCompletedMarker(string name)
@@ -718,51 +724,19 @@ internal sealed class ProjectedSceneStagingStore :
                 throw new UnauthorizedAccessException("Projected-scene staging path cannot contain links.");
     }
 
-    private async ValueTask<byte[]?> ReadBoundedFileAsync(string path, CancellationToken cancellationToken)
+    private SafeFileHandle? OpenStageFile(string path)
     {
-        if (OperatingSystem.IsLinux())
-        {
-            var fileName = Path.GetFileName(path);
-            try
-            {
-                using var sceneHandle = OpenLinuxStageDirectory(create: false);
-                if (sceneHandle is null) return null;
-                using var fileHandle = LinuxOpenAtFile(sceneHandle, fileName);
-                if (fileHandle is null) return null;
-                return await ReadBoundedHandleAsync(fileHandle, cancellationToken).ConfigureAwait(false);
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return null;
-            }
-        }
         try
         {
+            if (OperatingSystem.IsLinux())
+            {
+                using var directory = OpenLinuxStageDirectory(create: false);
+                return directory is null ? null : LinuxOpenAtFile(directory, Path.GetFileName(path));
+            }
             EnsureAncestorChainHasNoLinks(Path.GetDirectoryName(path)!);
             EnsurePhysicalFile(path);
-        }
-        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return null;
-        }
-        try
-        {
-            using var stream = File.Open(path, new FileStreamOptions
-            {
-                Mode = FileMode.Open,
-                Access = FileAccess.Read,
-                Share = FileShare.Read,
-                BufferSize = 64 * 1024,
-                Options = FileOptions.Asynchronous | FileOptions.SequentialScan
-            });
-            if (stream.Length is < 1 or > ProjectedSceneJson.MaximumPayloadBytes)
-                throw new InvalidDataException("Projected-scene stage exceeds its payload bound.");
-            var length = checked((int)stream.Length);
-            var bytes = GC.AllocateUninitializedArray<byte>(length);
-            await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
-            if (stream.Length != length || stream.ReadByte() != -1)
-                throw new InvalidDataException("Projected-scene stage changed while it was read.");
-            return bytes;
+            return File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -770,11 +744,18 @@ internal sealed class ProjectedSceneStagingStore :
         }
     }
 
-    private static async ValueTask<byte[]> ReadBoundedHandleAsync(
-        SafeFileHandle handle,
-        CancellationToken cancellationToken)
+    private async ValueTask<byte[]?> ReadBoundedFileAsync(
+        string path, CancellationToken cancellationToken, bool skipOversized = false)
     {
-        EnsureLinuxRegularFile(handle);
+        using var file = OpenStageFile(path);
+        if (file is null) return null;
+        if (skipOversized && RandomAccess.GetLength(file) > ProjectedSceneJson.MaximumPayloadBytes) return null;
+        return await ReadBoundedHandleAsync(file, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<byte[]> ReadBoundedHandleAsync(SafeFileHandle handle, CancellationToken cancellationToken)
+    {
+        if (OperatingSystem.IsLinux()) EnsureLinuxRegularFile(handle);
         var lengthValue = RandomAccess.GetLength(handle);
         if (lengthValue is < 1 or > ProjectedSceneJson.MaximumPayloadBytes)
             throw new InvalidDataException("Projected-scene stage exceeds its payload bound.");
@@ -788,7 +769,7 @@ internal sealed class ProjectedSceneStagingStore :
             if (read == 0) throw new EndOfStreamException("Projected-scene stage ended during bounded read.");
             offset += read;
         }
-        if (RandomAccess.GetLength(handle) != length)
+        if (RandomAccess.GetLength(handle) != lengthValue)
             throw new InvalidDataException("Projected-scene stage changed while it was read.");
         return bytes;
     }

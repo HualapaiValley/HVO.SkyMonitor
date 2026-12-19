@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -50,6 +51,7 @@ internal sealed partial class RawCaptureIngress :
     // count it read before it ran, so a request made while it ran still needs another pass.
     private long _reconciliationRequests = 1;
     private long _reconciledRequests;
+    private readonly ConcurrentQueue<(ProjectedSceneStageLifecycleCoordinator Lifecycle, string Key)> _deferredStages = new();
     private bool _journalValidated;
     private bool _evidenceUnavailable;
     private bool _capacityRevalidationRequired;
@@ -101,7 +103,7 @@ internal sealed partial class RawCaptureIngress :
         _laneTelemetry = laneTelemetry;
         _captureTraceStore = captureTraceStore;
         _projectedSceneStaging = projectedSceneStaging;
-        _projectedSceneLifecycle = projectedSceneLifecycle;
+        _projectedSceneLifecycle = projectedSceneLifecycle ?? (projectedSceneStaging as ProjectedSceneStagingStore)?.Lifecycle;
         _graphOperations = graphOperations;
         _processingStore = processingStore;
         _silo = silo;
@@ -144,7 +146,8 @@ internal sealed partial class RawCaptureIngress :
             InvalidateEvidence,
             centeredProductChanges,
             processingStore is null ? null : processingStore.NotifyLiveAstrometryPublished,
-            siloArtifacts);
+            siloArtifacts,
+            _projectedSceneLifecycle is null ? null : _projectedSceneLifecycle.RequestReconciliation);
     }
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
@@ -204,6 +207,8 @@ internal sealed partial class RawCaptureIngress :
                 // in this process runs again only if it left work for later or a failure invalidated it since.
                 var requests = Interlocked.Read(ref _reconciliationRequests);
                 var reconcileRaw = requests != Volatile.Read(ref _reconciledRequests);
+                // Only this initializer consumes registrations. A later handoff requests its own raw pass.
+                var deferredStages = reconcileRaw ? _deferredStages.Count : 0;
                 var siloIntents = reconcileRaw ? await ReadSiloRawIntentsAsync(cancellationToken).ConfigureAwait(false) : null;
                 var reconciliation = reconcileRaw
                     ? await new RawIngressReconciler(
@@ -220,6 +225,14 @@ internal sealed partial class RawCaptureIngress :
                 {
                     foreach (var (artifactId, _) in siloIntents) ReleaseSiloRawIntent(artifactId);
                 }
+                await _journal.InitializeStageExceptionsAsync(waitToken).ConfigureAwait(false);
+                if (reconciliation.MaintenanceDeferred == 0)
+                {
+                    // Recovery committed the sidecar or settled its debris. Resolving through the coordinator
+                    // also protects the key in every owner snapshot that started before that commit.
+                    for (var i = 0; i < deferredStages && _deferredStages.TryDequeue(out var stage); i++)
+                        await stage.Lifecycle.ResolvePendingAsync(stage.Key).ConfigureAwait(false);
+                }
                 var projectedSceneBacklog = 0;
                 var heldBy = HeldBy();
                 if (reconciliation.MaintenanceDeferred > 0)
@@ -227,7 +240,7 @@ internal sealed partial class RawCaptureIngress :
                     _logger.MaintenanceHeld("Raw-ingress evidence quarantine", heldBy);
                 }
                 var stagesHeld = false;
-                if (_projectedSceneStaging is not null && _silo is null)
+                if (_projectedSceneStaging is not null)
                 {
                     // Stage cleanup deletes unowned stages, so it runs only under the maintenance barrier, as the
                     // background reconciliation does.
@@ -242,22 +255,26 @@ internal sealed partial class RawCaptureIngress :
                         using var stageInterruption = CancellationTokenSource.CreateLinkedTokenSource(waitToken, maintenance.InterruptionToken);
                         try
                         {
-                            using var stageLease = _projectedSceneLifecycle is null
-                                ? null
-                                : await _projectedSceneLifecycle.AcquireReconciliationLeaseAsync(stageInterruption.Token).ConfigureAwait(false);
-                            var ownedStageKeys = await GetOwnedStageKeysAsync(stageInterruption.Token).ConfigureAwait(false);
-                            var protectedStageKeys = new HashSet<string>(ownedStageKeys, StringComparer.Ordinal);
-                            if (stageLease is not null) protectedStageKeys.UnionWith(stageLease.PendingStageKeys);
-                            var staged = await _projectedSceneStaging.ReconcileAsync(
-                                protectedStageKeys, cancellationToken, stageInterruption.Token).ConfigureAwait(false);
-                            projectedSceneBacklog = staged.BacklogCount;
-                            reconciliation = reconciliation with { ProjectedSceneStageBacklog = projectedSceneBacklog };
+                            var lifecycle = _projectedSceneLifecycle
+                                ?? throw new InvalidOperationException("Projected-scene startup reconciliation requires a lifecycle coordinator.");
+                            using var stageLease = await lifecycle.AcquireReconciliationLeaseAsync(
+                                GetOwnedStageKeysAsync, stageInterruption.Token).ConfigureAwait(false);
+                            projectedSceneBacklog = stageLease is null ? 1 :
+                                (await _projectedSceneStaging.ReconcileAsync(
+                                    stageLease.ProtectedStageKeys, cancellationToken, stageInterruption.Token).ConfigureAwait(false)).BacklogCount;
                             stagesHeld = stageInterruption.IsCancellationRequested;
                         }
                         catch (OperationCanceledException) when (stageInterruption.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                         {
                             stagesHeld = true;
                         }
+                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
+                            InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
+                        {
+                            _logger.ProjectedSceneStageReconciliationFailed(exception);
+                            projectedSceneBacklog = 1;
+                        }
+                        reconciliation = reconciliation with { ProjectedSceneStageBacklog = projectedSceneBacklog };
                     }
                 }
                 // Whatever was held runs again once capture admission opens (CaptureMaintenanceGate.CaptureRunning).
@@ -365,36 +382,8 @@ internal sealed partial class RawCaptureIngress :
         }
     }
 
-    /// <summary>
-    /// The projected-scene stages a committed capture still needs. A stage its capture's projected-scene node has
-    /// durably consumed is the one that node's post-commit cleanup removes; while capture is paused that cleanup is
-    /// deferred in memory, and a restart forgets it, so the node's completion releases the stage here instead and stage
-    /// reconciliation, which runs only under the capture maintenance barrier, reclaims it once capture runs. A snapshot
-    /// restore rewinds the node with this journal, so a stage the restored node has not consumed stays owned.
-    /// </summary>
-    public async ValueTask<IReadOnlySet<string>> GetOwnedStageKeysAsync(
-        CancellationToken cancellationToken)
-    {
-        var consumed = await _journal.ReadCompletedCanonicalSceneCapturesAsync(cancellationToken).ConfigureAwait(false);
-        var owned = new HashSet<string>(StringComparer.Ordinal);
-        await foreach (var entry in _journal.EnumerateAsync(cancellationToken).ConfigureAwait(false))
-        {
-            if (!string.Equals(entry.State, "committed", StringComparison.Ordinal)) continue;
-            var parsed = CaptureContractJson.ParseManifest(entry.ManifestJson);
-            if (parsed.IsValid && parsed.Document?.Manifest is
-                {
-                    Scene: { ProjectedSceneStageKey: { Length: 64 } stageKey } scene
-                } manifest && stageKey.All(Uri.IsHexDigit))
-            {
-                // Released exactly as the post-commit cleanup removes: only a stage in the schema this release stages.
-                if (scene.ProjectedSceneStageSchemaVersion == StagedProjectedSceneDocument.CurrentSchemaVersion &&
-                    consumed.Contains(manifest.Descriptor.Capture.CaptureId.ToString("N")))
-                    continue;
-                owned.Add(stageKey);
-            }
-        }
-        return owned;
-    }
+    public async ValueTask<IReadOnlySet<string>> GetOwnedStageKeysAsync(CancellationToken cancellationToken)
+        => await _journal.ReadOwnedStageKeysAsync(cancellationToken).ConfigureAwait(false);
 
     async ValueTask<RawCaptureGraphBinding?> IRawCaptureIngress.PrepareGraphBindingAsync(
         CameraModuleConfig configuration,
@@ -1039,6 +1028,13 @@ internal sealed partial class RawCaptureIngress :
         SetAvailabilityPreservingTotals(RawIngressAvailability.Unhealthy, "committed-evidence-unavailable");
         _telemetry.RecordFailure("processing", "evidence-unavailable");
         _logger.RawIngressRefused("processing", "evidence-unavailable");
+        RequireReconciliation();
+    }
+
+    internal void DeferStageResolution(ProjectedSceneStageLifecycleCoordinator lifecycle, string key)
+    {
+        _deferredStages.Enqueue((lifecycle, key));
+        // A concurrent initialization may have already taken its snapshot, or the publication probe itself failed.
         RequireReconciliation();
     }
 

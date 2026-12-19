@@ -180,7 +180,7 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
     }
 
     [TestMethod]
-    public async Task ReconcileLease_BlocksConcurrentStageRegistrationUntilSnapshotAndScanComplete()
+    public async Task ReconcileLease_BlocksConcurrentStageRegistrationDuringDeletion()
     {
         using var lifecycle = new ProjectedSceneStageLifecycleCoordinator();
         var owners = new MutableOwnerProvider();
@@ -198,7 +198,7 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
         Assert.IsFalse(register.IsCompleted);
         reconciler.Release.SetResult();
         await reconcile.ConfigureAwait(false);
-        Assert.IsTrue(await register.ConfigureAwait(false));
+        await register.ConfigureAwait(false);
         owners.Keys.Add(stageKey);
         await lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
 
@@ -206,6 +206,78 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
         await service.ReconcileOnceAsync(CancellationToken.None).ConfigureAwait(false);
         CollectionAssert.Contains(reconciler.LastProtectedKeys.ToArray(), stageKey);
         Assert.IsTrue(lifecycle.GateHoldDuration > TimeSpan.Zero);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ReconcileOnceAsync_BlockedSnapshotKeepsInterleavedCommitAndHonorsPause(bool pauseDuringRead)
+    {
+        using var hold = new Capture.MaintenanceHoldRoot();
+        using var admission = await hold.AdmissionAsync(paused: false).ConfigureAwait(false);
+        var stageRoot = Path.Combine(hold.Path, "staging", "projected-scenes");
+        Directory.CreateDirectory(stageRoot);
+        var orphan = Path.Combine(stageRoot, $"{new string('A', 64)}.json");
+        await File.WriteAllTextAsync(orphan, "debris").ConfigureAwait(false);
+
+        using var lifecycle = new ProjectedSceneStageLifecycleCoordinator();
+        using var store = new ProjectedSceneStagingStore(Microsoft.Extensions.Options.Options.Create(
+            new HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions { RawIngressRoot = hold.Path }), lifecycle);
+        var state = new RawIngressState(TimeProvider.System);
+        using var ingress = RawIngress.RawCaptureIngressTests.CreateIngress(hold.Path, state);
+        await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+        var owners = new BlockedOwnerProvider(ingress);
+        using var telemetry = new RawIngressTelemetry(state);
+        using var service = new ProjectedSceneStageReconciliationService(
+            ingress, owners, store, state, telemetry, TimeProvider.System, lifecycle,
+            NullLogger<ProjectedSceneStageReconciliationService>.Instance, admission);
+        var token = CancellationToken.None;
+        var timeout = TimeSpan.FromSeconds(5);
+        var key = new string('B', 64);
+        var scene = await ProjectedSceneStagingStoreTests.CreateSceneAsync(DateTimeOffset.UnixEpoch, 10).ConfigureAwait(false);
+
+        var pass = service.ReconcileOnceAsync(token).AsTask();
+        try
+        {
+            await owners.Entered.Task.WaitAsync(timeout).ConfigureAwait(false);
+            // StageAsync registers before writing. Publish durable ownership after the provider captured its view.
+            await store.StageAsync(key, new string('C', 64), scene, token).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+            await RawIngress.RawCaptureIngressTests.CommitSceneCaptureAsync(hold.Path, key, ingress: ingress).WaitAsync(timeout).ConfigureAwait(false);
+            await lifecycle.ResolvePendingAsync(key).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+
+            if (pauseDuringRead)
+            {
+                var pause = admission.PauseAsync("stage-read-pause", null, "test", null, token);
+                await owners.Interrupted.Task.WaitAsync(timeout).ConfigureAwait(false);
+                owners.Release.TrySetResult();
+                await pause.WaitAsync(timeout).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            owners.Release.TrySetResult();
+            await pass.WaitAsync(timeout).ConfigureAwait(false);
+        }
+
+        Assert.IsTrue(File.Exists(Path.Combine(stageRoot, key + ".json")));
+        Assert.AreEqual(pauseDuringRead, File.Exists(orphan));
+    }
+
+    [TestMethod]
+    public async Task PendingStage_SameKeyRemainsProtectedUntilBothRegistrationsResolve()
+    {
+        using var lifecycle = new ProjectedSceneStageLifecycleCoordinator();
+        var key = new string('F', 64);
+        await lifecycle.RegisterPendingAsync(key, CancellationToken.None).ConfigureAwait(false);
+        await lifecycle.RegisterPendingAsync(key, CancellationToken.None).ConfigureAwait(false);
+        await lifecycle.ResolvePendingAsync(key).ConfigureAwait(false);
+        using (var first = await lifecycle.AcquireReconciliationLeaseAsync(
+            _ => ValueTask.FromResult<IReadOnlySet<string>>(new HashSet<string>()), CancellationToken.None).ConfigureAwait(false))
+            Assert.Contains(key, first!.ProtectedStageKeys);
+        await lifecycle.ResolvePendingAsync(key).ConfigureAwait(false);
+        using var second = await lifecycle.AcquireReconciliationLeaseAsync(
+            _ => ValueTask.FromResult<IReadOnlySet<string>>(new HashSet<string>()), CancellationToken.None).ConfigureAwait(false);
+        Assert.IsEmpty(second!.ProtectedStageKeys);
     }
 
     [TestMethod]
@@ -258,6 +330,22 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
             IReadOnlySet<string> ownedStageKeys,
             CancellationToken cancellationToken,
             CancellationToken interruptionToken = default) => ValueTask.FromResult(_results.Dequeue());
+    }
+
+    internal sealed class BlockedOwnerProvider(IProjectedSceneStageOwnerProvider inner) : IProjectedSceneStageOwnerProvider
+    {
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask<IReadOnlySet<string>> GetOwnedStageKeysAsync(CancellationToken cancellationToken)
+        {
+            var snapshot = await inner.GetOwnedStageKeysAsync(cancellationToken).ConfigureAwait(false);
+            using var interruption = cancellationToken.Register(() => Interrupted.TrySetResult());
+            Entered.TrySetResult();
+            await Release.Task.ConfigureAwait(false);
+            return snapshot;
+        }
+
+        internal TaskCompletionSource Interrupted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class MutableOwnerProvider : IProjectedSceneStageOwnerProvider

@@ -2767,7 +2767,9 @@ public sealed partial class ProcessingGraphOperationsTests
                     WithSceneProvenance(CreateSubmission(0, CameraPixelFormat.Mono16), sceneId, stageKey),
                     CancellationToken.None).ConfigureAwait(false);
                 Assert.IsNotNull(receipt);
+                await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().ResolvePendingAsync(stageKey).ConfigureAwait(false);
                 await CompleteLiveAsync(provider, configuration).ConfigureAwait(false);
+                await ReconcileCommittedSceneStagesAsync(provider, CancellationToken.None).ConfigureAwait(false);
                 captureId = receipt.Manifest.Descriptor.Capture.CaptureId;
                 artifactId = receipt.Manifest.Descriptor.Artifact.ArtifactId;
                 revisionId = registry.ActiveRevisionId;
@@ -3258,6 +3260,12 @@ public sealed partial class ProcessingGraphOperationsTests
         }
     }
 
+    internal static async Task ReconcileCommittedSceneStagesAsync(IServiceProvider provider, CancellationToken cancellationToken)
+    {
+        using var reconciler = ActivatorUtilities.CreateInstance<ProjectedSceneStageReconciliationService>(provider);
+        await reconciler.ReconcileOnceAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private sealed record ProjectedSceneLiveCapture(
         Guid CaptureId, Guid ArtifactId, string RevisionId, string OutputIdentity, string PayloadRelativePath, string SidecarRelativePath);
 
@@ -3276,7 +3284,10 @@ public sealed partial class ProcessingGraphOperationsTests
             WithSceneProvenance(CreateSubmission(0, CameraPixelFormat.Mono16), sceneId, stageKey),
             CancellationToken.None).ConfigureAwait(false);
         Assert.IsNotNull(receipt);
+        // This fixture writes directly to ingress. Release the pending registration as CaptureHostContext does.
+        await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().ResolvePendingAsync(stageKey).ConfigureAwait(false);
         await CompleteLiveAsync(provider, configuration).ConfigureAwait(false);
+        await ReconcileCommittedSceneStagesAsync(provider, CancellationToken.None).ConfigureAwait(false);
         Assert.IsNull(await provider.GetRequiredService<IProjectedSceneStagingReader>()
             .ReadAsync(stageKey, CancellationToken.None).ConfigureAwait(false));
         var outputs = ReadProjectedSceneOutputs(root, receipt.Manifest.Descriptor.Capture.CaptureId);

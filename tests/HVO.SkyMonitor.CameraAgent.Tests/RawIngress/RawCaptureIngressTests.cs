@@ -3252,7 +3252,7 @@ public sealed partial class RawCaptureIngressTests
             JsonSerializer.SerializeToUtf8Bytes(new { ArtifactId = artifactId, ExposureStartedUtc = exposureStartedUtc }));
     }
 
-    private static RawCaptureIngress CreateIngress(
+    internal static RawCaptureIngress CreateIngress(
         string root,
         RawIngressState state,
         IRawIngressFaultInjector? faultInjector = null,

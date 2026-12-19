@@ -1,11 +1,12 @@
 using System.Diagnostics;
+using System.Threading.Channels;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 
 public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timeProvider = null) : IDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly HashSet<string> _pending = new(StringComparer.Ordinal);
+    private readonly ProjectedScenePendingRegistrations _pending = new();
     private long _gateHoldTicks;
 
     internal TimeSpan GateHoldDuration => TimeSpan.FromTicks(Interlocked.Read(ref _gateHoldTicks));
@@ -92,6 +93,60 @@ public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timePr
 
     public void Dispose() => _gate.Dispose();
 
+    private readonly Channel<bool> _reconciliationWake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+    {
+        FullMode = BoundedChannelFullMode.DropWrite,
+        SingleReader = true
+    });
+
+    internal void RequestReconciliation() => _reconciliationWake.Writer.TryWrite(true);
+
+    internal void ConsumeReconciliationRequest() => _reconciliationWake.Reader.TryRead(out _);
+
+    internal async ValueTask WaitForReconciliationRequestAsync(TimeSpan delay, TimeProvider clock, CancellationToken stoppingToken)
+    {
+        using var timeout = new CancellationTokenSource(delay, clock);
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, stoppingToken);
+        try
+        {
+            await _reconciliationWake.Reader.ReadAsync(wait.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !stoppingToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    internal async ValueTask<ReconciliationLease?> AcquireReconciliationLeaseAsync(
+        Func<CancellationToken, ValueTask<IReadOnlySet<string>>> readOwners,
+        CancellationToken cancellationToken)
+    {
+        // A capture may register, publish and resolve while SQLite is reading. The observer protects
+        // that key even if neither the database snapshot nor the final pending set contains it.
+        using var snapshot = _pending.BeginSnapshot();
+        var owned = await readOwners(cancellationToken).ConfigureAwait(false);
+        var protectedKeys = new HashSet<string>(owned, StringComparer.Ordinal);
+        var lease = await AcquireReconciliationLeaseAsync(cancellationToken).ConfigureAwait(false);
+        var handedOff = false;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (snapshot.Overflowed)
+            {
+                RequestReconciliation();
+                return null;
+            }
+            snapshot.Protect(protectedKeys);
+            protectedKeys.UnionWith(lease.ProtectedStageKeys);
+            lease.ProtectedStageKeys = protectedKeys;
+            handedOff = true;
+            return lease;
+        }
+        finally
+        {
+            if (!handedOff) lease.Dispose();
+        }
+    }
+
     internal sealed class ReconciliationLease : IDisposable
     {
         private ProjectedSceneStageLifecycleCoordinator? _owner;
@@ -103,11 +158,11 @@ public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timePr
             long started)
         {
             _owner = owner;
-            PendingStageKeys = pendingStageKeys;
+            ProtectedStageKeys = pendingStageKeys;
             _started = started;
         }
 
-        internal IReadOnlySet<string> PendingStageKeys { get; }
+        internal IReadOnlySet<string> ProtectedStageKeys { get; set; }
 
         public void Dispose()
         {

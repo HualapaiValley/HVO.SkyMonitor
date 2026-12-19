@@ -31,10 +31,9 @@ public sealed class ProjectedSceneCleanupRestartTests
         var restarting = false;
         var host = await CameraAgentKestrelFixture.CreateAsync(services =>
         {
-            // Drive reconciliation explicitly so the marker can be inspected before the restart pass.
+            // Exercise startup reconciliation without a hosted pass racing the injected cleanup cancellation.
             var reconcile = services.Single(service => service.ImplementationType == typeof(ProjectedSceneStageReconciliationService));
             services.Remove(reconcile);
-            services.AddSingleton<ProjectedSceneStageReconciliationService>();
             if (restarting)
             {
                 var capture = services.Single(service => service.ServiceType == typeof(IHostedService) &&
@@ -84,24 +83,11 @@ public sealed class ProjectedSceneCleanupRestartTests
         restarting = true;
         await host.RestartAsync().ConfigureAwait(false);
 
-        Assert.AreEqual(captureId, await ReadStageCaptureAsync(host.Root, stageKey, token).ConfigureAwait(false));
-        Assert.AreEqual(markerHash, await ReadMarkerHashAsync().ConfigureAwait(false));
-        TestContext.WriteLine($"after restart capture={captureId:D} persisted_marker={marker} sha256={markerHash}");
-
         var ingress = host.Services.GetRequiredService<IRawCaptureIngress>();
         while (!await ingress.InitializeForOperationsAsync(token).ConfigureAwait(false))
             await Task.Delay(50, token).ConfigureAwait(false);
 
-        var reconciler = host.Services.GetRequiredService<ProjectedSceneStageReconciliationService>();
-        ProjectedSceneStageReconciliationResult result;
-        do
-        {
-            result = await reconciler.ReconcileOnceAsync(token).ConfigureAwait(false);
-            if (File.Exists(Path.Combine(host.Root, marker)))
-                await Task.Delay(50, token).ConfigureAwait(false);
-        } while (File.Exists(Path.Combine(host.Root, marker)));
-
-        Assert.IsGreaterThan(0, result.Deleted);
+        Assert.AreEqual(captureId, await ReadStageCaptureAsync(host.Root, stageKey, token).ConfigureAwait(false));
         Assert.IsFalse(File.Exists(Path.Combine(host.Root, stage)));
         Assert.IsFalse(File.Exists(Path.Combine(host.Root, marker)));
         var retained = await ReadCaptureAsync().ConfigureAwait(false);
@@ -111,7 +97,7 @@ public sealed class ProjectedSceneCleanupRestartTests
         Assert.AreEqual(projectedScene, retainedProducts.Single(product => product.NodeId == "ProjectedScene"));
         Assert.AreEqual(beforeProduct, await ReadArtifactHashAsync(projectedScene.ArtifactId).ConfigureAwait(false));
         Assert.AreEqual(beforeRaw, await ReadArtifactHashAsync(raw.ArtifactId).ConfigureAwait(false));
-        TestContext.WriteLine($"after retry marker_present=false stage_present=false inspected={result.Inspected} deleted={result.Deleted} raw_and_product_sha256_unchanged=true");
+        TestContext.WriteLine($"after startup reconciliation marker_present=false stage_present=false raw_and_product_sha256_unchanged=true");
 
         async Task<string> ReadMarkerHashAsync() =>
             Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(host.Root, marker), token).ConfigureAwait(false)));
