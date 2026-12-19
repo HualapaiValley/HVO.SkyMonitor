@@ -32,6 +32,7 @@ internal static partial class NativeLinux
     private static readonly int OpenNoFollow = GetOpenNoFollowFlag(RuntimeInformation.ProcessArchitecture);
     private const int OpenCloseOnExec = 0x80000;
     private const int OpenNonBlocking = 0x800;
+    private const int OpenPath = 0x200000;
     private const int AtRemoveDirectory = 0x200;
     private const uint RenameNoReplace = 1;
     private const int TimeError = 5;
@@ -301,6 +302,17 @@ internal static partial class NativeLinux
             parent.DangerousGetHandle().ToInt32(), name,
             OpenReadOnly | OpenDirectory | OpenNoFollow | OpenCloseOnExec | OpenNonBlocking);
         return descriptor >= 0 ? new SafeFileHandle(descriptor, ownsHandle: true) : null;
+    }
+
+    // O_PATH pins a directory for named lookups without requesting permission to list it.
+    // Only ENOENT means absent. A link, non-directory or denied search must stop the walk.
+    public static SafeFileHandle? TryOpenDirectoryPathAt(SafeFileHandle? parent, string name)
+    {
+        var descriptor = OpenAt(parent?.DangerousGetHandle().ToInt32() ?? AtFileDescriptorCurrentWorkingDirectory,
+            name, OpenPath | OpenDirectory | OpenNoFollow | OpenCloseOnExec);
+        if (descriptor >= 0) return new SafeFileHandle(descriptor, ownsHandle: true);
+        if (Marshal.GetLastPInvokeError() == NoSuchFileOrDirectory) return null;
+        throw InstallerException.Refused("A directory in the recorded PATH program location could not be searched without following links.");
     }
 
     public static SafeFileHandle OpenNodeAt(SafeFileHandle parent, string name)
