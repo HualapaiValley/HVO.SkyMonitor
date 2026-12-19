@@ -582,18 +582,19 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     public async ValueTask<SiloWalkEnd> CatchUpAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        await index.CatchUpGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var operation = new SiloCatalogIndex.Operation(index);
+        await operation.CatchUpGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await CatchUpLockedAsync(writer, fresh, cancellationToken).ConfigureAwait(false);
+            return await CatchUpLockedAsync(operation, writer, fresh, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            index.CatchUpGate.Release();
+            operation.CatchUpGate.Release();
         }
     }
 
-    private async ValueTask<SiloWalkEnd> CatchUpLockedAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh,
+    private async ValueTask<SiloWalkEnd> CatchUpLockedAsync(SiloCatalogIndex.Operation operation, SiloWriterEvidence writer, SiloFreshEvidence? fresh,
         CancellationToken cancellationToken)
     {
         var (cursor, cursorSha) = await index.ReadCursorAsync(cancellationToken).ConfigureAwait(false);
@@ -626,7 +627,7 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
             catch (SiloStoreUnavailableException)
             {
                 var unavailable = new SiloWalkEnd(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable, CursorUnavailable: true);
-                await RecordEndAsync(unavailable, unknown: true, SiloUnprovenScan.NotRead, cancellationToken).ConfigureAwait(false);
+                await RecordEndAsync(operation, unavailable, unknown: true, SiloUnprovenScan.NotRead, cancellationToken).ConfigureAwait(false);
                 return unavailable;
             }
             if (superseded)
@@ -636,22 +637,22 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
         var end = await walker.WalkAsync(cursor, cursorSha, async segment =>
         {
             await index.ApplySegmentAsync(segment.Position, segment.Sha256, segment.Segment.PreviousSha256, segment.Records,
-                segment.Witnessed, cancellationToken).ConfigureAwait(false);
+                segment.Witnessed, cancellationToken, operation).ConfigureAwait(false);
             return true;
         }, cancellationToken, SiloJournalBound.Of(writer)).ConfigureAwait(false);
         var healed = end.Reason == SiloPrefixEnd.Tail && SiloJournalBound.Of(writer).IsReachedBy(end.Last, end.LastSha256);
         var unproven = healed
             ? SiloUnprovenScan.Healed
             : await walker.ReadUnprovenPublicationsAsync(end.Last, cancellationToken).ConfigureAwait(false);
-        await RecordEndAsync(healed ? end : end with { Reason = end.Reason == SiloPrefixEnd.Tail ? SiloPrefixEnd.PossiblyIncompleteTail : end.Reason },
+        await RecordEndAsync(operation, healed ? end : end with { Reason = end.Reason == SiloPrefixEnd.Tail ? SiloPrefixEnd.PossiblyIncompleteTail : end.Reason },
             !healed, unproven, cancellationToken).ConfigureAwait(false);
-        await index.EvaluatePublicationsAsync(stores, fresh, retryClosed: false, cancellationToken).ConfigureAwait(false);
+        await index.EvaluatePublicationsAsync(stores, fresh, retryClosed: false, cancellationToken, operation).ConfigureAwait(false);
         return end;
     }
 
-    private async ValueTask RecordEndAsync(SiloWalkEnd end, bool unknown, SiloUnprovenScan unproven, CancellationToken cancellationToken)
+    private async ValueTask RecordEndAsync(SiloCatalogIndex.Operation operation, SiloWalkEnd end, bool unknown, SiloUnprovenScan unproven, CancellationToken cancellationToken)
     {
-        await index.RecordAuthorityEndAsync(null, null, end.Reason, unknown, unproven, cancellationToken).ConfigureAwait(false);
+        await index.RecordAuthorityEndAsync(null, null, end.Reason, unknown, unproven, cancellationToken, operation).ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterAuthorityRecorded);
     }
 

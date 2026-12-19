@@ -20,31 +20,58 @@ public sealed class CenteredFixtureLifecycleTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
-    [DataRow(true, "host creation")]
-    [DataRow(false, "host shutdown")]
-    public async Task WarmUpExpiryJoinsTheRealHostAndRemovesItsStateAsync(bool expireDuringStartup, string phase)
+    [DataRow(true, "host creation", false)]
+    [DataRow(true, "host creation", true)]
+    [DataRow(false, "host shutdown", false)]
+    public async Task WarmUpExpiryJoinsTheRealHostAndRemovesItsStateAsync(bool expireDuringStartup, string phase, bool externalCancellation)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
         var scratch = Directory.CreateTempSubdirectory("warm-");
-        WarmUpExpiry? phaseProbe = null;
+        var started = new TaskCompletionSource<WarmUpExpiry>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var timer = Stopwatch.StartNew();
         try
         {
-            var exception = await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
-                CameraAgentBrowserAcceptanceTests.WarmUpCenteredCaptureAsync(
-                    scratch.FullName, services => services.AddSingleton<IHostedService>(provider =>
-                        phaseProbe = new WarmUpExpiry(provider, deadline, expireDuringStartup)),
-                    null, deadline.Token, TestContext.CancellationToken)).ConfigureAwait(false);
-
-            Assert.IsNotNull(phaseProbe);
+            var warmUp = CameraAgentBrowserAcceptanceTests.WarmUpCenteredCaptureAsync(
+                scratch.FullName, services => services.AddSingleton<IHostedService>(provider =>
+                    new WarmUpExpiry(provider, deadline, expireDuringStartup, started, release.Task)),
+                deadline.Token, externalCancellation ? deadline.Token : TestContext.CancellationToken);
+            await Task.WhenAny(warmUp, started.Task).ConfigureAwait(false);
+            if (!started.Task.IsCompleted) await warmUp.ConfigureAwait(false);
+            var phaseProbe = await started.Task.ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAny(warmUp, phaseProbe.Joining).ConfigureAwait(false);
+                Assert.IsTrue(phaseProbe.Joining.IsCompletedSuccessfully);
+                if (!expireDuringStartup)
+                {
+                    Assert.IsTrue(phaseProbe.CancellationObserved);
+                    Assert.IsFalse(phaseProbe.CaptureWorker!.IsCompleted);
+                    Assert.IsFalse(warmUp.IsCompleted);
+                    Assert.IsNotEmpty(scratch.EnumerateFileSystemInfos().ToArray());
+                }
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+            if (externalCancellation)
+            {
+                await Assert.ThrowsAsync<OperationCanceledException>(() => warmUp).ConfigureAwait(false);
+            }
+            else
+            {
+                var exception = await Assert.ThrowsExactlyAsync<TimeoutException>(() => warmUp).ConfigureAwait(false);
+                Assert.AreEqual($"VirtualSky warm-up {phase} expired with pending camera {CenteredOperationsFixture.CameraId}.",
+                    exception.Message);
+                AssertPublicDiagnostic(exception.Message, scratch.FullName);
+                TestContext.WriteLine(exception.Message);
+            }
             Assert.IsNotNull(phaseProbe.ExpiredAt);
             var afterExpiry = Stopwatch.GetElapsedTime(phaseProbe.ExpiredAt.Value);
             Assert.IsLessThan(TimeSpan.FromSeconds(10), afterExpiry);
             Assert.IsTrue(phaseProbe.CancellationObserved);
-            Assert.AreEqual($"VirtualSky warm-up {phase} expired with pending camera {CenteredOperationsFixture.CameraId}.",
-                exception.Message);
-            AssertPublicDiagnostic(exception.Message, scratch.FullName);
             Assert.IsEmpty(scratch.EnumerateFileSystemInfos().ToArray());
 
             Assert.IsNotNull(phaseProbe.Listener);
@@ -59,14 +86,94 @@ public sealed class CenteredFixtureLifecycleTests
                 socket.ConnectAsync(IPAddress.Loopback, phaseProbe.Listener.Port, TestContext.CancellationToken).AsTask()).ConfigureAwait(false);
             Assert.AreEqual(SocketError.ConnectionRefused, refused.SocketErrorCode);
 
-            TestContext.WriteLine(exception.Message);
             TestContext.WriteLine(FormattableString.Invariant(
-                $"total_ms={timer.Elapsed.TotalMilliseconds:F1} after_expiry_ms={afterExpiry.TotalMilliseconds:F1} phase_canceled_and_joined=true listener=bound_then_refused capture_worker_completed=true host_disposed=true application_stopped={phaseProbe.ApplicationStopped.IsCancellationRequested} scratch_empty=true diagnostic_private_values=0"));
+                $"total_ms={timer.Elapsed.TotalMilliseconds:F1} after_expiry_ms={afterExpiry.TotalMilliseconds:F1} phase_canceled_and_joined=true held_worker={!expireDuringStartup} external_cancel={externalCancellation} listener=bound_then_refused capture_worker_completed=true host_disposed=true application_stopped={phaseProbe.ApplicationStopped.IsCancellationRequested} scratch_empty=true diagnostic_private_values=0"));
         }
         finally
         {
             scratch.Delete(recursive: true);
         }
+    }
+
+    [TestMethod]
+    public async Task JoiningDoesNotHideWorkerFaultsAsync()
+    {
+        var failure = new InvalidOperationException("capture failed");
+        Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            CameraAgentKestrelFixture.FixtureStartupCancellation.JoinWorkerAsync(Task.FromException(failure))).ConfigureAwait(false));
+
+        await AssertJoinedFailureAsync(duringStartup: true).ConfigureAwait(false);
+        await AssertJoinedFailureAsync(duringStartup: false).ConfigureAwait(false);
+        await AssertJoinedFailureAsync(duringStartup: false, holdWorker: true).ConfigureAwait(false);
+    }
+
+    private async Task AssertJoinedFailureAsync(bool duringStartup, bool holdWorker = false)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        var scratch = Directory.CreateTempSubdirectory("join-");
+        var hostFailure = new InvalidOperationException(duringStartup ? "startup failed" : "stop failed");
+        var workerFailure = new TimeoutException("capture timed out");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FaultingHost? probe = null;
+        try
+        {
+            var exception = await Assert.ThrowsExactlyAsync<AggregateException>(async () =>
+            {
+                var fixture = await CameraAgentKestrelFixture.CreateAsync(services =>
+                    services.AddSingleton<IHostedService>(provider =>
+                        probe = new FaultingHost(provider, duringStartup, hostFailure,
+                            holdWorker ? release.Task : Task.FromException(workerFailure))),
+                    scratchRoot: scratch.FullName, startupCancellation: deadline.Token).ConfigureAwait(false);
+                await fixture.DisposeAsync().ConfigureAwait(false);
+            }).ConfigureAwait(false);
+
+            var failures = exception.Flatten().InnerExceptions;
+            Assert.HasCount(2, failures);
+            Assert.AreSame(hostFailure, failures[0]);
+            Assert.IsNotNull(probe?.Worker);
+            if (holdWorker)
+            {
+                Assert.IsInstanceOfType<TimeoutException>(failures[1]);
+                Assert.IsFalse(probe.Worker.IsCompleted);
+                Assert.IsNotEmpty(scratch.EnumerateFileSystemInfos().ToArray());
+            }
+            else
+            {
+                Assert.AreSame(workerFailure, failures[1]);
+                Assert.IsTrue(probe.Worker.IsFaulted);
+                Assert.IsEmpty(scratch.EnumerateFileSystemInfos().ToArray());
+            }
+            TestContext.WriteLine($"during_startup={duringStartup} join_timeout={holdWorker} both_failures_preserved=true scratch_retained={holdWorker}");
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (probe?.Worker is { } worker)
+                await worker.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            scratch.Delete(recursive: true);
+        }
+    }
+
+    private sealed class FaultingHost(IServiceProvider services, bool duringStartup,
+        Exception hostFailure, Task completion) : IHostedService
+    {
+        internal Task? Worker { get; private set; }
+
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            var startup = services.GetServices<IHostedService>()
+                .OfType<CameraAgentKestrelFixture.FixtureStartupCancellation>().Single();
+            // Force a fault or hold without letting the join finish ahead of the real capture task.
+            var capture = startup.CaptureTask?.Invoke();
+            Assert.IsNotNull(capture);
+            Worker = Task.WhenAll(capture, completion);
+            startup.CaptureTask = () => Worker;
+            return duringStartup ? Task.FromException(hostFailure) : Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) =>
+            duringStartup ? Task.CompletedTask : Task.FromException(hostFailure);
     }
 
     [TestMethod]
@@ -87,8 +194,10 @@ public sealed class CenteredFixtureLifecycleTests
         }
     }
 
-    private sealed class WarmUpExpiry(IServiceProvider services, CancellationTokenSource deadline, bool duringStartup) : IHostedService, IDisposable
+    private sealed class WarmUpExpiry(IServiceProvider services, CancellationTokenSource deadline, bool duringStartup,
+        TaskCompletionSource<WarmUpExpiry> started, Task release) : IHostedService, IDisposable
     {
+        internal Task Joining { get; private set; } = null!;
         internal long? ExpiredAt { get; private set; }
         internal bool CancellationObserved { get; private set; }
         internal Uri? Listener { get; private set; }
@@ -114,6 +223,11 @@ public sealed class CenteredFixtureLifecycleTests
                 await socket.ConnectAsync(IPAddress.Loopback, Listener.Port, cancellationToken).ConfigureAwait(false);
             }
 
+            Joining = services.GetServices<IHostedService>().OfType<CameraAgentKestrelFixture.FixtureStartupCancellation>()
+                .Single().JoiningCapture.Task;
+            if (!duringStartup)
+                services.GetRequiredService<CenteredOperationsFixture>().CameraDisposal = release;
+            started.SetResult(this);
             if (!duringStartup)
                 return;
 

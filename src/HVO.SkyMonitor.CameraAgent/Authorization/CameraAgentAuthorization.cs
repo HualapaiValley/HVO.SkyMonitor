@@ -172,9 +172,11 @@ internal sealed class SiteOwnerAuthorizationHandler(
     IServiceScopeFactory scopeFactory,
     ILookupNormalizer normalizer,
     IOptions<LocalIdentityOptions> identityOptions,
-    IOptions<IdentityOptions> identityFrameworkOptions)
+    IOptions<IdentityOptions> identityFrameworkOptions,
+    IHostApplicationLifetime? lifetime = null)
     : AuthorizationHandler<SiteOwnerRequirement>
 {
+    private readonly CancellationToken _stopping = lifetime?.ApplicationStopping ?? CancellationToken.None;
     private readonly string _configuredNormalizedEmail = normalizer.NormalizeEmail(identityOptions.Value.AdminEmail);
 
     protected override async Task HandleRequirementAsync(
@@ -182,20 +184,35 @@ internal sealed class SiteOwnerAuthorizationHandler(
         SiteOwnerRequirement requirement)
     {
         var ownerId = CanonicalCredentialClaims.GetOwnerId(context.User);
-        if (ownerId is null)
+        if (ownerId is null || _stopping.IsCancellationRequested)
         {
             return;
         }
 
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-        var user = await userManager.FindByIdAsync(ownerId).ConfigureAwait(false);
-        if (user?.IsSiteOwner == true &&
-            (!requirement.RequireReadyOwner || !user.PasswordChangeRequired) &&
-            !string.IsNullOrWhiteSpace(user.NormalizedEmail) &&
-            string.Equals(user.NormalizedEmail, _configuredNormalizedEmail, StringComparison.Ordinal) &&
-            await HasCurrentSecurityStampAsync(
-                userManager, context.User, user, identityFrameworkOptions.Value).ConfigureAwait(false))
+        try
+        {
+            await using var scope = scopeFactory.CreateAsyncScope();
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = await userManager.FindByIdAsync(ownerId).ConfigureAwait(false);
+            if (_stopping.IsCancellationRequested ||
+                user?.IsSiteOwner != true ||
+                (requirement.RequireReadyOwner && user.PasswordChangeRequired) ||
+                string.IsNullOrWhiteSpace(user.NormalizedEmail) ||
+                !string.Equals(user.NormalizedEmail, _configuredNormalizedEmail, StringComparison.Ordinal) ||
+                !await HasCurrentSecurityStampAsync(
+                    userManager, context.User, user, identityFrameworkOptions.Value).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+        catch (ObjectDisposedException) when (_stopping.IsCancellationRequested)
+        {
+            // Navigation alone cannot establish that the host's identity services are shutting down.
+            return;
+        }
+
+        // Scope teardown can itself race shutdown. Defer success until it has finished.
+        if (!_stopping.IsCancellationRequested)
         {
             context.Succeed(requirement);
         }

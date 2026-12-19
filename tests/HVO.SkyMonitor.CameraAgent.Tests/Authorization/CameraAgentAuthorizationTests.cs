@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Hosting;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Authorization;
@@ -18,6 +19,66 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Authorization;
 public sealed class CameraAgentAuthorizationTests
 {
     private const string ConfiguredEmail = "owner@cameraagent.test";
+
+    [TestMethod]
+    [DataRow("before", false, false)]
+    [DataRow("scope", true, false)]
+    [DataRow("lookup", true, false)]
+    [DataRow("stamp", true, false)]
+    [DataRow("lookup", false, false)]
+    [DataRow("stamp", false, false)]
+    [DataRow("release", false, false)]
+    [DataRow("scope", true, true)]
+    [DataRow("lookup", true, true)]
+    [DataRow("stamp", true, true)]
+    [DataRow("healthy", false, true)]
+    public async Task OwnerLookupOnlyFiltersDisposalDuringHostStop(string stage, bool dispose, bool live)
+    {
+        using var stopping = new CancellationTokenSource();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        var failure = new ObjectDisposedException(stage);
+        void Reach(string point)
+        {
+            if (stage != point) return;
+            if (!live) stopping.Cancel();
+            if (dispose) throw failure;
+        }
+
+        var user = new ApplicationUser { IsSiteOwner = true, NormalizedEmail = ConfiguredEmail.ToUpperInvariant() };
+        var manager = CreateUserManager();
+        manager.Setup(value => value.FindByIdAsync("owner")).Callback(() => Reach("lookup")).ReturnsAsync(user);
+        manager.Setup(value => value.GetSecurityStampAsync(user)).Callback(() => Reach("stamp")).ReturnsAsync("durable-stamp");
+        using var provider = new ServiceCollection()
+            .AddSingleton(lifetime.Object)
+            .AddSingleton(manager.Object)
+            .AddSingleton<ILookupNormalizer, UpperInvariantLookupNormalizer>()
+            .AddSingleton(Options.Create(new LocalIdentityOptions { AdminEmail = ConfiguredEmail }))
+            .AddSingleton(Options.Create(new IdentityOptions()))
+            .BuildServiceProvider();
+        var scope = new Mock<IServiceScope>();
+        scope.SetupGet(value => value.ServiceProvider).Returns(provider);
+        scope.Setup(value => value.Dispose()).Callback(() => Reach("release"));
+        var factory = new Mock<IServiceScopeFactory>();
+        factory.Setup(value => value.CreateScope()).Callback(() => Reach("scope")).Returns(scope.Object);
+        var handler = ActivatorUtilities.CreateInstance<SiteOwnerAuthorizationHandler>(provider, factory.Object);
+        var context = new AuthorizationHandlerContext([SiteOwnerRequirement.ReadyOwner],
+            new ClaimsPrincipal(CanonicalIdentity("owner")), null);
+        Reach("before");
+        if (live && dispose)
+        {
+            Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+                () => handler.HandleAsync(context)).ConfigureAwait(false));
+        }
+        else
+        {
+            await handler.HandleAsync(context).ConfigureAwait(false);
+        }
+        Assert.AreEqual(stage == "healthy", context.HasSucceeded);
+        factory.Verify(value => value.CreateScope(), stage == "before" ? Times.Never : Times.Once);
+        manager.Verify(value => value.GetSecurityStampAsync(user),
+            stage is "before" or "scope" or "lookup" ? Times.Never : Times.Once);
+    }
 
     [TestMethod]
     [DataRow(CameraAgentAuthorizationPolicyNames.OperationsReadV1, false, false, false)]

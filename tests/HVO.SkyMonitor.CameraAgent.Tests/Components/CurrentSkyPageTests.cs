@@ -4,6 +4,8 @@ using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.Presentation;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -1478,6 +1480,37 @@ public sealed partial class CurrentSkyPageTests
         Assert.IsEmpty(cut.FindAll(".sky-image-stage img"));
         Assert.IsEmpty(cut.FindAll("button.refresh-link"));
         Assert.AreEqual(2, reads);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task PendingRefreshRevokesContentAndRedirectsOnlyWhileLive(bool stop)
+    {
+        using var stopping = new CancellationTokenSource();
+        using var context = new BunitContext();
+        var service = Configure(context);
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(host => host.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+        var navigation = context.Services.GetRequiredService<Microsoft.AspNetCore.Components.NavigationManager>();
+        var original = navigation.Uri;
+        var cut = context.Render<CurrentSkyPage>();
+        cut.WaitForElement(".sky-image-stage img");
+        var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentCurrentSkyView>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.CurrentSkyHandler = _ =>
+        {
+            started.TrySetResult();
+            return new(pending.Task);
+        };
+        var refresh = cut.Find("button.refresh-link").ClickAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        if (stop) await stopping.CancelAsync().ConfigureAwait(false);
+        pending.SetResult(OperatorUiResult<CameraAgentCurrentSkyView>.Failure(OperatorUiResultKind.Unauthorized, "revoked"));
+        await refresh.ConfigureAwait(false);
+        Assert.IsEmpty(cut.FindAll(".sky-image-stage img"));
+        Assert.AreEqual(stop ? original : navigation.ToAbsoluteUri("/Account/AccessDenied").AbsoluteUri, navigation.Uri);
     }
 
     [TestMethod]

@@ -6,7 +6,9 @@ namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposable
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(5);
-    private readonly CancellationTokenSource _lifetime = new();
+    private CancellationToken _stopping;
+    private bool _disposed;
+    private CancellationTokenSource _lifetime = default!;
     private CenteredPipelineRunningSnapshot? _snapshot;
     private Task? _refreshLoop;
     private bool _loading;
@@ -14,8 +16,16 @@ public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposabl
     [Inject] internal CenteredPipelineUiService PipelineService { get; set; } = default!;
     [Inject] internal NavigationManager Navigation { get; set; } = default!;
     [Inject] internal TimeProvider TimeProvider { get; set; } = default!;
+    [Inject] internal IHostApplicationLifetime HostLifetime { get; set; } = default!;
 
-    protected override Task OnInitializedAsync() => RefreshAsync();
+    protected override Task OnInitializedAsync()
+    {
+        // A disconnected circuit can outlive the host. A shutdown denial must not start
+        // another access-denied navigation on every tick of the refresh loop.
+        _stopping = HostLifetime.ApplicationStopping;
+        _lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stopping);
+        return RefreshAsync();
+    }
 
     protected override void OnAfterRender(bool firstRender)
     {
@@ -36,7 +46,8 @@ public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposabl
                     if (token.IsCancellationRequested)
                         return;
                     await RefreshAsync();
-                    if (!token.IsCancellationRequested)
+                    // A denial still removes protected content from a mounted page during shutdown.
+                    if (!_disposed)
                         StateHasChanged();
                 }).ConfigureAwait(false);
             }
@@ -48,7 +59,7 @@ public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposabl
 
     private async Task RefreshAsync()
     {
-        if (_loading || _lifetime.IsCancellationRequested)
+        if (_loading || _disposed || _stopping.IsCancellationRequested)
             return;
 
         _loading = true;
@@ -56,12 +67,20 @@ public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposabl
         try
         {
             var result = await PipelineService.ReadRunningAsync(token);
-            if (token.IsCancellationRequested)
+            if (_disposed)
                 return;
 
-            _snapshot = result.Value;
             if (result.Kind == OperatorUiResultKind.Unauthorized)
-                Navigation.NavigateTo("/Account/AccessDenied");
+            {
+                _snapshot = null;
+                // The host may have signaled before the linked token's callback has run.
+                if (!_stopping.IsCancellationRequested)
+                    Navigation.NavigateTo("/Account/AccessDenied");
+            }
+            else if (!_stopping.IsCancellationRequested)
+            {
+                _snapshot = result.Value;
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -74,6 +93,8 @@ public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposabl
 
     public async ValueTask DisposeAsync()
     {
+        if (_disposed) return;
+        _disposed = true;
         await _lifetime.CancelAsync().ConfigureAwait(false);
         if (_refreshLoop is not null)
             await _refreshLoop.ConfigureAwait(false);

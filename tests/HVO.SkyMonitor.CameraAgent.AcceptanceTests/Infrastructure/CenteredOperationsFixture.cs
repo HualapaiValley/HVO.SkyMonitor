@@ -28,6 +28,7 @@ internal sealed class CenteredOperationsFixture
     private readonly TaskCompletionSource _start = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _attempts;
 
+    internal Task CameraDisposal { get; set; } = Task.CompletedTask;
     internal TaskCompletionSource ReleaseSatellite { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal CameraKey Camera { get; } = new(CameraAgentKestrelFixture.AgentId, CameraId);
 
@@ -223,7 +224,11 @@ internal sealed class CenteredOperationsFixture
         public ValueTask<DateTimeOffset> ApplySetpointAsync(CaptureSetpoint setpoint, CancellationToken cancellationToken) =>
             ((ICameraSetpointController)camera).ApplySetpointAsync(setpoint, cancellationToken);
 
-        public ValueTask DisposeAsync() => camera.DisposeAsync();
+        public async ValueTask DisposeAsync()
+        {
+            await camera.DisposeAsync().ConfigureAwait(false);
+            await fixture.CameraDisposal.ConfigureAwait(false);
+        }
     }
 
     [SuppressMessage("Performance", "CA1812", Justification = "Activated by the graph step registry.")]
