@@ -51,6 +51,9 @@ public sealed class CameraAgentTelemetryContractTests
         "camera_agent.silo.archive.publication_lock.wait.duration"
     ];
 
+    private static readonly string[] SiloPhases = ["stage", "p1", "p2", "p3", "p4", "release", "open"];
+    private static readonly string[] SiloOperations = ["PutObject", "GetObject", "HeadObject", "ListObjectsV2"];
+
     private static readonly string[] SiloPublicationInstruments =
     [
         "camera_agent.workload.silo_publish.phase.duration",
@@ -128,7 +131,37 @@ public sealed class CameraAgentTelemetryContractTests
         // to aggregate excess combinations into overflow without losing the measurements.
         var lanes = host.Services.GetRequiredService<CaptureLaneTelemetry>();
         for (var i = 0; i < 160; i++) lanes.RecordWakeup($"configured-{i}", true, true);
+        if (mode == "Enabled")
+        {
+            foreach (var phase in SiloPhases)
+            {
+                using var measurement = CameraAgentWorkloadTelemetry.BeginSiloPhase(phase);
+                foreach (var operation in SiloOperations)
+                    CameraAgentWorkloadTelemetry.RecordSiloRequest(operation);
+                CameraAgentWorkloadTelemetry.RecordSiloSqliteOpen();
+            }
+        }
+
         Assert.IsTrue(reader.Collect(3000));
+        if (mode == "Enabled")
+        {
+            foreach (var phase in SiloPhases)
+            {
+                Assert.Contains(point => Equals(point.Tags.GetValueOrDefault("phase"), phase),
+                    exporter.Points[SiloPublicationInstruments[0]]);
+                foreach (var operation in SiloOperations)
+                    Assert.Contains(point => Equals(point.Tags.GetValueOrDefault("phase"), phase) &&
+                        Equals(point.Tags.GetValueOrDefault("operation"), operation), exporter.Points[SiloPublicationInstruments[1]]);
+                Assert.Contains(point => Equals(point.Tags.GetValueOrDefault("phase"), phase),
+                    exporter.Points[SiloPublicationInstruments[2]]);
+            }
+        }
+        else
+        {
+            foreach (var name in SiloPublicationInstruments)
+                Assert.IsFalse(exporter.Points.ContainsKey(name));
+        }
+
         Assert.IsTrue(exporter.Points[SmallBodyAttempts].Any(point =>
             Equals(point.Tags.GetValueOrDefault("outcome"), nameof(SmallBodyRefreshOutcome.Activated))));
         Assert.Contains(point => Equals(point.Tags.GetValueOrDefault("kind"), "journal"), exporter.Points[ArchiveExactVersionMisses]);

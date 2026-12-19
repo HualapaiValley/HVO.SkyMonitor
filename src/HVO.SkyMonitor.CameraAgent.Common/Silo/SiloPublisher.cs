@@ -751,8 +751,11 @@ internal sealed class SiloPublisher(
     /// </summary>
     private async ValueTask<bool> IndexAsync(SiloStagedGroup group, SiloFreshEvidence fresh, CancellationToken cancellationToken)
     {
-        await catalog.CatchUpAsync(await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false), fresh, cancellationToken, journal)
+        var end = await catalog.CatchUpAsync(await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false), fresh, cancellationToken)
             .ConfigureAwait(false);
+        // A prior P4 attempt can have indexed the group before stopping. Keep its spool until the cursor is readable.
+        if (end.CursorUnavailable)
+            throw new SiloStoreUnavailableException(Local.Descriptor.StoreId, $"exact readback of catalog cursor {end.Last}", writeMayHaveLanded: false);
         var confirmed = await catalog.ConfirmP4Async(group.Draft.GroupId, group.Draft.RevisionId, fresh, cancellationToken).ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterIndexApplied);
         if (confirmed != "visible")

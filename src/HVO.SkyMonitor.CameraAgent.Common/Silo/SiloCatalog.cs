@@ -23,7 +23,7 @@ internal sealed record SiloWalkedSegment(
     SiloJournalPosition Position, string Sha256, string VersionId, SiloJournalSegment Segment, IReadOnlyList<SiloPositionedRecord> Records,
     bool Witnessed);
 
-internal sealed record SiloWalkEnd(SiloJournalPosition? Last, string? LastSha256, string Reason);
+internal sealed record SiloWalkEnd(SiloJournalPosition? Last, string? LastSha256, string Reason, bool CursorUnavailable = false);
 
 /// <summary>What a scan past the authenticated prefix found, and whether it read everything it listed.</summary>
 internal sealed record SiloUnprovenScan(
@@ -579,14 +579,13 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     /// head's SHA-256; and the authority-unknown interval clears only when the committed head is read again. A cursor the
     /// journal no longer holds, or one ahead of the committed head, is divergence: the catalog must be rebuilt.
     /// </summary>
-    public async ValueTask<SiloWalkEnd> CatchUpAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh, CancellationToken cancellationToken,
-        SiloJournalWriter? localWriter = null)
+    public async ValueTask<SiloWalkEnd> CatchUpAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(writer);
         await index.CatchUpGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await CatchUpLockedAsync(writer, fresh, localWriter, cancellationToken).ConfigureAwait(false);
+            return await CatchUpLockedAsync(writer, fresh, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -595,7 +594,7 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     }
 
     private async ValueTask<SiloWalkEnd> CatchUpLockedAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh,
-        SiloJournalWriter? localWriter, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
         var (cursor, cursorSha) = await index.ReadCursorAsync(cancellationToken).ConfigureAwait(false);
         if (cursor is { } position)
@@ -614,23 +613,16 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
             var key = SiloObjectNamespace.SegmentKey(position);
             try
             {
-                var priorVersion = localWriter?.FindLocalPredecessorVersion(writer, position, cursorSha);
-                // An immutable version we committed in this process already has exact readback proof.
-                // Check that it is still current. Restart, recovery or a changed version uses full verification.
-                if (priorVersion is null ||
-                    await stores.Local.LocateCurrentVersionAsync(key, cancellationToken).ConfigureAwait(false) != priorVersion)
-                {
-                    var found = await SiloVerifier.ReadCurrentAsync(stores.Local, key, cancellationToken).ConfigureAwait(false);
-                    if (found is not { } segment || !string.Equals(SiloHash.Sha256(segment.Bytes), cursorSha, StringComparison.Ordinal))
-                        throw new SiloCatalogDivergedException(
-                            $"The journal no longer holds the catalog cursor's segment {position} with its SHA-256; rebuild the catalog.");
-                }
+                var found = await SiloVerifier.ReadCurrentAsync(stores.Local, key, cancellationToken).ConfigureAwait(false);
+                if (found is not { } segment || !string.Equals(SiloHash.Sha256(segment.Bytes), cursorSha, StringComparison.Ordinal))
+                    throw new SiloCatalogDivergedException(
+                        $"The journal no longer holds the catalog cursor's segment {position} with its SHA-256; rebuild the catalog.");
             }
             catch (SiloStoreUnavailableException)
             {
-                await RecordEndAsync(new(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable), unknown: true, SiloUnprovenScan.NotRead,
-                    cancellationToken).ConfigureAwait(false);
-                return new(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable);
+                var unavailable = new SiloWalkEnd(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable, CursorUnavailable: true);
+                await RecordEndAsync(unavailable, unknown: true, SiloUnprovenScan.NotRead, cancellationToken).ConfigureAwait(false);
+                return unavailable;
             }
             if (superseded)
                 return new(cursor, cursorSha, SiloPrefixEnd.Tail);

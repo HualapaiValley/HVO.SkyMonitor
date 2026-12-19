@@ -49,7 +49,7 @@ internal sealed class SkyMonitorMetricViews
         "System.Runtime" => ["gc.heap.generation", "cpu.mode", "gc.generation"],
         "Microsoft.AspNetCore.Hosting" or "System.Net.Http" => ["http.response.status_code"],
         "Microsoft.AspNetCore.Routing" => ["aspnetcore.routing.match_status", "aspnetcore.routing.is_fallback"],
-        Camera + "Workload" => ["operation", "outcome", "event"],
+        Camera + "Workload" => ["operation", "outcome", "event", "phase"],
         Camera + "Capture" => ["mode"],
         Camera + "CaptureControl" when name == "camera_agent.capture_control.admission.commands" => [],
         Camera + "CaptureControl" => ["cadence", "regime", "reason", "outcome", "segment"],

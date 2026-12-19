@@ -165,27 +165,119 @@ public sealed class SiloPublicationHotPathTests
     }
 
     [TestMethod]
-    public async Task LocalCursorProofAvoidsTheExtraReadAndRestartVerifiesTheStoredCursor()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ConsecutivePublicationsVerifyTheCursorWithoutListingAndRestartStillReadsIt(bool replaceCursorVersion)
     {
         using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
-        var first = SiloObjectNamespace.SegmentKey(new(1, 1));
-        var firstBytes = silo.Local.BytesServed(first);
-        var draft = SiloDrafts.Capture(silo.Payloads, 1);
-        var outcome = await silo.PublishAsync(draft).ConfigureAwait(false);
-        Assert.AreEqual(SiloStagedState.Visible, outcome.State);
-        Assert.AreEqual(firstBytes, silo.Local.BytesServed(first));
-
-        foreach (var member in draft.Members)
+        silo.Local.BeforeList = _ => throw new AssertFailedException("A same-generation successor should not require LIST.");
+        for (var sequence = 1; sequence <= 2; sequence++)
         {
-            var key = SiloObjectNamespace.PayloadKey(member.RetentionClass, member.Sha256);
-            Assert.AreEqual(3 * member.Length, silo.Local.BytesServed(key), "P1, P3 and P4 each need an exact-version read.");
+            var previous = SiloObjectNamespace.SegmentKey(new(1, sequence));
+            if (replaceCursorVersion && sequence == 2)
+            {
+                var version = silo.Local.Current(previous)!;
+                Assert.AreNotEqual(version, silo.Local.Plant(previous, silo.Local.Read(previous, version)));
+            }
+            var previousBytes = silo.Local.BytesServed(previous);
+            var draft = SiloDrafts.Capture(silo.Payloads, sequence);
+            var outcome = await silo.PublishAsync(draft).ConfigureAwait(false);
+            Assert.AreEqual(SiloStagedState.Visible, outcome.State);
+            Assert.IsGreaterThan(previousBytes, silo.Local.BytesServed(previous));
+
+            foreach (var member in draft.Members)
+            {
+                var key = SiloObjectNamespace.PayloadKey(member.RetentionClass, member.Sha256);
+                Assert.AreEqual(3 * member.Length, silo.Local.BytesServed(key), "P1, P3 and P4 each need an exact-version read.");
+            }
         }
 
-        var current = SiloObjectNamespace.SegmentKey(new(1, 2));
+        var current = SiloObjectNamespace.SegmentKey(new(1, 3));
         var currentBytes = silo.Local.BytesServed(current);
         await silo.RestartAsync().ConfigureAwait(false);
         await silo.CatchUpAsync().ConfigureAwait(false);
         Assert.IsGreaterThan(currentBytes, silo.Local.BytesServed(current));
+    }
+
+    [TestMethod]
+    [DataRow(false, DisplayName = "Same-version cursor body damage")]
+    [DataRow(true, DisplayName = "Successful cursor HEAD with unavailable GET")]
+    public async Task UnreadableIndexedCursorPreventsTheNextP4AndRetainsSpool(bool getUnavailable)
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var token = TestContext.CancellationToken;
+        var first = await silo.PublishAsync(SiloDrafts.Capture(silo.Payloads, 1)).ConfigureAwait(false);
+        Assert.AreEqual(SiloStagedState.Visible, first.State);
+
+        var cursor = await silo.Index.ReadCursorAsync(token).ConfigureAwait(false);
+        var key = SiloObjectNamespace.SegmentKey(new(1, 2));
+        var version = silo.Local.Current(key)!;
+        if (getUnavailable)
+            silo.Local.ReadUnavailable = candidate => candidate == key;
+        else
+            silo.Local.Damage(key, version);
+        Assert.AreEqual(version, await silo.Local.LocateCurrentVersionAsync(key, token).ConfigureAwait(false));
+
+        var draft = SiloDrafts.Capture(silo.Payloads, 2);
+        if (getUnavailable)
+        {
+            var result = await silo.PublishAsync(draft).ConfigureAwait(false);
+            Assert.AreEqual(SiloStagedState.Recorded, result.State);
+            var authority = await silo.Index.ReadAuthorityAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(SiloPrefixEnd.SourceUnavailable, authority.EndReason);
+            Assert.IsTrue(authority.UnknownInterval);
+        }
+        else
+        {
+            await Assert.ThrowsExactlyAsync<SiloCatalogDivergedException>(() => silo.PublishAsync(draft)).ConfigureAwait(false);
+        }
+
+        Assert.AreEqual(cursor, await silo.Index.ReadCursorAsync(token).ConfigureAwait(false));
+        Assert.IsNull(await silo.Index.ReadPublicationAsync(draft.GroupId, draft.RevisionId, token).ConfigureAwait(false));
+        var group = await silo.State.ReadGroupAsync(draft.GroupId, draft.RevisionId, token).ConfigureAwait(false);
+        Assert.IsNotNull(group);
+        Assert.AreEqual(SiloStagedState.Recorded, group.State);
+        foreach (var member in group.Members)
+        {
+            Assert.IsFalse(member.Released);
+            Assert.IsFalse(silo.Payloads.Released.ContainsKey(member.Draft.SourceToken));
+        }
+        Assert.IsNotNull(await silo.StateRoot.Spool.ReadAsync(SiloObjectSpool.NameOf(group.ManifestSha256!),
+            group.ManifestSha256!, token).ConfigureAwait(false));
+
+        if (getUnavailable)
+        {
+            silo.Local.ReadUnavailable = null;
+            var recovered = await silo.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, token).ConfigureAwait(false);
+            Assert.AreEqual(SiloStagedState.Visible, recovered.State);
+            Assert.IsFalse((await silo.Index.ReadAuthorityAsync(token).ConfigureAwait(false)).UnknownInterval);
+        }
+    }
+
+    [TestMethod]
+    public async Task InterruptedP4RetainsSpoolWhenTheAlreadyIndexedCursorCannotBeRead()
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var token = TestContext.CancellationToken;
+        var draft = SiloDrafts.Capture(silo.Payloads, 1);
+        silo.Faults.Armed = SiloFaultPoint.AfterIndexApplied;
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => silo.PublishAsync(draft)).ConfigureAwait(false);
+        var cursor = await silo.Index.ReadCursorAsync(token).ConfigureAwait(false);
+        var key = SiloObjectNamespace.SegmentKey(new(1, 2));
+        silo.Local.ReadUnavailable = candidate => candidate == key;
+
+        var result = await silo.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, token).ConfigureAwait(false);
+
+        Assert.AreEqual(SiloStagedState.Recorded, result.State);
+        Assert.AreEqual(cursor, await silo.Index.ReadCursorAsync(token).ConfigureAwait(false));
+        Assert.AreEqual(SiloPrefixEnd.SourceUnavailable,
+            (await silo.Index.ReadAuthorityAsync(token).ConfigureAwait(false)).EndReason);
+        Assert.IsEmpty(silo.Payloads.Released);
+
+        silo.Local.ReadUnavailable = null;
+        var recovered = await silo.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, token).ConfigureAwait(false);
+        Assert.AreEqual(SiloStagedState.Visible, recovered.State);
+        Assert.HasCount(draft.Members.Count, silo.Payloads.Released);
     }
 
     [TestMethod]

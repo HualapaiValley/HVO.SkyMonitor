@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
@@ -59,7 +60,8 @@ public sealed class CaptureLaneState(
     private bool _cadenceWarning;
     private double? _cadenceRatio;
     private TimeSpan _cadence;
-    private DateTimeOffset _lastExecutionUtc;
+    private bool _liveExecutionActive;
+    private long? _lastLiveExecutionEnd;
     private DateTimeOffset? _oldestLiveUtc;
     private readonly object _gate = new();
     private readonly HashSet<(string Reason, string? Lane)> _failures = [];
@@ -78,48 +80,79 @@ public sealed class CaptureLaneState(
 
     public CaptureLaneSnapshot Snapshot => Volatile.Read(ref _snapshot);
 
-    /// <summary>Cumulative time spent waiting for and holding the projected-scene stage gate.</summary>
-    public double? ProjectedSceneGateSeconds => projectedSceneLifecycle?.GateHoldDuration.TotalSeconds;
+    public (CaptureLaneSnapshot Snapshot, TimeSpan? GateTotal, TimeSpan? ActiveHold) ReadHealth()
+    {
+        var snapshot = Snapshot;
+        if (projectedSceneLifecycle is null)
+            return (snapshot, null, null);
+
+        var (total, active) = projectedSceneLifecycle.ReadGateTiming();
+        // Cap the warning at 30 seconds and keep it inside the configured queue-age budget.
+        var warningSeconds = Math.Min(30, _live.LiveMaximumQueueAgeSeconds * _live.LiveQueueAgeWarningFraction);
+        if (snapshot.Availability is CaptureLaneAvailability.Healthy or CaptureLaneAvailability.Degraded &&
+            !snapshot.LiveAdmissionThrottled && active.TotalSeconds >= warningSeconds)
+        {
+            snapshot = snapshot with
+            {
+                Availability = CaptureLaneAvailability.Degraded,
+                Reason = "projected-scene-gate-pressure"
+            };
+        }
+        return (snapshot, total, active);
+    }
 
     internal Task? LiveAdmissionRelease => Volatile.Read(ref _livePressure)?.Task;
 
-    internal void ObserveLiveExecution(TimeSpan duration, TimeSpan cadence)
+    // The standard lane has one worker. Replay and auxiliary lanes never enter this sampler.
+    internal void BeginLiveExecution(TimeSpan interval, CaptureCadenceMode mode)
     {
-        if (cadence <= TimeSpan.Zero) return;
-        var now = _timeProvider.GetUtcNow();
+        var cadence = mode == CaptureCadenceMode.Continuous || interval <= TimeSpan.Zero ? TimeSpan.Zero : interval;
         lock (_gate)
         {
-            if (_cadence != cadence || (now - _lastExecutionUtc).TotalSeconds > CadenceObservationWindowSeconds(_cadence))
+            if (_cadence != cadence || CadenceIdleWindowElapsed())
             {
-                _cadenceStreak = 0;
+                _cadenceRatio = null;
                 _cadenceWarning = false;
+                _cadenceStreak = 0;
             }
             _cadence = cadence;
-            _lastExecutionUtc = now;
-            var ratio = duration / cadence;
-            _cadenceRatio = ratio;
-            if (!_cadenceWarning)
-            {
-                _cadenceStreak = ratio >= _live.LiveCadenceWarningFraction ? _cadenceStreak + 1 : 0;
-                _cadenceWarning = _cadenceStreak >= CadenceSamples;
-                if (_cadenceWarning) _cadenceStreak = 0;
-            }
-            else
-            {
-                _cadenceStreak = ratio < _live.LiveCadenceWarningFraction * RecoveryMultiplier ? _cadenceStreak + 1 : 0;
-                if (_cadenceStreak >= CadenceSamples)
-                {
-                    _cadenceWarning = false;
-                    _cadenceStreak = 0;
-                }
-            }
+            _liveExecutionActive = true;
             _backlogSnapshot ??= _snapshot;
-            PublishSnapshot(now);
+            PublishSnapshot(_timeProvider.GetUtcNow());
         }
     }
 
-    private static double CadenceObservationWindowSeconds(TimeSpan cadence) =>
-        Math.Max(60, cadence.TotalSeconds * 5);
+    internal void EndLiveExecution(TimeSpan? successfulDuration)
+    {
+        lock (_gate)
+        {
+            _liveExecutionActive = false;
+            _lastLiveExecutionEnd = _timeProvider.GetTimestamp();
+            if (_cadence > TimeSpan.Zero && successfulDuration is { } duration)
+            {
+                var ratio = duration / _cadence;
+                _cadenceRatio = ratio;
+                var threshold = _live.LiveCadenceWarningFraction;
+                var crossesThreshold = _cadenceWarning ? ratio < threshold * RecoveryMultiplier : ratio >= threshold;
+                _cadenceStreak = crossesThreshold ? _cadenceStreak + 1 : 0;
+                if (_cadenceStreak >= CadenceSamples)
+                {
+                    _cadenceWarning = !_cadenceWarning;
+                    _cadenceStreak = 0;
+                }
+            }
+            else
+            {
+                // A cancellation or an unsuccessful attempt interrupts either streak.
+                _cadenceStreak = 0;
+            }
+            PublishSnapshot(_timeProvider.GetUtcNow());
+        }
+    }
+
+    private bool CadenceIdleWindowElapsed() =>
+        !_liveExecutionActive && _lastLiveExecutionEnd is { } end &&
+        _timeProvider.GetElapsedTime(end).TotalSeconds > Math.Max(60, _cadence.TotalSeconds * 5);
 
     internal void Update(IReadOnlyList<CaptureLaneBacklog> backlogs)
     {
@@ -239,7 +272,7 @@ public sealed class CaptureLaneState(
             Volatile.Write(ref _livePressure, null);
             pressure.TrySetResult();
         }
-        if (_cadenceRatio is not null && (now - _lastExecutionUtc).TotalSeconds > CadenceObservationWindowSeconds(_cadence))
+        if (_cadenceRatio is not null && CadenceIdleWindowElapsed())
         {
             _cadenceRatio = null;
             _cadenceStreak = 0;

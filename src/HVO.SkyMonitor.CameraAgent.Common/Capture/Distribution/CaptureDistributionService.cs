@@ -283,9 +283,18 @@ internal sealed class CaptureDistributionService : IHostedService, ICaptureDistr
         var renewalCancellation = new CancellationTokenSource();
         var renewal = RenewLeaseAsync(lease, processingCancellation, renewalCancellation.Token);
         using var activity = CaptureLaneTelemetry.ActivitySource.StartActivity("capture-lanes.process");
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var live = lease.Context.Execution?.ExecutionClass == ProcessingGraphExecutionClass.Live;
+        TimeSpan? completedDuration = null;
+        var started = _timeProvider.GetTimestamp();
         try
         {
+            if (live)
+            {
+                var submission = lease.Context.Submission;
+                var mode = submission.CenteredAcquisition?.CadenceMode ?? submission.CycleEvidence?.CadenceMode ??
+                    lease.Context.Configuration.Rig.Pipeline.CadenceMode;
+                _state.BeginLiveExecution(submission.EffectiveInterval, mode);
+            }
             _faultInjector.Inject(CaptureLaneFaultPoint.BeforeHandler);
             CaptureLaneHandlerResult result;
             try
@@ -303,7 +312,7 @@ internal sealed class CaptureDistributionService : IHostedService, ICaptureDistr
                 result = CaptureLaneHandlerResult.Retry("handler-exception");
             }
             _faultInjector.Inject(CaptureLaneFaultPoint.AfterHandler);
-            var duration = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            var duration = _timeProvider.GetElapsedTime(started);
             _telemetry.RecordProcessing(lease.Lane, lease.Required, result.Outcome, duration);
             activity?.SetTag("lane", lease.Lane);
             activity?.SetTag("outcome", result.Outcome.ToString());
@@ -311,8 +320,7 @@ internal sealed class CaptureDistributionService : IHostedService, ICaptureDistr
             {
                 using var ack = CaptureLaneTelemetry.ActivitySource.StartActivity("capture-lanes.ack");
                 await _store.CompleteAsync(lease, CancellationToken.None).ConfigureAwait(false);
-                if (lease.Context.Execution?.ExecutionClass == ProcessingGraphExecutionClass.Live)
-                    _state.ObserveLiveExecution(duration, lease.Context.Submission.EffectiveInterval);
+                completedDuration = duration;
                 ack?.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
             }
             else
@@ -335,6 +343,7 @@ internal sealed class CaptureDistributionService : IHostedService, ICaptureDistr
         {
             try
             {
+                if (live) _state.EndLiveExecution(completedDuration);
                 await renewalCancellation.CancelAsync().ConfigureAwait(false);
                 try
                 {

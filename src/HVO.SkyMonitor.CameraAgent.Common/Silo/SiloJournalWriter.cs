@@ -380,9 +380,7 @@ internal sealed class SiloJournalWriter(
         var pending = new SiloPendingSegment(position, sha, bytes.Length, operationId, Fingerprint(records), groupId, revisionId);
         await state.InsertPendingAsync(pending, cancellationToken).ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterSegmentPending);
-        var committed = (await SendPendingLockedAsync(pending, cancellationToken).ConfigureAwait(false)).Segment;
-        Volatile.Write(ref _localCommits, new LocalCommits(_localCommits?.Head, committed));
-        return committed;
+        return (await SendPendingLockedAsync(pending, cancellationToken).ConfigureAwait(false)).Segment;
     }
 
     /// <summary>A publication's segment that provably never reached the store; it is requalified, never replayed.</summary>
@@ -399,21 +397,7 @@ internal sealed class SiloJournalWriter(
             spool.Delete(SiloObjectSpool.NameOf(pending.Sha256));
             return null;
         }
-        Volatile.Write(ref _localCommits, null);
         return await SendPendingLockedAsync(pending, cancellationToken).ConfigureAwait(false);
-    }
-
-    private sealed record LocalCommits(SiloCommittedSegment? Previous, SiloCommittedSegment Head);
-    private LocalCommits? _localCommits;
-
-    internal string? FindLocalPredecessorVersion(SiloWriterEvidence writer, SiloJournalPosition cursor, string? cursorSha)
-    {
-        var commits = Volatile.Read(ref _localCommits);
-        return commits is { Previous: { } previous, Head: var head } &&
-            head.Position == writer.Head && head.Sha256 == writer.HeadSha256 &&
-            head.Position.Generation == cursor.Generation && head.Position.Sequence - 1 == cursor.Sequence &&
-            previous.Position == cursor && previous.Sha256 == cursorSha
-            ? previous.VersionId : null;
     }
 
     /// <summary>
