@@ -119,9 +119,10 @@ public sealed partial class RawCaptureIngressTests
 
     /// <summary>A committed capture whose manifest names <paramref name="stageKey"/> in the stage schema this release writes.</summary>
     private static async Task<(CameraModuleConfig Configuration, CaptureLoopSubmission Submission, RawCaptureReceipt Accepted)>
-        CommitSceneCaptureAsync(string root, string stageKey)
+        CommitSceneCaptureAsync(string root, string stageKey, int second = 9,
+            string stageSchema = StagedProjectedSceneDocument.CurrentSchemaVersion, long sequence = 1)
     {
-        var submission = CreateSubmission(Timestamp(9), [9, 8, 7, 6]);
+        var submission = CreateSubmission(Timestamp(second), [9, 8, 7, 6]);
         var frame = submission.Result.Frame!;
         submission = submission with
         {
@@ -134,7 +135,7 @@ public sealed partial class RawCaptureIngressTests
                         Scene = new SceneProvenance(
                             new string('B', 64), "rig-v1", "catalog", "1", new string('C', 64),
                             "EquidistantFisheye", "projection-v1", "astronomy-v1", "sensor-v1",
-                            ProjectedSceneStageSchemaVersion: StagedProjectedSceneDocument.CurrentSchemaVersion,
+                            ProjectedSceneStageSchemaVersion: stageSchema,
                             ProjectedSceneStageKey: stageKey, CatalogId: "test-catalog")
                     }
                 }
@@ -144,7 +145,7 @@ public sealed partial class RawCaptureIngressTests
         var configuration = CreateConfiguration();
         var ids = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission);
         var descriptor = RawCaptureDescriptorFactory.Create(configuration, submission,
-            new RawCaptureIdentity(configuration.AgentId!, 1, ids.CaptureId, ids.ArtifactId),
+            new RawCaptureIdentity(configuration.AgentId!, sequence, ids.CaptureId, ids.ArtifactId),
             PayloadChecksum.ComputeSha256(frame.PixelData.Span), DateTimeOffset.UtcNow);
         var files = new RawIngressFileStore(root, new NullRawIngressFaultInjector());
         var paths = files.GetPaths(descriptor.Timing.ExposureStartedUtc, ids.ArtifactId);

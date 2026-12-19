@@ -128,6 +128,8 @@ public sealed partial class StoragePolicyRawIngressIntegrationTests
             using var restarted = Provider(root);
             var restored = await InitializeAsync(restarted, file).ConfigureAwait(false);
             await StageSceneAsync(restarted, stageKey).ConfigureAwait(false);
+            // The restored capture is already durably committed, so the recreated stage is no longer pending.
+            await restarted.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().ResolvePendingAsync(stageKey).ConfigureAwait(false);
             // Settle the durable retry's ordinary backoff before attempting it again.
             await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
             await AssertSceneSkipAsync(restarted, restored, receipt, stageKey, root).ConfigureAwait(false);
@@ -246,7 +248,9 @@ public sealed partial class StoragePolicyRawIngressIntegrationTests
     {
         if (stage) await StageSceneAsync(provider, stageKey).ConfigureAwait(false);
         var submission = ProcessingGraphOperationsTests.WithSceneProvenance(Submission(1), new string('d', 64), stageKey);
-        return (await Ingress(provider).AcceptAsync(file, submission, CancellationToken.None).ConfigureAwait(false))!;
+        var receipt = (await Ingress(provider).AcceptAsync(file, submission, CancellationToken.None).ConfigureAwait(false))!;
+        await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().ResolvePendingAsync(stageKey).ConfigureAwait(false);
+        return receipt;
     }
 
     private static async Task StageSceneAsync(ServiceProvider provider, string stageKey)
@@ -267,6 +271,7 @@ public sealed partial class StoragePolicyRawIngressIntegrationTests
         Assert.AreEqual("processing." + LaneReason, live.Execution.FailureReason);
         Assert.IsTrue(live.Nodes.Where(node => node.NodeId != "projected-scene").All(node => node.Outputs.Count == 0),
             "Only capture-time scene evidence may commit on a policy mismatch.");
+        await ProcessingGraphOperationsTests.ReconcileCommittedSceneStagesAsync(provider, CancellationToken.None).ConfigureAwait(false);
         Assert.IsNull(await provider.GetRequiredService<IProjectedSceneStagingReader>().ReadAsync(stageKey, CancellationToken.None).ConfigureAwait(false));
         AssertNoStoragePublication(root);
         AssertRawRetained(receipt);

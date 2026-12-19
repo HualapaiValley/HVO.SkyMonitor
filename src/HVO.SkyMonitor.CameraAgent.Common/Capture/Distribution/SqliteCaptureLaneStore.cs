@@ -26,7 +26,8 @@ internal sealed class SqliteCaptureLaneStore(
     Action? evidenceInvalidated = null,
     CenteredExposureProductChanges? centeredProductChanges = null,
     Action<Guid>? liveAstrometryPublished = null,
-    SiloArtifactStorage? silo = null)
+    SiloArtifactStorage? silo = null,
+    Action? stageOwnershipChanged = null)
 {
     private static readonly JsonSerializerOptions EnvelopeJsonOptions = new(JsonSerializerDefaults.Web);
     private readonly string _root = Path.GetFullPath(root);
@@ -144,22 +145,20 @@ internal sealed class SqliteCaptureLaneStore(
                 var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lane.Name, cancellationToken)
                     .ConfigureAwait(false);
                 var now = _timeProvider.GetUtcNow();
-                if (_hasExecutionSchema && string.Equals(lane.Name, "standard", StringComparison.Ordinal))
-                {
+                var stagesReleased = _hasExecutionSchema && lane.Name == "standard" &&
                     await ExpireLiveExecutionsAsync(connection, transaction, now, cancellationToken).ConfigureAwait(false);
-                }
                 var candidate = await ReadCandidateAsync(
                     connection, transaction, lane, now, cancellationToken).ConfigureAwait(false);
                 if (candidate is null || !IsEligible(candidate, now))
                 {
-                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                     return null;
                 }
                 if (silo is not null && !IsSameJournalEvidence(sampledCandidate, candidate))
                 {
                     // Expiry or a concurrent journal change exposed different work. Keep the committed
                     // change and sample the new head, rather than reporting an empty lane.
-                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                     if (pass < MaximumClaimSamplePasses)
                     {
                         continue;
@@ -170,7 +169,7 @@ internal sealed class SqliteCaptureLaneStore(
                 {
                     // Commit any expiry, then surface the Silo fault. The caller records lane-claim-failed and
                     // retries after its poll interval; the journal evidence stays pending and unquarantined.
-                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                     siloFault.Throw();
                 }
 
@@ -187,7 +186,7 @@ internal sealed class SqliteCaptureLaneStore(
                     if (manifest.CenteredExposure is not null && lane.Name == "standard" &&
                         (candidate.ExecutionId is null || candidate.ContextJson is null || candidate.ContextSha256 is null))
                     {
-                        await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                        await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                         return null;
                     }
                     if (!string.Equals(
@@ -221,7 +220,7 @@ internal sealed class SqliteCaptureLaneStore(
                         {
                             if (silo is { BindingVerified: false })
                             {
-                                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                                 return null;
                             }
                             throw new FileNotFoundException("Capture lane evidence is no longer retained.");
@@ -267,7 +266,8 @@ internal sealed class SqliteCaptureLaneStore(
                         candidate.Required ? "quarantined" : "abandoned",
                         candidate.Required ? "evidence-invalid" : "evidence-expired",
                         cancellationToken).ConfigureAwait(false);
-                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                    await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
+                    if (lane.Name == "standard" && !stagesReleased) stageOwnershipChanged?.Invoke();
                     if (candidate.Required) evidenceInvalidated?.Invoke();
                     return null;
                 }
@@ -317,7 +317,7 @@ internal sealed class SqliteCaptureLaneStore(
                     }
                 }
                 await SetRawRetentionHoldAsync(connection, transaction, candidate.RawRowId, hold: true, cancellationToken).ConfigureAwait(false);
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                 _faultInjector.Inject(CaptureLaneFaultPoint.AfterClaimCommitted);
                 return new CaptureLaneLease(
                     candidate.WorkId,
@@ -521,20 +521,17 @@ internal sealed class SqliteCaptureLaneStore(
             using var transaction = BeginImmediate(connection);
             var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lease.Lane, cancellationToken)
                 .ConfigureAwait(false);
-            if (lease.Context.Execution is not null)
-            {
-                await ExpireLiveExecutionsAsync(
-                    connection, transaction, _timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
-            }
+            var stagesReleased = lease.Context.Execution is not null && await ExpireLiveExecutionsAsync(
+                connection, transaction, _timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
             var current = await ReadOwnershipAsync(connection, transaction, lease.WorkId, cancellationToken).ConfigureAwait(false);
             if (current.State == "completed" && string.Equals(current.CompletionToken, lease.LeaseToken, StringComparison.Ordinal))
             {
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                 return;
             }
             if (current.State != "leased")
             {
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                 throw new CaptureLaneLeaseLostException($"Capture lane '{lease.Lane}' lease ownership was lost.");
             }
             _faultInjector.Inject(CaptureLaneFaultPoint.BeforeCompletionCommit);
@@ -545,9 +542,9 @@ internal sealed class SqliteCaptureLaneStore(
                     connection, transaction, execution.ExecutionId, ProcessingGraphExecutionStatus.Completed,
                     null, terminal: true, completedUtc, cancellationToken).ConfigureAwait(false))
             {
-                await ExpireLiveExecutionsAsync(
+                stagesReleased |= await ExpireLiveExecutionsAsync(
                     connection, transaction, completedUtc, cancellationToken).ConfigureAwait(false);
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                 throw new CaptureLaneLeaseLostException(
                     $"Capture lane '{lease.Lane}' crossed its processing deadline before completion.");
             }
@@ -570,7 +567,9 @@ internal sealed class SqliteCaptureLaneStore(
                 }
             }
             await RecomputeRetentionHoldAsync(connection, transaction, current.RawRowId, cancellationToken).ConfigureAwait(false);
-            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken,
+                stagesReleased || lease.Lane == "standard" && lease.Context.RawCapture.Manifest.Scene?.ProjectedSceneStageKey is not null)
+                .ConfigureAwait(false);
             if (lease.Context.Execution is { AllowAutomaticPublication: true })
                 liveAstrometryPublished?.Invoke(lease.Context.RawCapture.Manifest.Descriptor.Capture.CaptureId);
             _faultInjector.Inject(CaptureLaneFaultPoint.AfterCompletionCommit);
@@ -604,15 +603,12 @@ internal sealed class SqliteCaptureLaneStore(
             using var transaction = BeginImmediate(connection);
             var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lease.Lane, cancellationToken)
                 .ConfigureAwait(false);
-            if (lease.Context.Execution is not null)
-            {
-                await ExpireLiveExecutionsAsync(
-                    connection, transaction, _timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
-            }
+            var stagesReleased = lease.Context.Execution is not null && await ExpireLiveExecutionsAsync(
+                connection, transaction, _timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
             var current = await ReadOwnershipAsync(connection, transaction, lease.WorkId, cancellationToken).ConfigureAwait(false);
             if (current.State != "leased")
             {
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                 throw new CaptureLaneLeaseLostException($"Capture lane '{lease.Lane}' lease ownership was lost.");
             }
             EnsureOwned(lease, current, _timeProvider.GetUtcNow());
@@ -691,7 +687,9 @@ internal sealed class SqliteCaptureLaneStore(
             {
                 await RecomputeRequiredPressureAsync(connection, transaction, _options, now, cancellationToken).ConfigureAwait(false);
             }
-            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken,
+                stagesReleased || !retry && lease.Lane == "standard" && lease.Context.RawCapture.Manifest.Scene?.ProjectedSceneStageKey is not null)
+                .ConfigureAwait(false);
             if (siloRestored)
                 return (lease.Lane == "standard" ? CaptureLaneHandlerOutcome.Abandoned : CaptureLaneHandlerOutcome.RetryableFailure, true);
 
@@ -734,15 +732,12 @@ internal sealed class SqliteCaptureLaneStore(
             using var transaction = BeginImmediate(connection);
             var revisionBefore = await ReadCenteredRevisionAsync(connection, transaction, lease.Lane, cancellationToken)
                 .ConfigureAwait(false);
-            if (lease.Context.Execution is not null)
-            {
-                await ExpireLiveExecutionsAsync(
-                    connection, transaction, _timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
-            }
+            var stagesReleased = lease.Context.Execution is not null && await ExpireLiveExecutionsAsync(
+                connection, transaction, _timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
             var current = await ReadOwnershipAsync(connection, transaction, lease.WorkId, cancellationToken).ConfigureAwait(false);
             if (current.State != "leased")
             {
-                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+                await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
                 return;
             }
             EnsureOwned(lease, current, _timeProvider.GetUtcNow());
@@ -768,7 +763,7 @@ internal sealed class SqliteCaptureLaneStore(
                     connection, transaction, execution.ExecutionId, ProcessingGraphExecutionStatus.Pending,
                     null, terminal: false, observedUtc: null, cancellationToken).ConfigureAwait(false);
             }
-            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken).ConfigureAwait(false);
+            await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken, stagesReleased).ConfigureAwait(false);
         }
         finally
         {
@@ -1215,15 +1210,17 @@ LIMIT 1;
     }
 
     private async Task CommitWithCenteredWakeAsync(
-        SqliteConnection connection, SqliteTransaction transaction, long? revisionBefore, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction transaction, long? revisionBefore, CancellationToken cancellationToken,
+        bool stagesReleased = false)
     {
         var changed = revisionBefore is not null &&
             await ReadCenteredRevisionAsync(connection, transaction, "standard", cancellationToken).ConfigureAwait(false) != revisionBefore;
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        if (stagesReleased) stageOwnershipChanged?.Invoke();
         if (changed) centeredProductChanges!.NotifyCommitted();
     }
 
-    private async Task ExpireLiveExecutionsAsync(
+    private async Task<bool> ExpireLiveExecutionsAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         DateTimeOffset now,
@@ -1253,7 +1250,7 @@ LIMIT 1;
                 executions.Add(Guid.ParseExact(reader.GetString(1), "N"));
             }
         }
-        if (rawRows.Count == 0) return;
+        if (rawRows.Count == 0) return false;
         using (var expire = connection.CreateCommand())
         {
             expire.Transaction = transaction;
@@ -1308,6 +1305,7 @@ LIMIT 1;
         {
             await RecomputeRetentionHoldAsync(connection, transaction, rawRow, cancellationToken).ConfigureAwait(false);
         }
+        return true;
     }
 
     private async Task<bool> UpdateLiveExecutionAsync(
@@ -1757,6 +1755,7 @@ LIMIT 1;
         await RecomputeLanePressureAsync(
             connection, transaction, standard, _options, occurred, 0, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        stageOwnershipChanged?.Invoke();
         return new ProcessingLaneQuarantineReceipt(false, new ProcessingLaneQuarantineAudit(actor, reason, occurred));
     }
 

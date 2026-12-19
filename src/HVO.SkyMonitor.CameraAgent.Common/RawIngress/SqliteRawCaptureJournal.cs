@@ -571,6 +571,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         _laneFaultInjector.Inject(CaptureLaneFaultPoint.AfterWorkRowsInserted);
         _faultInjector.Inject(RawIngressFaultPoint.AfterJournalRowInserted);
         _faultInjector.Inject(RawIngressFaultPoint.BeforeJournalTransactionCommit);
+        TrackStageAdmission(entry, liveExecution is not null, laneDefinitions);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
         if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();
@@ -590,38 +591,6 @@ internal sealed partial class SqliteRawCaptureJournal(
         command.CommandText = "SELECT state FROM capture_control_state WHERE state_key = 1;";
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is string state &&
                !string.Equals(state, "running", StringComparison.Ordinal);
-    }
-
-    /// <summary>
-    /// The captures, as <c>N</c>-format IDs, whose canonical scene node is durably complete. A snapshot restore
-    /// rewinds processing nodes with this journal. A journal the processing store has not initialized has none.
-    /// </summary>
-    internal async Task<IReadOnlySet<string>> ReadCompletedCanonicalSceneCapturesAsync(CancellationToken cancellationToken)
-    {
-        var captures = new HashSet<string>(StringComparer.Ordinal);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using (var exists = connection.CreateCommand())
-        {
-            exists.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'processing_nodes';";
-            if (Convert.ToInt64(await exists.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) == 0)
-                return captures;
-        }
-        using var command = connection.CreateCommand();
-        // Matches the recipe as ix_processing_nodes_recipe indexes it.
-        command.CommandText = """
-            SELECT node.capture_id FROM processing_nodes node
-            WHERE upper(node.recipe_name) = $recipe AND node.status = $status
-              AND NOT (node.node_id = $prediction_node COLLATE NOCASE AND node.output_variant IS $prediction_variant
-                       AND EXISTS (SELECT 1 FROM centered_exposure_attempts attempt WHERE attempt.capture_id = node.capture_id));
-            """;
-        command.Parameters.AddWithValue("$recipe", BuiltInProcessingRecipes.ProjectedScene.ToUpperInvariant());
-        command.Parameters.AddWithValue("$prediction_node", ExposureCatalogPredictionProducts.StepAlias);
-        command.Parameters.AddWithValue("$prediction_variant", ExposureCatalogPredictionProducts.Variant);
-        command.Parameters.AddWithValue("$status", nameof(DurableProcessingNodeStatus.Completed));
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            captures.Add(reader.GetString(0));
-        return captures;
     }
 
     /// <summary>
@@ -1715,6 +1684,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         var centeredProductPublished = centered is not null &&
             await SqliteCaptureProcessingStore.PublishMissingCenteredLinearAsync(
                 connection, transaction, centered.Execution.ExecutionId, cancellationToken).ConfigureAwait(false);
+        TrackStageAdmission(entry, centered is not null, laneDefinitions);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
         if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();

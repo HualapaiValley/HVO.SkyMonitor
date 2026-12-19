@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
@@ -16,7 +17,8 @@ internal class ProjectedSceneCaptureProcessingStep(
     CameraAgentRecipeExecutionAdapter adapter,
     CaptureMaintenanceGate? maintenance = null,
     IServiceProvider? services = null,
-    CenteredExposureSceneProvider? centeredScenes = null)
+    CenteredExposureSceneProvider? centeredScenes = null,
+    ProjectedSceneStageLifecycleCoordinator? stageLifecycle = null)
     : ConfigurableCaptureProcessingStep<ProjectedSceneCaptureProcessingStepOptions>(metadata, options),
        IDescriptorOnlyCaptureProcessingStep, ICaptureProcessingGraphStep, IDurableCaptureProcessingPostCommit,
        IFrozenAuxiliaryInputCaptureProcessingStep
@@ -263,19 +265,34 @@ internal class ProjectedSceneCaptureProcessingStep(
 
     public async ValueTask OnCommittedAsync(CaptureDescriptorProcessingContext context, CancellationToken cancellationToken)
     {
-        if (IsAstrometryPrediction || IsExposurePrediction || context.SceneProvenance is not
+        if (context.IsReplayExecution || IsAstrometryPrediction || IsExposurePrediction || context.SceneProvenance is not
             {
                 ProjectedSceneStageSchemaVersion: StagedProjectedSceneDocument.CurrentSchemaVersion,
                 ProjectedSceneStageKey: { Length: 64 } stageKey
             }) return;
-        // A snapshot restore can rewind this node, and its re-run reads the stage again, so the stage is removed only
-        // under the capture maintenance barrier; a held removal runs once capture admission opens, and if a restart
-        // forgets it, the node's durable completion releases the stage to stage reconciliation instead.
-        using var lease = maintenance?.TryEnterIfInitialized();
-        if (maintenance is not null && lease is null)
+        // A snapshot restore can rewind this node. Both the live cleanup and reconciliation honor the pause barrier.
+        using var maintenanceLease = maintenance?.TryEnterIfInitialized();
+        if (maintenance is not null && maintenanceLease is null)
         {
-            maintenance.DeferUntilRunning(token => RemoveStageAsync(stageKey, token));
+            if (stageLifecycle is not null) stageLifecycle.RequestReconciliation();
+            else maintenance.DeferUntilRunning(token => RemoveStageAsync(stageKey, token));
             return;
+        }
+
+        using var stageLease = stageLifecycle is null
+            ? null
+            : await stageLifecycle.AcquireReconciliationLeaseAsync(cancellationToken).ConfigureAwait(false);
+        if (stageLease is not null)
+        {
+            // Keep the established completion marker for an interrupted cleanup, but only reclaim after
+            // checking every other durable owner and the in-flight registrations under the same lease.
+            var owners = services?.GetService<IProjectedSceneStageOwnerProvider>();
+            if (owners is null || stageLease.PendingStageKeys.Contains(stageKey) ||
+                (await owners.GetOwnedStageKeysAsync(cancellationToken).ConfigureAwait(false)).Contains(stageKey))
+            {
+                stageLifecycle!.RequestReconciliation();
+                return;
+            }
         }
         await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
     }

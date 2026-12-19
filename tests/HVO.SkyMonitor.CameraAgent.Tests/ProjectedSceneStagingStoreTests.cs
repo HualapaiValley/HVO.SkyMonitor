@@ -264,6 +264,36 @@ public sealed partial class ProjectedSceneStagingStoreTests
     }
 
     [TestMethod]
+    public async Task ReconcileAsync_PreservesUnrecognizedStageAndMarkerSchemas()
+    {
+        var root = CreateRoot();
+        try
+        {
+            using var store = CreateStore(root);
+            var directory = Path.Combine(root, "staging", "projected-scenes");
+            Directory.CreateDirectory(directory);
+            var active = Path.Combine(directory, new string('A', 64) + ".json");
+            var completed = Path.Combine(directory, new string('B', 64) + ".completed.json");
+            const string json = """{"schemaVersion":"projected-scene-stage-v2","futureShape":[1,2]}""";
+            await File.WriteAllTextAsync(active, json).ConfigureAwait(false);
+            await File.WriteAllTextAsync(completed, json).ConfigureAwait(false);
+
+            await store.MarkCompletedAsync(new string('A', 64), CancellationToken.None).ConfigureAwait(false);
+            await store.DeleteCompletedAsync(new string('B', 64), CancellationToken.None).ConfigureAwait(false);
+            var result = await store.ReconcileAsync(new HashSet<string>(StringComparer.Ordinal), CancellationToken.None)
+                .ConfigureAwait(false);
+
+            Assert.AreEqual(new ProjectedSceneStageReconciliationResult(2, 0, 0), result);
+            Assert.AreEqual(json, await File.ReadAllTextAsync(active).ConfigureAwait(false));
+            Assert.AreEqual(json, await File.ReadAllTextAsync(completed).ConfigureAwait(false));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task ReconcileAsync_OverBoundDeletesInvalidAndAdvancesCursor()
     {
         var root = CreateRoot();
@@ -614,7 +644,7 @@ public sealed partial class ProjectedSceneStagingStoreTests
             beforeNonLinuxPublish: beforeNonLinuxPublish);
     }
 
-    private static async ValueTask<VisibleScene> CreateSceneAsync(
+    internal static async ValueTask<VisibleScene> CreateSceneAsync(
         DateTimeOffset utc, double rightAscensionHours, bool resolvedSun = false)
     {
         var catalog = new InMemoryCelestialCatalog([

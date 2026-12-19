@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Threading.Channels;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 
@@ -7,6 +8,28 @@ public sealed class ProjectedSceneStageLifecycleCoordinator : IDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly HashSet<string> _pending = new(StringComparer.Ordinal);
     private long _gateHoldTicks;
+    private readonly Channel<bool> _reconciliationWake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+    {
+        FullMode = BoundedChannelFullMode.DropWrite,
+        SingleReader = true
+    });
+
+    internal void RequestReconciliation() => _reconciliationWake.Writer.TryWrite(true);
+
+    internal void ConsumeReconciliationRequest() => _reconciliationWake.Reader.TryRead(out _);
+
+    internal async ValueTask WaitForReconciliationRequestAsync(TimeSpan delay, TimeProvider clock, CancellationToken stoppingToken)
+    {
+        using var timeout = new CancellationTokenSource(delay, clock);
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, stoppingToken);
+        try
+        {
+            await _reconciliationWake.Reader.ReadAsync(wait.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !stoppingToken.IsCancellationRequested)
+        {
+        }
+    }
 
     internal TimeSpan GateHoldDuration => TimeSpan.FromTicks(Interlocked.Read(ref _gateHoldTicks));
 

@@ -137,6 +137,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 var receipt = await ingress.AcceptAsync(configuration, new CaptureLoopSubmission(request, capture, requestedUtc,
                     request.TargetInterval, TimeSpan.Zero), token).ConfigureAwait(false);
                 Assert.IsNotNull(receipt);
+                await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().ResolvePendingAsync(stageKey).ConfigureAwait(false);
                 sceneRevision = receipt.Manifest.CaptureGraphRevisionId!;
                 if (retentionOwner)
                 {
@@ -151,6 +152,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Assert.HasCount(retentionOwner ? 3 : 1, successor.Pipeline.Steps);
                 if (retentionOwner) Assert.IsFalse(successor.Pipeline.Steps.Single(value => value.Id == predictionId).Required);
                 await CompleteLiveAsync(provider, configuration).ConfigureAwait(false);
+                await ReconcileCommittedSceneStagesAsync(provider, token).ConfigureAwait(false);
                 Assert.IsNull(await provider.GetRequiredService<IProjectedSceneStagingReader>()
                     .ReadAsync(stageKey, token).ConfigureAwait(false));
 

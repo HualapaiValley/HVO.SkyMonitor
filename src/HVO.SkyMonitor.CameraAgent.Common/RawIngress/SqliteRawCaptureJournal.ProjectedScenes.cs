@@ -1,0 +1,212 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
+using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.Processing;
+using Microsoft.Data.Sqlite;
+
+namespace HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+
+internal sealed partial class SqliteRawCaptureJournal
+{
+    // Owned by this open journal. Supported restore stops the instance and a new journal rebuilds
+    // the inventory from the restored snapshot. The inventory is never published partway through a read.
+    private ConcurrentDictionary<string, StageException>? _stageExceptions;
+
+    private sealed record StageException(string ManifestSha256, string? StageKey, bool UnknownSchema)
+    {
+        internal bool InvalidManifest => StageKey is null;
+    }
+
+    private const string NoLiveExecution = """
+        NOT EXISTS (SELECT 1 FROM processing_executions e WHERE e.capture_id = r.capture_id AND e.execution_class = 'Live')
+        """;
+
+    private const string NoCanonicalCompletion = """
+        NOT EXISTS (
+            SELECT 1 FROM processing_nodes n
+            WHERE n.capture_id = r.capture_id AND upper(n.recipe_name) = $recipe AND n.status = 'Completed'
+              AND NOT (n.node_id = $prediction_node COLLATE NOCASE AND n.output_variant IS $prediction_variant
+                       AND EXISTS (SELECT 1 FROM centered_exposure_attempts a WHERE a.capture_id = n.capture_id)))
+        """;
+
+    /// <summary>
+    /// Inventory only references that cannot be found via a runnable consumer or an outstanding standard
+    /// quarantine. Run once during serialized initialization, outside the projected-scene lifecycle lease.
+    /// Read noncommitted rows too, since evidence revalidation can restore them without rewriting the manifest.
+    /// </summary>
+    [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
+    internal async Task InitializeStageExceptionsAsync(CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _stageExceptions) is not null) return;
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var snapshot = BeginStageReadSnapshot(connection);
+        var (hasExecutions, _) = await ReadStageSchemaAsync(connection, snapshot, cancellationToken).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.Transaction = snapshot;
+        command.CommandText = $"""
+            SELECT r.capture_id, r.manifest_sha256, r.manifest_json,
+                   ({(hasExecutions ? NoLiveExecution : "1")} AND NOT EXISTS (
+                       SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id AND w.lane_name = 'standard'))
+            FROM raw_captures r;
+            """;
+        var exceptions = new ConcurrentDictionary<string, StageException>(StringComparer.Ordinal);
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var captureId = reader.GetString(0);
+            var manifestJson = await reader.GetFieldValueAsync<byte[]>(2, cancellationToken).ConfigureAwait(false);
+            if (ReadStageException(captureId, reader.GetString(1), manifestJson, reader.GetBoolean(3)) is { } reference)
+                exceptions[captureId] = reference;
+        }
+        Volatile.Write(ref _stageExceptions, exceptions);
+    }
+
+    private void TrackStageAdmission(RawIngressJournalEntry entry, bool hasLiveExecution, IReadOnlyList<CaptureLaneDefinition> lanes)
+    {
+        var exceptions = Volatile.Read(ref _stageExceptions);
+        if (exceptions is null) return; // Serialized startup inventories these admissions after raw recovery.
+        var captureId = entry.CaptureId.ToString("N");
+        var mayLackConsumerMetadata = !hasLiveExecution && !lanes.Any(static lane => lane.Enabled && lane.Name == "standard");
+        if (ReadStageException(captureId, entry.ManifestSha256, entry.ManifestJson, mayLackConsumerMetadata) is { } reference)
+            exceptions[captureId] = reference;
+    }
+
+    private static StageException? ReadStageException(string captureId, string hash, byte[] json, bool mayLackConsumerMetadata)
+    {
+        var manifest = ParseStageManifest(captureId, hash, json);
+        if (manifest is null) return new(hash, null, false);
+        if (ReadStageKey(manifest) is not { } key) return null;
+        var unknown = manifest.Scene!.ProjectedSceneStageSchemaVersion != StagedProjectedSceneDocument.CurrentSchemaVersion;
+        return unknown || mayLackConsumerMetadata ? new(hash, key, unknown) : null;
+    }
+
+    [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
+    internal async Task<IReadOnlySet<string>> ReadOwnedStageKeysAsync(CancellationToken cancellationToken)
+    {
+        var exceptions = Volatile.Read(ref _stageExceptions)
+            ?? throw new InvalidDataException("Projected-scene stage ownership has not been inventoried.");
+        var owned = new HashSet<string>(StringComparer.Ordinal);
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var snapshot = BeginStageReadSnapshot(connection);
+        var (hasExecutions, hasNodes) = await ReadStageSchemaAsync(connection, snapshot, cancellationToken).ConfigureAwait(false);
+
+        using (var command = CreateStageCandidateCommand(connection, snapshot, hasExecutions, hasNodes))
+        using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var manifestJson = await reader.GetFieldValueAsync<byte[]>(2, cancellationToken).ConfigureAwait(false);
+                var manifest = ParseStageManifest(reader.GetString(0), reader.GetString(1), manifestJson)
+                    ?? throw new InvalidDataException("A projected-scene stage candidate has an invalid raw manifest.");
+                if (ReadStageKey(manifest) is { } key) owned.Add(key);
+            }
+        }
+
+        // Admission records exceptions before publishing their immutable row. The snapshot above is
+        // already pinned, so every exception visible to it has been registered. Match the hash to
+        // ignore registrations left by an interrupted transaction.
+        using var lookup = connection.CreateCommand();
+        lookup.Transaction = snapshot;
+        lookup.CommandText = $"""
+            SELECT 1 FROM raw_captures r
+            WHERE r.capture_id = $capture AND r.manifest_sha256 = $hash AND r.state = 'committed'
+              AND ($unconditional OR (
+                   {(hasExecutions ? NoLiveExecution : "1")} AND {(hasNodes ? NoCanonicalCompletion : "1")}
+                   AND NOT EXISTS (
+                        SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id
+                            AND w.lane_name = 'standard' AND w.state IN ('completed', 'abandoned'))));
+            """;
+        var capture = lookup.Parameters.Add("$capture", SqliteType.Text);
+        var hash = lookup.Parameters.Add("$hash", SqliteType.Text);
+        var unconditional = lookup.Parameters.Add("$unconditional", SqliteType.Integer);
+        if (hasNodes) BindCanonicalSceneParameters(lookup);
+        foreach (var (captureId, reference) in exceptions)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            capture.Value = captureId;
+            hash.Value = reference.ManifestSha256;
+            unconditional.Value = reference.UnknownSchema || reference.InvalidManifest;
+            if (await lookup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null) continue;
+            if (reference.StageKey is not { } key)
+                throw new InvalidDataException("A retained raw manifest prevents projected-scene stage ownership verification.");
+            owned.Add(key);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        return owned;
+    }
+
+    [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
+    internal static SqliteCommand CreateStageCandidateCommand(
+        SqliteConnection connection, SqliteTransaction? snapshot, bool hasExecutions, bool hasNodes)
+    {
+        const string liveCandidates = """
+            UNION
+            SELECT r.raw_capture_row_id
+            FROM processing_executions e INDEXED BY ix_processing_executions_status
+            CROSS JOIN raw_captures r ON r.capture_id = e.capture_id
+            WHERE e.execution_class = 'Live' AND e.status IN ('Pending', 'Running')
+            """;
+        // A legacy quarantine is ambiguous until its standard disposition is acknowledged.
+        // Keep both raw lookups inside the indexed work sets, even when raw history dwarfs the backlog.
+        var command = connection.CreateCommand();
+        command.Transaction = snapshot;
+        command.CommandText = $"""
+            WITH candidates(id) AS (
+                SELECT w.raw_capture_row_id FROM capture_lane_work w INDEXED BY ix_capture_lane_work_backlog
+                WHERE w.lane_name = 'standard' AND w.state IN ('pending', 'leased', 'retry_wait')
+                {(hasExecutions ? liveCandidates : string.Empty)}
+                UNION
+                SELECT r.raw_capture_row_id
+                FROM capture_lane_work w INDEXED BY ix_capture_lane_work_backlog
+                CROSS JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
+                WHERE w.lane_name = 'standard' AND w.state = 'quarantined' AND {(hasExecutions ? NoLiveExecution : "1")}
+            )
+            SELECT r.capture_id, r.manifest_sha256, r.manifest_json
+            FROM candidates c
+            CROSS JOIN raw_captures r ON r.raw_capture_row_id = c.id
+            WHERE r.state = 'committed' AND {(hasNodes ? NoCanonicalCompletion : "1")};
+            """;
+        if (hasNodes) BindCanonicalSceneParameters(command);
+        return command;
+    }
+
+    private static SqliteTransaction BeginStageReadSnapshot(SqliteConnection connection)
+        => connection.BeginTransaction(deferred: true);
+
+    private static void BindCanonicalSceneParameters(SqliteCommand command)
+    {
+        command.Parameters.AddWithValue("$recipe", BuiltInProcessingRecipes.ProjectedScene.ToUpperInvariant());
+        command.Parameters.AddWithValue("$prediction_node", ExposureCatalogPredictionProducts.StepAlias);
+        command.Parameters.AddWithValue("$prediction_variant", ExposureCatalogPredictionProducts.Variant);
+    }
+
+    private static async Task<(bool HasExecutions, bool HasNodes)> ReadStageSchemaAsync(
+        SqliteConnection connection, SqliteTransaction snapshot, CancellationToken cancellationToken)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = snapshot;
+        command.CommandText = """
+            SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'processing_executions'),
+                   EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'processing_nodes');
+            """;
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return (reader.GetBoolean(0), reader.GetBoolean(1));
+    }
+
+    private static ArtifactManifestV2? ParseStageManifest(string captureId, string hash, byte[] json)
+    {
+        var parsed = CaptureContractJson.ParseManifest(json);
+        return parsed.IsValid && parsed.Document?.Manifest is { } manifest &&
+            manifest.Descriptor.Capture.CaptureId.ToString("N") == captureId &&
+            CaptureContractJson.ComputeManifestSha256(json) == hash ? manifest : null;
+    }
+
+    private static string? ReadStageKey(ArtifactManifestV2 manifest)
+        => manifest.Scene?.ProjectedSceneStageKey is { Length: 64 } key && key.All(Uri.IsHexDigit) ? key : null;
+}
