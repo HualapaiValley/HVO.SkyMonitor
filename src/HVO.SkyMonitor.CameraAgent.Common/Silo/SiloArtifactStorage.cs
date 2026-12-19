@@ -136,6 +136,13 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
             ? storage.Index.ReadPolicyExpiredArtifactsAsync(artifacts, cancellationToken)
             : ValueTask.FromResult<IReadOnlySet<Guid>>(new HashSet<Guid>());
 
+    // Publication visibility is independent of local copies. The byte reader can restore cold members.
+    internal async ValueTask<(IReadOnlySet<Guid> VisibleRaw, IReadOnlySet<Guid> Expired)?> ReadGalleryAvailabilityAsync(
+        IReadOnlyList<Guid> rawIds, IReadOnlyList<Guid> expiryCandidates, CancellationToken cancellationToken)
+        => storage.BindingVerified
+            ? await storage.Index.ReadGalleryAvailabilityAsync(rawIds, expiryCandidates, cancellationToken).ConfigureAwait(false)
+            : null;
+
     internal async ValueTask<bool> VerifyRetainedLocalPayloadAsync(Guid artifactId, string sha256, CancellationToken cancellationToken)
     {
         if (!storage.BindingVerified) return false;
@@ -447,10 +454,11 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     private async ValueTask<SiloProbe> ReadLocalMemberAsync(SiloRoleStatus role, Stream? destination, CancellationToken cancellationToken)
     {
         var store = storage.Catalog.Stores.Local;
-        var (versions, fencedCopy) = await storage.Publisher.WithPublicationLockAsync(async () =>
+        var (versions, fencedCopy) = await storage.Publisher.WithReadFenceLockAsync(async () =>
         {
-            var current = await storage.Index.ReadRoleAsync(role.Role, cancellationToken).ConfigureAwait(false);
+            // Read the fence first. If settlement has cleared it, the fresh catalog read sees its outcome.
             var fenced = storage.Retention.ReadUnsettledTarget();
+            var current = await storage.Index.ReadRoleAsync(role.Role, cancellationToken).ConfigureAwait(false);
             if (current?.Journaled == SiloDisposition.PolicyExpired)
                 throw new FileNotFoundException("The exact Silo member was expired by policy.");
             var eligible = (current?.Locators ?? []).Where(candidate => candidate.Eligible && candidate.CopyState == "active" &&

@@ -92,12 +92,14 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     {
         var generation = Interlocked.Increment(ref _generation);
         var cancellation = new CancellationTokenSource();
+        var token = cancellation.Token;
         var prior = Interlocked.Exchange(ref _loadCancellation, cancellation);
         if (prior is not null)
         {
             await prior.CancelAsync();
             prior.Dispose();
         }
+        if (token.IsCancellationRequested || generation != Volatile.Read(ref _generation)) return;
         _isLoading = true;
         _errorMessage = null;
         _view = null;
@@ -113,8 +115,8 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         {
             var centeredRequest = BuildCenteredArchiveRequest();
             var result = centeredRequest is null
-                ? await OperatorService.GetCaptureDetailViewAsync(captureId, cancellation.Token)
-                : await OperatorService.GetCaptureDetailViewAsync(captureId, centeredRequest, cancellation.Token);
+                ? await OperatorService.GetCaptureDetailViewAsync(captureId, token)
+                : await OperatorService.GetCaptureDetailViewAsync(captureId, centeredRequest, token);
             if (generation != Volatile.Read(ref _generation))
             {
                 return;
@@ -130,14 +132,14 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
                 _view = result.Value;
                 _capture = result.Value.Capture;
                 _capturePresentation = result.Value.Presentation;
-                await LoadCaptureNavigationAsync(captureId, generation, cancellation.Token);
+                await LoadCaptureNavigationAsync(captureId, generation, token);
             }
             else
             {
                 _errorMessage = result.Message ?? "The capture detail is temporarily unavailable.";
             }
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         finally

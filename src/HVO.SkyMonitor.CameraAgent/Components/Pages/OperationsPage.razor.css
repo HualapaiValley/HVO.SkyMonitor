@@ -13,5 +13,6 @@
 .operations-failure > span:nth-child(2) { flex: 1 1 auto; }
 
 @media (max-width: 480px) {
+    .ops-panel > header.ops-panel-heading > span { white-space: normal; overflow-wrap: anywhere; }
     .ops-lane-note { grid-column: 1 / -1; grid-row: 2; }
 }

@@ -18,6 +18,8 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed class SchedulePageTests
 {
     private static readonly string[] RawDependency = ["$raw"];
+    private static readonly string[] InitializationFields =
+        ["_loading", "_busy", "_state", "_rigSelection", "_pipelinePlan", "_calendar", "_calendarMessage", "_dialog", "_showDialog", "_overrideProfile"];
 
     private static BunitContext CreateContext(NamedRigSelection? selection = null, bool unauthorized = false,
         Mock<ICameraAgentNamedRigUiService>? rig = null, TimeProvider? time = null)
@@ -381,6 +383,123 @@ public sealed class SchedulePageTests
         Assert.AreEqual(new DateTimeOffset(2026, 10, 2, 0, 45, 0, TimeSpan.Zero), command.EndUtc);
     }
 
+    [TestMethod]
+    [DataRow("schedule")]
+    [DataRow("schedule-denied")]
+    [DataRow("rig")]
+    [DataRow("rig-denied")]
+    [DataRow("pipeline")]
+    [DataRow("calendar")]
+    [DataRow("calendar-denied")]
+    public async Task Initialization_DisposalRejectsLateResults(string heldRead)
+    {
+        ArgumentNullException.ThrowIfNull(heldRead);
+        var instant = new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
+        var time = new ManualTimeProvider(instant);
+        var rig = new Mock<ICameraAgentNamedRigUiService>();
+        using var context = CreateContext(rig: rig, time: time);
+        var state = State();
+        var service = new ScheduleUiService(state);
+        var mock = new Mock<ICameraAgentScheduleUiService>(MockBehavior.Strict);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var schedule = mock.Setup(value => value.GetAsync(It.IsAny<CancellationToken>()));
+        schedule.Returns(() => service.GetAsync(default));
+        mock.Setup(value => value.GetPipelineAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => service.GetPipelineAsync(default));
+        mock.Setup(value => value.GetCalendarAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(OperatorUiResult<CameraAgentScheduleCalendar>.Success(Calendar("America/Denver", instant)));
+
+        switch (heldRead)
+        {
+            case "schedule":
+            case "schedule-denied":
+                schedule.Returns(() => HoldAsync(heldRead == "schedule"
+                    ? OperatorUiResult<CaptureScheduleOperatorState>.Success(state)
+                    : OperatorUiResult<CaptureScheduleOperatorState>.Failure(OperatorUiResultKind.Unauthorized, "Denied")));
+                break;
+            case "rig":
+            case "rig-denied":
+                rig.Setup(value => value.GetAsync(It.IsAny<CancellationToken>())).Returns(() =>
+                    HoldAsync(heldRead == "rig"
+                        ? OperatorUiResult<NamedRigUiCatalog>.Success(new(new NamedRigSelection(null, null, 1), [], null, null))
+                        : OperatorUiResult<NamedRigUiCatalog>.Failure(OperatorUiResultKind.Unauthorized, "Denied")));
+                break;
+            case "pipeline":
+                mock.Setup(value => value.GetPipelineAsync(It.IsAny<CancellationToken>()))
+                    .Returns(() => HoldPipelineAsync());
+                break;
+            default:
+                mock.Setup(value => value.GetCalendarAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                    .Returns(() => HoldAsync(heldRead == "calendar"
+                        ? OperatorUiResult<CameraAgentScheduleCalendar>.Success(Calendar("America/Denver", instant))
+                        : OperatorUiResult<CameraAgentScheduleCalendar>.Failure(OperatorUiResultKind.Unauthorized, "Denied")));
+                break;
+        }
+
+        context.Services.AddSingleton(mock.Object);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        navigation.NavigateTo("/operations/schedule?action=override");
+        var originalUri = navigation.Uri;
+        var cut = context.Render<SchedulePage>();
+        var page = cut.Instance;
+        Assert.AreEqual("override", page.Action);
+        await callEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        var before = ReadInitializationState(page);
+
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        release.SetResult();
+        await page.Initialization.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        rig.Verify(value => value.GetAsync(It.IsAny<CancellationToken>()),
+            heldRead.StartsWith("schedule", StringComparison.Ordinal) ? Times.Never() : Times.Once());
+        mock.Verify(value => value.GetCalendarAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            heldRead.StartsWith("calendar", StringComparison.Ordinal) ? Times.Once() : Times.Never());
+        Assert.AreEqual(originalUri, navigation.Uri);
+        CollectionAssert.AreEqual(before, ReadInitializationState(page));
+        Assert.IsEmpty(time.Timers);
+
+        async ValueTask<OperatorUiResult<T>> HoldAsync<T>(OperatorUiResult<T> result)
+        {
+            callEntered.SetResult();
+            await release.Task.ConfigureAwait(false);
+            return result;
+        }
+
+        async ValueTask<OperatorUiResult<CameraAgentPipelineOperatorState>> HoldPipelineAsync() =>
+            await HoldAsync(await service.GetPipelineAsync(default).ConfigureAwait(false)).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task Calendar_DisposalDuringTimerCreationPreventsArmingAndIgnoresQueuedCallback()
+    {
+        var instant = new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
+        var time = new ManualTimeProvider(instant);
+        using var context = CreateContext(time: time);
+        var service = new ScheduleUiService(State()) { HoldCalendarReads = true };
+        context.Services.AddSingleton<ICameraAgentScheduleUiService>(service);
+        var cut = context.Render<SchedulePage>();
+        var page = cut.Instance;
+        time.BeforeCreateTimer = () => page.DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+        service.PendingCalendarReads.Dequeue().SetResult(
+            OperatorUiResult<CameraAgentScheduleCalendar>.Success(Calendar("UTC", instant)));
+        await page.Initialization.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        var timer = time.Timers.Single();
+        Assert.IsTrue(timer.Disposed);
+        Assert.AreEqual(Timeout.InfiniteTimeSpan, timer.DueTime);
+        timer.FireQueuedCallback();
+        await cut.InvokeAsync(() => { }).ConfigureAwait(false);
+        Assert.AreEqual(1, service.CalendarCalls);
+    }
+
+    private static object?[] ReadInitializationState(SchedulePage page) =>
+        // The renderer cannot expose state via markup after the component has been removed.
+        InitializationFields.Select(name => typeof(SchedulePage).GetField(name,
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(page))
+            .ToArray();
+
     private static string TonightText(IRenderedComponent<SchedulePage> cut)
         => cut.Find("#schedule-tonight-heading").ParentElement!.ParentElement!.TextContent;
 
@@ -401,11 +520,13 @@ public sealed class SchedulePageTests
         internal DateTimeOffset Now { get; set; } = now;
 
         internal List<ManualTimer> Timers { get; } = [];
+        internal Action? BeforeCreateTimer { get; set; }
 
         public override DateTimeOffset GetUtcNow() => Now;
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
+            BeforeCreateTimer?.Invoke();
             var timer = new ManualTimer(callback, state, dueTime);
             Timers.Add(timer);
             return timer;
@@ -414,7 +535,7 @@ public sealed class SchedulePageTests
 
     private sealed class ManualTimer(TimerCallback callback, object? state, TimeSpan dueTime) : ITimer
     {
-        internal TimeSpan DueTime { get; } = dueTime;
+        internal TimeSpan DueTime { get; private set; } = dueTime;
 
         internal bool Disposed { get; private set; }
 
@@ -426,7 +547,16 @@ public sealed class SchedulePageTests
             }
         }
 
-        public bool Change(TimeSpan dueTime, TimeSpan period) => false;
+        internal void FireQueuedCallback() => callback(state);
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            if (Disposed)
+                return false;
+
+            DueTime = dueTime;
+            return true;
+        }
 
         public void Dispose() => Disposed = true;
 

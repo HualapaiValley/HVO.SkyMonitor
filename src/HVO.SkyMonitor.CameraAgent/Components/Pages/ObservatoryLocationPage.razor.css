@@ -99,6 +99,12 @@ dialog.action-dialog.site-dialog { width: min(calc(100% - 2rem), 40rem); }
     .site-scene-layout { grid-template-columns: minmax(0, 1fr); }
 }
 
+@media (max-width: 940px) {
+    .site-heading ::deep header.ops-page-heading { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; }
+    .site-heading ::deep header .ops-page-actions { flex-wrap: wrap; }
+    .ops-grid.sidebar-right > section { min-width: 0; }
+}
+
 @media (max-width: 480px) {
     dialog.action-dialog.site-dialog { width: calc(100% - 1rem); }
     .site-pager { justify-content: flex-start; }

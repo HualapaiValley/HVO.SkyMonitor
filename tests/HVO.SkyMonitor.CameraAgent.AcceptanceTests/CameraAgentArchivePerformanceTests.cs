@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 
@@ -28,10 +29,14 @@ public sealed class CameraAgentArchivePerformanceTests
     [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "Each fixture is owned by a using declaration for its workload iteration.")]
     public async Task ArchiveReadModelsRecordIssue514Evidence()
     {
+        var observingDays = ObservingDayCalendar.ForDeployment(DeploymentLocationSnapshot.Create(
+            "archive-performance-fixture", 1, "Synthetic observing site", null, DateTimeOffset.UnixEpoch, null,
+            35.347, -113.878, 0, "America/Phoenix"));
         var measurements = new List<ArchiveMeasurement>();
         foreach (var captureCount in CaptureCounts)
         {
-            using var fixture = await GalleryPerformanceFixture.CreateAsync(captureCount).ConfigureAwait(false);
+            using var fixture = await GalleryPerformanceFixture.CreateAsync(captureCount, observingDays: observingDays)
+                .ConfigureAwait(false);
             var archive = fixture.Gallery;
             var newest = await fixture.Gallery.GetPageAsync(new CameraAgentGalleryQuery(PageSize: 1), CancellationToken.None).ConfigureAwait(false);
             Assert.HasCount(1, newest.Items);

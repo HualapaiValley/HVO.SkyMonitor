@@ -1,8 +1,13 @@
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
+using HVO.SkyMonitor.CameraAgent.Components;
 using HVO.SkyMonitor.CameraAgent.Components.Layout;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -77,23 +82,142 @@ public sealed class CameraAgentSiteTimeTests
         using var context = new BunitContext();
         var provider = new MutableCalendarProvider { Current = ObservingDayCalendar.Create("America/Phoenix") };
         context.Services.AddSingleton<IObservingDayCalendarProvider>(provider);
-        context.Services.AddSingleton<TimeProvider>(new FixedClock());
+        var time = new FakeTimeProvider(new(2026, 7, 24, 6, 0, 0, TimeSpan.Zero));
+        context.Services.AddSingleton<TimeProvider>(time);
+        context.Services.AddSingleton(Mock.Of<IHostApplicationLifetime>());
         context.Services.AddLogging();
         var cut = context.Render<MainLayoutFooter>();
         Assert.AreEqual("2026-07-24T06:00:00.0000000+00:00", cut.Find("time").GetAttribute("datetime"));
         StringAssert.Contains(cut.Markup, "America/Phoenix", StringComparison.Ordinal);
         StringAssert.Contains(cut.Markup, "23:00:00 -07:00", StringComparison.Ordinal);
         provider.Current = ObservingDayCalendar.Create("Asia/Kolkata");
-        cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "11:30:00 +05:30", StringComparison.Ordinal), TimeSpan.FromSeconds(3));
+        time.Advance(TimeSpan.FromSeconds(1));
+        cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "11:30:01 +05:30", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void SiteTime_CanReadCurrentZoneAfterCircuitServicesAreDisposed()
+    {
+        var calendar = new MutableCalendarProvider { Current = ObservingDayCalendar.Create("America/Phoenix") };
+        using var services = new ServiceCollection().AddSingleton<IObservingDayCalendarProvider>(calendar).BuildServiceProvider();
+        var component = new SiteTimeProbe(services);
+        Assert.AreEqual("America/Phoenix", component.Label);
+
+        services.Dispose();
+        calendar.Current = ObservingDayCalendar.Create("Asia/Kolkata");
+        Assert.AreEqual("Asia/Kolkata", component.Label);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Footer_StopsOnHostShutdownOrComponentDisposalIndependently(bool stopHost)
+    {
+        using var context = new BunitContext();
+        using var stop = new CancellationTokenSource();
+        var time = new FakeTimeProvider();
+        var logger = new FooterLogger();
+        var reads = 0;
+        var footer = RenderFooter(context, time, logger, new MutableCalendarProvider
+        {
+            Read = () =>
+            {
+                Interlocked.Increment(ref reads);
+                return ObservingDayCalendar.Utc;
+            }
+        }, stop.Token);
+
+        if (stopHost)
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            await footer.ClockCompletion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        else
+        {
+            await context.DisposeComponentsAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.IsFalse(stop.IsCancellationRequested);
+            Assert.IsTrue(footer.ClockCompletion.IsCompletedSuccessfully);
+        }
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.AreEqual(1, Volatile.Read(ref reads));
+        Assert.IsFalse(logger.Error.Task.IsCompleted);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Footer_LogsDisposedDependencyEvenWhenShutdownRacesTheTick(bool stopDuringRead)
+    {
+        using var context = new BunitContext();
+        using var stop = new CancellationTokenSource();
+        var time = new FakeTimeProvider();
+        var logger = new FooterLogger();
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        await provider.DisposeAsync().ConfigureAwait(false);
+        var reads = 0;
+        var footer = RenderFooter(context, time, logger, new MutableCalendarProvider
+        {
+            Read = () =>
+            {
+                if (Interlocked.Increment(ref reads) == 1)
+                    return ObservingDayCalendar.Utc;
+
+                if (stopDuringRead)
+                    stop.Cancel();
+
+                return provider.GetRequiredService<IObservingDayCalendarProvider>().Current;
+            }
+        }, stop.Token);
+
+        time.Advance(TimeSpan.FromSeconds(1));
+
+        if (stopDuringRead)
+        {
+            await footer.ClockCompletion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.IsTrue(logger.Error.Task.IsCompletedSuccessfully, "The in-flight dependency failure was lost.");
+        }
+        Assert.IsInstanceOfType<ObjectDisposedException>(
+            await logger.Error.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
+        Assert.AreEqual(2, Volatile.Read(ref reads));
+    }
+
+    private static MainLayoutFooter RenderFooter(BunitContext context, TimeProvider time, FooterLogger logger,
+        IObservingDayCalendarProvider calendar, CancellationToken stopping)
+    {
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(host => host.ApplicationStopping).Returns(stopping);
+        context.Services.AddSingleton(lifetime.Object);
+        context.Services.AddSingleton(time);
+        context.Services.AddSingleton<ILogger<MainLayoutFooter>>(logger);
+        context.Services.AddSingleton(calendar);
+        return context.Render<MainLayoutFooter>().Instance;
     }
 
     private sealed class MutableCalendarProvider : IObservingDayCalendarProvider
     {
-        public ObservingDayCalendar Current { get; set; } = ObservingDayCalendar.Utc;
+        private ObservingDayCalendar _current = ObservingDayCalendar.Utc;
+        public Func<ObservingDayCalendar>? Read { get; set; }
+        public ObservingDayCalendar Current
+        {
+            get => Read?.Invoke() ?? _current;
+            set => _current = value;
+        }
     }
 
-    private sealed class FixedClock : TimeProvider
+    private sealed class SiteTimeProbe : SiteTimeComponent
     {
-        public override DateTimeOffset GetUtcNow() => new(2026, 7, 24, 6, 0, 0, TimeSpan.Zero);
+        public SiteTimeProbe(IServiceProvider services) => SiteServices = services;
+
+        public string Label => SiteTime.Label;
+    }
+
+    private sealed class FooterLogger : ILogger<MainLayoutFooter>
+    {
+        public TaskCompletionSource<Exception?> Error { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Error;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Error.TrySetResult(exception);
     }
 }

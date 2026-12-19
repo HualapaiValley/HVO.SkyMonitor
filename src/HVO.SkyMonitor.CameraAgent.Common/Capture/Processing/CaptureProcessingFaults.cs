@@ -4,6 +4,7 @@ internal enum CaptureProcessingFaultPoint
 {
     AfterSchemaTransactionBegan,
     BeforeSchemaCommit,
+    BeforeReadIndexCreation,
     BeforeNodeExecution,
     AfterOutputsPublishedBeforeNodeCommit,
     BeforeCenteredWindowCloseCommit,

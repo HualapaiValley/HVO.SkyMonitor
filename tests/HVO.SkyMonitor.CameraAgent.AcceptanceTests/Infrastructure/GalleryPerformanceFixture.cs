@@ -25,13 +25,14 @@ internal sealed class GalleryPerformanceFixture : IDisposable
     private GalleryPerformanceFixture(
         string root,
         IOptions<CameraAgentHostOptions> options,
-        SqliteCaptureProcessingStore processingStore, bool retainOnDispose)
+        SqliteCaptureProcessingStore processingStore, bool retainOnDispose, ObservingDayCalendar? observingDays)
     {
         Root = root;
         Options = options;
         _processingStore = processingStore;
         _retainOnDispose = retainOnDispose;
-        Gallery = new SqliteCameraAgentGallery(options, processingStore);
+        Gallery = new SqliteCameraAgentGallery(options, processingStore,
+            observingDays is null ? null : new FixedObservingDayCalendarProvider(observingDays));
     }
 
     internal string Root { get; }
@@ -45,7 +46,7 @@ internal sealed class GalleryPerformanceFixture : IDisposable
     internal IReadOnlyList<PreviewSeed> PreviewSeeds { get; private set; } = [];
 
     internal static async Task<GalleryPerformanceFixture> CreateAsync(int captureCount, bool sceneBearingOutputs = false,
-        bool tenSecondCadence = false, bool retainOnDispose = false)
+        bool tenSecondCadence = false, bool retainOnDispose = false, ObservingDayCalendar? observingDays = null)
     {
         var root = Path.Combine(Path.GetTempPath(), $"hvo-gallery-performance-{captureCount}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
@@ -67,7 +68,7 @@ internal sealed class GalleryPerformanceFixture : IDisposable
         {
             await journal.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
             await processingStore.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            var fixture = new GalleryPerformanceFixture(root, options, processingStore, retainOnDispose);
+            var fixture = new GalleryPerformanceFixture(root, options, processingStore, retainOnDispose, observingDays);
             fixture.PreviewSeeds = await fixture.SeedAsync(captureCount, sceneBearingOutputs, tenSecondCadence)
                 .ConfigureAwait(false);
             return fixture;

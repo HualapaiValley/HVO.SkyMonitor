@@ -31,6 +31,7 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     private bool _compact;
     private long _generation;
     private bool _isLoading;
+    private bool _interactive;
     private IReadOnlyList<CameraAgentGalleryCapture>? _visibleCache;
     private CameraAgentGalleryPage? _visibleCachePage;
     private string? _visibleCacheSearch;
@@ -65,6 +66,15 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     {
         CopyParametersToDraft();
         await LoadAsync();
+    }
+
+    protected override void OnAfterRender(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _interactive = true;
+            StateHasChanged();
+        }
     }
 
     // Search filters only the loaded bounded page; it never implies a server-side text query exists.
@@ -128,15 +138,17 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
 
     private async Task LoadAsync()
     {
+        _isLoading = true;
         var generation = Interlocked.Increment(ref _generation);
         var cancellation = new CancellationTokenSource();
+        var token = cancellation.Token;
         var prior = Interlocked.Exchange(ref _loadCancellation, cancellation);
         if (prior is not null)
         {
             await prior.CancelAsync();
             prior.Dispose();
         }
-        _isLoading = true;
+        if (token.IsCancellationRequested || generation != Volatile.Read(ref _generation)) return;
         _errorMessage = null;
         try
         {
@@ -149,7 +161,7 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
                 }
                 return;
             }
-            var result = await OperatorService.GetGalleryPageAsync(query!, cancellation.Token);
+            var result = await OperatorService.GetGalleryPageAsync(query!, token);
             if (generation != Volatile.Read(ref _generation))
             {
                 return;
@@ -164,8 +176,8 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
                 var products = new Dictionary<Guid, CameraAgentProduct>();
                 foreach (var capture in result.Value.Items)
                 {
-                    cancellation.Token.ThrowIfCancellationRequested();
-                    links[capture.CaptureId] = await ArchiveCards.GetLinksAsync(capture.CaptureId, cancellation.Token);
+                    token.ThrowIfCancellationRequested();
+                    links[capture.CaptureId] = await ArchiveCards.GetLinksAsync(capture.CaptureId, token);
                     if (generation != Volatile.Read(ref _generation))
                     {
                         return;
@@ -177,7 +189,7 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
                     }
                     if (ArchiveCardFacts.DisplayArtifact(capture, CardPresentation(capture)) is { } artifact)
                     {
-                        var product = await OperatorService.GetProductDetailAsync(artifact.ArtifactId, cancellation.Token);
+                        var product = await OperatorService.GetProductDetailAsync(artifact.ArtifactId, token);
                         if (generation != Volatile.Read(ref _generation))
                         {
                             return;
@@ -208,7 +220,7 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
                 _errorMessage = result.Message ?? "The gallery is temporarily unavailable.";
             }
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         finally
@@ -278,8 +290,14 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     private static bool IsSupportedOutcome(string? outcome) =>
         string.IsNullOrWhiteSpace(outcome) || outcome is "all" or "Completed" or "Skipped" or "TerminalFailure" or "Running";
 
+    private bool CanApplyFilters => _interactive && !_isLoading;
+
     private Task ApplyFiltersAsync()
     {
+        if (!CanApplyFilters)
+        {
+            return Task.CompletedTask;
+        }
         if (!string.Equals(_draftZone, SiteTime.Label, StringComparison.Ordinal))
         {
             _errorMessage = "The site time zone changed while these filters were open. Reload before entering times.";
@@ -346,9 +364,21 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
         NavigationManager.NavigateTo(NavigationManager.GetUriWithQueryParameters(NavigationManager.Uri, values));
     }
 
-    private void ShowNewest() => NavigateToCursor(null);
+    private void ShowNewest()
+    {
+        if (!_isLoading)
+        {
+            NavigateToCursor(null);
+        }
+    }
 
-    private void ShowNext() => NavigateToCursor(_page?.NextCursor);
+    private void ShowNext()
+    {
+        if (!_isLoading && _page?.NextCursor is { } cursor)
+        {
+            NavigateToCursor(cursor);
+        }
+    }
 
     private void NavigateToCursor(string? cursor)
     {

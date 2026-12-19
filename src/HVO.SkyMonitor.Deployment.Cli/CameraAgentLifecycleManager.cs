@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Deployment.Contracts;
+using Microsoft.Data.Sqlite;
 using Microsoft.Win32.SafeHandles;
 
 namespace HVO.SkyMonitor.Deployment;
@@ -911,6 +912,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 ScheduleSchemaVersion = candidateIdentity.ScheduleSchemaVersion
             };
             EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
+            if (rollback)
+                await ReverseStoppedRawJournalReadIndexesAsync(paths, cancellationToken).ConfigureAwait(false);
             await StartOnThisHostAsync(docker, candidateCompose, hostLimits, operationRoot, cancellationToken, recreate: configuration is not null)
                 .ConfigureAwait(false);
             var verified = await VerifyCandidateAsync(
@@ -1526,6 +1529,31 @@ internal sealed partial class CameraAgentLifecycleManager
                     .ConfigureAwait(false) == owner)
                 await lifecycle.ResumeAsync(owner, token, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private static async Task ReverseStoppedRawJournalReadIndexesAsync(InstallationPaths paths, CancellationToken cancellationToken)
+    {
+        var path = CameraAgentStateLayout.RawIngressDatabasePath(paths.StateRoot);
+        SafeFileSystem.EnsureSafeExistingAncestors(Path.GetDirectoryName(path)!);
+        foreach (var file in new[] { path, path + "-wal", path + "-shm", path + "-journal" })
+        {
+            if (!File.Exists(file) && !Directory.Exists(file) && new FileInfo(file).LinkTarget is null) continue;
+            using var verified = SafeFileSystem.OpenRegularFileRead(file);
+        }
+        if (!File.Exists(path)) return;
+        using (var inspection = CameraAgentStatePreflight.ReadOnlyDatabase.Open(path))
+        {
+            if (!RawIngressBaselineSchema.HasReadPerformanceIndexNames(inspection.Connection)) return;
+        }
+
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString());
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await RawIngressBaselineSchema.ReverseReadPerformanceIndexesAsync(connection, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<Guid?> ReadPauseOwnerAsync(

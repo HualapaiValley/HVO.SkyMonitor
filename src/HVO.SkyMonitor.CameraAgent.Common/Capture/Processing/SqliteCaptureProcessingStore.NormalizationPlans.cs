@@ -44,7 +44,7 @@ internal sealed class NormalizationPlanException : InvalidOperationException
 internal sealed partial class SqliteCaptureProcessingStore
 {
     /// <summary>The frozen execution JSON member that holds each node's normalization plan.</summary>
-    private const string NormalizationPlansMember = "normalizationPlans";
+    internal const string NormalizationPlansMember = "normalizationPlans";
 
     /// <summary>The <c>processing_executions.frozen_plan_json</c> column bound.</summary>
     private const int MaximumFrozenExecutionPlanBytes = 2 * 1024 * 1024;
@@ -265,19 +265,17 @@ internal sealed partial class SqliteCaptureProcessingStore
         using var transaction = connection.BeginTransaction(deferred: true);
 #pragma warning restore CA1849
         // The literal member name finds every plan the reader accepts, which rejects an escaped one.
-        var member = Encoding.UTF8.GetBytes($"\"{NormalizationPlansMember}\"");
         var heldNodes = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
-            command.CommandText = """
+            command.CommandText = $$"""
                 SELECT DISTINCT association.execution_id, association.node_id, output.artifact_id
-                FROM processing_execution_outputs association
-                JOIN processing_outputs output ON output.output_identity_sha256 = association.output_identity_sha256
-                JOIN processing_executions execution ON execution.execution_id = association.execution_id
-                WHERE execution.status NOT IN ('Pending', 'Running') AND instr(execution.frozen_plan_json, $member) > 0;
+                FROM processing_executions execution INDEXED BY ix_processing_executions_normalization_plans
+                CROSS JOIN processing_execution_outputs association ON association.execution_id = execution.execution_id
+                CROSS JOIN processing_outputs output ON output.output_identity_sha256 = association.output_identity_sha256
+                WHERE execution.status NOT IN ('Pending', 'Running') AND {{ProcessingReadIndexSchema.HasNormalizationPlansSql}};
                 """;
-            command.Parameters.AddWithValue("$member", member);
             using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -295,15 +293,14 @@ internal sealed partial class SqliteCaptureProcessingStore
         using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
-            command.CommandText = """
+            command.CommandText = $$"""
                 SELECT execution.execution_id, execution.status IN ('Pending', 'Running'), execution.frozen_plan_json
-                FROM processing_executions execution
-                WHERE instr(execution.frozen_plan_json, $member) > 0 AND (execution.status IN ('Pending', 'Running') OR
+                FROM processing_executions execution INDEXED BY ix_processing_executions_normalization_plans
+                WHERE {{ProcessingReadIndexSchema.HasNormalizationPlansSql}} AND (execution.status IN ('Pending', 'Running') OR
                     EXISTS (SELECT 1 FROM processing_execution_outputs association
                             WHERE association.execution_id = execution.execution_id))
                 ORDER BY execution.execution_id;
                 """;
-            command.Parameters.AddWithValue("$member", member);
             using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {

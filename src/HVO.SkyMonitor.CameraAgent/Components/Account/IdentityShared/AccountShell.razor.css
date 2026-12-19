@@ -41,8 +41,8 @@
 .account-shell ::deep .button:disabled { cursor: not-allowed; opacity: .55; }
 .account-shell ::deep .button.secondary { color: var(--text); background: var(--surface-raised); }
 .account-shell ::deep .button.secondary:hover:not(:disabled) { background: var(--surface-hover); }
-.account-shell ::deep .button.primary { border-color: #3c8df2; color: white; background: var(--blue-strong); }
-.account-shell ::deep .button.primary:hover:not(:disabled) { background: #388bfd; }
+.account-shell ::deep .button.primary { border-color: #3c8df2; color: white; background: var(--hvo-accent-strong); }
+.account-shell ::deep .button.primary:hover:not(:disabled) { background: var(--hvo-accent-stronger); }
 
 .account-shell ::deep .status-icon { position: relative; display: inline-grid; width: 1.05rem; height: 1.05rem; flex: 0 0 auto; place-items: center; border-radius: 50%; font-size: .62rem; }
 .account-shell ::deep .status-icon::after { color: #07110a; font-weight: 900; line-height: 1; content: ""; }

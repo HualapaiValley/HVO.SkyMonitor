@@ -37,9 +37,9 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
     private TimeZoneInfo _timeZone = TimeZoneInfo.Utc;
     private bool _siteTimeZoneKnown;
     private ITimer? _calendarTimer;
-    private readonly Lock _calendarGate = new();
+    private readonly Lock _lifetimeGate = new();
     private long _calendarGeneration;
-    private bool _disposed;
+    private volatile bool _disposed;
     private CaptureSchedulePreview? _preview;
     private CaptureProcessingPlanPreview? _pipelinePlan;
     private string _editorJson = string.Empty;
@@ -139,32 +139,57 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
         }
     }
 
-    protected override async Task OnInitializedAsync()
+    internal Task Initialization { get; private set; } = Task.CompletedTask;
+
+    protected override Task OnInitializedAsync() => Initialization = InitializeAsync();
+
+    private async Task InitializeAsync()
     {
-        await LoadAsync(resetEditor: true).ConfigureAwait(false);
-        if (string.Equals(Action, "override", StringComparison.Ordinal))
+        await LoadAsync(resetEditor: true).ConfigureAwait(true);
+        lock (_lifetimeGate)
         {
-            OpenOverrideDialog();
+            if (!_disposed && string.Equals(Action, "override", StringComparison.Ordinal))
+            {
+                OpenOverrideDialog();
+            }
         }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (_showDialog)
+        if (_disposed || (!_showDialog && _focusTargetId is null))
         {
+            return;
+        }
+
+        var showDialog = _showDialog;
+        var target = _focusTargetId;
+        if (showDialog)
             _showDialog = false;
-            _module ??= await JSRuntime.InvokeAsync<IJSObjectReference>(
-                "import", "./Components/Pages/SchedulePage.razor.js").ConfigureAwait(false);
-            await _module.InvokeVoidAsync("showModal", _dialogElement).ConfigureAwait(false);
-        }
-        else if (_focusTargetId is not null)
-        {
-            var target = _focusTargetId;
+        else
             _focusTargetId = null;
-            _module ??= await JSRuntime.InvokeAsync<IJSObjectReference>(
-                "import", "./Components/Pages/SchedulePage.razor.js").ConfigureAwait(false);
-            await _module.InvokeVoidAsync("focusById", target, "schedule-refresh").ConfigureAwait(false);
+
+        var module = _module;
+        if (module is null)
+        {
+            var imported = await JSRuntime.InvokeAsync<IJSObjectReference>(
+                "import", "./Components/Pages/SchedulePage.razor.js").ConfigureAwait(true);
+            lock (_lifetimeGate)
+            {
+                if (!_disposed)
+                    module = _module ??= imported;
+            }
+            if (!ReferenceEquals(imported, module))
+                await DisposeModuleAsync(imported).ConfigureAwait(true);
         }
+
+        if (module is null || _disposed)
+            return;
+
+        if (showDialog)
+            await module.InvokeVoidAsync("showModal", _dialogElement).ConfigureAwait(true);
+        else
+            await module.InvokeVoidAsync("focusById", target, "schedule-refresh").ConfigureAwait(true);
     }
 
     private Task RefreshAsync() => LoadAsync(resetEditor: false);
@@ -177,23 +202,34 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
     /// </summary>
     private async Task LoadAsync(bool resetEditor)
     {
+        if (_disposed)
+            return;
+
         _busy = true;
         try
         {
-            var result = await ScheduleService.GetAsync(CancellationToken.None).ConfigureAwait(false);
+            var result = await ScheduleService.GetAsync(CancellationToken.None).ConfigureAwait(true);
+            if (_disposed)
+            {
+                return;
+            }
             if (result.Kind == OperatorUiResultKind.Unauthorized)
             {
-                NavigationManager.NavigateTo("/Account/AccessDenied");
+                NavigateToAccessDenied();
                 return;
             }
             if (result.IsSuccess && result.Value is not null)
             {
                 _rigSelectionAvailable = false;
                 _rigSelection = null;
-                var rigResult = await NamedRigService.GetAsync(CancellationToken.None).ConfigureAwait(false);
+                var rigResult = await NamedRigService.GetAsync(CancellationToken.None).ConfigureAwait(true);
+                if (_disposed)
+                {
+                    return;
+                }
                 if (rigResult.Kind == OperatorUiResultKind.Unauthorized)
                 {
-                    NavigationManager.NavigateTo("/Account/AccessDenied");
+                    NavigateToAccessDenied();
                     return;
                 }
                 _rigSelectionAvailable = rigResult.IsSuccess && rigResult.Value is not null;
@@ -208,9 +244,15 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
                     LoadEditor(editorRevision.Profile);
                     _editorBasisRevisionId = editorRevision.RevisionId;
                     _preview = null;
-                    await LoadPipelineAsync(editorRevision.RevisionId).ConfigureAwait(false);
+                    await LoadPipelineAsync(editorRevision.RevisionId).ConfigureAwait(true);
                 }
-                await LoadCalendarAsync().ConfigureAwait(false);
+                if (_disposed)
+                    return;
+
+                await LoadCalendarAsync().ConfigureAwait(true);
+                if (_disposed)
+                    return;
+
                 var setpoints = _state.ActiveRevision.Definition.SetpointProfiles;
                 if (!setpoints.Any(item => string.Equals(item.Id, _overrideProfile, StringComparison.Ordinal)))
                 {
@@ -233,14 +275,20 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
         }
         finally
         {
-            _loading = false;
-            _busy = false;
+            if (!_disposed)
+            {
+                _loading = false;
+                _busy = false;
+            }
         }
     }
 
     private async Task LoadPipelineAsync(string editorRevisionId)
     {
-        var pipelineResult = await ScheduleService.GetPipelineAsync(CancellationToken.None).ConfigureAwait(false);
+        var pipelineResult = await ScheduleService.GetPipelineAsync(CancellationToken.None).ConfigureAwait(true);
+        if (_disposed)
+            return;
+
         if (pipelineResult.IsSuccess && pipelineResult.Value is { } pipelineState)
         {
             var selected = pipelineState.Pending is not null &&
@@ -264,14 +312,19 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
     private async Task<bool> LoadCalendarAsync()
     {
         long generation;
-        lock (_calendarGate)
+        ValueTask<OperatorUiResult<CameraAgentScheduleCalendar>> read;
+        lock (_lifetimeGate)
         {
+            if (_disposed)
+                return false;
+
             generation = ++_calendarGeneration;
+            read = ScheduleService.GetCalendarAsync(CalendarNights, CancellationToken.None);
         }
-        var calendarResult = await ScheduleService.GetCalendarAsync(CalendarNights, CancellationToken.None).ConfigureAwait(false);
-        lock (_calendarGate)
+        var calendarResult = await read.ConfigureAwait(true);
+        lock (_lifetimeGate)
         {
-            if (generation != _calendarGeneration)
+            if (_disposed || generation != _calendarGeneration)
             {
                 return false;
             }
@@ -315,23 +368,39 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
     /// </summary>
     private void ScheduleCalendarRefresh()
     {
-        _calendarTimer?.Dispose();
-        _calendarTimer = null;
-        if (_disposed)
+        lock (_lifetimeGate)
         {
-            return;
+            if (_disposed)
+                return;
+
+            _calendarTimer?.Dispose();
+            var due = CalendarRefreshInterval;
+            if (Tonight is { } night && night.EndUtc - TimeProvider.GetUtcNow() is var untilBoundary &&
+                untilBoundary > TimeSpan.Zero && untilBoundary < due)
+            {
+                due = untilBoundary;
+            }
+            var timer = TimeProvider.CreateTimer(
+                static state => ((SchedulePage)state!).OnCalendarRefreshDue(), this,
+                Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            if (_disposed)
+            {
+                timer.Dispose();
+                return;
+            }
+            _calendarTimer = timer;
+            timer.Change(due, Timeout.InfiniteTimeSpan);
         }
-        var due = CalendarRefreshInterval;
-        if (Tonight is { } night && night.EndUtc - TimeProvider.GetUtcNow() is var untilBoundary &&
-            untilBoundary > TimeSpan.Zero && untilBoundary < due)
-        {
-            due = untilBoundary;
-        }
-        _calendarTimer = TimeProvider.CreateTimer(
-            static state => ((SchedulePage)state!).OnCalendarRefreshDue(), this, due, Timeout.InfiniteTimeSpan);
     }
 
-    private void OnCalendarRefreshDue() => _ = InvokeAsync(RefreshCalendarAsync);
+    private void OnCalendarRefreshDue()
+    {
+        lock (_lifetimeGate)
+        {
+            if (!_disposed)
+                _ = InvokeAsync(RefreshCalendarAsync);
+        }
+    }
 
     private async Task RefreshCalendarAsync()
     {
@@ -421,13 +490,14 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
         try
         {
             result = await ScheduleService.PreviewAsync(
-                editorJson, basisRevisionId, 7, CancellationToken.None).ConfigureAwait(false);
+                editorJson, basisRevisionId, 7, CancellationToken.None).ConfigureAwait(true);
         }
         finally
         {
-            _busy = false;
+            if (!_disposed)
+                _busy = false;
         }
-        if (!string.Equals(editorJson, _editorJson, StringComparison.Ordinal) ||
+        if (_disposed || !string.Equals(editorJson, _editorJson, StringComparison.Ordinal) ||
             !string.Equals(basisRevisionId, _editorBasisRevisionId, StringComparison.Ordinal))
         {
             return;
@@ -436,7 +506,10 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
         {
             _preview = result.Value;
             var pipelineResult = await ScheduleService.PreviewPipelineAsync(
-                editorJson, basisRevisionId, CancellationToken.None).ConfigureAwait(false);
+                editorJson, basisRevisionId, CancellationToken.None).ConfigureAwait(true);
+            if (_disposed)
+                return;
+
             if (pipelineResult.IsSuccess && pipelineResult.Value is { } pipeline)
             {
                 _pipelinePlan = pipeline.Plan;
@@ -475,13 +548,14 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
                 basisRevisionId,
                 nodeId,
                 enabled,
-                CancellationToken.None).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(true);
         }
         finally
         {
-            _busy = false;
+            if (!_disposed)
+                _busy = false;
         }
-        if (!string.Equals(editorJson, _editorJson, StringComparison.Ordinal) ||
+        if (_disposed || !string.Equals(editorJson, _editorJson, StringComparison.Ordinal) ||
             !string.Equals(basisRevisionId, _editorBasisRevisionId, StringComparison.Ordinal))
         {
             return;
@@ -520,7 +594,10 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
             _stageExpectedVersion,
             _stageKey!,
             "operator draft",
-            CancellationToken.None).ConfigureAwait(false);
+            CancellationToken.None).ConfigureAwait(true);
+        if (_disposed)
+            return;
+
         _busy = false;
         if (result.Kind != OperatorUiResultKind.Unavailable)
         {
@@ -531,7 +608,7 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
         {
             _editorDirty = false;
         }
-        if (await CompleteMutationAsync(result, "Draft saved.").ConfigureAwait(false))
+        if (await CompleteMutationAsync(result, "Draft saved.").ConfigureAwait(true) && !_disposed)
         {
             FinishDialog();
             if (_state?.PendingRevision is { } pending)
@@ -578,21 +655,24 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
                 _activationExpectedVersion,
                 _activationKey!,
                 "operator rollback",
-                CancellationToken.None).ConfigureAwait(false)
+                CancellationToken.None).ConfigureAwait(true)
             : await ScheduleService.ActivateAsync(
                 revisionId,
                 _activationExpectedVersion,
                 _activationKey!,
                 "operator apply",
-                CancellationToken.None).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(true);
+        if (_disposed)
+            return;
+
         _busy = false;
         if (result.Kind != OperatorUiResultKind.Unavailable)
         {
             _activationKey = null;
             _activationRevisionId = null;
         }
-        var succeeded = await CompleteMutationAsync(result, "Revision applied at the capture boundary.").ConfigureAwait(false);
-        if (result.Kind != OperatorUiResultKind.Unavailable &&
+        var succeeded = await CompleteMutationAsync(result, "Revision applied at the capture boundary.").ConfigureAwait(true);
+        if (!_disposed && result.Kind != OperatorUiResultKind.Unavailable &&
             result.Kind != OperatorUiResultKind.Unauthorized)
         {
             // A rejected command is final for this confirmation; show its reason on the page.
@@ -670,7 +750,10 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
             _overrideExpectedVersion,
             _overrideKey!,
             "operator override",
-            CancellationToken.None).ConfigureAwait(false);
+            CancellationToken.None).ConfigureAwait(true);
+        if (_disposed)
+            return;
+
         _busy = false;
         if (result.Kind != OperatorUiResultKind.Unavailable)
         {
@@ -678,7 +761,7 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
             _overrideSignature = null;
             _pendingOverride = null;
         }
-        if (await CompleteMutationAsync(result, "Override created.").ConfigureAwait(false))
+        if (await CompleteMutationAsync(result, "Override created.").ConfigureAwait(true) && !_disposed)
         {
             FinishDialog();
         }
@@ -701,13 +784,16 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
             pendingCommand.ExpectedVersion,
             pendingCommand.Key,
             "operator clear",
-            CancellationToken.None).ConfigureAwait(false);
+            CancellationToken.None).ConfigureAwait(true);
+        if (_disposed)
+            return;
+
         _busy = false;
         if (result.Kind != OperatorUiResultKind.Unavailable)
         {
             _clearOverrideKeys.Remove(overrideId);
         }
-        if (await CompleteMutationAsync(result, "Override cleared.").ConfigureAwait(false))
+        if (await CompleteMutationAsync(result, "Override cleared.").ConfigureAwait(true) && !_disposed)
         {
             _focusTargetId = "schedule-override-open";
         }
@@ -720,7 +806,7 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
     {
         if (result.Kind == OperatorUiResultKind.Unauthorized)
         {
-            NavigationManager.NavigateTo("/Account/AccessDenied");
+            NavigateToAccessDenied();
             return false;
         }
         if (!result.IsSuccess)
@@ -728,9 +814,21 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
             SetMessage(result.Message ?? "The command failed.", error: true);
             return false;
         }
-        await RefreshAsync().ConfigureAwait(false);
+        await RefreshAsync().ConfigureAwait(true);
+        if (_disposed)
+            return false;
+
         SetMessage(successMessage, error: false);
         return true;
+    }
+
+    private void NavigateToAccessDenied()
+    {
+        lock (_lifetimeGate)
+        {
+            if (!_disposed)
+                NavigationManager.NavigateTo("/Account/AccessDenied");
+        }
     }
 
     private void SetMessage(string message, bool error)
@@ -1158,18 +1256,31 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _disposed = true;
-        _calendarTimer?.Dispose();
-        _calendarTimer = null;
-        if (_module is not null)
+        IJSObjectReference? module;
+        lock (_lifetimeGate)
         {
-            try
-            {
-                await _module.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (JSDisconnectedException)
-            {
-            }
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            _calendarTimer?.Dispose();
+            _calendarTimer = null;
+            module = _module;
+            _module = null;
+        }
+
+        if (module is not null)
+            await DisposeModuleAsync(module).ConfigureAwait(false);
+    }
+
+    private static async ValueTask DisposeModuleAsync(IJSObjectReference module)
+    {
+        try
+        {
+            await module.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (JSDisconnectedException)
+        {
         }
     }
 }
