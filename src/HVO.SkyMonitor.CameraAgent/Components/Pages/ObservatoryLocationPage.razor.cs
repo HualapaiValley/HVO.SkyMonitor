@@ -85,8 +85,12 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
     private ElementReference _mapElement;
     private string? _watchedTiles;
     private Task<IJSObjectReference>? _moduleImport;
+    // Saves can outlive the page. Only their UI continuations and reads follow this lifetime.
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
     private CameraAgentSettingsService? _settings;
+
+    public ObservatoryLocationPage() => _lifetimeToken = _lifetime.Token;
 
     [Inject] internal ICameraAgentSkyMapUiService SkyMapService { get; set; } = default!;
 
@@ -141,7 +145,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (_lifetime.IsCancellationRequested) return;
+        if (_lifetimeToken.IsCancellationRequested) return;
         if (_showDialog && _dialog != SiteDialog.None)
         {
             _showDialog = false;
@@ -154,7 +158,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         }
         // A selection made on the plot pages the table to the object; this brings its row into view inside the
         // table's own scroll area without moving the page.
-        if (_lifetime.IsCancellationRequested) return;
+        if (_lifetimeToken.IsCancellationRequested) return;
         if (_revealRow is { } row)
         {
             _revealRow = null;
@@ -164,7 +168,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         // and a new location or zoom produces a new set that is given a fresh chance to load. Loading can
         // finish while an earlier render's callback is still running, so a set is only marked watched once
         // the map element it belongs to has been rendered; until then the next render tries again.
-        if (_lifetime.IsCancellationRequested) return;
+        if (_lifetimeToken.IsCancellationRequested) return;
         var tiles = TileSignature;
         if (!string.Equals(tiles, _watchedTiles, StringComparison.Ordinal) && (tiles is null || _mapElement.Id is not null))
         {
@@ -193,7 +197,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
             throw;
         }
 
-        if (!_lifetime.IsCancellationRequested)
+        if (!_lifetimeToken.IsCancellationRequested)
             await module.InvokeVoidAsync(identifier, arguments).ConfigureAwait(true);
     }
 
@@ -211,8 +215,8 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private async Task LoadAsync()
     {
-        if (_lifetime.IsCancellationRequested) return;
-        var token = _lifetime.Token;
+        var token = _lifetimeToken;
+        if (token.IsCancellationRequested) return;
         _loading = true;
         _invalid = false;
         try
@@ -273,7 +277,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            // An initial read observed component disposal.
+            // A read observed component disposal.
         }
         finally
         {
@@ -409,7 +413,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private async Task SaveLocationAsync()
     {
-        if (_busy || _manual is not { Supported: true } manual)
+        if (_lifetimeToken.IsCancellationRequested || _busy || _manual is not { Supported: true } manual)
         {
             return;
         }
@@ -447,12 +451,13 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
                 _locationExpectedSequence,
                 _locationKey!,
                 reason,
-                CancellationToken.None).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(true);
         }
         finally
         {
-            _busy = false;
+            if (!_lifetimeToken.IsCancellationRequested) _busy = false;
         }
+        if (_lifetimeToken.IsCancellationRequested) return;
         if (result.Kind != OperatorUiResultKind.Unavailable)
         {
             _locationKey = null;
@@ -469,21 +474,23 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
             _locationReasonInput = string.Empty;
             _dialog = SiteDialog.None;
             _restoreFocus = true;
-            await LoadAsync().ConfigureAwait(false);
+            await LoadAsync().ConfigureAwait(true);
+            if (_lifetimeToken.IsCancellationRequested) return;
             SetNotice(DescribeLocation(applied), error: false);
             return;
         }
         if (result.Kind == OperatorUiResultKind.Conflict)
         {
             // Re-read durable state so the next attempt carries the current expected version.
-            await LoadAsync().ConfigureAwait(false);
+            await LoadAsync().ConfigureAwait(true);
+            if (_lifetimeToken.IsCancellationRequested) return;
         }
         SetNotice(result.Message ?? "The location draft could not be recorded.", error: true);
     }
 
     private async Task SaveProfileAsync()
     {
-        if (_busy || _site is null || _profileExpectedVersion is not { } expectedVersion)
+        if (_lifetimeToken.IsCancellationRequested || _busy || _site is null || _profileExpectedVersion is not { } expectedVersion)
         {
             return;
         }
@@ -497,12 +504,13 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         try
         {
             result = await SkyMapService.SaveSiteProfileAsync(profile, expectedVersion, CancellationToken.None)
-                .ConfigureAwait(false);
+                .ConfigureAwait(true);
         }
         finally
         {
-            _busy = false;
+            if (!_lifetimeToken.IsCancellationRequested) _busy = false;
         }
+        if (_lifetimeToken.IsCancellationRequested) return;
         if (result.Kind == OperatorUiResultKind.Unauthorized)
         {
             NavigationManager.NavigateTo("/Account/AccessDenied");
@@ -513,7 +521,8 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
             _profileDirty = false;
             _dialog = SiteDialog.None;
             _restoreFocus = true;
-            await LoadAsync().ConfigureAwait(false);
+            await LoadAsync().ConfigureAwait(true);
+            if (_lifetimeToken.IsCancellationRequested) return;
             SetNotice(DescribeProfile(saved), error: false);
             // The sidebar shows the camera name, which this save may have changed.
             Layout?.Refresh();
@@ -522,7 +531,8 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         if (result.Kind == OperatorUiResultKind.Conflict)
         {
             // The operator's edits stay in the form; the next save is checked against the file as it is now.
-            await LoadAsync().ConfigureAwait(false);
+            await LoadAsync().ConfigureAwait(true);
+            if (_lifetimeToken.IsCancellationRequested) return;
             _profileExpectedVersion = _site?.Profile.Version;
         }
         SetNotice(result.Message ?? "The site profile could not be saved.", error: true);
@@ -530,7 +540,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private async Task SaveCurrentSkyRefreshAsync(bool useDefault)
     {
-        if (_busy || _currentSkyRefreshExpectedVersion is not { } expectedVersion)
+        if (_lifetimeToken.IsCancellationRequested || _busy || _currentSkyRefreshExpectedVersion is not { } expectedVersion)
         {
             return;
         }
@@ -550,12 +560,13 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         try
         {
             result = await SkyMapService.SaveCurrentSkyRefreshAsync(seconds, expectedVersion, CancellationToken.None)
-                .ConfigureAwait(false);
+                .ConfigureAwait(true);
         }
         finally
         {
-            _busy = false;
+            if (!_lifetimeToken.IsCancellationRequested) _busy = false;
         }
+        if (_lifetimeToken.IsCancellationRequested) return;
         if (result.Kind == OperatorUiResultKind.Unauthorized)
         {
             NavigationManager.NavigateTo("/Account/AccessDenied");
@@ -564,7 +575,8 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         if (result.IsSuccess && result.Value is { } saved)
         {
             _currentSkyRefreshDirty = false;
-            await LoadAsync().ConfigureAwait(false);
+            await LoadAsync().ConfigureAwait(true);
+            if (_lifetimeToken.IsCancellationRequested) return;
             SetNotice(
                 (saved.Unchanged
                     ? "The minimum image refresh already has this value, so nothing changed."
@@ -579,7 +591,8 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         }
         if (result.Kind == OperatorUiResultKind.Conflict)
         {
-            await LoadAsync().ConfigureAwait(false);
+            await LoadAsync().ConfigureAwait(true);
+            if (_lifetimeToken.IsCancellationRequested) return;
             _currentSkyRefreshExpectedVersion = _site?.CurrentSkyRefresh?.Version;
         }
         SetNotice(result.Message ?? "The minimum image refresh could not be saved.", error: true);
@@ -981,7 +994,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     public async ValueTask DisposeAsync()
     {
-        if (_lifetime.IsCancellationRequested) return;
+        if (_lifetimeToken.IsCancellationRequested) return;
         await _lifetime.CancelAsync().ConfigureAwait(false);
         _lifetime.Dispose();
         if (_moduleImport is not { } import) return;
