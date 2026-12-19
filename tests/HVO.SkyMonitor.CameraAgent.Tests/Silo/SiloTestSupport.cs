@@ -56,17 +56,25 @@ internal sealed class SiloTestPayloads : ISiloPayloadSpool
 /// <summary>A read-only stream over one stored version that reports every byte a reader consumes.</summary>
 internal sealed class SiloTestFaults : ISiloFaults
 {
-    public SiloFaultPoint? Armed { get; set; }
+    private int _armed = -1;
+
+    public SiloFaultPoint? Armed
+    {
+        get
+        {
+            var point = Volatile.Read(ref _armed);
+            return point >= 0 ? (SiloFaultPoint)point : null;
+        }
+        set => Volatile.Write(ref _armed, value is { } point ? (int)point : -1);
+    }
+
     public Action<SiloFaultPoint>? OnHit { get; set; }
 
     public void Hit(SiloFaultPoint point)
     {
         OnHit?.Invoke(point);
-        if (Armed == point)
-        {
-            Armed = null;
+        if (Interlocked.CompareExchange(ref _armed, -1, (int)point) == (int)point)
             throw new InvalidOperationException("simulated crash at " + point);
-        }
     }
 }
 

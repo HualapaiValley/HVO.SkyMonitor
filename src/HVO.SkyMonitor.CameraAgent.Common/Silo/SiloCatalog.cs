@@ -23,7 +23,7 @@ internal sealed record SiloWalkedSegment(
     SiloJournalPosition Position, string Sha256, string VersionId, SiloJournalSegment Segment, IReadOnlyList<SiloPositionedRecord> Records,
     bool Witnessed);
 
-internal sealed record SiloWalkEnd(SiloJournalPosition? Last, string? LastSha256, string Reason);
+internal sealed record SiloWalkEnd(SiloJournalPosition? Last, string? LastSha256, string Reason, bool CursorUnavailable = false);
 
 /// <summary>What a scan past the authenticated prefix found, and whether it read everything it listed.</summary>
 internal sealed record SiloUnprovenScan(
@@ -102,31 +102,34 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
             {
                 return End(SiloPrefixEnd.Tail);
             }
-            string? nextKey;
+            SiloJournalPosition position;
+            (string VersionId, byte[] Bytes) current;
             try
             {
-                nextKey = await openings.NextKeyAsync(readPosition, cancellationToken).ConfigureAwait(false);
-            }
-            catch (SiloStoreUnavailableException)
-            {
-                return End(SiloPrefixEnd.SourceUnavailable);
-            }
-            if (nextKey is null || !SiloObjectNamespace.TryParseSegmentKey(nextKey, out var position))
-            {
-                return End(SiloPrefixEnd.Tail);
-            }
-            var continues = readPosition is not { } previous
-                ? position == new SiloJournalPosition(1, 1)
-                : position == new SiloJournalPosition(previous.Generation, previous.Sequence + 1) ||
-                  position.Generation > previous.Generation && position.Sequence == 1;
-            if (!continues || !bound.Admits(position))
-            {
-                return End(SiloPrefixEnd.Gap);
-            }
-            (string VersionId, byte[] Bytes)? found;
-            try
-            {
-                found = await SiloVerifier.ReadCurrentAsync(source, nextKey, cancellationToken).ConfigureAwait(false);
+                var direct = openings.DirectSuccessor(readPosition);
+                if (direct is { } successor &&
+                    await SiloVerifier.ReadCurrentAsync(source, SiloObjectNamespace.SegmentKey(successor), cancellationToken)
+                        .ConfigureAwait(false) is { } directRead)
+                {
+                    (position, current) = (successor, directRead);
+                }
+                else
+                {
+                    var nextKey = await openings.NextKeyAsync(readPosition, cancellationToken).ConfigureAwait(false);
+                    if (nextKey is null || !SiloObjectNamespace.TryParseSegmentKey(nextKey, out position))
+                    {
+                        return End(SiloPrefixEnd.Tail);
+                    }
+                    var continues = readPosition is not { } previous
+                        ? position == new SiloJournalPosition(1, 1)
+                        : position == new SiloJournalPosition(previous.Generation, previous.Sequence + 1) ||
+                          position.Generation > previous.Generation && position.Sequence == 1;
+                    if (!continues || !bound.Admits(position))
+                        return End(SiloPrefixEnd.Gap);
+                    if (await SiloVerifier.ReadCurrentAsync(source, nextKey, cancellationToken).ConfigureAwait(false) is not { } listed)
+                        return End(SiloPrefixEnd.Gap);
+                    current = listed;
+                }
             }
             catch (SiloStoreUnavailableException)
             {
@@ -135,10 +138,6 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
             catch (SiloInvalidObjectException)
             {
                 return End(SiloPrefixEnd.Invalid);
-            }
-            if (found is not { } current)
-            {
-                return End(SiloPrefixEnd.Gap);
             }
             SiloJournalSegment segment;
             IReadOnlyList<SiloPositionedRecord> records;
@@ -418,6 +417,10 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
         private bool _loaded;
         private readonly Dictionary<SiloJournalPosition, string> _openings = [];
 
+        public SiloJournalPosition? DirectSuccessor(SiloJournalPosition? after) =>
+            bound.Known && after is { } cursor && bound.Head is { } head &&
+            head.Generation == cursor.Generation && head.Sequence - 1 == cursor.Sequence ? head : null;
+
         public async ValueTask<string?> NextKeyAsync(SiloJournalPosition? after, CancellationToken cancellationToken)
         {
             if (after is { } position && walker.HasWitness &&
@@ -608,21 +611,23 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
                 throw new SiloCatalogDivergedException($"The writer and catalog disagree on the exact segment at {position}.");
 
             var key = SiloObjectNamespace.SegmentKey(position);
-            (string VersionId, byte[] Bytes)? found;
             try
             {
-                found = await SiloVerifier.ReadCurrentAsync(stores.Local, key, cancellationToken).ConfigureAwait(false);
+                var found = await SiloVerifier.ReadCurrentAsync(stores.Local, key, cancellationToken).ConfigureAwait(false);
+                if (found is not { } segment || !string.Equals(SiloHash.Sha256(segment.Bytes), cursorSha, StringComparison.Ordinal))
+                    throw new SiloCatalogDivergedException(
+                        $"The journal no longer holds the catalog cursor's segment {position} with its SHA-256; rebuild the catalog.");
+            }
+            catch (SiloInvalidObjectException exception)
+            {
+                throw new SiloCatalogDivergedException(
+                    $"The journal's catalog cursor segment {position} could not be verified; rebuild the catalog. {exception.Message}");
             }
             catch (SiloStoreUnavailableException)
             {
-                await RecordEndAsync(new(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable), unknown: true, SiloUnprovenScan.NotRead,
-                    cancellationToken).ConfigureAwait(false);
-                return new(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable);
-            }
-            if (found is not { } segment || !string.Equals(SiloHash.Sha256(segment.Bytes), cursorSha, StringComparison.Ordinal))
-            {
-                throw new SiloCatalogDivergedException(
-                    $"The journal no longer holds the catalog cursor's segment {position} with its SHA-256; rebuild the catalog.");
+                var unavailable = new SiloWalkEnd(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable, CursorUnavailable: true);
+                await RecordEndAsync(unavailable, unknown: true, SiloUnprovenScan.NotRead, cancellationToken).ConfigureAwait(false);
+                return unavailable;
             }
             if (superseded)
                 return new(cursor, cursorSha, SiloPrefixEnd.Tail);

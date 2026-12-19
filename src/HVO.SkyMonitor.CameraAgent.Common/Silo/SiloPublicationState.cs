@@ -335,6 +335,9 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     public ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken) => _database.OpenExistingAsync(cancellationToken);
 
+    internal ValueTask WithPublicationConnectionAsync(Func<ValueTask> publish, CancellationToken cancellationToken) =>
+        _database.WithPublicationConnectionAsync(publish, cancellationToken);
+
     private long Now() => clock.GetUtcNow().ToUnixTimeMilliseconds();
 
     private const string Unfinished = "('staged', 'payloads-qualified', 'manifest-qualified')";
@@ -343,7 +346,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     public async ValueTask<SiloJournalHead> ReadHeadAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         return await ReadHeadAsync(connection, null, cancellationToken).ConfigureAwait(false);
     }
 
@@ -360,13 +364,19 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
         return new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), NullableString(reader, 3), NullableString(reader, 4));
     }
 
+    internal const string AwaitingFirstP4Sql = """
+        SELECT group_id, revision_id FROM staged_groups
+        WHERE state = 'recorded' AND state NOT IN ('visible', 'abandoned');
+        """;
+
     /// <summary>The committed head and the committed publications still awaiting their first P4.</summary>
     public async ValueTask<SiloWriterEvidence> ReadWriterEvidenceAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         var head = await ReadHeadAsync(connection, null, cancellationToken).ConfigureAwait(false);
         var awaiting = new HashSet<(string, string)>();
-        using var command = CreateCommand(connection, null, "SELECT group_id, revision_id FROM staged_groups WHERE state = 'recorded';");
+        using var command = CreateCommand(connection, null, AwaitingFirstP4Sql);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -378,7 +388,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// <summary>The exact SHA-256 the writer committed at this position, from its own operation record.</summary>
     public async ValueTask<string?> CommittedSha256Async(SiloJournalPosition position, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         return await ScalarStringAsync(connection, null,
             "SELECT sha256 FROM journal_operations WHERE generation = $g AND sequence = $s;",
             cancellationToken, ("$g", position.Generation), ("$s", position.Sequence)).ConfigureAwait(false);
@@ -436,7 +447,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     public async ValueTask<SiloPendingSegment?> ReadPendingAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         return await ReadPendingAsync(connection, null, cancellationToken).ConfigureAwait(false);
     }
 
@@ -457,7 +469,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     public async ValueTask<SiloCommittedOperation?> ReadOperationAsync(string operationId, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var command = CreateCommand(connection, null,
             "SELECT generation, sequence, sha256, version_id, operation_sha256 FROM journal_operations WHERE operation_id = $operation;",
             ("$operation", operationId));
@@ -473,7 +486,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// </summary>
     public async ValueTask BeginPendingAttemptAsync(SiloPendingSegment pending, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         var updated = await ExecuteAsync(connection, null, """
             UPDATE journal_pending SET may_have_landed = MAX(may_have_landed, attempt_in_flight), attempt_in_flight = 1
             WHERE pending_key = 1 AND generation = $g AND sequence = $s AND sha256 = $sha;
@@ -488,7 +502,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// <summary>Record a write attempt the store answered: definitely not applied, or one that may have landed.</summary>
     public async ValueTask EndPendingAttemptAsync(SiloPendingSegment pending, bool mayHaveLanded, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await ExecuteAsync(connection, null, """
             UPDATE journal_pending SET attempt_in_flight = 0, may_have_landed = MAX(may_have_landed, $landed)
             WHERE pending_key = 1 AND generation = $g AND sequence = $s AND sha256 = $sha;
@@ -503,7 +518,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// </summary>
     public async ValueTask<bool> WithdrawPendingAsync(SiloPendingSegment pending, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         return await ExecuteAsync(connection, null, """
             DELETE FROM journal_pending WHERE pending_key = 1 AND generation = $g AND sequence = $s AND sha256 = $sha
                 AND attempt_in_flight = 0 AND may_have_landed = 0 AND purpose_group_id IS NOT NULL;
@@ -518,7 +534,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// </summary>
     public async ValueTask InsertPendingAsync(SiloPendingSegment pending, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var transaction = BeginImmediate(connection);
         var head = await ReadHeadAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         var opensLater = pending.Position.Sequence == 1 && pending.Position.Generation > head.WriterGeneration;
@@ -553,7 +570,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// </summary>
     public async ValueTask CommitPendingAsync(SiloPendingSegment pending, string versionId, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var transaction = BeginImmediate(connection);
         var deleted = await ExecuteAsync(connection, transaction,
             "DELETE FROM journal_pending WHERE pending_key = 1 AND generation = $g AND sequence = $s AND sha256 = $sha;",
@@ -593,7 +611,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// </summary>
     public async ValueTask<bool> StageAsync(SiloGroupDraft draft, string draftJson, string draftSha256, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var transaction = BeginImmediate(connection);
         var existing = await ScalarStringAsync(connection, transaction,
             "SELECT draft_sha256 FROM staged_groups WHERE group_id = $group AND revision_id = $revision;",
@@ -646,7 +665,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     public async ValueTask<SiloStagedGroup?> ReadGroupAsync(string groupId, string revisionId, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         SiloStagedGroup? group;
         using (var command = CreateCommand(connection, null, """
             SELECT draft_json, draft_sha256, state, manifest_sha256, manifest_length, manifest_version_id, manifest_verified_unix_ms,
@@ -748,17 +768,28 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// </summary>
     public async ValueTask MarkMemberPutUnresolvedAsync(string groupId, string revisionId, int ordinal, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await ExecuteAsync(connection, null, """
             UPDATE staged_members SET put_unresolved_unix_ms = $now
             WHERE group_id = $group AND revision_id = $revision AND ordinal = $ordinal;
             """, cancellationToken, ("$now", Now()), ("$group", groupId), ("$revision", revisionId), ("$ordinal", ordinal)).ConfigureAwait(false);
     }
 
+    public async ValueTask MarkNewPayloadPutsUnresolvedAsync(string groupId, string revisionId, CancellationToken cancellationToken)
+    {
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(lease.Connection, null, """
+            UPDATE staged_members SET put_unresolved_unix_ms = $now
+            WHERE group_id = $group AND revision_id = $revision AND version_id IS NULL;
+            """, cancellationToken, ("$now", Now()), ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false);
+    }
+
     /// <summary>The same mark for a manifest PUT, including a recreation under the same digest key.</summary>
     public async ValueTask MarkManifestPutUnresolvedAsync(string groupId, string revisionId, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await ExecuteAsync(connection, null, """
             UPDATE staged_groups SET manifest_put_unresolved_unix_ms = $now WHERE group_id = $group AND revision_id = $revision;
             """, cancellationToken, ("$now", Now()), ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false);
@@ -768,23 +799,34 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// Name a member's first qualified exact version, or record a fresh verification of the version it already names.
     /// A different version replaces the locator only through <see cref="ReplaceMemberLocatorAsync"/>.
     /// </summary>
-    public async ValueTask SetMemberLocatorAsync(
+    public ValueTask SetMemberLocatorAsync(
         string groupId, string revisionId, int ordinal, string versionId, DateTimeOffset verifiedUtc, bool resolvesPut,
+        CancellationToken cancellationToken) =>
+        SetMemberLocatorsAsync(groupId, revisionId, [(ordinal, versionId, verifiedUtc)], resolvesPut, cancellationToken);
+
+    public async ValueTask SetMemberLocatorsAsync(string groupId, string revisionId,
+        IReadOnlyList<(int Ordinal, string VersionId, DateTimeOffset VerifiedUtc)> locators, bool resolvesPut,
         CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        var updated = await ExecuteAsync(connection, null, $"""
-            UPDATE staged_members SET version_id = $version, verified_unix_ms = $verified,
-                put_unresolved_unix_ms = CASE WHEN $resolves = 1 THEN NULL ELSE put_unresolved_unix_ms END
-            WHERE group_id = $group AND revision_id = $revision AND ordinal = $ordinal AND (version_id IS NULL OR version_id = $version)
-                AND (SELECT state FROM staged_groups g WHERE g.group_id = $group AND g.revision_id = $revision) IN {Unfinished};
-            """, cancellationToken, ("$version", versionId), ("$verified", verifiedUtc.ToUnixTimeMilliseconds()),
-            ("$resolves", resolvesPut ? 1 : 0), ("$group", groupId), ("$revision", revisionId), ("$ordinal", ordinal)).ConfigureAwait(false);
-        if (updated != 1)
+        if (locators.Count == 0) return;
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
+        using var transaction = BeginImmediate(connection);
+        foreach (var (ordinal, version, verifiedUtc) in locators)
         {
-            throw new InvalidOperationException(
-                $"Member {ordinal} of {groupId}/{revisionId} is no longer before its commit, or already names another version.");
+            var updated = await ExecuteAsync(connection, transaction, $"""
+                UPDATE staged_members SET version_id = $version, verified_unix_ms = $verified,
+                    put_unresolved_unix_ms = CASE WHEN $resolves = 1 THEN NULL ELSE put_unresolved_unix_ms END
+                WHERE group_id = $group AND revision_id = $revision AND ordinal = $ordinal AND (version_id IS NULL OR version_id = $version)
+                    AND (SELECT state FROM staged_groups g WHERE g.group_id = $group AND g.revision_id = $revision) IN {Unfinished};
+                """, cancellationToken, ("$version", version), ("$verified", verifiedUtc.ToUnixTimeMilliseconds()),
+                ("$resolves", resolvesPut ? 1 : 0), ("$group", groupId), ("$revision", revisionId), ("$ordinal", ordinal))
+                .ConfigureAwait(false);
+            if (updated != 1)
+                throw new InvalidOperationException(
+                    $"Member {ordinal} of {groupId}/{revisionId} is no longer before its commit, or already names another version.");
         }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -805,7 +847,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
         {
             throw new ArgumentException("A replacement names a different version.", nameof(versionId));
         }
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var transaction = BeginImmediate(connection);
         if (await ScalarLongAsync(connection, transaction, """
                 SELECT COUNT(*) FROM journal_pending WHERE purpose_group_id = $group AND purpose_revision_id = $revision;
@@ -887,7 +930,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     public async ValueTask MoveAsync(string groupId, string revisionId, SiloStagedState from, SiloStagedState to, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         var updated = await ExecuteAsync(connection, null, """
             UPDATE staged_groups SET state = $to, updated_unix_ms = $now, blocked_code = NULL, blocked_detail = NULL
             WHERE group_id = $group AND revision_id = $revision AND state = $from;
@@ -901,7 +945,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
 
     public async ValueTask RecordManifestBytesAsync(string groupId, string revisionId, string sha256, long length, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await ExecuteAsync(connection, null, """
             UPDATE staged_groups SET manifest_sha256 = $sha, manifest_length = $length, updated_unix_ms = $now
             WHERE group_id = $group AND revision_id = $revision AND state = 'payloads-qualified' AND manifest_sha256 IS NULL;
@@ -913,7 +958,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     public async ValueTask SetManifestVersionAsync(
         string groupId, string revisionId, string versionId, DateTimeOffset verifiedUtc, bool resolvesPut, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         var updated = await ExecuteAsync(connection, null, """
             UPDATE staged_groups SET manifest_version_id = $version, manifest_verified_unix_ms = $verified,
                 manifest_put_unresolved_unix_ms = CASE WHEN $resolves = 1 THEN NULL ELSE manifest_put_unresolved_unix_ms END,
@@ -931,7 +977,8 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
     /// <summary>Record why the writer stopped for this group. The group stays staged and hidden; nothing is replaced.</summary>
     public async ValueTask BlockAsync(string groupId, string revisionId, string code, string detail, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await ExecuteAsync(connection, null, """
             UPDATE staged_groups SET blocked_code = $code, blocked_detail = $detail, updated_unix_ms = $now
             WHERE group_id = $group AND revision_id = $revision;
@@ -939,30 +986,33 @@ internal sealed partial class SiloPublicationState(string path, SiloStorageBindi
             ("$now", Now()), ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false);
     }
 
-    public async ValueTask MarkReleasedAsync(string groupId, string revisionId, int ordinal, CancellationToken cancellationToken)
+    public async ValueTask MarkReleasedAsync(string groupId, string revisionId, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await ExecuteAsync(connection, null, """
-            UPDATE staged_members SET released = 1 WHERE group_id = $group AND revision_id = $revision AND ordinal = $ordinal;
-            """, cancellationToken, ("$group", groupId), ("$revision", revisionId), ("$ordinal", ordinal)).ConfigureAwait(false);
+            UPDATE staged_members SET released = 1 WHERE group_id = $group AND revision_id = $revision AND released = 0;
+            """, cancellationToken, ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false);
     }
 
     /// <summary>Whether another unsettled release still owns these staged bytes. Only unreleased rows are searched.</summary>
     public async ValueTask<bool> HasOtherPayloadOwnerAsync(
-        string groupId, string revisionId, SiloStagedMember member, CancellationToken cancellationToken)
+        string groupId, string revisionId, string sourceToken, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var command = CreateCommand(connection, null, """
             SELECT 1 FROM staged_members
-            WHERE released = 0 AND source_token = $token AND (group_id, revision_id, ordinal) <> ($group, $revision, $ordinal)
+            WHERE released = 0 AND source_token = $token AND (group_id, revision_id) <> ($group, $revision)
             LIMIT 1;
-            """, ("$token", member.Draft.SourceToken), ("$group", groupId), ("$revision", revisionId), ("$ordinal", member.Ordinal));
+            """, ("$token", sourceToken), ("$group", groupId), ("$revision", revisionId));
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
     public async ValueTask<IReadOnlySet<string>> ListClaimedPayloadTokensAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var command = CreateCommand(connection, null, "SELECT DISTINCT source_token FROM staged_members WHERE released = 0;");
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var tokens = new HashSet<string>(StringComparer.Ordinal);

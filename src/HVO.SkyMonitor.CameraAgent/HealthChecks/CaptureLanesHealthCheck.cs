@@ -9,7 +9,7 @@ public sealed class CaptureLanesHealthCheck(CaptureLaneState state) : IHealthChe
         HealthCheckContext context,
         CancellationToken cancellationToken = default)
     {
-        var snapshot = state.Snapshot;
+        var (snapshot, gateTotal, activeHold) = state.ReadHealth();
         var data = new Dictionary<string, object>
         {
             ["Availability"] = snapshot.Availability.ToString(),
@@ -27,6 +27,15 @@ public sealed class CaptureLanesHealthCheck(CaptureLaneState state) : IHealthChe
                 .Where(static lane => lane.Required && lane.Lane == "standard")
                 .Sum(static lane => lane.QuarantineCount)
         };
+        data["LiveOldestQueueAgeSeconds"] = snapshot.LiveOldestQueueAgeSeconds;
+        data["LiveAdmissionThrottled"] = snapshot.LiveAdmissionThrottled;
+        data["LiveCadenceWarning"] = snapshot.LiveCadenceWarning;
+        if (snapshot.LiveExecutionCadenceRatio is { } ratio)
+            data["LiveExecutionCadenceRatio"] = ratio;
+        if (gateTotal is { } completed)
+            data["ProjectedSceneGateSeconds"] = completed.TotalSeconds;
+        if (activeHold is { } active)
+            data["ProjectedSceneGateActiveHoldSeconds"] = active.TotalSeconds;
         var result = snapshot.Availability switch
         {
             CaptureLaneAvailability.Healthy => HealthCheckResult.Healthy("Capture lanes are accepting and draining work.", data),

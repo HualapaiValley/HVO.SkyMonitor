@@ -67,6 +67,13 @@ internal sealed partial class SiloCatalogIndex
         SiloDisposition.PolicyExpired, SiloDisposition.Conflict
     ];
 
+    internal const string EvaluationCandidatesSql = """
+        SELECT group_id, revision_id, requires_members FROM publications
+        WHERE state <> 'visible' AND (state = 'pending' OR ($retry = 1 AND state = 'closed'
+            AND outcome IN ('temporarily-unavailable', 'unverified', 'missing') AND manifest_status <> 'conflict'))
+        ORDER BY generation, sequence, record_index;
+        """;
+
     /// <summary>
     /// Evaluate publications awaiting P4 in journal order: authority is given (only authenticated records were applied),
     /// then identity, then exact bytes through an eligible locator, each row in its own recovery mode. With
@@ -79,14 +86,10 @@ internal sealed partial class SiloCatalogIndex
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             var candidates = new List<(string Group, string Revision, bool RequiresMembers)>();
-            using (var command = CreateCommand(connection, null, """
-                SELECT group_id, revision_id, requires_members FROM publications
-                WHERE state = 'pending' OR ($retry = 1 AND state = 'closed'
-                    AND outcome IN ('temporarily-unavailable', 'unverified', 'missing') AND manifest_status <> 'conflict')
-                ORDER BY generation, sequence, record_index;
-                """, ("$retry", retryClosed ? 1 : 0)))
+            using (var command = CreateCommand(connection, null, EvaluationCandidatesSql, ("$retry", retryClosed ? 1 : 0)))
             using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -170,7 +173,8 @@ internal sealed partial class SiloCatalogIndex
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             var state = await ScalarStringAsync(connection, null,
                 "SELECT state || '|' || manifest_status FROM publications WHERE group_id = $group AND revision_id = $revision;",
                 cancellationToken, ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false);

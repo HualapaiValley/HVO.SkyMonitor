@@ -45,15 +45,27 @@ before declaring recovery.
 | Are workers blocked or starving? | ThreadPool queue/workers, monitor contentions and exceptions, plus ingress/lane SQLite lock waits, processing dependency waits, and storage lifecycle waits. | These are selected waits and aggregate signals. Compare repeated stacks or an approved contention capture. |
 | Is work piling up? | Ingress, lane, graph and local replay pending counts and oldest age. Use pending bytes where exposed, retry/quarantine counters and commit or completion rates. `camera_agent.ingress.projected_scene.backlog` covers staged scenes. The **Enabled-only** `camera_agent.workload.materialization.pending` counts on-demand saves waiting for storage. | Graph pending is aggregate. Attribute sustained growth with accepted/processed rates and the configured dependency graph. |
 | Is SQLite slow or contended? | Use ingress transaction, checkpoint and lane lock metrics in both collecting modes. The **Enabled-only** `camera_agent.workload.duration` reports `sqlite_write` and `sqlite_checkpoint` outcomes. `busy` and `locked` are terminal SQLite return codes. `incomplete` on a passive checkpoint means some WAL frames stayed uncheckpointed. | Provider-internal retries that ultimately succeed are only reflected in elapsed time. No SQL text or statements are collected. |
-| Is the filesystem, Silo, HTTP or network delaying work? | Compare local HTTP status/duration, process I/O, block-device stalls, cgroup I/O PSI and network counters. The **Enabled-only** `camera_agent.workload.duration` adds `ingress_file_publication`, `silo_readiness` and `silo_publish` duration and outcome. | Host signals can aggregate unrelated work. Match the device and interval, then use host attribution. |
+| Is the filesystem, Silo, HTTP or network delaying work? | Compare local HTTP status/duration, process I/O, block-device stalls, cgroup I/O PSI and network counters. The **Enabled-only** `camera_agent.workload.duration` adds `ingress_file_publication`, `silo_readiness` and `silo_publish` duration and outcome. For Silo publication, compare `camera_agent.workload.silo_publish.phase.duration`, `camera_agent.workload.silo_publish.object.requests`, and `camera_agent.workload.silo_publish.sqlite.opens`. Phase labels are `stage`, `p1`, `p2`, `p3`, `p4`, `release`, and `open`. Object request counts identify the S3 operation and omit object keys. | Host signals can aggregate unrelated work. Match the device and interval, then use host attribution. |
 | Is UI or layered-product work material? | The **Enabled-only** `camera_agent.workload.*` signals cover Current Sky refresh latency, staged scene serialization duration/bytes, SVG cache hit/miss/eviction, SVG render wall latency and current-thread allocations, and compositor/encoder latency. Refresh `observed` describes duration and `incomplete` records a deadline. Enabled also collects active and connected Blazor circuits. | Circuit errors use operational logs and process error signals. SVG CPU stacks require a short profile. Current-thread allocation excludes native allocations and other threads. |
+
+### Capture-lane pressure
+
+The `capture-lanes` health check reports early warnings while Live processing can
+still drain. Required quarantine, hard pressure, and worker or state failures
+can still make the check Unhealthy.
+
+| Degraded reason | Trigger and recovery | Health data |
+| --- | --- | --- |
+| `live-queue-age-pressure` | `ProcessingGraphs:LiveQueueAgeWarningFraction` (default 0.5, range 0.05–0.95) sets the fraction of `LiveMaximumQueueAgeSeconds` (default 900 s) at which new exposures pause. Admission resumes below 75% of the warning threshold. Already admitted captures can finish. | `LiveOldestQueueAgeSeconds`, `LiveAdmissionThrottled` |
+| `live-cadence-warning` | `ProcessingGraphs:LiveCadenceWarningFraction` (default 0.8, range 0.05–1.0) warns after three consecutive successful Live executions each use at least that fraction of the capture interval. Three samples below 75% of the threshold clear the warning. Gaps between executions longer than the greater of 60 s and five capture intervals clear the sample history. Cancellation or failure interrupts the streak. Continuous capture and nonpositive intervals use the queue-age and gate signals. Replay leaves the sample history alone. | `LiveCadenceWarning`, `LiveExecutionCadenceRatio` (present after a paced Live sample) |
+| `projected-scene-gate-pressure` | A current projected-scene lifecycle gate hold reaches the lesser of 30 s and the queue-age warning threshold. Check projected-scene reconciliation and storage latency. Releasing the gate clears this signal. | `ProjectedSceneGateActiveHoldSeconds` for the current hold, `ProjectedSceneGateSeconds` for cumulative wait plus hold time from completed gate operations |
 
 ### Collection policy
 
 - Scrape every 30 seconds with a 5-second timeout. Qualify a 15-second cadence
   separately. Plan for about 4,000 samples per CameraAgent scrape in steady
   state. The [producer census](../validation/cameraagent-telemetry-overhead-244.md#prometheus-sample-budget)
-  estimates 13,052 samples for a full-feature incident, leaving 2,948 below
+  estimates 13,178 samples for a full-feature incident, leaving 2,822 below
   the 16,000-sample limit. The optional host target has its own 256-sample
   limit. Trend `scrape_samples_post_metric_relabeling{job="cameraagent"}`
   and investigate sustained growth above 4,000 or unexpected `otel_metric_overflow`.

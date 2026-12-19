@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
@@ -144,6 +145,7 @@ internal static class SiloSqlite
             command.CommandText = "PRAGMA foreign_keys = ON;";
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
+        CameraAgentWorkloadTelemetry.RecordSiloSqliteOpen();
         return connection;
     }
 

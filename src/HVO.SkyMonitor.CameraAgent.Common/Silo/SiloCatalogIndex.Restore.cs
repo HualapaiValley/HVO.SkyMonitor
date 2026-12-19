@@ -18,7 +18,8 @@ internal sealed partial class SiloCatalogIndex
     internal async ValueTask<IReadOnlyList<SiloManifestDependency>> ReadComputeBindingsAsync(string[] sources, CancellationToken cancellationToken)
     {
         if (sources.Length == 0) return [];
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var command = CreateCommand(connection, null, """
             SELECT DISTINCT m.artifact_id, m.artifact_revision, m.sha256
             FROM json_each($sources) requested JOIN publication_members m ON m.artifact_id = requested.value
@@ -39,7 +40,8 @@ internal sealed partial class SiloCatalogIndex
     internal async ValueTask<SiloRestoreSelectionPage> ReadRestoreSelectionAsync(CameraAgentSiloRestoreRequest request,
         CameraAgentSiloRestoreCursor cursor, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var transaction = BeginReadSnapshot(connection);
         var (end, _) = await ReadCursorAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (request.Cursor is null)
