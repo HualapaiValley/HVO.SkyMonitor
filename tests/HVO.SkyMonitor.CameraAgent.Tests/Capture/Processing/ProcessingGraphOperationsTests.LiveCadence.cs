@@ -130,4 +130,103 @@ public sealed partial class ProcessingGraphOperationsTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [TestMethod]
+    [DataRow(2, false, false, DisplayName = "Two slow acknowledgements do not warn")]
+    [DataRow(3, false, true, DisplayName = "Three slow acknowledgements warn")]
+    [DataRow(4, true, false, DisplayName = "Lease loss on acknowledgement interrupts the streak")]
+    public async Task CaptureDistributionServiceSamplesThroughDurableLiveAcknowledgement(
+        int attempts, bool loseThirdLease, bool expectWarning)
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-live-cadence-ack");
+        try
+        {
+            var clock = new LiveAcknowledgementClock(DateTimeOffset.UtcNow);
+            var configuration = CreateConfiguration() with
+            {
+                Pipeline = new CapturePipelineConfig(
+                    [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])])
+            };
+            var accessor = new CameraAgentConfigurationAccessor();
+            accessor.SetConfiguration(configuration);
+            using var provider = CreateProvider(root, new Dictionary<string, string?>
+            {
+                ["CameraAgent:ProcessingGraphs:LiveDeadlineSeconds"] = "120",
+                ["CameraAgent:CaptureDistribution:LeaseSeconds"] = "300"
+            }, clock, services =>
+            {
+                services.AddSingleton<ICameraAgentConfigurationAccessor>(accessor);
+                services.AddSingleton<ICaptureLaneFaultInjector>(new SlowLiveAcknowledgement(clock, loseThirdLease));
+            });
+            var token = CancellationToken.None;
+            var ingress = provider.GetRequiredService<IRawCaptureIngress>();
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            await operations.EnsureConfiguredBasicAsync(configuration, token).ConfigureAwait(false);
+            var distributor = provider.GetRequiredService<CaptureDistributionService>();
+            await distributor.StartAsync(token).ConfigureAwait(false);
+            try
+            {
+                for (var i = 0; i < attempts; i++)
+                {
+                    var submission = CreateSubmission(i, capturedUtc: clock.GetUtcNow().AddMinutes(-1)) with
+                    {
+                        EffectiveInterval = TimeSpan.FromSeconds(20)
+                    };
+                    var receipt = await ingress.AcceptAsync(configuration, submission, token).ConfigureAwait(false);
+                    Assert.IsNotNull(receipt);
+                    await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+                    distributor.NotifyCommittedCapture();
+                    var id = await operations.ReadLiveExecutionIdAsync(receipt.Manifest.Descriptor.Capture.CaptureId, token)
+                        .ConfigureAwait(false);
+                    Assert.IsNotNull(id);
+                    var losesLease = loseThirdLease && i == 2;
+                    var expected = losesLease ? ProcessingGraphExecutionStatus.Expired : ProcessingGraphExecutionStatus.Completed;
+                    var detail = await WaitForExecutionAsync(operations, id.Value,
+                        execution => execution.Execution.Status == expected, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                    if (losesLease)
+                        Assert.AreEqual("processing.live-deadline", detail.Execution.FailureReason);
+                }
+            }
+            finally
+            {
+                await distributor.StopAsync(token).ConfigureAwait(false);
+            }
+
+            var snapshot = provider.GetRequiredService<CaptureLaneState>().Snapshot;
+            Assert.AreEqual(5.5d, snapshot.LiveExecutionCadenceRatio);
+            Assert.AreEqual(expectWarning, snapshot.LiveCadenceWarning);
+            Assert.AreEqual(expectWarning ? "live-cadence-warning" : "accepting", snapshot.Reason);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class LiveAcknowledgementClock(DateTimeOffset start) : TimeProvider
+    {
+        private long _elapsedTicks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _elapsedTicks);
+        public override DateTimeOffset GetUtcNow() => start.AddTicks(GetTimestamp());
+
+        public void Advance(TimeSpan duration) => Interlocked.Add(ref _elapsedTicks, duration.Ticks);
+    }
+
+    private sealed class SlowLiveAcknowledgement(LiveAcknowledgementClock clock, bool loseThirdLease) : ICaptureLaneFaultInjector
+    {
+        private int _attempts;
+
+        public void Inject(CaptureLaneFaultPoint point)
+        {
+            if (point == CaptureLaneFaultPoint.BeforeCompletionCommit)
+            {
+                var attempt = Interlocked.Increment(ref _attempts);
+                clock.Advance(TimeSpan.FromSeconds(loseThirdLease && attempt == 3 ? 121 : 110));
+            }
+        }
+    }
 }

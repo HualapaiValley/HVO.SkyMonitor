@@ -320,7 +320,7 @@ internal sealed class CaptureDistributionService : IHostedService, ICaptureDistr
             {
                 using var ack = CaptureLaneTelemetry.ActivitySource.StartActivity("capture-lanes.ack");
                 await _store.CompleteAsync(lease, CancellationToken.None).ConfigureAwait(false);
-                completedDuration = duration;
+                completedDuration = _timeProvider.GetElapsedTime(started);
                 ack?.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
             }
             else

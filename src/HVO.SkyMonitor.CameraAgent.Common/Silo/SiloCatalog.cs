@@ -618,6 +618,11 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
                     throw new SiloCatalogDivergedException(
                         $"The journal no longer holds the catalog cursor's segment {position} with its SHA-256; rebuild the catalog.");
             }
+            catch (SiloInvalidObjectException exception)
+            {
+                throw new SiloCatalogDivergedException(
+                    $"The journal's catalog cursor segment {position} could not be verified; rebuild the catalog. {exception.Message}");
+            }
             catch (SiloStoreUnavailableException)
             {
                 var unavailable = new SiloWalkEnd(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable, CursorUnavailable: true);

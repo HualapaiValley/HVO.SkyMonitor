@@ -200,9 +200,10 @@ public sealed class SiloPublicationHotPathTests
     }
 
     [TestMethod]
-    [DataRow(false, DisplayName = "Same-version cursor body damage")]
-    [DataRow(true, DisplayName = "Successful cursor HEAD with unavailable GET")]
-    public async Task UnreadableIndexedCursorPreventsTheNextP4AndRetainsSpool(bool getUnavailable)
+    [DataRow(false, false, DisplayName = "Same-version cursor body damage")]
+    [DataRow(false, true, DisplayName = "Same-version cursor body exceeds the metadata bound")]
+    [DataRow(true, false, DisplayName = "Successful cursor HEAD with unavailable GET")]
+    public async Task UnreadableIndexedCursorPreventsTheNextP4AndRetainsSpool(bool getUnavailable, bool oversized)
     {
         using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
         var token = TestContext.CancellationToken;
@@ -214,6 +215,12 @@ public sealed class SiloPublicationHotPathTests
         var version = silo.Local.Current(key)!;
         if (getUnavailable)
             silo.Local.ReadUnavailable = candidate => candidate == key;
+        else if (oversized)
+        {
+            var indexedVersion = silo.Local.Locator(key, version);
+            var bytes = new byte[SiloJson.MaximumMetadataObjectBytes + 1];
+            silo.Local.ReadContentOverride = locator => locator == indexedVersion ? new MemoryStream(bytes) : null;
+        }
         else
             silo.Local.Damage(key, version);
         Assert.AreEqual(version, await silo.Local.LocateCurrentVersionAsync(key, token).ConfigureAwait(false));
@@ -229,7 +236,10 @@ public sealed class SiloPublicationHotPathTests
         }
         else
         {
-            await Assert.ThrowsExactlyAsync<SiloCatalogDivergedException>(() => silo.PublishAsync(draft)).ConfigureAwait(false);
+            var divergence = await Assert.ThrowsExactlyAsync<SiloCatalogDivergedException>(() => silo.PublishAsync(draft))
+                .ConfigureAwait(false);
+            if (oversized)
+                StringAssert.Contains(divergence.Message, "the metadata object exceeds its bound", StringComparison.Ordinal);
         }
 
         Assert.AreEqual(cursor, await silo.Index.ReadCursorAsync(token).ConfigureAwait(false));
