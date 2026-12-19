@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using HVO.SkyMonitor.Deployment;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
@@ -181,6 +183,161 @@ public sealed class PathProgramsTests
         Assert.IsTrue(substituted);
         Assert.AreEqual("installed release", await File.ReadAllTextAsync(fixture.Target));
         Assert.IsFalse(File.Exists(fixture.Target + ".previous"));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("user")]
+    [DataRow("shared")]
+    [DataRow("production-source")]
+    [DataRow("resolved-image")]
+    [DataRow("cache-after-recovery")]
+    [DataRow("untrusted-folder")]
+    [DataRow("linked-target")]
+    [DataRow("changed-target")]
+    [DataRow("unowned-previous")]
+    [DataRow("missing-cache")]
+    [DataRow("changed-cache")]
+    [DataRow("linked-cache")]
+    [DataRow("linked-record")]
+    [DataRow("wrong-image")]
+    [DataRow("wrong-current")]
+    [DataRow("foreign-role")]
+    [DataRow("changed-record")]
+    [DataRow("changed-intent")]
+    [DataRow("substituted-record")]
+    [DataRow("unexpected-current")]
+    [DataRow("changed-output")]
+    public async Task Recovery_OnlyRetainsAuthenticatedRollbackInputs(string scenario)
+    {
+        using var root = new ProgramFixture();
+        using var source = await LifecycleContractTests.LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Installed);
+        var token = CancellationToken.None;
+        var production = scenario == "production-source" ? source.Root : InstallRequest.DefaultProductRoot;
+        var target = InstallationPaths.Create(root.Root, source.InstanceId, source.Manifest.Catalog.CatalogId);
+        var from = PathPrograms.Locations.For(source.Paths, production);
+        var to = PathPrograms.Locations.For(target, production);
+        var shared = scenario == "shared";
+        var stage = Path.Combine(target.OperationsRoot, "stage");
+        var instance = Path.Combine(stage, "instance");
+        var directory = Path.Combine(instance, "state", "deployment");
+        var current = Path.Combine(directory, PathPrograms.RecordName);
+        var resolved = scenario == "resolved-image";
+        var rollbackId = resolved ? source.Manifest.Image.ImageId : "sha256:" + new string('e', 64);
+        var resolvedId = resolved ? "sha256:" + new string('d', 64) : source.Manifest.Image.ImageId;
+        var retainedId = resolved ? resolvedId : rollbackId;
+        var imageName = $"path-programs-{rollbackId[7..]}.json";
+        var rollback = Path.Combine(directory, imageName);
+        var content = await root.SourceAsync("release");
+        var cache = Path.Combine(directory, "programs", content.Sha256);
+        SafeFileSystem.WriteTextAtomic(cache, "release");
+        var sourceClient = Path.Combine(shared ? from.SharedBin : from.UserBin, "hvo-sky");
+        var client = Path.Combine(shared ? to.SharedBin : to.UserBin, "hvo-sky");
+        if (scenario == "shared")
+        {
+            Directory.CreateDirectory(from.SharedBin);
+            File.CreateSymbolicLink(sourceClient, content.Path);
+        }
+        var set = new PathProgramSet(scenario == "wrong-image" ? source.Manifest.Image.ImageId : rollbackId, "1.2.0",
+        [
+            new("hvo-sky", scenario == "foreign-role" ? root.Target : sourceClient, content.Sha256, content.Sha256),
+            new("hvo-sky-install", Path.Combine(from.UserBin, "hvo-sky-install"), content.Sha256),
+            new("hvo-sky-install", from.MachineInstaller, content.Sha256)
+        ]);
+        await SafeFileSystem.WriteJsonAtomicAsync(rollback, set, DeploymentJsonContext.Default.PathProgramSet, token);
+        await SafeFileSystem.WriteJsonAtomicAsync(current, set with
+        {
+            ImageId = scenario == "wrong-current" ? rollbackId : source.Manifest.Image.ImageId
+        }, DeploymentJsonContext.Default.PathProgramSet, token);
+        var inventory = new List<BackupArchiveEntry>();
+        foreach (var file in new[] { current, rollback, cache })
+            inventory.Add(new(BackupArchive.InstancePrefix + Path.GetRelativePath(instance, file), BackupArchiveEntry.FileType,
+                "0600", new FileInfo(file).Length, await PathPrograms.HashAsync(file, token)));
+
+        Task<PathPrograms.RecoveryPlan> PlanAsync() => PathPrograms.PlanRecoveryAsync(stage, instance, source.Manifest,
+            target, production, resolvedId, inventory, token);
+        switch (scenario)
+        {
+            case "untrusted-folder":
+                Directory.CreateDirectory(to.UserBin);
+                File.SetUnixFileMode(to.UserBin, (UnixFileMode)0x1ff);
+                break;
+            case "missing-cache": File.Delete(cache); break;
+            case "changed-cache": SafeFileSystem.WriteTextAtomic(cache, "changed"); break;
+            case "linked-cache": File.Delete(cache); File.CreateSymbolicLink(cache, content.Path); break;
+            case "linked-record": File.Move(rollback, root.Target); File.CreateSymbolicLink(rollback, root.Target); break;
+            case "changed-record": await File.AppendAllTextAsync(rollback, " ", token); break;
+        }
+        if (scenario is "missing-cache" or "changed-cache" or "linked-cache" or "linked-record" or
+            "changed-record" or "wrong-current" or "wrong-image" or "foreign-role" or "untrusted-folder")
+        {
+            await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync);
+            Assert.IsTrue(File.Exists(current));
+            Assert.IsFalse(Directory.Exists(target.InstanceRoot));
+            return;
+        }
+
+        var intent = await PlanAsync();
+        Directory.CreateDirectory(Path.GetDirectoryName(target.InstanceRoot)!);
+        Directory.Move(instance, target.InstanceRoot);
+        instance = target.InstanceRoot;
+        if (scenario == "substituted-record")
+        {
+            var path = Path.Combine(target.DeploymentStateRoot, imageName);
+            SafeFileSystem.WriteTextAtomic(path, await File.ReadAllTextAsync(path, token));
+        }
+        var moved = await PlanAsync();
+        if (scenario is "changed-intent" or "substituted-record")
+        {
+            var digest = scenario == "changed-intent" ? new string('0', 64) : intent.Digest;
+            await Assert.ThrowsExactlyAsync<InstallerException>(() => moved.ApplyAsync(digest, token));
+            Assert.IsTrue(File.Exists(Path.Combine(target.DeploymentStateRoot, PathPrograms.RecordName)));
+            return;
+        }
+        await moved.ApplyAsync(intent.Digest, token);
+        if (resolved) Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, imageName)));
+        var output = Path.Combine(target.DeploymentStateRoot, $"path-programs-{retainedId[7..]}.json");
+        if (scenario is "changed-output" or "unexpected-current")
+        {
+            if (scenario == "unexpected-current") output = Path.Combine(target.DeploymentStateRoot, PathPrograms.RecordName);
+            SafeFileSystem.WriteTextAtomic(output, "local change");
+            await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync);
+            Assert.AreEqual("local change", await File.ReadAllTextAsync(output, token));
+            return;
+        }
+        var desired = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(output, token), DeploymentJsonContext.Default.PathProgramSet)!;
+        CollectionAssert.AreEquivalent(new[] { client, Path.Combine(to.UserBin, "hvo-sky-install"), to.MachineInstaller },
+            desired.Programs.Select(program => program.Target).ToArray());
+        Assert.IsTrue(desired.Programs.All(program => program.PreviousSha256 is null));
+        Assert.IsFalse(File.Exists(client));
+        Assert.IsEmpty(await PathPrograms.ProjectAsync(target, token));
+        Assert.AreEqual(retainedId, desired.ImageId);
+        if (scenario == "cache-after-recovery")
+        {
+            SafeFileSystem.WriteTextAtomic(PathPrograms.Cached(target, content.Sha256), "changed");
+            await Assert.ThrowsExactlyAsync<InstallerException>(() => PathPrograms.VerifyRollbackAsync(target, production, retainedId, token));
+            await Assert.ThrowsExactlyAsync<InstallerException>(() => PathPrograms.SettleAsync(target, production, null, retainedId, token));
+            Assert.IsFalse(File.Exists(client));
+            return;
+        }
+        await PathPrograms.VerifyRollbackAsync(target, production, retainedId, token);
+        if (scenario is "linked-target" or "changed-target" or "unowned-previous")
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(client)!);
+            if (scenario == "linked-target") File.CreateSymbolicLink(client, content.Path);
+            if (scenario == "changed-target") SafeFileSystem.WriteTextAtomic(client, "foreign");
+            if (scenario == "unowned-previous") File.Copy(content.Path, client + ".previous");
+            var before = FileSystemActivity.Snapshot(Path.Combine(root.Root, "programs"));
+            await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+                PathPrograms.PlanAsync(target, production, null, retainedId, LifecycleOperationKind.Rollback, token));
+            await Assert.ThrowsExactlyAsync<InstallerException>(() => PathPrograms.SettleAsync(target, production, null, retainedId, token));
+            FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(Path.Combine(root.Root, "programs")), "Rollback changed foreign files");
+            return;
+        }
+        await PathPrograms.SettleAsync(target, production, null, retainedId, token);
+        Assert.AreEqual(content.Sha256, await PathPrograms.HashAsync(client, token));
+        Assert.AreEqual(3, (await PathPrograms.ProjectAsync(target, token)).Count);
+        if (shared) Assert.AreEqual(content.Path, new FileInfo(sourceClient).LinkTarget);
     }
 
     private sealed class ProgramFixture : IDisposable

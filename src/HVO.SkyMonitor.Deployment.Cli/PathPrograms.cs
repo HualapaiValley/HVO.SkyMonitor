@@ -323,7 +323,13 @@ internal static partial class PathPrograms
         if (!File.Exists(path)) return null;
         await using var stream = SafeFileSystem.OpenOwnerFileRead(path);
         var set = await JsonSerializer.DeserializeAsync(stream, DeploymentJsonContext.Default.PathProgramSet, cancellationToken).ConfigureAwait(false);
+        return ValidateSet(set, locations);
+    }
+
+    private static PathProgramSet ValidateSet(PathProgramSet? set, Locations? locations)
+    {
         if (set is null || set.SchemaVersion != 1 || !ProductVersion.IsValid(set.Version) || set.Programs is null || set.Programs.Count != 3 ||
+            set.Programs.Any(static program => program is null || program.Sha256 is null || program.Target is null) ||
             set.Programs.Select(static program => program.Target).Distinct(StringComparer.Ordinal).Count() != 3 ||
             set.Programs.Count(static program => program.Name == "hvo-sky") != 1 ||
             set.Programs.Any(program => program.Name is not ("hvo-sky" or "hvo-sky-install") ||
