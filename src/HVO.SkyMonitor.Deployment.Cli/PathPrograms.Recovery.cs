@@ -181,7 +181,9 @@ internal static partial class PathPrograms
 
             // ReleaseRecords keeps only two releases. Reusing an evicted image by
             // digest restores its PATH set but leaves an unrelated release in history.
-            // A later image-only predecessor with no set leaves that publication intact.
+            // Catalog selection can clear the rollback slot without changing either history.
+            // Only a predecessor with a competing set contradicts the retained publication,
+            // which must still match its own image record and authenticated cache.
             var (history, identity) = await ReadRecoveryRecordAsync(historyPath, entry,
                 DeploymentJsonContext.Default.CameraAgentImageReleaseRecords, cancellationToken).ConfigureAwait(false);
             PinIdentity(identity);
@@ -190,8 +192,7 @@ internal static partial class PathPrograms
                 release.ImageId is not { Length: 71 } id || !id.StartsWith("sha256:", StringComparison.Ordinal) ||
                 !ReleaseManifest.Sha256Pattern().IsMatch(id[7..]) || !ProductVersion.IsValid(release.ReleaseVersion) ||
                 id == source.Image.ImageId || id == imageId ||
-                previous is not null && previous != retained.ImageId && HasSet(previous) ||
-                previous is null && id != retained.ImageId)
+                previous is not null && previous != retained.ImageId && HasSet(previous))
                 throw InvalidRecovery();
             return release;
         }
@@ -242,17 +243,18 @@ internal static partial class PathPrograms
         return production;
     }
 
-    // Foreign homes need not exist here. Never follow a local alias for a recorded role.
+    // Foreign homes need not exist here. Existing ancestors may be search-only, but
+    // we must be able to check every known component without following local aliases.
     private static void RequireUnlinkedRole(string target)
     {
-        var parent = NativeLinux.OpenDirectoryNoFollow("/");
+        var parent = NativeLinux.TryOpenDirectoryPathAt(null, "/") ?? throw InvalidRecovery();
         try
         {
             foreach (var name in Path.GetDirectoryName(target)!.Split('/', StringSplitOptions.RemoveEmptyEntries))
             {
-                if (NativeLinux.TryGetNodeIdentityAt(parent, name) is null)
+                var child = NativeLinux.TryOpenDirectoryPathAt(parent, name);
+                if (child is null)
                     return;
-                var child = NativeLinux.TryOpenDirectoryAt(parent, name) ?? throw InvalidRecovery();
                 parent.Dispose();
                 parent = child;
             }

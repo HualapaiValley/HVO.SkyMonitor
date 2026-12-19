@@ -54,6 +54,20 @@ public sealed partial class LifecycleContractTests
     [TestMethod]
     [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("revisit-evicted")]
+    [DataRow("revisit-retained")]
+    [DataRow("revisit-evicted-then-next")]
+    [DataRow("revisit-retained-then-next")]
+    public Task SiloReplacementAllowsNormalUninstallAfterCatalogRollback(string scenario)
+    {
+        var bundle = Environment.GetEnvironmentVariable("HVO_OPENNGC_CATALOG_BUNDLE");
+        if (string.IsNullOrEmpty(bundle)) Assert.Inconclusive("Set HVO_OPENNGC_CATALOG_BUNDLE for the OpenNGC lifecycle.");
+        return VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: scenario, openNgcBundle: bundle);
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public Task SiloReplacementRefusesMissingPathCacheBeforeMovingOrOpening()
         => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: "missing-cache");
 
@@ -77,6 +91,28 @@ public sealed partial class LifecycleContractTests
     public Task SiloReplacementAcceptsDifferentProductionRootsWithoutPublishingPrograms(string scenario)
         => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: scenario);
 
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("production-foreign-user")]
+    [DataRow("production-foreign-shared")]
+    public async Task SiloReplacementSearchesForeignHomeWithoutListingOrPublishingPrograms(string scenario)
+    {
+        if (NativeLinux.getuid() == 0) Assert.Inconclusive("Directory search permissions require a non-root test user.");
+        using var homes = new TemporaryDirectory();
+        var bin = Directory.CreateDirectory(Path.Combine(homes.Path, "deployer", ".local", "bin")).FullName;
+        var mode = File.GetUnixFileMode(homes.Path);
+        try
+        {
+            File.SetUnixFileMode(homes.Path, UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+            Assert.ThrowsExactly<UnauthorizedAccessException>(() => Directory.GetDirectories(homes.Path));
+            Assert.IsTrue(Directory.Exists(bin));
+            await VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: scenario, foreignBin: bin);
+            Assert.IsEmpty(Directory.GetFileSystemEntries(bin));
+        }
+        finally { File.SetUnixFileMode(homes.Path, mode); }
+    }
+
     private static async Task ContradictActiveSetAsync(LifecycleFixture fixture, string scenario)
     {
         var file = Path.Combine(fixture.Paths.DeploymentStateRoot, $"path-programs-{fixture.Manifest.Image.ImageId[7..]}.json");
@@ -99,11 +135,11 @@ public sealed partial class LifecycleContractTests
     }
 
     private static async Task<(string[] Source, string[] Destination)> RecordProductionTargetsAsync(
-        LifecycleFixture fixture, string scenario)
+        LifecycleFixture fixture, string scenario, string foreignBin)
     {
         // Keep publication inside the fixture. Only the two archived records name host paths.
         var locations = PathPrograms.Locations.Production();
-        var sourceBin = scenario == "production-roots" ? locations.UserBin : "/home/hvo-source-deployer/.local/bin";
+        var sourceBin = scenario == "production-roots" ? locations.UserBin : foreignBin;
         if (scenario != "production-roots")
             Assert.AreNotEqual(locations.UserBin, sourceBin);
         string[] Targets(string bin) =>
@@ -148,9 +184,21 @@ public sealed partial class LifecycleContractTests
     }
 
     private static async Task<(InstanceManifest Manifest, string PublicationId)> RevisitReleaseAsync(
-        LifecycleFixture fixture, bool evicted, bool subsequentUpgrade)
+        LifecycleFixture fixture, bool evicted, bool subsequentUpgrade, string? openNgcBundle)
     {
         var token = CancellationToken.None;
+        if (openNgcBundle is not null)
+        {
+            var compose = Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml");
+            var text = await File.ReadAllTextAsync(compose, token) + "    volumes:\n      - ${HVO_CATALOG_ROOT:?catalog root required}:/app/catalog:ro\n";
+            SafeFileSystem.WriteTextAtomic(compose, text);
+            var digest = ComposeDeployment.ComputeSha256(text);
+            var result = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, token, allowSiloLayout: true);
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ManifestPath, fixture.Manifest with { ComposeModelSha256 = digest },
+                DeploymentJsonContext.Default.InstanceManifest, token);
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result with { ComposeModelSha256 = digest },
+                DeploymentJsonContext.Default.InstallationResult, token);
+        }
         BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
         var running = fixture.Manifest.Image;
         var releases = new List<(string Version, string Reference, string Id)>();
@@ -171,6 +219,8 @@ public sealed partial class LifecycleContractTests
         Assert.AreEqual(3, (await PathPrograms.ProjectAsync(fixture.Paths, token)).Count);
 
         fixture.Runner.CandidateLabels.Clear();
+        if (openNgcBundle is not null)
+            fixture.Runner.CandidateLabels["io.hvo.skymonitor.catalog-manifest-version"] = "4";
         await UpgradeAsync(UpgradeRequest(fixture), CandidateReference, CandidateImageId);
         if (subsequentUpgrade)
         {
@@ -179,6 +229,24 @@ public sealed partial class LifecycleContractTests
         }
         var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
         Assert.AreEqual(subsequentUpgrade ? CandidateImageId : revisit.Id, manifest.PreviousImage!.ImageId);
+        if (openNgcBundle is not null)
+        {
+            var install = fixture.Request(LifecycleOperationKind.CatalogInstall) with { InstanceId = null, CatalogBundle = openNgcBundle };
+            var installed = await RunSiloLifecycleAsync(fixture, new FakeLifecycleClient(), install);
+            Assert.AreEqual("openngc-production", installed.Catalog!.CatalogId);
+            var select = fixture.Request(LifecycleOperationKind.CatalogSelect) with { CatalogVersion = installed.Catalog.PackageVersion };
+            var selected = await RunSiloLifecycleAsync(fixture, new FakeLifecycleClient(), select);
+            Assert.AreEqual("completed", selected.Outcome);
+            Assert.AreEqual(installed.Catalog, selected.DeepSkyCatalog);
+            var rollback = fixture.Request(LifecycleOperationKind.CatalogRollback) with { CatalogFamily = "deep-sky" };
+            var reverted = await RunSiloLifecycleAsync(fixture, new FakeLifecycleClient(), rollback);
+            Assert.AreEqual("completed", reverted.Outcome);
+            manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+            Assert.IsNull(manifest.PreviousImage);
+            Assert.IsNull(manifest.PreviousComposeModelSha256);
+            Assert.IsNull(manifest.DeepSkyCatalog);
+            Assert.AreEqual(installed.Catalog, manifest.PreviousDeepSkyCatalog);
+        }
         Assert.AreEqual(running.ImageId, manifest.Image.ImageId);
         var directory = fixture.Paths.DeploymentStateRoot;
         var history = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(Path.Combine(directory, ReleaseRecords.RecordsFileName), token),
@@ -206,7 +274,8 @@ public sealed partial class LifecycleContractTests
 
     private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false,
         bool withScripts = false, bool corruptAttachment = false, bool staleRollback = false,
-        ScriptHistory? history = null, string? programScenario = null)
+        ScriptHistory? history = null, string? programScenario = null, string? openNgcBundle = null,
+        string foreignBin = "/home/hvo-source-deployer/.local/bin")
     {
         var crossRoot = programScenario is not (null or "same-root");
         var installPrograms = programScenario is not (null or "no-records");
@@ -304,13 +373,14 @@ public sealed partial class LifecycleContractTests
             await ContradictActiveSetAsync(fixture, programScenario!);
         var productionRoots = programScenario?.StartsWith("production-", StringComparison.Ordinal) == true;
         (string[] sourceTargets, string[] destinationTargets) = productionRoots
-            ? await RecordProductionTargetsAsync(fixture, programScenario!) : ([], []);
+            ? await RecordProductionTargetsAsync(fixture, programScenario!, foreignBin) : ([], []);
         var hostTargets = sourceTargets.Union(destinationTargets).ToArray();
         var hostBefore = hostTargets.Select(NativeLinux.TryGetNodeIdentity).ToArray();
         var publicationId = manifest.Image.ImageId;
         if (revisit)
             (manifest, publicationId) = await RevisitReleaseAsync(fixture,
-                programScenario!.Contains("evicted", StringComparison.Ordinal), programScenario.EndsWith("-then-next", StringComparison.Ordinal));
+                programScenario!.Contains("evicted", StringComparison.Ordinal), programScenario.EndsWith("-then-next", StringComparison.Ordinal),
+                openNgcBundle);
         else if (imageOnly)
             manifest = await UpgradeWithoutReleaseAsync(fixture, release!);
         using var cutoffFixture = fixture.WithManifest(manifest);
@@ -621,7 +691,7 @@ public sealed partial class LifecycleContractTests
                 if (imageOnly)
                 {
                     Assert.AreEqual(manifest.Image.ImageId, completed.Image.ImageId);
-                    Assert.AreEqual(manifest.PreviousImage!.ImageId, completed.PreviousImage!.ImageId);
+                    Assert.AreEqual(manifest.PreviousImage?.ImageId, completed.PreviousImage?.ImageId);
                     Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, ReleaseRecords.CurrentFileName)));
                     foreach (var id in new[] { CandidateImageId, completed.Image.ImageId }.Distinct(StringComparer.Ordinal))
                     {

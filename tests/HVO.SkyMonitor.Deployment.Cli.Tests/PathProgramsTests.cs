@@ -206,6 +206,9 @@ public sealed class PathProgramsTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow("previous-only")]
     [DataRow("consecutive-image-only")]
+    [DataRow("cleared-evicted")]
+    [DataRow("cleared-missing-history")]
+    [DataRow("cleared-missing-set")]
     [DataRow("wrong-history")]
     [DataRow("conflicting-history-version")]
     [DataRow("conflicting-older-version")]
@@ -216,6 +219,7 @@ public sealed class PathProgramsTests
     [DataRow("unlisted-current-release")]
     [DataRow("missing-image-set")]
     [DataRow("conflicting-active-set")]
+    [DataRow("conflicting-resolved-set")]
     [DataRow("different-version")]
     [DataRow("different-hash")]
     [DataRow("different-client-role")]
@@ -246,12 +250,16 @@ public sealed class PathProgramsTests
         var set = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(current, token), DeploymentJsonContext.Default.PathProgramSet)!;
         var client = set.Programs.Single(program => program.Name == "hvo-sky");
         var installer = set.Programs.First(program => program.Name == "hvo-sky-install");
+        if (scenario is "cleared-evicted" or "cleared-missing-history" or "cleared-missing-set")
+            manifest = manifest with { PreviousImage = null };
         switch (scenario)
         {
+            case "cleared-missing-history":
             case "previous-only": File.Delete(history); break;
             case "consecutive-image-only":
                 manifest = manifest with { PreviousImage = other };
                 break;
+            case "cleared-evicted":
             case "conflicting-history-version":
             case "conflicting-older-version":
             case "conflicting-predecessor":
@@ -278,10 +286,13 @@ public sealed class PathProgramsTests
                 await ReleaseRecords.SettleAsync(paths, acquired, active, token);
                 await ReleaseRecords.SettleAsync(paths, null, other, token);
                 break;
+            case "cleared-missing-set":
             case "missing-image-set": File.Delete(image); break;
+            case "conflicting-resolved-set":
             case "conflicting-active-set":
-                await SafeFileSystem.WriteJsonAtomicAsync(Path.Combine(directory, $"path-programs-{active.ImageId[7..]}.json"),
-                    set with { ImageId = active.ImageId }, DeploymentJsonContext.Default.PathProgramSet, token);
+                var conflictingId = scenario == "conflicting-resolved-set" ? other.ImageId : active.ImageId;
+                await SafeFileSystem.WriteJsonAtomicAsync(Path.Combine(directory, $"path-programs-{conflictingId[7..]}.json"),
+                    set with { ImageId = conflictingId }, DeploymentJsonContext.Default.PathProgramSet, token);
                 break;
             case "different-version":
                 await SafeFileSystem.WriteJsonAtomicAsync(image, set with { Version = "1.1.0" }, DeploymentJsonContext.Default.PathProgramSet, token);
@@ -308,11 +319,13 @@ public sealed class PathProgramsTests
         if (scenario == "unlisted-current-release")
             SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ReleaseRecords.CurrentFileName), "unlisted");
         Task<PathPrograms.RecoveryPlan> PlanAsync() => PathPrograms.PlanRecoveryAsync(root.Root, paths.InstanceRoot,
-            manifest, target, production, scenario == "resolved-release" ? other.ImageId : active.ImageId, inventory, token);
-        if (scenario is "previous-only" or "consecutive-image-only")
+            manifest, target, production, scenario is "resolved-release" or "conflicting-resolved-set" ? other.ImageId : active.ImageId,
+            inventory, token);
+        if (scenario is "previous-only" or "consecutive-image-only" or "cleared-evicted")
         {
             var plan = await PlanAsync();
-            Assert.AreEqual(previous.ImageId, plan.Records.Single(record => record.Desired is not null).Desired!.ImageId);
+            var desired = plan.Records.Where(record => record.Desired is not null).Select(record => record.Desired!.ImageId).ToArray();
+            CollectionAssert.AreEquivalent(scenario == "cleared-evicted" ? new[] { previous.ImageId, other.ImageId } : [previous.ImageId], desired);
         }
         else
             await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync);
@@ -333,6 +346,8 @@ public sealed class PathProgramsTests
     [DataRow("relative-home")]
     [DataRow("unnormalized-home")]
     [DataRow("linked-home")]
+    [DataRow("file-home")]
+    [DataRow("unsearchable-home")]
     [DataRow("resolved-image")]
     [DataRow("different-previous-hashes")]
     [DataRow("cache-after-recovery")]
@@ -364,9 +379,11 @@ public sealed class PathProgramsTests
         var from = PathPrograms.Locations.For(source.Paths, production);
         var to = PathPrograms.Locations.For(target, production);
         const string foreignBin = "/home/hvo-source-deployer/.local/bin";
-        var linkedHome = Path.Combine(source.Root, "linked-home");
+        var home = Path.Combine(source.Root, "foreign-home");
         if (scenario == "linked-home")
-            Directory.CreateSymbolicLink(linkedHome, Directory.CreateDirectory(Path.Combine(source.Root, "actual-home")).FullName);
+            Directory.CreateSymbolicLink(home, Directory.CreateDirectory(Path.Combine(source.Root, "actual-home")).FullName);
+        if (scenario == "file-home")
+            await File.WriteAllTextAsync(home, "not a directory", token);
         from = scenario switch
         {
             "foreign-home" or "foreign-home-shared" or "mixed-homes" => PathPrograms.Locations.Production(foreignBin),
@@ -374,7 +391,7 @@ public sealed class PathProgramsTests
             "non-local-bin" => PathPrograms.Locations.Production("/home/hvo-source-deployer/bin"),
             "relative-home" => PathPrograms.Locations.Production("relative/.local/bin"),
             "unnormalized-home" => PathPrograms.Locations.Production("/home/other/../deployer/.local/bin"),
-            "linked-home" => PathPrograms.Locations.Production(Path.Combine(linkedHome, ".local", "bin")),
+            "linked-home" or "file-home" or "unsearchable-home" => PathPrograms.Locations.Production(Path.Combine(home, ".local", "bin")),
             _ => from
         };
         var shared = scenario is "shared" or "foreign-home-shared" or "mixed-homes";
@@ -436,6 +453,17 @@ public sealed class PathProgramsTests
 
         Task<PathPrograms.RecoveryPlan> PlanAsync() => PathPrograms.PlanRecoveryAsync(stage, instance, source.Manifest,
             target, production, resolvedId, inventory, token);
+        if (scenario == "unsearchable-home")
+        {
+            if (NativeLinux.getuid() == 0) Assert.Inconclusive("Search denial requires a non-root test user.");
+            Directory.CreateDirectory(from.UserBin);
+            File.SetUnixFileMode(home, UnixFileMode.None);
+            try { await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync); }
+            finally { File.SetUnixFileMode(home, SafeFileSystem.OwnerDirectoryMode); }
+            Assert.IsTrue(File.Exists(current));
+            Assert.IsFalse(Directory.Exists(target.InstanceRoot));
+            return;
+        }
         switch (scenario)
         {
             case "untrusted-folder":
@@ -449,7 +477,7 @@ public sealed class PathProgramsTests
             case "changed-record": await File.AppendAllTextAsync(rollback, " ", token); break;
         }
         if (scenario is "missing-cache" or "changed-cache" or "linked-cache" or "linked-record" or
-            "mixed-homes" or "mixed-isolated-user" or "non-local-bin" or "relative-home" or "unnormalized-home" or "linked-home" or
+            "mixed-homes" or "mixed-isolated-user" or "non-local-bin" or "relative-home" or "unnormalized-home" or "linked-home" or "file-home" or
             "changed-record" or "wrong-current" or "wrong-image" or "foreign-role" or "mixed-roles" or "mixed-records" or "untrusted-folder")
         {
             await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync);
