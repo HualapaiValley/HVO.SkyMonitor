@@ -21,7 +21,7 @@ internal sealed partial class CameraAgentLifecycleManager
     internal static async Task<JsonObject> ActivateSiloRecoveryAsync(
         SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken,
         Func<Uri, IOwnerBootstrapClient>? ownerClientFactory = null, Func<Uri, SiloFirstBootClient>? pauseClientFactory = null,
-        Action<InstallationPaths, CatalogInstallationIdentity>? validateCatalog = null)
+        Action<InstallationPaths, CatalogInstallationIdentity>? validateCatalog = null, InstallRecordLocation? installRecord = null)
     {
         var started = Stopwatch.GetTimestamp();
         var captured = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -370,7 +370,7 @@ internal sealed partial class CameraAgentLifecycleManager
         await SafeFileSystem.WriteJsonAtomicAsync(paths.ResultPath, result with { CompletedUtc = completed },
             DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false);
         if (crossRoot) PathPrograms.RequireDetached(paths);
-        await InstallRecordStore.SettleInstanceAsync(InstallRecordLocation.For(paths.ProductRoot, request.ProductionProductRoot),
+        await InstallRecordStore.SettleInstanceAsync(installRecord ?? InstallRecordLocation.For(paths.ProductRoot, request.ProductionProductRoot),
             paths, manifest, InstallRecordEvent.Install, cancellationToken).ConfigureAwait(false);
         var report = SiloBackupReport(receipt, request.ReceiptSha256!);
         report["state"] = "resume-ready";

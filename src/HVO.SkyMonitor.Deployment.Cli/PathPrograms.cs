@@ -14,12 +14,16 @@ internal static partial class PathPrograms
     internal sealed record Locations(string UserBin, string SharedBin, string MachineInstaller)
     {
         internal static Locations For(InstallationPaths paths, string productionRoot)
-            => paths.ProductRoot == productionRoot
-                ? new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"),
-                    "/usr/local/bin", SystemInstaller)
-                : new(Path.Combine(paths.ProductRoot, "programs", "home", ".local", "bin"),
-                    Path.Combine(paths.ProductRoot, "programs", "usr", "local", "bin"),
-                    Path.Combine(paths.ProductRoot, "programs", "usr", "local", "sbin", "hvo-sky-install"));
+            => paths.ProductRoot == productionRoot ? Production() : Isolated(paths.ProductRoot);
+
+        internal static Locations Production()
+            => new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"),
+                "/usr/local/bin", SystemInstaller);
+
+        internal static Locations Isolated(string root)
+            => new(Path.Combine(root, "programs", "home", ".local", "bin"),
+                Path.Combine(root, "programs", "usr", "local", "bin"),
+                Path.Combine(root, "programs", "usr", "local", "sbin", "hvo-sky-install"));
     }
 
     internal static string Runtime => ReleaseAcquirer.HostImageArchitecture() == "amd64" ? "linux-x64" : "linux-arm64";

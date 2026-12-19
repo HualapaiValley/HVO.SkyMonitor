@@ -187,6 +187,114 @@ public sealed class PathProgramsTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public void Recovery_RejectsAmbiguousSourceLayout()
+    {
+        var locations = PathPrograms.Locations.Isolated("/fixture");
+        var hash = new string('a', 64);
+        var set = new PathProgramSet("sha256:" + hash, "1.2.0",
+        [
+            new("hvo-sky", Path.Combine(locations.UserBin, "hvo-sky"), hash),
+            new("hvo-sky-install", Path.Combine(locations.UserBin, "hvo-sky-install"), hash),
+            new("hvo-sky-install", locations.MachineInstaller, hash)
+        ]);
+        // Both layouts fit every recorded role, even though their unused shared bins differ.
+        Assert.ThrowsExactly<InstallerException>(() =>
+            PathPrograms.SourceLayout(set, locations, locations with { SharedBin = "/other/bin" }));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("previous-only")]
+    [DataRow("consecutive-image-only")]
+    [DataRow("wrong-history")]
+    [DataRow("changed-history")]
+    [DataRow("unlisted-history")]
+    [DataRow("unlisted-current-release")]
+    [DataRow("missing-image-set")]
+    [DataRow("conflicting-active-set")]
+    [DataRow("different-version")]
+    [DataRow("different-hash")]
+    [DataRow("different-client-role")]
+    public async Task Recovery_RequiresCorroboratedMaintenancePublication(string scenario)
+    {
+        using var root = new ProgramFixture();
+        using var source = await LifecycleContractTests.LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Installed);
+        using var release = ReleaseFixture.Create(archivePlatforms: []);
+        var token = CancellationToken.None;
+        var paths = source.Paths;
+        var production = InstallRequest.DefaultProductRoot;
+        var target = InstallationPaths.Create(root.Root, source.InstanceId, source.Manifest.Catalog.CatalogId);
+        var active = source.Manifest.Image;
+        var previous = active with { ImageId = "sha256:" + new string('d', 64) };
+        var manifest = source.Manifest with { PreviousImage = previous };
+        var acquired = await ReleaseAcquirer.AcquireImageAsync(release.Folder, ReleaseImageSource.Registry, active.Architecture, token);
+        Assert.IsNotNull(acquired);
+        await ReleaseRecords.SettleAsync(paths, acquired, previous, token);
+        await PathPrograms.SettleAsync(paths, production, release.Folder, previous.ImageId, token);
+        await ReleaseRecords.SettleAsync(paths, null, active, token);
+        await PathPrograms.SettleAsync(paths, production, null, active.ImageId, token);
+
+        var directory = paths.DeploymentStateRoot;
+        var history = Path.Combine(directory, ReleaseRecords.RecordsFileName);
+        var current = Path.Combine(directory, PathPrograms.RecordName);
+        var image = Path.Combine(directory, $"path-programs-{previous.ImageId[7..]}.json");
+        var set = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(current, token), DeploymentJsonContext.Default.PathProgramSet)!;
+        var client = set.Programs.Single(program => program.Name == "hvo-sky");
+        var installer = set.Programs.First(program => program.Name == "hvo-sky-install");
+        switch (scenario)
+        {
+            case "previous-only": File.Delete(history); break;
+            case "consecutive-image-only":
+                manifest = manifest with { PreviousImage = active with { ImageId = "sha256:" + new string('e', 64) } };
+                break;
+            case "wrong-history":
+                await ReleaseRecords.SettleAsync(paths, acquired, active, token);
+                await ReleaseRecords.SettleAsync(paths, null, previous with { ImageId = "sha256:" + new string('e', 64) }, token);
+                break;
+            case "missing-image-set": File.Delete(image); break;
+            case "conflicting-active-set":
+                await SafeFileSystem.WriteJsonAtomicAsync(Path.Combine(directory, $"path-programs-{active.ImageId[7..]}.json"),
+                    set with { ImageId = active.ImageId }, DeploymentJsonContext.Default.PathProgramSet, token);
+                break;
+            case "different-version":
+                await SafeFileSystem.WriteJsonAtomicAsync(image, set with { Version = "1.1.0" }, DeploymentJsonContext.Default.PathProgramSet, token);
+                break;
+            case "different-hash":
+            case "different-client-role":
+                var changed = scenario == "different-hash" ? client with { Sha256 = installer.Sha256 } :
+                    client with { Target = Path.Combine(PathPrograms.Locations.For(paths, production).SharedBin, client.Name) };
+                await SafeFileSystem.WriteJsonAtomicAsync(current, set with
+                {
+                    Programs = set.Programs.Select(program => program == client ? changed : program).ToArray()
+                }, DeploymentJsonContext.Default.PathProgramSet, token);
+                break;
+        }
+
+        var inventory = new List<BackupArchiveEntry>();
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+            inventory.Add(new(BackupArchive.InstancePrefix + Path.GetRelativePath(paths.InstanceRoot, file),
+                BackupArchiveEntry.FileType, "0600", new FileInfo(file).Length, await PathPrograms.HashAsync(file, token)));
+        if (scenario == "changed-history")
+            await File.AppendAllTextAsync(history, " ", token);
+        if (scenario == "unlisted-history")
+            inventory.RemoveAll(entry => Path.GetFileName(entry.Path) == ReleaseRecords.RecordsFileName);
+        if (scenario == "unlisted-current-release")
+            SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ReleaseRecords.CurrentFileName), "unlisted");
+        Task<PathPrograms.RecoveryPlan> PlanAsync() => PathPrograms.PlanRecoveryAsync(root.Root, paths.InstanceRoot,
+            manifest, target, production, active.ImageId, inventory, token);
+        if (scenario is "previous-only" or "consecutive-image-only")
+        {
+            var plan = await PlanAsync();
+            Assert.AreEqual(previous.ImageId, plan.Records.Single(record => record.Desired is not null).Desired!.ImageId);
+        }
+        else
+            await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync);
+        Assert.IsTrue(File.Exists(current));
+        Assert.IsFalse(Directory.Exists(target.InstanceRoot));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow("user")]
     [DataRow("shared")]
     [DataRow("production-source")]
@@ -203,6 +311,8 @@ public sealed class PathProgramsTests
     [DataRow("wrong-image")]
     [DataRow("wrong-current")]
     [DataRow("foreign-role")]
+    [DataRow("mixed-roles")]
+    [DataRow("mixed-records")]
     [DataRow("changed-record")]
     [DataRow("changed-intent")]
     [DataRow("substituted-record")]
@@ -245,10 +355,19 @@ public sealed class PathProgramsTests
             new("hvo-sky-install", from.MachineInstaller, content.Sha256)
         ]);
         await SafeFileSystem.WriteJsonAtomicAsync(rollback, set, DeploymentJsonContext.Default.PathProgramSet, token);
-        await SafeFileSystem.WriteJsonAtomicAsync(current, set with
-        {
-            ImageId = scenario == "wrong-current" ? rollbackId : source.Manifest.Image.ImageId
-        }, DeploymentJsonContext.Default.PathProgramSet, token);
+        var host = PathPrograms.Locations.Production();
+        var publication = set with { ImageId = scenario == "wrong-current" ? rollbackId : source.Manifest.Image.ImageId };
+        if (scenario is "mixed-roles" or "mixed-records")
+            publication = publication with
+            {
+                Programs =
+                [
+                    new("hvo-sky", Path.Combine(host.UserBin, "hvo-sky"), content.Sha256),
+                    new("hvo-sky-install", Path.Combine(host.UserBin, "hvo-sky-install"), content.Sha256),
+                    new("hvo-sky-install", scenario == "mixed-roles" ? from.MachineInstaller : host.MachineInstaller, content.Sha256)
+                ]
+            };
+        await SafeFileSystem.WriteJsonAtomicAsync(current, publication, DeploymentJsonContext.Default.PathProgramSet, token);
         var inventory = new List<BackupArchiveEntry>();
         foreach (var file in new[] { current, rollback, cache })
             inventory.Add(new(BackupArchive.InstancePrefix + Path.GetRelativePath(instance, file), BackupArchiveEntry.FileType,
@@ -269,7 +388,7 @@ public sealed class PathProgramsTests
             case "changed-record": await File.AppendAllTextAsync(rollback, " ", token); break;
         }
         if (scenario is "missing-cache" or "changed-cache" or "linked-cache" or "linked-record" or
-            "changed-record" or "wrong-current" or "wrong-image" or "foreign-role" or "untrusted-folder")
+            "changed-record" or "wrong-current" or "wrong-image" or "foreign-role" or "mixed-roles" or "mixed-records" or "untrusted-folder")
         {
             await Assert.ThrowsExactlyAsync<InstallerException>(PlanAsync);
             Assert.IsTrue(File.Exists(current));

@@ -43,6 +43,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("shared")]
     [DataRow("no-records")]
     [DataRow("same-root")]
+    [DataRow("image-only-upgrade")]
     public Task SiloReplacementPathOwnershipAllowsNormalUninstall(string scenario)
         => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: scenario);
 
@@ -51,6 +52,61 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public Task SiloReplacementRefusesMissingPathCacheBeforeMovingOrOpening()
         => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: "missing-cache");
+
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("foreign-saved")]
+    [DataRow("substituted-current")]
+    public Task SiloReplacementRefusesUnboundPathRecordsBeforeOpening(string scenario)
+        => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: scenario);
+
+    [TestMethod]
+    [DoNotParallelize]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public Task SiloReplacementAcceptsDifferentProductionRootsWithoutPublishingPrograms()
+        => VerifySiloReplacementAsync("owner-ready", beta1Result: false, programScenario: "production-roots");
+
+    private static async Task<string[]> RecordProductionTargetsAsync(LifecycleFixture fixture)
+    {
+        // Keep publication inside the fixture. Only the two archived records name host paths.
+        var locations = PathPrograms.Locations.For(fixture.Paths, fixture.Root);
+        string[] targets = [Path.Combine(locations.UserBin, "hvo-sky"),
+            Path.Combine(locations.UserBin, "hvo-sky-install"), locations.MachineInstaller];
+        var image = $"path-programs-{fixture.Manifest.Image.ImageId[7..]}.json";
+        foreach (var name in new[] { PathPrograms.RecordName, image })
+        {
+            var file = Path.Combine(fixture.Paths.DeploymentStateRoot, name);
+            var set = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(file), DeploymentJsonContext.Default.PathProgramSet)!;
+            var programs = set.Programs.Select((program, index) => program with { Target = targets[index] }).ToArray();
+            await SafeFileSystem.WriteJsonAtomicAsync(file, set with { Programs = programs },
+                DeploymentJsonContext.Default.PathProgramSet, CancellationToken.None);
+        }
+        return targets;
+    }
+
+    private static async Task<InstanceManifest> UpgradeWithoutReleaseAsync(LifecycleFixture fixture, ReleaseFixture release)
+    {
+        var token = CancellationToken.None;
+        var acquired = await ReleaseAcquirer.AcquireImageAsync(release.Folder, ReleaseImageSource.Registry,
+            fixture.Manifest.DockerDaemon.Architecture, token);
+        Assert.IsNotNull(acquired);
+        await ReleaseRecords.SettleAsync(fixture.Paths, acquired, fixture.Manifest.Image, token);
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
+        fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
+            CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
+        var upgraded = await RunSiloLifecycleAsync(fixture, new FakeLifecycleClient(), UpgradeRequest(fixture));
+        Assert.AreEqual("completed", upgraded.Outcome);
+        var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+        Assert.AreEqual(CandidateImageId, manifest.Image.ImageId);
+        Assert.AreEqual(fixture.Manifest.Image.ImageId, manifest.PreviousImage!.ImageId);
+        Assert.IsNull(await ReleaseRecords.VersionOfAsync(fixture.Paths, manifest.Image.ImageId, token));
+        Assert.AreEqual(release.Version, await ReleaseRecords.VersionOfAsync(fixture.Paths, manifest.PreviousImage.ImageId, token));
+        var retained = await PathPrograms.ProjectAsync(fixture.Paths, token);
+        Assert.AreEqual(2, retained.Count);
+        Assert.IsTrue(retained.All(program => program.Name == "hvo-sky-install"));
+        return manifest;
+    }
 
     private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false,
         bool withScripts = false, bool corruptAttachment = false, bool staleRollback = false,
@@ -140,12 +196,19 @@ public sealed partial class LifecycleContractTests
             await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result with { ComposeModelSha256 = archived.ComposeModelSha256 },
                 DeploymentJsonContext.Default.InstallationResult, token);
         }
-        using var release = installPrograms ? ReleaseFixture.Create() : null;
+        var imageOnly = programScenario == "image-only-upgrade";
+        using var release = installPrograms ? ReleaseFixture.Create(archivePlatforms: imageOnly ? [] : null) : null;
         if (release is not null)
             await PathPrograms.SettleAsync(fixture.Paths, InstallRequest.DefaultProductRoot, release.Folder, manifest.Image.ImageId, token);
         if (programScenario == "missing-cache")
             File.Delete(Directory.EnumerateFiles(Path.Combine(fixture.Paths.DeploymentStateRoot, "programs")).First());
-        var backup = await SealSiloFixtureAsync(fixture, vault, 50, token, rotated: true);
+        var productionRoots = programScenario == "production-roots";
+        string[] hostTargets = productionRoots ? await RecordProductionTargetsAsync(fixture) : [];
+        var hostBefore = hostTargets.Select(NativeLinux.TryGetNodeIdentity).ToArray();
+        if (imageOnly)
+            manifest = await UpgradeWithoutReleaseAsync(fixture, release!);
+        using var cutoffFixture = fixture.WithManifest(manifest);
+        var backup = await SealSiloFixtureAsync(cutoffFixture, vault, 50, token, rotated: true, baselineIngress: imageOnly);
         if (withScripts)
         {
             SafeFileSystem.WriteTextAtomic(composePath, prior!);
@@ -156,20 +219,14 @@ public sealed partial class LifecycleContractTests
         // Keep the unsupported state confined to the archive so retirement can verify the live installation.
         if (unsupportedArchivedOwnerState)
             await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result, DeploymentJsonContext.Default.InstallationResult, token);
-        using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot),
-            Pooling = false
-        }.ToString()))
-        {
-            await raw.OpenAsync(token);
-            using var admit = raw.CreateCommand();
-            admit.CommandText = "INSERT INTO raw_captures VALUES (1, 51)";
-            await admit.ExecuteNonQueryAsync(token);
-        }
+        if (imageOnly)
+            AdmitBaselineCapture(RawIngressPath(fixture.Paths), DateTimeOffset.UtcNow, 51);
+        else
+            ExecuteSql(RawIngressPath(fixture.Paths), "INSERT INTO raw_captures VALUES (1, 51)");
         var request = new SiloCommandRequest(SiloCommandKind.RetirePrimary, fixture.InstanceId, fixture.Root, Json: true)
         {
             AllowTestProductRoot = true,
+            ProductionProductRoot = productionRoots ? fixture.Root : InstallRequest.DefaultProductRoot,
             Backup = backup.Name,
             ReceiptSha256 = backup.ReceiptSha256(),
             TargetDaemonId = manifest.DockerDaemon.Id,
@@ -251,7 +308,11 @@ public sealed partial class LifecycleContractTests
                 SafeFileSystem.CreateOwnerDirectory(copy);
                 foreach (var name in new[] { backup.Name, backup.Name + BackupVaultFiles.RecordSuffix })
                     File.Copy(Path.Combine(fixture.Root, BackupVault.FolderName, name), Path.Combine(copy, name));
-                request = request with { ProductRoot = target.ProductRoot };
+                request = request with
+                {
+                    ProductRoot = target.ProductRoot,
+                    ProductionProductRoot = productionRoots ? target.ProductRoot : InstallRequest.DefaultProductRoot
+                };
                 fixture.Runner.ConfigureRuntime(target, manifest.Image.ImmutableReference, manifest.Image.ImageId,
                     CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid, exists: false);
                 env = Path.Combine(target.ConfigRoot, "compose", "instance.env");
@@ -309,23 +370,43 @@ public sealed partial class LifecycleContractTests
                     "An unsupported archived owner state must leave the staged replacement untouched");
                 return;
             }
-            if (programScenario == "missing-cache")
+            var saved = Path.Combine(stage, "source-" + PathPrograms.RecordName);
+            if (programScenario == "foreign-saved")
+                SafeFileSystem.WriteTextAtomic(saved, "foreign publication");
+            if (programScenario is "missing-cache" or "foreign-saved")
             {
                 var before = FileSystemActivity.Snapshot(stage);
-                var invalidCache = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
-                Assert.Contains("PATH", invalidCache.Message, StringComparison.Ordinal);
+                var invalidPrograms = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
+                Assert.Contains("PATH", invalidPrograms.Message, StringComparison.Ordinal);
                 Assert.IsFalse(Directory.Exists(target.InstanceRoot));
                 Assert.AreEqual(0, openings);
                 Assert.AreEqual(0, fencesWritten);
-                FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(stage), "Invalid cache changed the stage");
+                FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(stage), "Invalid PATH inputs changed the stage");
                 return;
             }
-            if (programScenario == "empty")
+            if (programScenario is "empty" or "substituted-current")
             {
-                var saved = Path.Combine(stage, "source-" + PathPrograms.RecordName);
                 var image = $"path-programs-{manifest.Image.ImageId[7..]}.json";
                 var savedImage = Path.Combine(stage, "source-" + image);
                 await InterruptAsync(() => Directory.Exists(target.InstanceRoot));
+                if (programScenario == "substituted-current")
+                {
+                    // A byte-identical replacement still passes archive authentication. Only the
+                    // persisted pre-move intent can distinguish it from the extracted inode.
+                    var intent = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(stage, "activation.json"), token))!;
+                    Assert.IsTrue(SiloBackupPoint.Digest((string?)intent["pathRecoverySha256"]));
+                    var current = Path.Combine(target.DeploymentStateRoot, PathPrograms.RecordName);
+                    var originalIdentity = NativeLinux.GetNodeIdentity(current);
+                    SafeFileSystem.WriteTextAtomic(current, await File.ReadAllTextAsync(current, token));
+                    Assert.AreNotEqual(originalIdentity.Inode, NativeLinux.GetNodeIdentity(current).Inode);
+                    var refused = await Assert.ThrowsExactlyAsync<InstallerException>(ActivateAsync);
+                    Assert.AreEqual("The PATH recovery plan differs from the staged activation.", refused.Message);
+                    Assert.IsFalse(File.Exists(saved));
+                    Assert.IsTrue(File.Exists(current));
+                    Assert.AreEqual(0, openings);
+                    Assert.AreEqual(0, fencesWritten);
+                    return;
+                }
                 await InterruptAsync(() => File.Exists(saved));
                 await InterruptAsync(() => File.Exists(savedImage));
                 await InterruptAsync(() => File.Exists(Path.Combine(target.DeploymentStateRoot, image)));
@@ -407,6 +488,21 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual(InstallationStatus.Completed, journal.Status);
             Assert.AreEqual(InstallationPhase.Completed, journal.Phase);
 
+            if (productionRoots)
+            {
+                Assert.AreNotEqual(fixture.Root, target.ProductRoot);
+                var image = Path.Combine(target.DeploymentStateRoot, $"path-programs-{completed.Image.ImageId[7..]}.json");
+                var set = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(image, token), DeploymentJsonContext.Default.PathProgramSet)!;
+                CollectionAssert.AreEquivalent(hostTargets, set.Programs.Select(program => program.Target).ToArray());
+                CollectionAssert.AreEqual(hostBefore, hostTargets.Select(NativeLinux.TryGetNodeIdentity).ToArray());
+                Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, PathPrograms.RecordName)));
+                Assert.IsEmpty(await PathPrograms.ProjectAsync(target, token));
+                Assert.AreEqual(registryBefore, await PathPrograms.HashAsync(registry, token));
+                Assert.IsFalse(File.Exists(Path.Combine(target.OperationsRoot, InstallRecordStore.ProgramsFileName)));
+                FileSystemActivity.AssertUnchanged(programsBefore, FileSystemActivity.Snapshot(programs), "Activation published a program");
+                FileSystemActivity.AssertUnchanged(sourceBefore, FileSystemActivity.Snapshot(fixture.Root), "Recovery modified the source");
+                return;
+            }
             if (programScenario is not null)
             {
                 await VerifyProgramLifecycleAsync();
@@ -415,14 +511,27 @@ public sealed partial class LifecycleContractTests
 
             async Task VerifyProgramLifecycleAsync()
             {
-                // Model the replacement's first-boot pause in the minimal backup fixture.
-                ExecuteSql(RawIngressPath(target), """
-                    CREATE TABLE capture_control_state(state_key INTEGER PRIMARY KEY, state TEXT, version INTEGER);
-                    CREATE TABLE capture_control_commands(actor TEXT, idempotency_key TEXT, reason TEXT, target_state TEXT,
-                        result_state TEXT, status TEXT, changed INTEGER, result_version INTEGER);
-                    INSERT INTO capture_control_state VALUES(1, 'paused', 2);
-                    INSERT INTO capture_control_commands VALUES('first-boot', 'paused', '', 'paused', 'paused', 'completed', 1, 2);
-                    """);
+                if (imageOnly)
+                {
+                    Assert.AreEqual(CandidateImageId, completed.Image.ImageId);
+                    Assert.IsFalse(File.Exists(Path.Combine(target.DeploymentStateRoot, $"path-programs-{completed.Image.ImageId[7..]}.json")));
+                    Assert.IsNull(await ReleaseRecords.VersionOfAsync(target, completed.Image.ImageId, token));
+                    var previousId = completed.PreviousImage!.ImageId;
+                    Assert.IsTrue(File.Exists(Path.Combine(target.DeploymentStateRoot, $"path-programs-{previousId[7..]}.json")));
+                    await PathPrograms.VerifyRollbackAsync(target, InstallRequest.DefaultProductRoot, previousId, token);
+                    RecordChangedPause(target, "paused", "first-boot", 2);
+                }
+                else
+                {
+                    // Model the replacement's first-boot pause in the minimal backup fixture.
+                    ExecuteSql(RawIngressPath(target), """
+                        CREATE TABLE capture_control_state(state_key INTEGER PRIMARY KEY, state TEXT, version INTEGER);
+                        CREATE TABLE capture_control_commands(actor TEXT, idempotency_key TEXT, reason TEXT, target_state TEXT,
+                            result_state TEXT, status TEXT, changed INTEGER, result_version INTEGER);
+                        INSERT INTO capture_control_state VALUES(1, 'paused', 2);
+                        INSERT INTO capture_control_commands VALUES('first-boot', 'paused', '', 'paused', 'paused', 'completed', 1, 2);
+                        """);
+                }
                 var uninstall = fixture.Request(LifecycleOperationKind.Uninstall) with { ProductRoot = target.ProductRoot };
                 var client = new FakeLifecycleClient();
                 Task<LifecycleResult> RunAsync(LifecycleRequest command) => CameraAgentLifecycleManager.ExecuteAsync(
@@ -532,7 +641,7 @@ public sealed partial class LifecycleContractTests
                 {
                     Assert.AreEqual(target.CatalogRoot, paths.CatalogRoot);
                     Assert.AreEqual(manifest.Catalog with { InstallRoot = target.CatalogRoot }, catalog);
-                });
+                }, installRecord: productionRoots ? InstallRecordLocation.For(target.ProductRoot, InstallRequest.DefaultProductRoot) : null);
 
             async Task CheckDetachedModelsAsync()
             {
@@ -679,7 +788,7 @@ public sealed partial class LifecycleContractTests
             if (script.Contains("writer-revocation-failed", StringComparison.Ordinal))
                 return ScriptedDocker.Ok("""{"outcome":"revoked"}""");
             if (script.Contains("HVO_EXACT_VERSIONS", StringComparison.Ordinal))
-                return ScriptedDocker.Ok(string.Join('\n', backup.Silo!.HeadSha256, new string('d', 64), backup.Silo.FenceSha256, manifest.Silo.MarkerSha256));
+                return ScriptedDocker.Ok(string.Join('\n', backup.Silo!.HeadSha256, new string('d', 64), backup.Silo.FenceSha256, manifest.Silo!.MarkerSha256));
             if (script.Contains("head -c 16777217", StringComparison.Ordinal))
                 return ScriptedDocker.Ok("""
                     {"status":"success","type":"file","key":"j/g000001/000000000004.json","versionId":"head","size":100}
