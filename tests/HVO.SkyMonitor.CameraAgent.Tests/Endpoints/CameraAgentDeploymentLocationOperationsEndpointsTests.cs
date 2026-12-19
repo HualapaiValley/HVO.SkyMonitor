@@ -259,7 +259,9 @@ public sealed class CameraAgentDeploymentLocationOperationsEndpointsTests
             context.Request.ContentType = "application/json";
             context.Request.ContentLength = payload.Length;
             context.Request.Body = stream;
-            // DefaultHttpContext carries neither feature, and minimal-API body binding needs both.
+            // Direct delegate calls skip the antiforgery middleware. These store-contract tests
+            // represent a validated browser request, including when the command itself is invalid.
+            context.Features.Set<IAntiforgeryValidationFeature>(new ValidAntiforgery());
             context.Features.Set<IHttpRequestBodyDetectionFeature>(new BodyDetectionFeature());
             context.Features.Set<IRequestBodyPipeFeature>(new BodyPipeFeature(stream));
         }
@@ -271,6 +273,12 @@ public sealed class CameraAgentDeploymentLocationOperationsEndpointsTests
         context.Response.Body = body;
         await endpoint.RequestDelegate!(context).ConfigureAwait(false);
         return (context.Response.StatusCode, Encoding.UTF8.GetString(body.ToArray()));
+    }
+
+    private sealed class ValidAntiforgery : IAntiforgeryValidationFeature
+    {
+        public bool IsValid => true;
+        public Exception? Error => null;
     }
 
     private sealed class BodyDetectionFeature : IHttpRequestBodyDetectionFeature

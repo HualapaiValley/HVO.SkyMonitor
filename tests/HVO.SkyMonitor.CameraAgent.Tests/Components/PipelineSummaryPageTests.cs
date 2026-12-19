@@ -232,12 +232,13 @@ public sealed class PipelineSummaryPageTests
                 ProcessingSteps = [.. basis.Profile.ProcessingSteps,
                 new(ExposureMeasurementProducts.StepAlias, ExposureMeasurementProducts.StepAlias, DependsOn: [RawInput, "linear"], Enabled: false)]
             };
-            var rejected = await InvokeAsync("StageCameraAgentSchedule", "POST", new
-            {
-                Profile = disabled,
-                BasisRevisionId = basis.RevisionId,
-                ExpectedVersion = pending.Version
-            }, null, CancellationToken.None).ConfigureAwait(false);
+            var rejected = await CameraAgentProcessingGraphOperationsEndpointsTests.InvokeForBodyAsync(
+                host, "StageCameraAgentSchedule", "POST", new
+                {
+                    Profile = disabled,
+                    BasisRevisionId = basis.RevisionId,
+                    ExpectedVersion = pending.Version
+                }, antiforgeryValidated: true).ConfigureAwait(false);
             Assert.AreEqual(422, rejected.Status, rejected.Body);
             var unchanged = await runtime.GetOperatorStateAsync(CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(basis.RevisionId, unchanged.ActiveRevision.RevisionId);

@@ -243,6 +243,10 @@ internal static class CameraAgentCalibrationOperationsEndpoints
                 statusCode: StatusCodes.Status403Forbidden,
                 title: "The calibration command is not authorized.");
         }
+        if (!CameraAgentCredentialAccess.IsForgeryProtected(context))
+        {
+            return Invalid("The calibration command is invalid.");
+        }
         try
         {
             return Results.Ok(await command(key, actor, version, cancellationToken).ConfigureAwait(false));

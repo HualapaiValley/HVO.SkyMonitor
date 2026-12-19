@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Focus;
 using HVO.SkyMonitor.Common.Security;
 using HVO.SkyMonitor.Deployment.Contracts;
+using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Components.Authorization;
@@ -25,6 +26,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Calibration;
 
@@ -516,6 +518,7 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
         context.Request.Body = input;
         context.Request.ContentLength = body.Length;
         context.Request.ContentType = "application/json";
+        context.Features.Set(Mock.Of<IAntiforgeryValidationFeature>(feature => feature.IsValid));
         context.Features.Set<IHttpRequestBodyDetectionFeature>(new LifecycleBody());
         context.Response.Body = output;
         await endpoint.RequestDelegate!(context).ConfigureAwait(false);
