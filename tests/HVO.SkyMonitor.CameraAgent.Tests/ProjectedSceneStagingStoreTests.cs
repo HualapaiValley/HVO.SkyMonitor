@@ -296,6 +296,100 @@ public sealed partial class ProjectedSceneStagingStoreTests
     }
 
     [TestMethod]
+    [DataRow("canonical")]
+    [DataRow("late")]
+    [DataRow("split-name")]
+    [DataRow("split-value")]
+    [DataRow("depth-limit")]
+    [DataRow("long-token")]
+    [DataRow("oversized")]
+    public async Task Cleanup_PreservesLateFutureSchemaInActiveAndCompletedFiles(string shape)
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            using var store = CreateStore(root);
+            var key = new string('A', 64);
+            var directory = Path.Combine(root, "staging", "projected-scenes");
+            Directory.CreateDirectory(directory);
+            var active = Path.Combine(directory, key + ".json");
+            var completed = Path.Combine(directory, key + ".completed.json");
+            string stage, marker;
+            if (shape == "canonical")
+            {
+                var scene = await CreateSceneAsync(FixtureUtc, 10, starCount: 215).ConfigureAwait(false);
+                Assert.HasCount(215, scene.Objects);
+                await store.StageAsync(key, new string('B', 64), scene, token).ConfigureAwait(false);
+                await store.Lifecycle.ResolvePendingAsync(key).ConfigureAwait(false);
+                var canonical = await File.ReadAllTextAsync(active, token).ConfigureAwait(false);
+                var offset = canonical.IndexOf(StagedProjectedSceneDocument.CurrentSchemaVersion, StringComparison.Ordinal);
+                Assert.IsGreaterThan(140_000, offset);
+                var objects = canonical.IndexOf("\"objects\"", StringComparison.Ordinal);
+                Assert.IsTrue(objects >= 0 && objects < offset);
+                Console.WriteLine($"Canonical 215-object stage length {canonical.Length}, schema offset {offset}.");
+                stage = marker = canonical.Replace(StagedProjectedSceneDocument.CurrentSchemaVersion,
+                    "projected-scene-stage-v2", StringComparison.Ordinal);
+            }
+            else
+            {
+                var length = shape switch
+                {
+                    "split-name" or "split-value" or "depth-limit" => 10,
+                    "late" => 16_400,
+                    "long-token" => 100_000,
+                    _ => ProjectedSceneJson.MaximumPayloadBytes
+                };
+                var depth = shape == "depth-limit" ? 600 : 70;
+                var prefix = "{\"data\":\"" + new string('a', length) + "\",\"nested\":" +
+                    new string('[', depth) + "0" + new string(']', depth) + ",";
+                if (shape == "split-name") prefix = prefix.PadRight(16 * 1024 - 4);
+                if (shape == "split-value") prefix = prefix.PadRight(16 * 1024 - 20);
+                stage = prefix + "\"schemaVersion\":\"projected-scene-stage-v2\"}";
+                marker = prefix + "\"schema\":\"projected-scene-cleanup-marker-v2\"}";
+            }
+            await File.WriteAllTextAsync(active, stage, token).ConfigureAwait(false);
+            await store.MarkCompletedAsync(key, token).ConfigureAwait(false);
+            Assert.IsTrue(File.Exists(active));
+            Assert.IsFalse(File.Exists(completed));
+            await File.WriteAllTextAsync(completed, marker, token).ConfigureAwait(false);
+            await store.DeleteCompletedAsync(key, token).ConfigureAwait(false);
+            Assert.IsTrue(File.Exists(completed));
+
+            var result = await store.ReconcileAsync(new HashSet<string>(), token).ConfigureAwait(false);
+            Assert.AreEqual(new ProjectedSceneStageReconciliationResult(2, 0, 0), result);
+            Assert.AreEqual(stage, await File.ReadAllTextAsync(active, token).ConfigureAwait(false));
+            Assert.AreEqual(marker, await File.ReadAllTextAsync(completed, token).ConfigureAwait(false));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task Cleanup_NestedSchemaDoesNotProtectUnownedDebris()
+    {
+        var root = CreateRoot();
+        try
+        {
+            using var store = CreateStore(root);
+            var directory = Path.Combine(root, "staging", "projected-scenes");
+            Directory.CreateDirectory(directory);
+            var active = Path.Combine(directory, new string('A', 64) + ".json");
+            var completed = Path.Combine(directory, new string('B', 64) + ".completed.json");
+            await File.WriteAllTextAsync(active, """{"data":{"schemaVersion":"projected-scene-stage-v2"}}""").ConfigureAwait(false);
+            await File.WriteAllTextAsync(completed, """{"data":[{"schema":"projected-scene-cleanup-marker-v2"}]}""").ConfigureAwait(false);
+            var result = await store.ReconcileAsync(new HashSet<string>(), CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(new ProjectedSceneStageReconciliationResult(2, 2, 0), result);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     [DataRow(".json", false)]
     [DataRow(".completed.json", false)]
     [DataRow(".json", true)]
@@ -690,18 +784,17 @@ public sealed partial class ProjectedSceneStagingStoreTests
     }
 
     internal static async ValueTask<VisibleScene> CreateSceneAsync(
-        DateTimeOffset utc, double rightAscensionHours, bool resolvedSun = false)
+        DateTimeOffset utc, double rightAscensionHours, bool resolvedSun = false, int starCount = 1)
     {
-        var catalog = new InMemoryCelestialCatalog([
-            new CelestialCatalogObject("test-star", "Test Star", rightAscensionHours, 45, 1)
-        ]);
+        var catalog = new InMemoryCelestialCatalog(Enumerable.Range(0, starCount).Select(index =>
+            new CelestialCatalogObject(index == 0 ? "test-star" : $"test-star-{index}", "Test Star", rightAscensionHours, 45, 1)));
         var builder = resolvedSun
             ? new VisibleSceneBuilder(catalog, null, new AstronomyEnginePlanetEphemeris())
             : new VisibleSceneBuilder(catalog);
         var scene = await builder.BuildAsync(new VisibleSceneRequest(
             utc, new ObserverLocation(35, -115, 1000),
             new EquidistantProjectionContext(32, 32, 25, 25, WidthPixels: 64, HeightPixels: 64),
-            new CatalogQuery(6.5, 10),
+            new CatalogQuery(6.5, Math.Max(10, starCount)),
             new CatalogMetadata("test", "1", new Uri("https://example.invalid/catalog"), new string('0', 64), "test", "1"),
             projectionVersion: "test-projection-v1",
             algorithmVersion: "test-astronomy-v1",

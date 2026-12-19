@@ -116,6 +116,68 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
+    [DataRow(null, false, true)]
+    [DataRow(null, true, true)]
+    [DataRow("projected-scene-stage-v2", false, true)]
+    [DataRow(StagedProjectedSceneDocument.CurrentSchemaVersion, false, false)]
+    public async Task ProjectedSceneOwnership_KeyedLegacyAdmissionMatchesReopenedJournal(
+        string? schema, bool explicitNull, bool expectedOwner)
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            var path = Path.Combine(root, "journal", "raw-ingress.db");
+            var live = new SqliteRawCaptureJournal(path, 1, usesSilo: true);
+            await live.InitializeAsync(token).ConfigureAwait(false);
+            await InitializeStageProcessingSchemaAsync(root).ConfigureAwait(false);
+            await live.InitializeStageExceptionsAsync(token).ConfigureAwait(false);
+            var key = new string('A', 64);
+            var scene = new SceneProvenance(new string('B', 64), "rig-v1", "catalog", "1", new string('C', 64),
+                "EquidistantFisheye", "projection-v1", "astronomy-v1", "sensor-v1",
+                ProjectedSceneStageSchemaVersion: schema, ProjectedSceneStageKey: key, CatalogId: "test-catalog");
+            var manifest = Contracts.ReconstructableCaptureContractTests.CreateManifest(CameraPixelFormat.Mono16,
+                2, 2, 4, new byte[8]) with
+            { Scene = scene };
+            var bytes = CaptureContractJson.Serialize(manifest);
+            if (explicitNull)
+            {
+                var json = System.Text.Json.Nodes.JsonNode.Parse(bytes)!;
+                json["scene"]!["projectedSceneStageSchemaVersion"] = null;
+                bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(json);
+            }
+            Assert.IsTrue(CaptureContractJson.ParseManifest(bytes).IsValid);
+            var descriptor = manifest.Descriptor;
+            var capture = descriptor.Capture;
+            await live.RecoverAsync(new RawIngressJournalEntry(capture.AgentId, capture.CaptureSequence, capture.CaptureId,
+                descriptor.Artifact.ArtifactId, CaptureContractJson.ComputeDescriptorSha256(descriptor),
+                CaptureContractJson.ComputeManifestSha256(bytes), descriptor.Artifact.ChecksumSha256,
+                descriptor.Layout.ByteLength, manifest.RelativeArtifactPath, "frames/raw.json", bytes,
+                descriptor.Timing.ExposureStartedUtc, descriptor.Timing.DurableIngressUtc), token).ConfigureAwait(false);
+            using var db = await OpenJournalAsync(root).ConfigureAwait(false);
+            await SetStageDispositionAsync(db, capture.CaptureId.ToString("N"), null, "abandoned").ConfigureAwait(false);
+            Assert.AreEqual(0L, await ScalarLongAsync(db, "SELECT COUNT(*) FROM processing_executions;").ConfigureAwait(false));
+            var reopened = new SqliteRawCaptureJournal(path, 1, usesSilo: true);
+            await reopened.InitializeStageExceptionsAsync(token).ConfigureAwait(false);
+            using var store = new ProjectedSceneStagingStore(Options.Create(new CameraAgentHostOptions { RawIngressRoot = root }));
+            var visible = await ProjectedSceneStagingStoreTests.CreateSceneAsync(Timestamp(9), 10).ConfigureAwait(false);
+            foreach (var journal in new[] { live, reopened })
+            {
+                var owned = await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false);
+                Assert.AreEqual(expectedOwner, owned.Contains(key));
+                await store.StageAsync(key, scene.SceneId, visible, token).ConfigureAwait(false);
+                await store.Lifecycle.ResolvePendingAsync(key).ConfigureAwait(false);
+                Assert.AreEqual(expectedOwner ? 0 : 1, (await store.ReconcileAsync(owned, token).ConfigureAwait(false)).Deleted);
+                Assert.AreEqual(expectedOwner, await store.ReadAsync(key, token).ConfigureAwait(false) is not null);
+            }
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
     public async Task ProjectedSceneOwnership_PreservesFutureSchemaEvenAfterCanonicalCompletion()
     {
         var root = CreateRoot();

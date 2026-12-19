@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -50,6 +51,7 @@ internal sealed partial class RawCaptureIngress :
     // count it read before it ran, so a request made while it ran still needs another pass.
     private long _reconciliationRequests = 1;
     private long _reconciledRequests;
+    private readonly ConcurrentQueue<(ProjectedSceneStageLifecycleCoordinator Lifecycle, string Key)> _deferredStages = new();
     private bool _journalValidated;
     private bool _evidenceUnavailable;
     private bool _capacityRevalidationRequired;
@@ -205,6 +207,8 @@ internal sealed partial class RawCaptureIngress :
                 // in this process runs again only if it left work for later or a failure invalidated it since.
                 var requests = Interlocked.Read(ref _reconciliationRequests);
                 var reconcileRaw = requests != Volatile.Read(ref _reconciledRequests);
+                // Only this initializer consumes registrations. A later handoff requests its own raw pass.
+                var deferredStages = reconcileRaw ? _deferredStages.Count : 0;
                 var siloIntents = reconcileRaw ? await ReadSiloRawIntentsAsync(cancellationToken).ConfigureAwait(false) : null;
                 var reconciliation = reconcileRaw
                     ? await new RawIngressReconciler(
@@ -222,6 +226,13 @@ internal sealed partial class RawCaptureIngress :
                     foreach (var (artifactId, _) in siloIntents) ReleaseSiloRawIntent(artifactId);
                 }
                 await _journal.InitializeStageExceptionsAsync(waitToken).ConfigureAwait(false);
+                if (reconciliation.MaintenanceDeferred == 0)
+                {
+                    // Recovery committed the sidecar or settled its debris. Resolving through the coordinator
+                    // also protects the key in every owner snapshot that started before that commit.
+                    for (var i = 0; i < deferredStages && _deferredStages.TryDequeue(out var stage); i++)
+                        await stage.Lifecycle.ResolvePendingAsync(stage.Key).ConfigureAwait(false);
+                }
                 var projectedSceneBacklog = 0;
                 var heldBy = HeldBy();
                 if (reconciliation.MaintenanceDeferred > 0)
@@ -1017,6 +1028,13 @@ internal sealed partial class RawCaptureIngress :
         SetAvailabilityPreservingTotals(RawIngressAvailability.Unhealthy, "committed-evidence-unavailable");
         _telemetry.RecordFailure("processing", "evidence-unavailable");
         _logger.RawIngressRefused("processing", "evidence-unavailable");
+        RequireReconciliation();
+    }
+
+    internal void DeferStageResolution(ProjectedSceneStageLifecycleCoordinator lifecycle, string key)
+    {
+        _deferredStages.Enqueue((lifecycle, key));
+        // A concurrent initialization may have already taken its snapshot, or the publication probe itself failed.
         RequireReconciliation();
     }
 

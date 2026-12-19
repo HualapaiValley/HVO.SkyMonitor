@@ -102,8 +102,10 @@ internal sealed partial class SqliteRawCaptureJournal
                             WHEN 'null' THEN 0
                             WHEN 'object' THEN EXISTS (
                                 SELECT 1 FROM json_each(property.value) scene
-                                WHERE scene.key = 'projectedSceneStageSchemaVersion' COLLATE NOCASE
-                                  AND scene.value IS NOT NULL AND scene.value IS NOT $stage_schema)
+                                WHERE (scene.key = 'projectedSceneStageSchemaVersion' COLLATE NOCASE
+                                       AND scene.value IS NOT $stage_schema)
+                                   OR (scene.key = 'projectedSceneStageKey' COLLATE NOCASE AND scene.value IS NOT NULL
+                                       AND json_extract(property.value, '$.projectedSceneStageSchemaVersion') IS NOT $stage_schema))
                             ELSE 1 END)) THEN 1
                 WHEN lacks_consumer THEN 1
                 ELSE NOT stage_manifest_digest_matches(r.manifest_json, r.manifest_sha256)
