@@ -92,6 +92,12 @@ internal static class CameraAgentDeploymentLocationOperationsEndpoints
                 statusCode: StatusCodes.Status403Forbidden,
                 title: "The manual deployment-location command is not authorized.");
         }
+        if (!CameraAgentCredentialAccess.IsForgeryProtected(context))
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "The manual deployment-location command is invalid.");
+        }
         var idempotencyKey = context.Request.Headers["Idempotency-Key"].ToString();
         try
         {
