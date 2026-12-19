@@ -187,8 +187,9 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         }
         catch
         {
-            if (ReferenceEquals(_moduleImport, import))
-                _moduleImport = null;
+            // Overlapping renders share the import. Only the render that evicts it reports the failure.
+            if (!ReferenceEquals(_moduleImport, import)) return;
+            _moduleImport = null;
             throw;
         }
 

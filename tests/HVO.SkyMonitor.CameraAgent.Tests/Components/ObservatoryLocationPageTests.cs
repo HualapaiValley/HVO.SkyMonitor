@@ -171,19 +171,8 @@ public sealed class ObservatoryLocationPageTests
     public async Task ModuleImportReportsFailuresOnceAndDisposesOnlyAcquiredModules(string outcome)
     {
         using var context = CreateContext();
-        var logger = new Mock<IErrorBoundaryLogger>();
-        context.Services.AddSingleton(logger.Object);
-        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(
-            new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState()));
-        var import = new TaskCompletionSource<IJSObjectReference>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var js = new Mock<IJSRuntime>(MockBehavior.Strict);
-        js.Setup(runtime => runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()))
-            .Returns(new ValueTask<IJSObjectReference>(import.Task));
-        context.Services.AddSingleton(js.Object);
+        var (boundary, import, logger, _) = RenderWithPendingImport(context);
         var unhandled = context.Renderer.UnhandledException;
-        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
-        boundary.WaitForAssertion(() => js.Verify(runtime =>
-            runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()), Times.Once));
         var failure = new JSException(outcome);
         if (outcome == "failed import")
         {
@@ -214,6 +203,68 @@ public sealed class ObservatoryLocationPageTests
         module.VerifyNoOtherCalls();
         logger.Verify(value => value.LogErrorAsync(It.IsAny<Exception>()), Times.Never);
         Assert.IsFalse(unhandled.IsCompleted);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task OverlappingMapAndDialogRendersShareOneImportAndReportItsFailureOnce(bool fails)
+    {
+        using var context = CreateContext();
+        var (boundary, import, logger, js) = RenderWithPendingImport(context);
+        var unhandled = context.Renderer.UnhandledException;
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var renders = page.RenderCount;
+        await page.Find("#site-create-draft").ClickAsync().ConfigureAwait(false);
+        page.WaitForElement("dialog.site-dialog");
+        Assert.AreEqual(renders + 1, page.RenderCount);
+        js.Verify(runtime => runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()), Times.Once);
+
+        var failure = new JSException("Shared import failed");
+        var module = new Mock<IJSObjectReference>();
+        if (fails)
+            import.SetException(failure);
+        else
+            import.SetResult(module.Object);
+
+        // Queue the checks behind both render continuations on the dispatcher. The first
+        // boundary report alone would be too early to rule out a second one.
+        await boundary.InvokeAsync(() =>
+        {
+            if (fails)
+                logger.Verify(value => value.LogErrorAsync(failure), Times.Once);
+            else
+            {
+                module.Verify(value => value.InvokeAsync<It.IsAnyType>("watchTiles", It.IsAny<object?[]>()), Times.Once);
+                module.Verify(value => value.InvokeAsync<It.IsAnyType>("showModal", It.IsAny<object?[]>()), Times.Once);
+            }
+            logger.VerifyNoOtherCalls();
+            Assert.IsFalse(unhandled.IsCompleted);
+        }).ConfigureAwait(false);
+
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        module.Verify(value => value.DisposeAsync(), fails ? Times.Never() : Times.Once());
+        module.VerifyNoOtherCalls();
+        logger.VerifyNoOtherCalls();
+        Assert.IsFalse(unhandled.IsCompleted);
+    }
+
+    private static (IRenderedComponent<ErrorBoundary> Boundary, TaskCompletionSource<IJSObjectReference> Import,
+        Mock<IErrorBoundaryLogger> Logger, Mock<IJSRuntime> Js) RenderWithPendingImport(BunitContext context)
+    {
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(
+            new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState()));
+        var import = new TaskCompletionSource<IJSObjectReference>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new Mock<IJSRuntime>(MockBehavior.Strict);
+        js.Setup(runtime => runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()))
+            .Returns(new ValueTask<IJSObjectReference>(import.Task));
+        context.Services.AddSingleton(js.Object);
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        boundary.WaitForAssertion(() => js.Verify(runtime =>
+            runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()), Times.Once));
+        return (boundary, import, logger, js);
     }
 
     [TestMethod]
