@@ -11,7 +11,8 @@ internal sealed partial class CameraAgentLifecycleManager
 {
     internal sealed record SiloActivationIntent(string ReceiptSha256, string? RetirementSha256, string TargetDaemonId,
         string WitnessDirectory, Guid PauseId, DateTimeOffset StartedUtc, string? ArchiveReceiptSha256 = null,
-        string? ReplacementReplicationKey = null, bool PrimaryLoss = false, string? FormerReplicationKey = null);
+        string? ReplacementReplicationKey = null, bool PrimaryLoss = false, string? FormerReplicationKey = null,
+        string? PathRecoverySha256 = null);
 
     private sealed record SiloActivationInventory(SiloActivationIntent Intent, SiloBackupVersion Fence);
 
@@ -20,7 +21,8 @@ internal sealed partial class CameraAgentLifecycleManager
     internal static async Task<JsonObject> ActivateSiloRecoveryAsync(
         SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken,
         Func<Uri, IOwnerBootstrapClient>? ownerClientFactory = null, Func<Uri, SiloFirstBootClient>? pauseClientFactory = null,
-        Action<InstallationPaths, CatalogInstallationIdentity>? validateCatalog = null)
+        Action<InstallationPaths, CatalogInstallationIdentity>? validateCatalog = null, InstallRecordLocation? installRecord = null,
+        string? userProfile = null)
     {
         var started = Stopwatch.GetTimestamp();
         var captured = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -103,12 +105,22 @@ internal sealed partial class CameraAgentLifecycleManager
             intent.PrimaryLoss != primaryLoss || intent.FormerReplicationKey != formerKey)
             throw InstallerException.Refused("This staged activation already binds different recovery authority.");
 
+        var crossRoot = retainedManifest.ProductRoot != paths.ProductRoot;
+        if (!crossRoot && intent.PathRecoverySha256 is not null)
+            throw InstallerException.Refused("The staged PATH recovery belongs to a different product root.");
         if (Directory.Exists(stagedInstance))
         {
             if (!IsAbsentTarget(paths))
                 throw InstallerException.Refused("Recovery activation requires an empty instance root.");
             await docker.EnsureNoInstanceReferencesAsync(receipt.InstanceId, paths.InstanceRoot, cancellationToken).ConfigureAwait(false);
             await VerifyStagedInstanceAsync(stage, stagedInstance, receipt, archive, cancellationToken).ConfigureAwait(false);
+            if (crossRoot)
+            {
+                var programs = await PlanProgramsAsync(stagedInstance).ConfigureAwait(false);
+                if (File.Exists(intentPath) && intent.PathRecoverySha256 != programs.Digest)
+                    throw InstallerException.Refused("The staged PATH recovery intent has changed.");
+                intent = intent with { PathRecoverySha256 = programs.Digest };
+            }
             if (scriptReplacement is not null)
                 await ScriptReplacement.VerifyModelsAsync(docker, stagedInstance, retainedManifest, cancellationToken).ConfigureAwait(false);
             var verifyCatalog = validateCatalog ?? CatalogLifecycleManager.ValidateInstalled;
@@ -133,8 +145,15 @@ internal sealed partial class CameraAgentLifecycleManager
             throw InstallerException.Refused("The recovered installation journal differs from the authenticated installation.");
         if (File.Exists(completePath))
         {
+            // Completion ends recovery authority, including for older activations. A later local
+            // publication must never be detached by replaying the original backup.
             await CompleteInstallationAsync().ConfigureAwait(false);
             return await ReadRecoveryFileAsync<JsonObject>(completePath, cancellationToken).ConfigureAwait(false);
+        }
+        if (crossRoot)
+        {
+            var programs = await PlanProgramsAsync(paths.InstanceRoot).ConfigureAwait(false);
+            await programs.ApplyAsync(intent.PathRecoverySha256, cancellationToken).ConfigureAwait(false);
         }
         var dataRoot = SiloRuntimeProfile.DataRoot(paths);
         var (fileSystem, device) = SiloRuntimeProfile.AdmitRetainedDataRoot(dataRoot,
@@ -351,7 +370,8 @@ internal sealed partial class CameraAgentLifecycleManager
             DeploymentJsonContext.Default.InstanceManifest, cancellationToken).ConfigureAwait(false);
         await SafeFileSystem.WriteJsonAtomicAsync(paths.ResultPath, result with { CompletedUtc = completed },
             DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false);
-        await InstallRecordStore.SettleInstanceAsync(InstallRecordLocation.For(paths.ProductRoot, request.ProductionProductRoot),
+        if (crossRoot) PathPrograms.RequireDetached(paths);
+        await InstallRecordStore.SettleInstanceAsync(installRecord ?? InstallRecordLocation.For(paths.ProductRoot, request.ProductionProductRoot),
             paths, manifest, InstallRecordEvent.Install, cancellationToken).ConfigureAwait(false);
         var report = SiloBackupReport(receipt, request.ReceiptSha256!);
         report["state"] = "resume-ready";
@@ -376,6 +396,10 @@ internal sealed partial class CameraAgentLifecycleManager
         WriteRecoveryFile(completePath, report);
         await CompleteInstallationAsync().ConfigureAwait(false);
         return report;
+
+        Task<PathPrograms.RecoveryPlan> PlanProgramsAsync(string instance) =>
+            PathPrograms.PlanRecoveryAsync(stage, instance, retainedManifest, paths, request.ProductionProductRoot,
+                applicationImage.ImageId, archive.Entries, cancellationToken, userProfile);
 
         string RebindEnvironment(string environment, bool rollback)
         {
