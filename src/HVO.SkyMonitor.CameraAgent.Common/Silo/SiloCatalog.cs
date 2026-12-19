@@ -102,31 +102,34 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
             {
                 return End(SiloPrefixEnd.Tail);
             }
-            string? nextKey;
+            SiloJournalPosition position;
+            (string VersionId, byte[] Bytes) current;
             try
             {
-                nextKey = await openings.NextKeyAsync(readPosition, cancellationToken).ConfigureAwait(false);
-            }
-            catch (SiloStoreUnavailableException)
-            {
-                return End(SiloPrefixEnd.SourceUnavailable);
-            }
-            if (nextKey is null || !SiloObjectNamespace.TryParseSegmentKey(nextKey, out var position))
-            {
-                return End(SiloPrefixEnd.Tail);
-            }
-            var continues = readPosition is not { } previous
-                ? position == new SiloJournalPosition(1, 1)
-                : position == new SiloJournalPosition(previous.Generation, previous.Sequence + 1) ||
-                  position.Generation > previous.Generation && position.Sequence == 1;
-            if (!continues || !bound.Admits(position))
-            {
-                return End(SiloPrefixEnd.Gap);
-            }
-            (string VersionId, byte[] Bytes)? found;
-            try
-            {
-                found = await SiloVerifier.ReadCurrentAsync(source, nextKey, cancellationToken).ConfigureAwait(false);
+                var direct = openings.DirectSuccessor(readPosition);
+                if (direct is { } successor &&
+                    await SiloVerifier.ReadCurrentAsync(source, SiloObjectNamespace.SegmentKey(successor), cancellationToken)
+                        .ConfigureAwait(false) is { } directRead)
+                {
+                    (position, current) = (successor, directRead);
+                }
+                else
+                {
+                    var nextKey = await openings.NextKeyAsync(readPosition, cancellationToken).ConfigureAwait(false);
+                    if (nextKey is null || !SiloObjectNamespace.TryParseSegmentKey(nextKey, out position))
+                    {
+                        return End(SiloPrefixEnd.Tail);
+                    }
+                    var continues = readPosition is not { } previous
+                        ? position == new SiloJournalPosition(1, 1)
+                        : position == new SiloJournalPosition(previous.Generation, previous.Sequence + 1) ||
+                          position.Generation > previous.Generation && position.Sequence == 1;
+                    if (!continues || !bound.Admits(position))
+                        return End(SiloPrefixEnd.Gap);
+                    if (await SiloVerifier.ReadCurrentAsync(source, nextKey, cancellationToken).ConfigureAwait(false) is not { } listed)
+                        return End(SiloPrefixEnd.Gap);
+                    current = listed;
+                }
             }
             catch (SiloStoreUnavailableException)
             {
@@ -135,10 +138,6 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
             catch (SiloInvalidObjectException)
             {
                 return End(SiloPrefixEnd.Invalid);
-            }
-            if (found is not { } current)
-            {
-                return End(SiloPrefixEnd.Gap);
             }
             SiloJournalSegment segment;
             IReadOnlyList<SiloPositionedRecord> records;
@@ -418,6 +417,10 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
         private bool _loaded;
         private readonly Dictionary<SiloJournalPosition, string> _openings = [];
 
+        public SiloJournalPosition? DirectSuccessor(SiloJournalPosition? after) =>
+            bound.Known && after is { } cursor && bound.Head is { } head &&
+            head.Generation == cursor.Generation && head.Sequence - 1 == cursor.Sequence ? head : null;
+
         public async ValueTask<string?> NextKeyAsync(SiloJournalPosition? after, CancellationToken cancellationToken)
         {
             if (after is { } position && walker.HasWitness &&
@@ -576,13 +579,14 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     /// head's SHA-256; and the authority-unknown interval clears only when the committed head is read again. A cursor the
     /// journal no longer holds, or one ahead of the committed head, is divergence: the catalog must be rebuilt.
     /// </summary>
-    public async ValueTask<SiloWalkEnd> CatchUpAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh, CancellationToken cancellationToken)
+    public async ValueTask<SiloWalkEnd> CatchUpAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh, CancellationToken cancellationToken,
+        SiloJournalWriter? localWriter = null)
     {
         ArgumentNullException.ThrowIfNull(writer);
         await index.CatchUpGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await CatchUpLockedAsync(writer, fresh, cancellationToken).ConfigureAwait(false);
+            return await CatchUpLockedAsync(writer, fresh, localWriter, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -591,7 +595,7 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     }
 
     private async ValueTask<SiloWalkEnd> CatchUpLockedAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh,
-        CancellationToken cancellationToken)
+        SiloJournalWriter? localWriter, CancellationToken cancellationToken)
     {
         var (cursor, cursorSha) = await index.ReadCursorAsync(cancellationToken).ConfigureAwait(false);
         if (cursor is { } position)
@@ -608,21 +612,25 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
                 throw new SiloCatalogDivergedException($"The writer and catalog disagree on the exact segment at {position}.");
 
             var key = SiloObjectNamespace.SegmentKey(position);
-            (string VersionId, byte[] Bytes)? found;
             try
             {
-                found = await SiloVerifier.ReadCurrentAsync(stores.Local, key, cancellationToken).ConfigureAwait(false);
+                var priorVersion = localWriter?.FindLocalPredecessorVersion(writer, position, cursorSha);
+                // An immutable version we committed in this process already has exact readback proof.
+                // Check that it is still current. Restart, recovery or a changed version uses full verification.
+                if (priorVersion is null ||
+                    await stores.Local.LocateCurrentVersionAsync(key, cancellationToken).ConfigureAwait(false) != priorVersion)
+                {
+                    var found = await SiloVerifier.ReadCurrentAsync(stores.Local, key, cancellationToken).ConfigureAwait(false);
+                    if (found is not { } segment || !string.Equals(SiloHash.Sha256(segment.Bytes), cursorSha, StringComparison.Ordinal))
+                        throw new SiloCatalogDivergedException(
+                            $"The journal no longer holds the catalog cursor's segment {position} with its SHA-256; rebuild the catalog.");
+                }
             }
             catch (SiloStoreUnavailableException)
             {
                 await RecordEndAsync(new(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable), unknown: true, SiloUnprovenScan.NotRead,
                     cancellationToken).ConfigureAwait(false);
                 return new(cursor, cursorSha, SiloPrefixEnd.SourceUnavailable);
-            }
-            if (found is not { } segment || !string.Equals(SiloHash.Sha256(segment.Bytes), cursorSha, StringComparison.Ordinal))
-            {
-                throw new SiloCatalogDivergedException(
-                    $"The journal no longer holds the catalog cursor's segment {position} with its SHA-256; rebuild the catalog.");
             }
             if (superseded)
                 return new(cursor, cursorSha, SiloPrefixEnd.Tail);

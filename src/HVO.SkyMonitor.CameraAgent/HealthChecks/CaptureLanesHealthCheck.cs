@@ -27,6 +27,13 @@ public sealed class CaptureLanesHealthCheck(CaptureLaneState state) : IHealthChe
                 .Where(static lane => lane.Required && lane.Lane == "standard")
                 .Sum(static lane => lane.QuarantineCount)
         };
+        data["LiveOldestQueueAgeSeconds"] = snapshot.LiveOldestQueueAgeSeconds;
+        data["LiveAdmissionThrottled"] = snapshot.LiveAdmissionThrottled;
+        data["LiveCadenceWarning"] = snapshot.LiveCadenceWarning;
+        if (snapshot.LiveExecutionCadenceRatio is { } ratio)
+            data["LiveExecutionCadenceRatio"] = ratio;
+        if (state.ProjectedSceneGateSeconds is { } gateSeconds)
+            data["ProjectedSceneGateSeconds"] = gateSeconds;
         var result = snapshot.Availability switch
         {
             CaptureLaneAvailability.Healthy => HealthCheckResult.Healthy("Capture lanes are accepting and draining work.", data),

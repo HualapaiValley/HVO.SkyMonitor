@@ -7,7 +7,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
-using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture;
 
@@ -139,6 +139,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
 
     [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "The DI container owns the lifecycle intent store.")]
     private readonly CameraAgentControlStore? _lifecycleControls;
+    private readonly CaptureLaneState? _laneState;
 
     public CaptureAdmissionCoordinator(
         IRawCaptureIngress rawCaptureIngress,
@@ -148,7 +149,8 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         CaptureRuntimeState? captureRuntimeState = null,
         CaptureMaintenanceGate? maintenanceGate = null,
         CameraAgentControlStore? lifecycleControls = null,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        CaptureLaneState? laneState = null)
     {
         ArgumentNullException.ThrowIfNull(rawCaptureIngress);
         ArgumentNullException.ThrowIfNull(options);
@@ -159,6 +161,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         _captureRuntimeState = captureRuntimeState;
         _maintenance = maintenanceGate;
         _lifecycleControls = lifecycleControls;
+        _laneState = laneState;
         var configured = options.Value;
         _transientOptions = configured.TransientDetection;
         _configuration = configuration;
@@ -664,8 +667,10 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
 
     private Task? StoragePressureRelease => (_rawCaptureIngress as RawCaptureIngress)?.SiloAdmissionPressureRelease;
 
+    private Task? AdmissionPressureRelease => StoragePressureRelease ?? _laneState?.LiveAdmissionRelease;
+
     private bool CanEnter() => Volatile.Read(ref _gateState) == GateRunning &&
-        _lifecycleControls?.AdmissionHeld != true && StoragePressureRelease is null;
+        _lifecycleControls?.AdmissionHeld != true && AdmissionPressureRelease is null;
 
     private bool TryEnter()
     {
@@ -698,7 +703,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
             }
             if (_lifecycleControls?.AdmissionHeld == true)
                 await _lifecycleControls.WaitForAdmissionReleaseAsync(cancellationToken).ConfigureAwait(false);
-            if (StoragePressureRelease is { } pressureRelease)
+            if (AdmissionPressureRelease is { } pressureRelease)
             {
                 await pressureRelease.WaitAsync(cancellationToken).ConfigureAwait(false);
                 continue;

@@ -28,7 +28,8 @@ internal sealed partial class SiloCatalogIndex
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             using var transaction = BeginImmediate(connection);
             var (cursor, cursorSha) = await ReadCursorAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             if (cursor == position && string.Equals(cursorSha, sha256, StringComparison.Ordinal))
@@ -68,7 +69,8 @@ internal sealed partial class SiloCatalogIndex
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             using var transaction = BeginImmediate(connection);
             var (cursor, _) = await ReadCursorAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             if (cursor is not null)
@@ -357,6 +359,20 @@ internal sealed partial class SiloCatalogIndex
         return reason;
     }
 
+    internal const string RequeueSql = """
+        UPDATE publications SET state = 'pending', outcome = NULL, outcome_detail = NULL,
+            manifest_status = CASE WHEN manifest_status IN ('missing', 'unverified', 'temporarily-unavailable') THEN 'pending'
+                ELSE manifest_status END
+        WHERE state <> 'visible' AND state = 'closed' AND outcome IN ('missing', 'unverified', 'temporarily-unavailable')
+            AND (($kind = 'manifest' AND group_id = $id AND revision_id = $revision)
+                OR ($kind = 'member' AND EXISTS (SELECT 1 FROM publication_members m
+                    WHERE m.group_id = publications.group_id AND m.revision_id = publications.revision_id
+                        AND m.artifact_id = $id AND m.artifact_revision = $revision AND m.required = 1))
+                OR ($kind = 'member' AND EXISTS (SELECT 1 FROM dependencies d
+                    WHERE d.group_id = publications.group_id AND d.revision_id = publications.revision_id AND d.kind = 'reopen'
+                        AND d.artifact_id = $id AND d.artifact_revision = $revision AND d.required = 1)));
+        """;
+
     /// <summary>
     /// A newly published, newly eligible or restored role can change a closed revision's outcome, so every revision that
     /// P3 recovery or a rebuild closed for want of that role, as its manifest, a required member or a required reopen
@@ -365,19 +381,7 @@ internal sealed partial class SiloCatalogIndex
     private static async ValueTask RequeueAsync(
         SqliteConnection connection, SqliteTransaction transaction, SiloRoleKey role, CancellationToken cancellationToken)
     {
-        await ExecuteAsync(connection, transaction, """
-            UPDATE publications SET state = 'pending', outcome = NULL, outcome_detail = NULL,
-                manifest_status = CASE WHEN manifest_status IN ('missing', 'unverified', 'temporarily-unavailable') THEN 'pending'
-                    ELSE manifest_status END
-            WHERE state = 'closed' AND outcome IN ('missing', 'unverified', 'temporarily-unavailable')
-                AND (($kind = 'manifest' AND group_id = $id AND revision_id = $revision)
-                    OR ($kind = 'member' AND EXISTS (SELECT 1 FROM publication_members m
-                        WHERE m.group_id = publications.group_id AND m.revision_id = publications.revision_id
-                            AND m.artifact_id = $id AND m.artifact_revision = $revision AND m.required = 1))
-                    OR ($kind = 'member' AND EXISTS (SELECT 1 FROM dependencies d
-                        WHERE d.group_id = publications.group_id AND d.revision_id = publications.revision_id AND d.kind = 'reopen'
-                            AND d.artifact_id = $id AND d.artifact_revision = $revision AND d.required = 1)));
-            """, cancellationToken, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)).ConfigureAwait(false);
+        await ExecuteAsync(connection, transaction, RequeueSql, cancellationToken, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)).ConfigureAwait(false);
     }
 
     private static async ValueTask<string?> ApplyReserveAsync(

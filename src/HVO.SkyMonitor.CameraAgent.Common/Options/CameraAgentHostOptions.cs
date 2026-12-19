@@ -938,6 +938,14 @@ public sealed class ProcessingGraphExecutionOptions : IValidatableObject
     [Range(1, 604800)]
     public int LiveMaximumQueueAgeSeconds { get; init; } = 900;
 
+    /// <summary>Fraction of the live queue age limit at which new exposures pause until the queue drains.</summary>
+    [Range(0.05, 0.95)]
+    public double LiveQueueAgeWarningFraction { get; init; } = 0.5;
+
+    /// <summary>Fraction of capture cadence that sustained live processing can consume before health degrades.</summary>
+    [Range(0.05, 1.0)]
+    public double LiveCadenceWarningFraction { get; init; } = 0.8;
+
     [Range(1, 100000)]
     public int ReplayMaximumPendingCount { get; init; } = 1000;
 

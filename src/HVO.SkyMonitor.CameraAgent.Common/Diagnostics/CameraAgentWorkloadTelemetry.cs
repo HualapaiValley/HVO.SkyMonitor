@@ -18,6 +18,50 @@ public static class CameraAgentWorkloadTelemetry
         "camera_agent.workload.materialization.pending", "{request}");
     private static readonly Counter<long> SvgCache = Meter.CreateCounter<long>("camera_agent.workload.svg.cache", "{event}");
 
+    private static readonly Histogram<double> SiloPhaseDuration =
+        Meter.CreateHistogram<double>("camera_agent.workload.silo_publish.phase.duration", "s");
+    private static readonly Counter<long> SiloObjectRequests =
+        Meter.CreateCounter<long>("camera_agent.workload.silo_publish.object.requests", "{request}");
+    private static readonly Counter<long> SiloSqliteOpens =
+        Meter.CreateCounter<long>("camera_agent.workload.silo_publish.sqlite.opens", "{connection}");
+    private static readonly AsyncLocal<string?> SiloPhase = new();
+
+    internal static IDisposable? BeginSiloPhase(string phase) =>
+        SiloPhaseDuration.Enabled || SiloObjectRequests.Enabled || SiloSqliteOpens.Enabled ? new SiloPhaseMeasurement(phase) : null;
+
+    internal static void RecordSiloRequest(string operation)
+    {
+        if (SiloObjectRequests.Enabled && SiloPhase.Value is { } phase)
+            SiloObjectRequests.Add(1, new KeyValuePair<string, object?>("phase", phase),
+                new KeyValuePair<string, object?>("operation", operation));
+    }
+
+    internal static void RecordSiloSqliteOpen()
+    {
+        if (SiloSqliteOpens.Enabled && SiloPhase.Value is { } phase)
+            SiloSqliteOpens.Add(1, new KeyValuePair<string, object?>("phase", phase));
+    }
+
+    private sealed class SiloPhaseMeasurement : IDisposable
+    {
+        private readonly string _phase;
+        private readonly string? _previous = SiloPhase.Value;
+        private readonly long _started = Stopwatch.GetTimestamp();
+
+        internal SiloPhaseMeasurement(string phase)
+        {
+            _phase = phase;
+            SiloPhase.Value = phase;
+        }
+
+        public void Dispose()
+        {
+            SiloPhase.Value = _previous;
+            SiloPhaseDuration.Record(Stopwatch.GetElapsedTime(_started).TotalSeconds,
+                new KeyValuePair<string, object?>("phase", _phase));
+        }
+    }
+
     internal enum Operation
     {
         SqliteWrite,

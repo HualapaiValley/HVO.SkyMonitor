@@ -51,6 +51,13 @@ public sealed class CameraAgentTelemetryContractTests
         "camera_agent.silo.archive.publication_lock.wait.duration"
     ];
 
+    private static readonly string[] SiloPublicationInstruments =
+    [
+        "camera_agent.workload.silo_publish.phase.duration",
+        "camera_agent.workload.silo_publish.object.requests",
+        "camera_agent.workload.silo_publish.sqlite.opens"
+    ];
+
     [TestMethod]
     [DataRow("Baseline")]
     [DataRow("Enabled")]
@@ -136,8 +143,10 @@ public sealed class CameraAgentTelemetryContractTests
                     points[0].Bounds, instrument.Name);
         }
         var census = instruments.Keys.Select(i => (Meter: i.Meter.Name, Instrument: i.Name)).Distinct().ToArray();
-        Assert.HasCount(175, census.Where(i => i.Instrument != "causal_satellite.journal.degraded"),
+        Assert.HasCount(178, census.Where(i => i.Instrument != "causal_satellite.journal.degraded"),
             "Reconcile every added or removed instrument with the documented census.");
+        CollectionAssert.IsSubsetOf(SiloPublicationInstruments,
+            census.Where(i => i.Meter == CameraAgentWorkloadTelemetry.MeterName).Select(static i => i.Instrument).ToArray());
         CollectionAssert.IsSubsetOf(ArchiveVerificationInstruments,
             census.Where(i => i.Meter == CaptureProcessingTelemetry.MeterName).Select(static i => i.Instrument).ToArray());
         Assert.IsInstanceOfType<ObservableGauge<long>>(instruments.Keys.Single(i => i.Name == ArchivePrefixLag));

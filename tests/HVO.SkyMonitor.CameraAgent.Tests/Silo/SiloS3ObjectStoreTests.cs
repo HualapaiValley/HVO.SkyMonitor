@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.Net;
 using Amazon.S3;
 using Amazon.S3.Model;
+using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using Moq;
@@ -108,7 +111,7 @@ public sealed class SiloS3ObjectStoreTests
         var sidecar = SiloDrafts.Member(silo.Payloads, capture.Members[0].ArtifactId, "raw-evidence", SiloRetentionClass.Metadata,
             "application/json", Json, revision: SiloArtifactStorage.RawEvidenceRevision);
         var draft = capture with { Members = [.. capture.Members, sidecar] };
-        var mediaTypes = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var mediaTypes = new ConcurrentDictionary<string, string?>(StringComparer.Ordinal);
         silo.Local.BeforePut = request => mediaTypes[request.Key] = request.PayloadMediaType;
 
         var outcome = await silo.PublishAsync(draft).ConfigureAwait(false);
@@ -119,6 +122,51 @@ public sealed class SiloS3ObjectStoreTests
             var key = SiloObjectNamespace.PayloadKey(member.RetentionClass, member.Sha256);
             Assert.AreEqual(member.MediaType, mediaTypes[key], key);
         }
+    }
+
+    [TestMethod]
+    public async Task ObjectRequestsAreCountedByVerbInTheirPublicationPhase()
+    {
+        var operations = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (instrument.Name == "camera_agent.workload.silo_publish.object.requests")
+                meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            string? phase = null;
+            string? operation = null;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "phase") phase = tag.Value as string;
+                if (tag.Key == "operation") operation = tag.Value as string;
+            }
+            if (phase == "telemetry-test" && operation is not null)
+                operations.AddOrUpdate(operation, value, (_, count) => count + value);
+        });
+        listener.Start();
+
+        var client = new Mock<IAmazonS3>(MockBehavior.Strict);
+        client.Setup(s3 => s3.GetObjectAsync(It.IsAny<GetObjectRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response(new MemoryStream(Payload, writable: false)));
+        client.Setup(s3 => s3.ListObjectsV2Async(It.IsAny<ListObjectsV2Request>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ListObjectsV2Response());
+        using (CameraAgentWorkloadTelemetry.BeginSiloPhase("telemetry-test"))
+        {
+            await AssertPutContentTypeAsync("p/full/sample", Payload, null, "application/octet-stream").ConfigureAwait(false);
+            var store = Store(client);
+            using var opened = await store.OpenVersionAsync(Locator.Key, Locator.VersionId, TestContext.CancellationToken)
+                .ConfigureAwait(false);
+            Assert.AreEqual(SiloOpenStatus.Found, opened.Status);
+            await foreach (var key in store.ListKeysAsync("j/", null, TestContext.CancellationToken).ConfigureAwait(false))
+                Assert.Fail("The empty response returned " + key);
+        }
+
+        Assert.AreEqual(1L, operations["PutObject"]);
+        Assert.AreEqual(1L, operations["GetObject"]);
+        Assert.AreEqual(1L, operations["ListObjectsV2"]);
     }
 
     [TestMethod]

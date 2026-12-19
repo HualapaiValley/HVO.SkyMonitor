@@ -783,7 +783,20 @@ internal sealed class SqliteCaptureLaneStore(
         var backlogs = new List<CaptureLaneBacklog>(_policy.Definitions.Count);
         foreach (var lane in _policy.Definitions)
         {
-            backlogs.Add(await ReadBacklogAsync(connection, lane, null, cancellationToken).ConfigureAwait(false));
+            var backlog = await ReadBacklogAsync(connection, lane, null, cancellationToken).ConfigureAwait(false);
+            if (lane.Enabled && lane.Name == "standard" && backlog.ActiveWork is { Count: > 0 } &&
+                await HasExecutionSchemaAsync(connection, cancellationToken).ConfigureAwait(false))
+            {
+                using var oldest = connection.CreateCommand();
+                oldest.CommandText = """
+                    SELECT accepted_unix_ms FROM processing_executions
+                    WHERE execution_class = 'Live' AND status = 'Pending' AND started_unix_ms IS NULL
+                    ORDER BY accepted_unix_ms LIMIT 1;
+                    """;
+                if (await oldest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long unixMilliseconds)
+                    backlog = backlog with { OldestUnstartedLiveUtc = DateTimeOffset.FromUnixTimeMilliseconds(unixMilliseconds) };
+            }
+            backlogs.Add(backlog);
         }
         return backlogs;
     }

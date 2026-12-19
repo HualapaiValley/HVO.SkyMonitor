@@ -303,17 +303,16 @@ internal sealed class CaptureDistributionService : IHostedService, ICaptureDistr
                 result = CaptureLaneHandlerResult.Retry("handler-exception");
             }
             _faultInjector.Inject(CaptureLaneFaultPoint.AfterHandler);
-            _telemetry.RecordProcessing(
-                lease.Lane,
-                lease.Required,
-                result.Outcome,
-                System.Diagnostics.Stopwatch.GetElapsedTime(started));
+            var duration = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            _telemetry.RecordProcessing(lease.Lane, lease.Required, result.Outcome, duration);
             activity?.SetTag("lane", lease.Lane);
             activity?.SetTag("outcome", result.Outcome.ToString());
             if (result.Outcome == CaptureLaneHandlerOutcome.Completed)
             {
                 using var ack = CaptureLaneTelemetry.ActivitySource.StartActivity("capture-lanes.ack");
                 await _store.CompleteAsync(lease, CancellationToken.None).ConfigureAwait(false);
+                if (lease.Context.Execution?.ExecutionClass == ProcessingGraphExecutionClass.Live)
+                    _state.ObserveLiveExecution(duration, lease.Context.Submission.EffectiveInterval);
                 ack?.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
             }
             else

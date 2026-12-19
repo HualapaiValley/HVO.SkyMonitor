@@ -14,8 +14,72 @@ public sealed class CaptureLanesHealthCheckTests
     private static readonly string[] ExpectedDataKeys =
     [
         "Availability", "LaneCount", "PendingCount", "PendingBytes", "LeasedCount", "QuarantineCount", "Reason",
-        "RequiredQuarantinedLaneCount", "RequiredPressureLaneCount", "RequiredProcessingQuarantineCount", "OperationalFailureCount"
+        "RequiredQuarantinedLaneCount", "RequiredPressureLaneCount", "RequiredProcessingQuarantineCount", "OperationalFailureCount",
+        "LiveOldestQueueAgeSeconds", "LiveAdmissionThrottled", "LiveCadenceWarning"
     ];
+
+    [TestMethod]
+    public async Task LiveQueueWarningHoldsAdmissionUntilTheLowerWatermark()
+    {
+        var now = new DateTimeOffset(2026, 12, 19, 0, 0, 0, TimeSpan.Zero);
+        var clock = new DurableCaptureDistributionTests.MutableTimeProvider(now);
+        var state = new CaptureLaneState(clock, Options.Create(new CameraAgentHostOptions
+        {
+            ProcessingGraphs = new ProcessingGraphExecutionOptions
+            {
+                LiveMaximumQueueAgeSeconds = 100,
+                LiveQueueAgeWarningFraction = 0.6
+            }
+        }));
+        var check = new CaptureLanesHealthCheck(state);
+
+        SetAge(59);
+        Assert.IsNull(state.LiveAdmissionRelease);
+        SetAge(60);
+        var release = state.LiveAdmissionRelease;
+        Assert.IsNotNull(release);
+        var result = await check.CheckHealthAsync(new HealthCheckContext()).ConfigureAwait(false);
+        Assert.AreEqual(HealthStatus.Degraded, result.Status);
+        Assert.AreEqual("live-queue-age-pressure", result.Data["Reason"]);
+        Assert.AreEqual(60d, result.Data["LiveOldestQueueAgeSeconds"]);
+        Assert.AreEqual(true, result.Data["LiveAdmissionThrottled"]);
+
+        SetAge(45);
+        Assert.AreSame(release, state.LiveAdmissionRelease);
+        Assert.IsFalse(release.IsCompleted);
+        SetAge(44);
+        Assert.IsTrue(release.IsCompletedSuccessfully);
+        Assert.IsNull(state.LiveAdmissionRelease);
+        Assert.AreEqual(HealthStatus.Healthy, (await check.CheckHealthAsync(new HealthCheckContext()).ConfigureAwait(false)).Status);
+
+        void SetAge(int age) => state.Update([
+            new CaptureLaneBacklog("standard", true, 1, 4, now, 0, 0, 0, OldestUnstartedLiveUtc: now.AddSeconds(-age))
+        ]);
+    }
+
+    [TestMethod]
+    public async Task CadenceWarningRequiresSustainedPressureAndSustainedRecovery()
+    {
+        var state = new CaptureLaneState(TimeProvider.System, Options.Create(new CameraAgentHostOptions()));
+        state.Update([]);
+        var cadence = TimeSpan.FromSeconds(20);
+        state.ObserveLiveExecution(TimeSpan.FromSeconds(18), cadence);
+        state.ObserveLiveExecution(TimeSpan.FromSeconds(17), cadence);
+        Assert.IsFalse(state.Snapshot.LiveCadenceWarning);
+
+        state.ObserveLiveExecution(TimeSpan.FromSeconds(16), cadence);
+        var result = await new CaptureLanesHealthCheck(state).CheckHealthAsync(new HealthCheckContext()).ConfigureAwait(false);
+        Assert.AreEqual(HealthStatus.Degraded, result.Status);
+        Assert.AreEqual("live-cadence-warning", result.Data["Reason"]);
+        Assert.AreEqual(0.8d, result.Data["LiveExecutionCadenceRatio"]);
+        Assert.IsNull(state.LiveAdmissionRelease, "cadence alone must allow fresh samples and recovery");
+
+        state.ObserveLiveExecution(TimeSpan.FromSeconds(11), cadence);
+        state.ObserveLiveExecution(TimeSpan.FromSeconds(10), cadence);
+        Assert.IsTrue(state.Snapshot.LiveCadenceWarning);
+        state.ObserveLiveExecution(TimeSpan.FromSeconds(11), cadence);
+        Assert.AreEqual(CaptureLaneAvailability.Healthy, state.Snapshot.Availability);
+    }
 
     [TestMethod]
     public async Task RequiredQuarantineIsUnhealthyAndOptionalPressureIsDegraded()

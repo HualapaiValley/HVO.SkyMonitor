@@ -424,12 +424,16 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
 
     internal ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken) => _database.OpenExistingAsync(cancellationToken);
 
+    internal ValueTask WithPublicationConnectionAsync(Func<ValueTask> publish, CancellationToken cancellationToken) =>
+        _database.WithPublicationConnectionAsync(publish, cancellationToken);
+
     private long Now() => clock.GetUtcNow().ToUnixTimeMilliseconds();
 
     /// <summary>The last applied segment: the end of the applied authenticated prefix.</summary>
     public async ValueTask<(SiloJournalPosition? Position, string? Sha256)> ReadCursorAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         return await ReadCursorAsync(connection, null, cancellationToken).ConfigureAwait(false);
     }
 
@@ -464,7 +468,8 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             using var transaction = BeginImmediate(connection);
             var wasUnknown = await UnknownIntervalAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction, """
@@ -518,7 +523,8 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
     /// <summary>Fold the WAL into the main file and leave rollback journaling, so the file can be published by rename.</summary>
     internal async ValueTask SealForReplacementAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await Sqlite.SqliteConnectionConfigurationGate.RunAsync(async () =>
         {
             using var command = connection.CreateCommand();

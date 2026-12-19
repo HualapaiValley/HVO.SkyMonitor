@@ -20,12 +20,14 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
 
     internal static string RawReference(Guid id, string extension) => $"silo/raw/{id:N}{extension}";
 
-    public async ValueTask PublishProcessingAsync(string groupId, ReconstructionDescriptor raw, IReadOnlyList<SiloArtifactInput> outputs,
+    public ValueTask PublishProcessingAsync(string groupId, ReconstructionDescriptor raw, IReadOnlyList<SiloArtifactInput> outputs,
         CancellationToken cancellationToken, SiloManifestDependency[]? sourceBindings = null)
+        => outputs.Count == 0 ? ValueTask.CompletedTask : WithPublicationConnectionsAsync(
+            () => PublishProcessingCoreAsync(groupId, raw, outputs, sourceBindings, cancellationToken), cancellationToken);
+
+    private async ValueTask PublishProcessingCoreAsync(string groupId, ReconstructionDescriptor raw,
+        IReadOnlyList<SiloArtifactInput> outputs, SiloManifestDependency[]? sourceBindings, CancellationToken cancellationToken)
     {
-        if (outputs.Count == 0) return;
-        if (!storage.BindingVerified)
-            throw new SiloStoreUnavailableException(storage.Binding.StoreId, "verify writer binding", writeMayHaveLanded: false);
         var members = new List<SiloDraftMember>(outputs.Count * 2);
         var content = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
         foreach (var output in outputs)
@@ -56,7 +58,7 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         var draft = new SiloGroupDraft("processing-products", groupId, "1", raw.Timing.DurableIngressUtc.ToUniversalTime(),
             raw.Timing.ExposureStartedUtc.ToUniversalTime(), raw.Timing.ExposureEndedUtc.ToUniversalTime(), members, dependencies,
             new([], RetentionCaptureId: raw.Capture.CaptureId.ToString("N"), ComputeInputs: mappings), CameraId: raw.Capture.RigId);
-        await PublishAsync(draft, (member, token) => OpenMemoryAsync(content[member.SourceToken], token), cancellationToken)
+        await PublishCoreAsync(draft, (member, token) => OpenMemoryAsync(content[member.SourceToken], token), cancellationToken)
             .ConfigureAwait(false);
 
         async ValueTask<IReadOnlyList<SiloManifestDependency>> BindComputeSourcesAsync()
@@ -86,16 +88,21 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         }
     }
 
-    public async ValueTask PublishAsync(SiloGroupDraft draft, Func<SiloDraftMember, CancellationToken, ValueTask<Stream>>? open,
-        CancellationToken cancellationToken)
+    public ValueTask PublishAsync(SiloGroupDraft draft, Func<SiloDraftMember, CancellationToken, ValueTask<Stream>>? open,
+        CancellationToken cancellationToken) =>
+        WithPublicationConnectionsAsync(() => PublishCoreAsync(draft, open, cancellationToken), cancellationToken);
+
+    private ValueTask WithPublicationConnectionsAsync(Func<ValueTask> publish, CancellationToken cancellationToken)
     {
         if (!storage.BindingVerified)
             throw new SiloStoreUnavailableException(storage.Binding.StoreId, "verify writer binding", writeMayHaveLanded: false);
-        // Staging and P1–P4 open short-lived connections for individual operations.
-        // Keep each WAL open across the publication so their last-close checkpoints
-        // do not recur between those operations. The durable commits still sync.
-        using var writer = await storage.State.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var index = await storage.Index.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return storage.State.WithPublicationConnectionAsync(
+            () => storage.Index.WithPublicationConnectionAsync(publish, cancellationToken), cancellationToken);
+    }
+
+    private async ValueTask PublishCoreAsync(SiloGroupDraft draft, Func<SiloDraftMember, CancellationToken, ValueTask<Stream>>? open,
+        CancellationToken cancellationToken)
+    {
         await storage.Publisher.StageAsync(draft, open, cancellationToken).ConfigureAwait(false);
         var outcome = await storage.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, cancellationToken).ConfigureAwait(false);
         if (outcome.BlockedCode is { } conflict && conflict is not ("silo.store-unavailable" or "silo-retention-delete-unsettled"))

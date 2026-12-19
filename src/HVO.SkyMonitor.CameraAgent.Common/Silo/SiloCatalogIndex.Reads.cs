@@ -127,7 +127,8 @@ internal sealed partial class SiloCatalogIndex
 
     public async ValueTask<SiloIndexedPublication?> ReadPublicationAsync(string groupId, string revisionId, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var command = CreateCommand(connection, null, $"""
             SELECT {PublicationColumns} FROM publications WHERE group_id = $group AND revision_id = $revision;
             """, ("$group", groupId), ("$revision", revisionId));
@@ -523,7 +524,8 @@ internal sealed partial class SiloCatalogIndex
     /// <summary>Whether an artifact revision is already published with another length, digest or set of facts.</summary>
     public async ValueTask<bool> ConflictsWithPublishedAsync(SiloObjectIdentity identity, string factsSha256, CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         using var command = CreateCommand(connection, null,
             "SELECT sha256, length, facts_sha256 FROM roles WHERE kind = $kind AND id = $id AND revision = $revision;",
             ("$kind", KindName(identity.Kind)), ("$id", identity.Id), ("$revision", identity.Revision));
@@ -554,7 +556,8 @@ internal sealed partial class SiloCatalogIndex
         try
         {
             // The writer gate is held, so no segment applies between the cursor read and the record export.
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             var (cursor, sha) = await ReadCursorAsync(connection, null, cancellationToken).ConfigureAwait(false);
             if (cursor is not { } covers)
             {
