@@ -18,6 +18,7 @@ using Microsoft.Extensions.Hosting;
 using System.Net;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 
@@ -287,7 +288,16 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         _lifetimeClient = null;
         if (_factory is not null)
         {
-            await _factory.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await _factory.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                // StopAsync can return with its token already spent. Factory disposal also
+                // signals BackgroundService cancellation when startup only partially ran.
+                await _factory.JoinCaptureAsync().ConfigureAwait(false);
+            }
             _factory = null;
         }
         SqliteConnection.ClearAllPools();
@@ -451,6 +461,8 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         bool reloadConfigurationOnChange,
         FixtureStartupCancellation startup) : WebApplicationFactory<Program>
     {
+        internal Task JoinCaptureAsync() => startup.JoinCaptureAsync();
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseEnvironment("Development");
@@ -501,7 +513,7 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
                     });
                     services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(provider =>
                     {
-                        startup.Attach(provider.GetRequiredService<IHostApplicationLifetime>());
+                        startup.Attach(provider);
                         return startup;
                     }));
                 }
@@ -512,16 +524,52 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
 
     // The generic host links ApplicationStopping to its startup token. Release the registration
     // as soon as CreateClient returns so shutdown remains owned by the fixture.
-    private sealed class FixtureStartupCancellation(CancellationToken deadline) : IHostedService, IDisposable
+    internal sealed class FixtureStartupCancellation(CancellationToken deadline) : IHostedService, IDisposable
     {
         private CancellationTokenRegistration _registration;
 
         internal bool CanBeCanceled => deadline.CanBeCanceled;
 
-        internal void Attach(IHostApplicationLifetime lifetime) =>
-            _registration = deadline.UnsafeRegister(static state => ((IHostApplicationLifetime)state!).StopApplication(), lifetime);
+        private IServiceProvider? _services;
+        private Func<Task?>? _captureTask;
+        internal TaskCompletionSource JoiningCapture { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        internal void Attach(IServiceProvider services)
+        {
+            _services = services;
+            _registration = deadline.UnsafeRegister(static state => ((IHostApplicationLifetime)state!).StopApplication(),
+                services.GetRequiredService<IHostApplicationLifetime>());
+        }
+
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            // All hosted services have been constructed. Retain the worker even when a later
+            // StartAsync fails and the factory never exposes a live service provider.
+            var capture = _services!.GetServices<IHostedService>().OfType<CameraCaptureService>().Single();
+            _captureTask = () => capture.ExecuteTask;
+            _services = null;
+            return Task.CompletedTask;
+        }
+
+        internal Task JoinCaptureAsync()
+        {
+            if (_captureTask?.Invoke() is not { } worker) return Task.CompletedTask;
+            var join = JoinWorkerAsync(worker);
+            JoiningCapture.TrySetResult();
+            return join;
+        }
+
+        internal static async Task JoinWorkerAsync(Task worker)
+        {
+            try
+            {
+                await worker.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (worker.IsCanceled)
+            {
+                // A worker canceled by host stop has finished. Propagate faults and join timeouts.
+            }
+        }
 
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 

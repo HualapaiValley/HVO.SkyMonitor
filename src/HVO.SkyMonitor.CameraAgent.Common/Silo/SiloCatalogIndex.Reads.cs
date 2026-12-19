@@ -552,6 +552,7 @@ internal sealed partial class SiloCatalogIndex
     internal async ValueTask<(SiloJournalPosition Covers, string CoversSha256, IReadOnlyList<SiloCheckpointEntry> Entries,
         IReadOnlyList<SiloCheckpointPublication> ReachedP4)> ExportRecordsAsync(CancellationToken cancellationToken)
     {
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

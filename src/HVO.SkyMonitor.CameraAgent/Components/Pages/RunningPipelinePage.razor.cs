@@ -6,7 +6,7 @@ namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposable
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(5);
-    private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource _lifetime = default!;
     private CenteredPipelineRunningSnapshot? _snapshot;
     private Task? _refreshLoop;
     private bool _loading;
@@ -14,8 +14,15 @@ public sealed partial class RunningPipelinePage : ComponentBase, IAsyncDisposabl
     [Inject] internal CenteredPipelineUiService PipelineService { get; set; } = default!;
     [Inject] internal NavigationManager Navigation { get; set; } = default!;
     [Inject] internal TimeProvider TimeProvider { get; set; } = default!;
+    [Inject] internal IHostApplicationLifetime HostLifetime { get; set; } = default!;
 
-    protected override Task OnInitializedAsync() => RefreshAsync();
+    protected override Task OnInitializedAsync()
+    {
+        // A disconnected circuit can outlive the host. A shutdown denial must not start
+        // another access-denied navigation on every tick of the refresh loop.
+        _lifetime = CancellationTokenSource.CreateLinkedTokenSource(HostLifetime.ApplicationStopping);
+        return RefreshAsync();
+    }
 
     protected override void OnAfterRender(bool firstRender)
     {

@@ -139,12 +139,11 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
     // exceed the 50 ms shutter tolerance. The measured host still has exactly five attempts
     // and its own camera, journal and Silo, with no replacement for a late exposure.
     private static Task WarmUpCenteredCaptureAsync(CancellationToken deadline, CancellationToken testCancellation = default) =>
-        WarmUpCenteredCaptureAsync(null, null, null, deadline, testCancellation);
+        WarmUpCenteredCaptureAsync(null, null, deadline, testCancellation);
 
     internal static async Task WarmUpCenteredCaptureAsync(
         string? scratchRoot,
         Action<IServiceCollection>? configureServices,
-        Action<CameraAgentKestrelFixture>? hostStarted,
         CancellationToken deadline,
         CancellationToken testCancellation)
     {
@@ -160,7 +159,6 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             }, prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: scratchRoot ?? Path.GetTempPath(),
                 startupCancellation: deadline).ConfigureAwait(false))
             {
-                hostStarted?.Invoke(host);
                 phase = "first acquisition";
                 pending = $"camera {CenteredOperationsFixture.CameraId}, capture sequence 101";
                 try

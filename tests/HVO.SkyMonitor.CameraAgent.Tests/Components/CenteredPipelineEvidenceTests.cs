@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Reflection;
 using System.Text.Json;
 using Bunit;
@@ -11,12 +12,18 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
+using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using TestContext = Microsoft.VisualStudio.TestTools.UnitTesting.TestContext;
 
@@ -31,6 +38,37 @@ public sealed class CenteredPipelineEvidenceTests
     private static readonly string Checksum = new('A', 64);
     private static readonly CenteredViewStream Stream = new(new("test-agent", "sky"), new Guid("00000000-0000-0000-0000-000000000001"), Checksum);
     private const string Satellites = "predicted-satellites";
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RunningPipelineRedirectsOnlyForLiveOwnerDenial(bool stop)
+    {
+        using var stopping = new CancellationTokenSource();
+        using var context = new BunitContext();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(host => host.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+        context.Services.AddSingleton<TimeProvider>(new FakeTimeProvider());
+        var authentication = new Mock<AuthenticationStateProvider>();
+        authentication.Setup(service => service.GetAuthenticationStateAsync())
+            .ReturnsAsync(new AuthenticationState(new ClaimsPrincipal()));
+        var decision = new TaskCompletionSource<AuthorizationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var authorization = new Mock<IAuthorizationService>();
+        authorization.Setup(service => service.AuthorizeAsync(It.IsAny<ClaimsPrincipal>(), null,
+            It.IsAny<string>())).Returns(decision.Task);
+        // A denial must never reach the schedule, acquisition or publication readers.
+        context.Services.AddSingleton(new CenteredPipelineUiService(authentication.Object, authorization.Object,
+            null!, null!, null!, null!, null!, null!, null!, null!, null!, NullLogger<CenteredPipelineUiService>.Instance));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var original = navigation.Uri;
+        var page = context.Render<RunningPipelinePage>();
+        var renders = page.RenderCount;
+        if (stop) await stopping.CancelAsync().ConfigureAwait(false);
+        decision.SetResult(AuthorizationResult.Failed());
+        page.WaitForState(() => page.RenderCount > renders);
+        Assert.AreEqual(stop ? original : navigation.ToAbsoluteUri("/Account/AccessDenied").AbsoluteUri, navigation.Uri);
+    }
 
     [TestMethod]
     [DataRow(false, "Mono16 (mono)")]

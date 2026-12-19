@@ -9,7 +9,9 @@ using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Services;
+using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 
@@ -30,6 +32,96 @@ public sealed class ObservatoryLocationPageTests
     private static readonly string[] FixtureStarNames = ["Sirius", "Vega"];
     private static readonly string[] AddedBodyNames = ["Jupiter", "Moon"];
     private static readonly string[] FixturePillTexts = ["Lyra", "Orion, not in the image at this instant"];
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task DisposedDuringInventoryDoesNotResolveSettingsOrNavigate(bool unauthorized)
+    {
+        using var context = CreateContext();
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        // Forward the optional lookup to a real scope that closes while the last read is pending.
+        var resolutions = 0;
+        context.Services.AddTransient<CameraAgentSettingsService>(_ =>
+        {
+            resolutions++;
+            return scope.ServiceProvider.GetService<CameraAgentSettingsService>()!;
+        });
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(SkyMapTestData.Result(Instant)));
+        var inventory = new TaskCompletionSource<OperatorUiResult<NamedRigInventory>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rig = Mock.Get(context.Services.GetRequiredService<ICameraAgentNamedRigUiService>());
+        CancellationToken received = default;
+        rig.Setup(service => service.GetInventoryAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken token) =>
+            {
+                received = token;
+                return new ValueTask<OperatorUiResult<NamedRigInventory>>(inventory.Task);
+            });
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var original = navigation.Uri;
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var renders = page.RenderCount;
+        await page.InvokeAsync(() => page.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        scope.Dispose();
+        inventory.SetResult(unauthorized
+            ? OperatorUiResult<NamedRigInventory>.Failure(OperatorUiResultKind.Unauthorized, "Denied")
+            : OperatorUiResult<NamedRigInventory>.Success(new([], [])));
+        boundary.WaitForState(() => page.RenderCount > renders || logger.Invocations.Count != 0);
+        logger.Verify(value => value.LogErrorAsync(It.IsAny<Exception>()), Times.Never);
+        Assert.AreEqual(original, navigation.Uri);
+        Assert.AreEqual(1, resolutions);
+        Assert.IsTrue(received.IsCancellationRequested);
+        Assert.Contains("Reading the site.", boundary.Markup, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow("cancel")]
+    [DataRow("ignore")]
+    [DataRow("live failure")]
+    public async Task InitializationOnlyReportsLiveErrorsToTheBoundary(string outcome)
+    {
+        using var context = CreateContext();
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        var sky = new Mock<ICameraAgentSkyMapUiService>(MockBehavior.Strict);
+        var read = new TaskCompletionSource<OperatorUiResult<CameraAgentSkyMapProjectionResult>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken received = default;
+        sky.Setup(service => service.GetSkyMapAsync(null, It.IsAny<CancellationToken>()))
+            .Returns((DateTimeOffset? _, CancellationToken token) =>
+            {
+                received = token;
+                return new ValueTask<OperatorUiResult<CameraAgentSkyMapProjectionResult>>(
+                    outcome == "cancel" ? read.Task.WaitAsync(token) : read.Task);
+            });
+        context.Services.AddSingleton(sky.Object);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var original = navigation.Uri;
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var renders = page.RenderCount;
+        if (outcome == "live failure")
+        {
+            var failure = new ObjectDisposedException("live read");
+            read.SetException(failure);
+            boundary.WaitForAssertion(() => logger.Verify(value => value.LogErrorAsync(failure), Times.Once));
+            return;
+        }
+
+        await page.InvokeAsync(() => page.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        read.SetResult(OperatorUiResult<CameraAgentSkyMapProjectionResult>.Success(SkyMapTestData.Result(Instant)));
+        // Keep the boundary mounted until ComponentBase has processed the completion.
+        boundary.WaitForState(() => page.RenderCount > renders || logger.Invocations.Count != 0);
+        logger.Verify(value => value.LogErrorAsync(It.IsAny<Exception>()), Times.Never);
+        Assert.IsTrue(received.IsCancellationRequested);
+        sky.Verify(service => service.GetManualLocationAsync(It.IsAny<CancellationToken>()), Times.Never);
+        Assert.AreEqual(original, navigation.Uri);
+        Assert.Contains("Reading the site.", boundary.Markup, StringComparison.Ordinal);
+    }
 
     [TestMethod]
     public void Render_ShowsTheProfileLocationCatalogRigAndVisibleSkyWithoutIdentifiers()
@@ -1144,7 +1236,6 @@ public sealed class ObservatoryLocationPageTests
 
     [TestMethod]
     [DataRow("unavailable")]
-    [DataRow("unauthorized")]
     public void OrbitalDataNotice_WhenTheStatusCannotBeRead_SaysSoAndKeepsThePage(string failure)
     {
         using var context = CreateContext();

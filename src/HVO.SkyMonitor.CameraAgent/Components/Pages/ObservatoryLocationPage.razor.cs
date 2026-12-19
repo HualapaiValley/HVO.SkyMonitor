@@ -84,7 +84,9 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private ElementReference _mapElement;
     private string? _watchedTiles;
-    private IJSObjectReference? _module;
+    private Task<IJSObjectReference>? _module;
+    private readonly CancellationTokenSource _lifetime = new();
+    private CameraAgentSettingsService? _settings;
 
     [Inject] internal ICameraAgentSkyMapUiService SkyMapService { get; set; } = default!;
 
@@ -93,8 +95,6 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
 
     [CascadingParameter] internal OperationsLayout? Layout { get; set; }
-
-    [Inject] private IServiceProvider Services { get; set; } = default!;
 
     [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
 
@@ -133,47 +133,56 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
     /// <summary>A constellation pill: the figure's identifier, the name it is shown by, and whether it crosses the image.</summary>
     private sealed record ConstellationChoice(string Id, string Name, bool InImage);
 
-    protected override async Task OnInitializedAsync() => await LoadAsync().ConfigureAwait(false);
+    protected override Task OnInitializedAsync()
+    {
+        _settings = SiteServices.GetService<CameraAgentSettingsService>();
+        return LoadAsync();
+    }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
+        if (_lifetime.IsCancellationRequested) return;
         if (_showDialog && _dialog != SiteDialog.None)
         {
             _showDialog = false;
-            await InvokeModuleAsync("showModal", _dialogElement).ConfigureAwait(false);
+            await InvokeModuleAsync("showModal", _dialogElement).ConfigureAwait(true);
         }
         else if (_restoreFocus && _dialog == SiteDialog.None)
         {
             _restoreFocus = false;
-            await InvokeModuleAsync("focusById", _restoreFocusId, "site-heading").ConfigureAwait(false);
+            await InvokeModuleAsync("focusById", _restoreFocusId, "site-heading").ConfigureAwait(true);
         }
         // A selection made on the plot pages the table to the object; this brings its row into view inside the
         // table's own scroll area without moving the page.
+        if (_lifetime.IsCancellationRequested) return;
         if (_revealRow is { } row)
         {
             _revealRow = null;
-            await InvokeModuleAsync("revealRow", _sceneWrap, row).ConfigureAwait(false);
+            await InvokeModuleAsync("revealRow", _sceneWrap, row).ConfigureAwait(true);
         }
         // Tiles are watched once per rendered set: a failed load flips the map to its offline schematic,
         // and a new location or zoom produces a new set that is given a fresh chance to load. Loading can
         // finish while an earlier render's callback is still running, so a set is only marked watched once
         // the map element it belongs to has been rendered; until then the next render tries again.
+        if (_lifetime.IsCancellationRequested) return;
         var tiles = TileSignature;
         if (!string.Equals(tiles, _watchedTiles, StringComparison.Ordinal) && (tiles is null || _mapElement.Id is not null))
         {
             _watchedTiles = tiles;
             if (tiles is not null)
             {
-                await InvokeModuleAsync("watchTiles", _mapElement).ConfigureAwait(false);
+                await InvokeModuleAsync("watchTiles", _mapElement).ConfigureAwait(true);
             }
         }
     }
 
     private async ValueTask InvokeModuleAsync(string identifier, params object?[] arguments)
     {
-        _module ??= await JSRuntime.InvokeAsync<IJSObjectReference>(
-            "import", "./Components/Pages/ObservatoryLocationPage.razor.js").ConfigureAwait(false);
-        await _module.InvokeVoidAsync(identifier, arguments).ConfigureAwait(false);
+        _module ??= JSRuntime.InvokeAsync<IJSObjectReference>(
+            "import", "./Components/Pages/ObservatoryLocationPage.razor.js").AsTask();
+        var module = await _module.ConfigureAwait(true);
+        if (!_lifetime.IsCancellationRequested)
+            await module.InvokeVoidAsync(identifier, arguments).ConfigureAwait(true);
     }
 
     private async Task ProjectAsync()
@@ -190,6 +199,8 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private async Task LoadAsync()
     {
+        if (_lifetime.IsCancellationRequested) return;
+        var token = _lifetime.Token;
         _loading = true;
         _invalid = false;
         try
@@ -201,11 +212,16 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
                 _invalid = true;
                 return;
             }
-            var projection = await SkyMapService.GetSkyMapAsync(atUtc, CancellationToken.None).ConfigureAwait(false);
-            var manual = await SkyMapService.GetManualLocationAsync(CancellationToken.None).ConfigureAwait(false);
-            var site = await SkyMapService.GetSiteAsync(CancellationToken.None).ConfigureAwait(false);
-            var rigCatalog = await RigService.GetAsync(CancellationToken.None).ConfigureAwait(false);
-            var rigInventory = await RigService.GetInventoryAsync(CancellationToken.None).ConfigureAwait(false);
+            var projection = await SkyMapService.GetSkyMapAsync(atUtc, token).ConfigureAwait(true);
+            if (token.IsCancellationRequested) return;
+            var manual = await SkyMapService.GetManualLocationAsync(token).ConfigureAwait(true);
+            if (token.IsCancellationRequested) return;
+            var site = await SkyMapService.GetSiteAsync(token).ConfigureAwait(true);
+            if (token.IsCancellationRequested) return;
+            var rigCatalog = await RigService.GetAsync(token).ConfigureAwait(true);
+            if (token.IsCancellationRequested) return;
+            var rigInventory = await RigService.GetInventoryAsync(token).ConfigureAwait(true);
+            if (token.IsCancellationRequested) return;
             if (projection.Kind == OperatorUiResultKind.Unauthorized
                 || manual.Kind == OperatorUiResultKind.Unauthorized
                 || site.Kind == OperatorUiResultKind.Unauthorized
@@ -229,10 +245,11 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
             }
             _manual = manual.IsSuccess ? manual.Value : null;
             _site = site.IsSuccess ? site.Value : null;
-            if (Services.GetService<CameraAgentSettingsService>() is { } settings)
+            if (_settings is { } settings)
             {
-                var scene = await settings.GetGroupAsync(CameraAgentSettingsCatalogue.SceneContentGroup, CancellationToken.None)
-                    .ConfigureAwait(false);
+                var scene = await settings.GetGroupAsync(CameraAgentSettingsCatalogue.SceneContentGroup, token)
+                    .ConfigureAwait(true);
+                if (token.IsCancellationRequested) return;
                 _activeConstellations = scene?.Settings.FirstOrDefault(item =>
                     item.Key == CameraAgentSettingsCatalogue.ConstellationIdsKey)?.Value?.Deserialize<string[]>();
             }
@@ -242,9 +259,13 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
             SeedProfileForm();
             SeedCurrentSkyRefreshForm();
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // An initial read observed component disposal.
+        }
         finally
         {
-            _loading = false;
+            if (!token.IsCancellationRequested) _loading = false;
         }
     }
 
@@ -948,11 +969,15 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     public async ValueTask DisposeAsync()
     {
+        if (_lifetime.IsCancellationRequested) return;
+        await _lifetime.CancelAsync().ConfigureAwait(false);
+        _lifetime.Dispose();
         if (_module is not null)
         {
             try
             {
-                await _module.DisposeAsync().ConfigureAwait(false);
+                var module = await _module.ConfigureAwait(false);
+                await module.DisposeAsync().ConfigureAwait(false);
             }
             catch (JSDisconnectedException)
             {
