@@ -13,6 +13,7 @@ using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.JSInterop;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
@@ -161,6 +162,58 @@ public sealed class ObservatoryLocationPageTests
         Assert.DoesNotContain(OwnerId, cut.Markup, StringComparison.Ordinal);
         Assert.DoesNotContain("hvo-observatory", cut.Markup, StringComparison.Ordinal);
         Assert.DoesNotContain("rig-v1", cut.Markup, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow("failed import")]
+    [DataRow("late success")]
+    [DataRow("failed disposal")]
+    public async Task ModuleImportReportsFailuresOnceAndDisposesOnlyAcquiredModules(string outcome)
+    {
+        using var context = CreateContext();
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(
+            new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState()));
+        var import = new TaskCompletionSource<IJSObjectReference>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new Mock<IJSRuntime>(MockBehavior.Strict);
+        js.Setup(runtime => runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()))
+            .Returns(new ValueTask<IJSObjectReference>(import.Task));
+        context.Services.AddSingleton(js.Object);
+        var unhandled = context.Renderer.UnhandledException;
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        boundary.WaitForAssertion(() => js.Verify(runtime =>
+            runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()), Times.Once));
+        var failure = new JSException(outcome);
+        if (outcome == "failed import")
+        {
+            import.SetException(failure);
+            boundary.WaitForElement(".blazor-error-boundary");
+            await context.DisposeComponentsAsync().ConfigureAwait(false);
+            logger.Verify(value => value.LogErrorAsync(failure), Times.Once);
+            logger.VerifyNoOtherCalls();
+            Assert.IsFalse(unhandled.IsCompleted);
+            return;
+        }
+
+        var module = new Mock<IJSObjectReference>(MockBehavior.Strict);
+        module.Setup(value => value.DisposeAsync()).Returns(() => outcome == "failed disposal"
+            ? ValueTask.FromException(failure) : ValueTask.CompletedTask);
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var disposal = outcome == "late success"
+            ? context.DisposeComponentsAsync()
+            : page.InvokeAsync(() => page.Instance.DisposeAsync().AsTask());
+        Assert.IsFalse(disposal.IsCompleted);
+        import.SetResult(module.Object);
+        if (outcome == "failed disposal")
+            Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<JSException>(() => disposal).ConfigureAwait(false));
+        else
+            await disposal.ConfigureAwait(false);
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        module.Verify(value => value.DisposeAsync(), Times.Once);
+        module.VerifyNoOtherCalls();
+        logger.Verify(value => value.LogErrorAsync(It.IsAny<Exception>()), Times.Never);
+        Assert.IsFalse(unhandled.IsCompleted);
     }
 
     [TestMethod]
@@ -1236,6 +1289,7 @@ public sealed class ObservatoryLocationPageTests
 
     [TestMethod]
     [DataRow("unavailable")]
+    [DataRow("unauthorized")]
     public void OrbitalDataNotice_WhenTheStatusCannotBeRead_SaysSoAndKeepsThePage(string failure)
     {
         using var context = CreateContext();

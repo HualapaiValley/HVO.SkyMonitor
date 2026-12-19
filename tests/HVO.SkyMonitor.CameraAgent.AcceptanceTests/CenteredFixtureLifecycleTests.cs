@@ -101,6 +101,79 @@ public sealed class CenteredFixtureLifecycleTests
         var failure = new InvalidOperationException("capture failed");
         Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
             CameraAgentKestrelFixture.FixtureStartupCancellation.JoinWorkerAsync(Task.FromException(failure))).ConfigureAwait(false));
+
+        await AssertJoinedFailureAsync(duringStartup: true).ConfigureAwait(false);
+        await AssertJoinedFailureAsync(duringStartup: false).ConfigureAwait(false);
+        await AssertJoinedFailureAsync(duringStartup: false, holdWorker: true).ConfigureAwait(false);
+    }
+
+    private async Task AssertJoinedFailureAsync(bool duringStartup, bool holdWorker = false)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        var scratch = Directory.CreateTempSubdirectory("join-");
+        var hostFailure = new InvalidOperationException(duringStartup ? "startup failed" : "stop failed");
+        var workerFailure = new TimeoutException("capture timed out");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FaultingHost? probe = null;
+        try
+        {
+            var exception = await Assert.ThrowsExactlyAsync<AggregateException>(async () =>
+            {
+                var fixture = await CameraAgentKestrelFixture.CreateAsync(services =>
+                    services.AddSingleton<IHostedService>(provider =>
+                        probe = new FaultingHost(provider, duringStartup, hostFailure,
+                            holdWorker ? release.Task : Task.FromException(workerFailure))),
+                    scratchRoot: scratch.FullName, startupCancellation: deadline.Token).ConfigureAwait(false);
+                await fixture.DisposeAsync().ConfigureAwait(false);
+            }).ConfigureAwait(false);
+
+            var failures = exception.Flatten().InnerExceptions;
+            Assert.HasCount(2, failures);
+            Assert.AreSame(hostFailure, failures[0]);
+            Assert.IsNotNull(probe?.Worker);
+            if (holdWorker)
+            {
+                Assert.IsInstanceOfType<TimeoutException>(failures[1]);
+                Assert.IsFalse(probe.Worker.IsCompleted);
+                Assert.IsNotEmpty(scratch.EnumerateFileSystemInfos().ToArray());
+            }
+            else
+            {
+                Assert.AreSame(workerFailure, failures[1]);
+                Assert.IsTrue(probe.Worker.IsFaulted);
+                Assert.IsEmpty(scratch.EnumerateFileSystemInfos().ToArray());
+            }
+            TestContext.WriteLine($"during_startup={duringStartup} join_timeout={holdWorker} both_failures_preserved=true scratch_retained={holdWorker}");
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (probe?.Worker is { } worker)
+                await worker.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            scratch.Delete(recursive: true);
+        }
+    }
+
+    private sealed class FaultingHost(IServiceProvider services, bool duringStartup,
+        Exception hostFailure, Task completion) : IHostedService
+    {
+        internal Task? Worker { get; private set; }
+
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            var startup = services.GetServices<IHostedService>()
+                .OfType<CameraAgentKestrelFixture.FixtureStartupCancellation>().Single();
+            // Force a fault or hold without letting the join finish ahead of the real capture task.
+            var capture = startup.CaptureTask?.Invoke();
+            Assert.IsNotNull(capture);
+            Worker = Task.WhenAll(capture, completion);
+            startup.CaptureTask = () => Worker;
+            return duringStartup ? Task.FromException(hostFailure) : Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) =>
+            duringStartup ? Task.CompletedTask : Task.FromException(hostFailure);
     }
 
     [TestMethod]

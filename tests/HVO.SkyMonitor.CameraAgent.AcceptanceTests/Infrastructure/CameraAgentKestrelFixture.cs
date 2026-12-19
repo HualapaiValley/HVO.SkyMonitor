@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Data;
@@ -217,10 +219,10 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
             startupCancellation.ThrowIfCancellationRequested();
             return fixture;
         }
-        catch
+        catch (Exception startupFailure)
         {
             if (fixture is not null)
-                await fixture.DisposeAsync().ConfigureAwait(false);
+                await fixture.StopHostAsync(dispose: true, startupFailure).ConfigureAwait(false);
             else
             {
                 catalog?.Dispose();
@@ -275,15 +277,19 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
             client.BaseAddress = new Uri(address, UriKind.Absolute);
             _lifetimeClient = client;
         }
-        catch
+        catch (Exception startupFailure)
         {
-            await StopHostAsync().ConfigureAwait(false);
+            await StopHostAsync(startupFailure: startupFailure).ConfigureAwait(false);
             throw;
         }
     }
 
-    private async Task StopHostAsync()
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Rethrow every failure after joining the worker and cleaning up, preserving the initiating exception first.")]
+    private async Task StopHostAsync(bool dispose = false, Exception? startupFailure = null)
     {
+        var failures = new List<Exception>();
+
         _lifetimeClient?.Dispose();
         _lifetimeClient = null;
         if (_factory is not null)
@@ -292,15 +298,44 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
             {
                 await _factory.DisposeAsync().ConfigureAwait(false);
             }
-            finally
+            catch (Exception failure)
             {
-                // StopAsync can return with its token already spent. Factory disposal also
-                // signals BackgroundService cancellation when startup only partially ran.
+                failures.Add(failure);
+            }
+
+            // StopAsync can return with its token already spent. Even a failed disposal
+            // must be followed by a join before releasing the worker's storage.
+            try
+            {
                 await _factory.JoinCaptureAsync().ConfigureAwait(false);
+            }
+            catch (Exception failure)
+            {
+                failures.Add(failure);
+                // A faulted worker has exited, even if its own exception was a timeout.
+                if (failure is TimeoutException && _factory.CaptureStillRunning)
+                    _preserveRoot = true;
             }
             _factory = null;
         }
         SqliteConnection.ClearAllPools();
+        if (dispose && !_preserveRoot)
+        {
+            try
+            {
+                _catalog.Dispose();
+                await DeleteWithRetriesAsync(_root).ConfigureAwait(false);
+            }
+            catch (Exception failure)
+            {
+                failures.Add(failure);
+            }
+        }
+
+        if (failures.Count == 0) return;
+        if (startupFailure is not null) failures.Insert(0, startupFailure);
+        if (failures.Count == 1) ExceptionDispatchInfo.Throw(failures[0]);
+        throw new AggregateException(failures);
     }
 
     private static Guid CreateDeterministicGuid(int index, byte kind)
@@ -421,15 +456,7 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        await StopHostAsync().ConfigureAwait(false);
-        if (!_preserveRoot)
-        {
-            _catalog.Dispose();
-            await DeleteWithRetriesAsync(_root).ConfigureAwait(false);
-        }
-    }
+    public ValueTask DisposeAsync() => new(StopHostAsync(dispose: true));
 
     private static async Task DeleteWithRetriesAsync(string path)
     {
@@ -462,6 +489,7 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         FixtureStartupCancellation startup) : WebApplicationFactory<Program>
     {
         internal Task JoinCaptureAsync() => startup.JoinCaptureAsync();
+        internal bool CaptureStillRunning => startup.CaptureTask?.Invoke() is { IsCompleted: false };
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -531,7 +559,7 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         internal bool CanBeCanceled => deadline.CanBeCanceled;
 
         private IServiceProvider? _services;
-        private Func<Task?>? _captureTask;
+        internal Func<Task?>? CaptureTask { get; set; }
         internal TaskCompletionSource JoiningCapture { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal void Attach(IServiceProvider services)
@@ -546,14 +574,14 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
             // All hosted services have been constructed. Retain the worker even when a later
             // StartAsync fails and the factory never exposes a live service provider.
             var capture = _services!.GetServices<IHostedService>().OfType<CameraCaptureService>().Single();
-            _captureTask = () => capture.ExecuteTask;
+            CaptureTask = () => capture.ExecuteTask;
             _services = null;
             return Task.CompletedTask;
         }
 
         internal Task JoinCaptureAsync()
         {
-            if (_captureTask?.Invoke() is not { } worker) return Task.CompletedTask;
+            if (CaptureTask?.Invoke() is not { } worker) return Task.CompletedTask;
             var join = JoinWorkerAsync(worker);
             JoiningCapture.TrySetResult();
             return join;

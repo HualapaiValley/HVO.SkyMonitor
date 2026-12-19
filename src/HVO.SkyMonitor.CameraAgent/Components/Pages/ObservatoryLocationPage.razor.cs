@@ -84,7 +84,7 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private ElementReference _mapElement;
     private string? _watchedTiles;
-    private Task<IJSObjectReference>? _module;
+    private Task<IJSObjectReference>? _moduleImport;
     private readonly CancellationTokenSource _lifetime = new();
     private CameraAgentSettingsService? _settings;
 
@@ -178,9 +178,20 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
 
     private async ValueTask InvokeModuleAsync(string identifier, params object?[] arguments)
     {
-        _module ??= JSRuntime.InvokeAsync<IJSObjectReference>(
+        var import = _moduleImport ??= JSRuntime.InvokeAsync<IJSObjectReference>(
             "import", "./Components/Pages/ObservatoryLocationPage.razor.js").AsTask();
-        var module = await _module.ConfigureAwait(true);
+        IJSObjectReference module;
+        try
+        {
+            module = await import.ConfigureAwait(true);
+        }
+        catch
+        {
+            if (ReferenceEquals(_moduleImport, import))
+                _moduleImport = null;
+            throw;
+        }
+
         if (!_lifetime.IsCancellationRequested)
             await module.InvokeVoidAsync(identifier, arguments).ConfigureAwait(true);
     }
@@ -972,16 +983,20 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
         if (_lifetime.IsCancellationRequested) return;
         await _lifetime.CancelAsync().ConfigureAwait(false);
         _lifetime.Dispose();
-        if (_module is not null)
+        if (_moduleImport is not { } import) return;
+
+        // The render that requested the import owns its error. Wait for a late module
+        // without reporting the same failure again from the renderer's disposal queue.
+        await ((Task)import).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (!import.IsCompletedSuccessfully) return;
+
+        var module = await import.ConfigureAwait(false);
+        try
         {
-            try
-            {
-                var module = await _module.ConfigureAwait(false);
-                await module.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (JSDisconnectedException)
-            {
-            }
+            await module.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (JSDisconnectedException)
+        {
         }
     }
 }
