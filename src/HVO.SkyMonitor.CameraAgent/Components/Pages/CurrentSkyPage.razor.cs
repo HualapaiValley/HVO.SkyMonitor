@@ -18,6 +18,7 @@ public sealed partial class CurrentSkyPage : SiteTimeComponent, IAsyncDisposable
     private static readonly TimeSpan CaptureChangeSlack = TimeSpan.FromSeconds(1);
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private CancellationTokenSource? _lifetime;
+    private CancellationToken _stopping;
     private PeriodicTimer? _timer;
     private Task? _pollTask;
     private CameraAgentCurrentImagePresentation? _presentation;
@@ -234,6 +235,7 @@ public sealed partial class CurrentSkyPage : SiteTimeComponent, IAsyncDisposable
 
     protected override async Task OnInitializedAsync()
     {
+        _stopping = Services.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? CancellationToken.None;
         _lifetime = new CancellationTokenSource();
         if (IsArchived) return;
         SubscribeCenteredPublisher();
@@ -672,7 +674,10 @@ public sealed partial class CurrentSkyPage : SiteTimeComponent, IAsyncDisposable
         _combinedObservationSpan = null;
         _selectedLayers.Clear();
         StateHasChanged();
-        NavigationManager.NavigateTo("/Account/AccessDenied");
+        // Shutdown also denies owner reads. Clear protected content in either case,
+        // but only a live host can deliver the redirect to the browser.
+        if (!_stopping.IsCancellationRequested)
+            NavigationManager.NavigateTo("/Account/AccessDenied");
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2025:Ensure tasks using IDisposable instances complete before the instances are disposed", Justification = "The optional read only uses the captured cancellation token; its generation guard discards late results.")]

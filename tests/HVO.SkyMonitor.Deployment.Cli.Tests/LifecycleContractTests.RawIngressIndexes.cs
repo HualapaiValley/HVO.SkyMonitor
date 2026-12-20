@@ -9,6 +9,99 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed partial class LifecycleContractTests
 {
     [TestMethod]
+    [DataRow(LifecycleOperationKind.Upgrade)]
+    [DataRow(LifecycleOperationKind.Rollback)]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task ImageChangeRefusesForeignRawSchemaBeforeDrainOrImageSwap(LifecycleOperationKind operation)
+    {
+        using var fixture = await LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Installed);
+        var path = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot);
+        CreateJournal(path, indexed: true);
+        const string reference = "ghcr.io/example/cameraagent@sha256:4444444444444444444444444444444444444444444444444444444444444444";
+        var imageId = $"sha256:{new string('5', 64)}";
+        var retained = fixture.Manifest.Image;
+        fixture.Runner.ConfigureRuntime(fixture.Paths, retained.ImmutableReference, retained.ImageId,
+            reference, imageId, fixture.Uid, fixture.Gid);
+        var upgrade = fixture.Request(LifecycleOperationKind.Upgrade) with { ImageReference = reference, NoDownload = true };
+        if (operation == LifecycleOperationKind.Rollback)
+        {
+            Assert.AreEqual("completed", (await Execute(upgrade, new FakeLifecycleClient())).Outcome);
+            fixture.Runner.ConfigureRuntime(fixture.Paths, reference, imageId, retained.ImmutableReference, retained.ImageId,
+                fixture.Uid, fixture.Gid);
+        }
+
+        using (var connection = new SqliteConnection($"Data Source={path};Pooling=False"))
+        {
+            await connection.OpenAsync();
+            using var command = connection.CreateCommand();
+            command.CommandText = "CREATE TABLE sqliteXforeign(value TEXT); INSERT INTO sqliteXforeign VALUES ('keep-foreign');";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var before = await File.ReadAllBytesAsync(path);
+        var manifest = await File.ReadAllBytesAsync(fixture.Paths.ManifestPath);
+        var up = fixture.Runner.ComposeUpCount;
+        var stop = fixture.Runner.ComposeStopCount;
+        var backup = fixture.Runner.BackupCount;
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
+        var request = operation == LifecycleOperationKind.Upgrade ? upgrade : fixture.Request(operation);
+        var error = await Assert.ThrowsExactlyAsync<InstallerException>(() => Execute(request, lifecycle));
+        // Rollback has taken the lifecycle locks and retained its preflight report before reporting the failure.
+        var refusal = operation == LifecycleOperationKind.Upgrade ? error : error.InnerException as InstallerException;
+        Assert.IsNotNull(refusal, error.ToString());
+        Assert.IsTrue(refusal.IsRefusal, error.ToString());
+        StringAssert.StartsWith(refusal.Message,
+            "CameraAgent state preflight rejected this deployment before startup (raw-ingress-schema).", StringComparison.Ordinal);
+        Assert.AreEqual(0, lifecycle.PauseCount);
+        Assert.AreEqual(0, lifecycle.ConfirmCount);
+        Assert.AreEqual(stop, fixture.Runner.ComposeStopCount);
+        Assert.AreEqual(up, fixture.Runner.ComposeUpCount);
+        Assert.AreEqual(backup, fixture.Runner.BackupCount);
+        Assert.IsTrue(fixture.Runner.Running);
+        CollectionAssert.AreEqual(manifest, await File.ReadAllBytesAsync(fixture.Paths.ManifestPath));
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(path));
+        Assert.AreEqual(7, CountReadIndexes(path));
+
+        Task<LifecycleResult> Execute(LifecycleRequest candidate, FakeLifecycleClient client) =>
+            CameraAgentLifecycleManager.ExecuteAsync(candidate, fixture.Runner, _ => client,
+                _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid, CancellationToken.None);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Fixed fixture statements only.")]
+    public async Task RefusedReadIndexReversalRollsBackAndPreservesAllSevenIndexes(bool foreignRawTable)
+    {
+        using var fixture = await LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Installed);
+        var path = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot);
+        CreateJournal(path, indexed: true);
+        using var connection = new SqliteConnection($"Data Source={path};Pooling=False");
+        await connection.OpenAsync();
+        using var command = connection.CreateCommand();
+        // The missing shared index passes raw schema validation and fails the beta.6 check after the drops.
+        command.CommandText = foreignRawTable
+            ? "CREATE TABLE sqliteXforeign(value TEXT); INSERT INTO sqliteXforeign VALUES ('keep-foreign');"
+            : "DROP INDEX ix_processing_nodes_status;";
+        await command.ExecuteNonQueryAsync();
+        Assert.AreEqual(!foreignRawTable, RawIngressBaselineSchema.IsCanonical(connection));
+        Assert.AreEqual(7, CountReadIndexes(path));
+        var before = await File.ReadAllBytesAsync(path);
+
+        var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            RawIngressBaselineSchema.ReverseReadPerformanceIndexesAsync(connection, CancellationToken.None));
+        Assert.AreEqual(foreignRawTable
+            ? "The stopped raw journal must have canonical Schema 1 before reversing read indexes."
+            : "Reversing read indexes did not produce the canonical beta.6 raw and processing schema.", error.Message);
+        await using (var next = await connection.BeginTransactionAsync())
+            await next.RollbackAsync();
+        await connection.CloseAsync();
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(path));
+        Assert.AreEqual(7, CountReadIndexes(path));
+    }
+
+    [TestMethod]
     [DataRow("indexed")]
     [DataRow("baseline")]
     [DataRow("absent")]
@@ -61,6 +154,13 @@ public sealed partial class LifecycleContractTests
             Assert.IsGreaterThan(stopCount, fixture.Runner.ComposeStopCount);
             Assert.AreEqual(0, CountReadIndexes(path));
             Assert.AreEqual(journal != "absent", File.Exists(path));
+            if (journal != "absent")
+            {
+                using var connection = new SqliteConnection($"Data Source={path};Mode=ReadOnly;Pooling=False");
+                connection.Open();
+                Assert.IsTrue(RawIngressBaselineSchema.IsCanonical(connection, allowReadPerformanceIndexes: false));
+                Assert.IsTrue(RawIngressBaselineSchema.HasBeta6ProcessingSchema(connection));
+            }
         };
         try
         {

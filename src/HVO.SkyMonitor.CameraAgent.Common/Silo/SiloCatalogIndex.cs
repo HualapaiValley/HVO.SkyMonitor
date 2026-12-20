@@ -380,12 +380,67 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
         """;
 
     private readonly SemaphoreSlim _writer = new(1, 1);
+    private readonly SemaphoreSlim _catchUp = new(1, 1);
+    private readonly Lock _lifetime = new();
+    private int _active;
+    private bool _closing;
+    private Action? _onDrained;
 
-    internal SemaphoreSlim CatchUpGate { get; } = new(1, 1);
-
-    public void Dispose()
+    // Count before waiting and through Release. Catch-up may need several writer turns after
+    // admission closes, so its nested calls explicitly carry the still-live outer operation.
+    internal sealed class Operation : IDisposable
     {
-        CatchUpGate.Dispose();
+        private SiloCatalogIndex? _owner;
+
+        internal Operation(SiloCatalogIndex owner, Operation? parent = null)
+        {
+            lock (owner._lifetime)
+            {
+                ObjectDisposedException.ThrowIf(owner._closing && parent?._owner != owner, owner);
+                owner._active++;
+                _owner = owner;
+            }
+        }
+
+        internal SemaphoreSlim CatchUpGate => _owner!._catchUp;
+
+        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Leave();
+    }
+
+    private void Leave()
+    {
+        lock (_lifetime)
+        {
+            if (--_active != 0 || !_closing) return;
+        }
+        DisposeResources();
+        _onDrained?.Invoke();
+    }
+
+    public void Dispose() => Close(null);
+
+    // The installed owner calls once. Return true if it can release its resources now,
+    // otherwise the final operation owns cleanup. A standalone index has no callback.
+    internal bool Close(Action? disposeOwner)
+    {
+        lock (_lifetime)
+        {
+            var alreadyClosing = _closing;
+            _closing = true;
+            if (_active != 0)
+            {
+                _onDrained ??= disposeOwner;
+                return false;
+            }
+            if (alreadyClosing) return true;
+        }
+        DisposeResources();
+        return true;
+    }
+
+    private void DisposeResources()
+    {
+        _catchUp.Dispose();
         _writer.Dispose();
     }
 
@@ -424,12 +479,16 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
 
     internal ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken) => _database.OpenExistingAsync(cancellationToken);
 
+    internal ValueTask WithPublicationConnectionAsync(Func<ValueTask> publish, CancellationToken cancellationToken) =>
+        _database.WithPublicationConnectionAsync(publish, cancellationToken);
+
     private long Now() => clock.GetUtcNow().ToUnixTimeMilliseconds();
 
     /// <summary>The last applied segment: the end of the applied authenticated prefix.</summary>
     public async ValueTask<(SiloJournalPosition? Position, string? Sha256)> ReadCursorAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         return await ReadCursorAsync(connection, null, cancellationToken).ConfigureAwait(false);
     }
 
@@ -458,13 +517,15 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
     /// </summary>
     internal async ValueTask RecordAuthorityEndAsync(
         string? startKind, SiloJournalPosition? start, string endReason, bool unknownInterval, SiloUnprovenScan unproven,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Operation? catchUp = null)
     {
         ArgumentNullException.ThrowIfNull(unproven);
+        using var operation = new Operation(this, catchUp);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             using var transaction = BeginImmediate(connection);
             var wasUnknown = await UnknownIntervalAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction, """
@@ -518,7 +579,8 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
     /// <summary>Fold the WAL into the main file and leave rollback journaling, so the file can be published by rename.</summary>
     internal async ValueTask SealForReplacementAsync(CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+        var connection = lease.Connection;
         await Sqlite.SqliteConnectionConfigurationGate.RunAsync(async () =>
         {
             using var command = connection.CreateCommand();

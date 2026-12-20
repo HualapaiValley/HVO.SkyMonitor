@@ -83,6 +83,12 @@ internal static class CameraAgentOperationsEndpoints
                 statusCode: StatusCodes.Status403Forbidden,
                 title: "The capture-control command is not authorized.");
         }
+        if (!CameraAgentCredentialAccess.IsForgeryProtected(context))
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "The capture-control command is invalid.");
+        }
 
         try
         {

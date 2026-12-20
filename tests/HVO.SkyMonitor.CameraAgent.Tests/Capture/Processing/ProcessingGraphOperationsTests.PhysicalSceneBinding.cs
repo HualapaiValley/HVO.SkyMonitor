@@ -18,6 +18,7 @@ using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
@@ -295,6 +296,112 @@ public sealed partial class ProcessingGraphOperationsTests
     }
 
     [TestMethod]
+    [DataRow((int)RawIngressFaultPoint.SidecarPublished, false)]
+    [DataRow((int)RawIngressFaultPoint.SidecarPublished, true)]
+    [DataRow((int)RawIngressFaultPoint.BeforeJournalCommit, false)]
+    [DataRow((int)RawIngressFaultPoint.BeforeJournalCommit, true)]
+    [DataRow((int)RawIngressFaultPoint.AfterJournalCommit, false)]
+    [DataRow((int)RawIngressFaultPoint.AfterJournalCommit, true)]
+    public async Task PhysicalSceneQuery_InterruptedAdmissionSurvivesStagePassAcrossRecovery(int fault, bool suspend)
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-physical-query-stage-race");
+        var token = CancellationToken.None;
+        try
+        {
+            using var provider = CreateProvider(root, configureServices: services =>
+                services.AddSingleton<IRawIngressFaultInjector>(new PhysicalQueryFault((RawIngressFaultPoint)fault)));
+            var ingress = provider.GetRequiredService<IRawCaptureIngress>();
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            var config = PhysicalQueryConfiguration();
+            await provider.GetRequiredService<ProcessingGraphOperationsCoordinator>()
+                .EnsureConfiguredBasicAsync(config, token).ConfigureAwait(false);
+            var submission = PhysicalQuerySubmission(0);
+            await Assert.ThrowsExactlyAsync<IOException>(async () =>
+                await PhysicalHost(provider, config, new PhysicalSceneCatalog()).PublishAsync(submission, token)
+                    .ConfigureAwait(false)).ConfigureAwait(false);
+            var sidecar = await File.ReadAllBytesAsync(PhysicalRawPaths(provider, config, submission).SidecarAbsolutePath, token)
+                .ConfigureAwait(false);
+            var manifest = CaptureContractJson.ParseManifest(sidecar).Document!.Manifest;
+            var key = manifest.Scene!.ProjectedSceneStageKey!;
+            var lifecycle = provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>();
+            var owners = provider.GetRequiredService<IProjectedSceneStageOwnerProvider>();
+            var committed = (RawIngressFaultPoint)fault == RawIngressFaultPoint.AfterJournalCommit;
+            Assert.AreEqual(committed ? RawCapturePublicationState.Committed : RawCapturePublicationState.Unknown,
+                await ingress.GetPublicationStateAsync(config, submission, token).ConfigureAwait(false));
+            Assert.AreEqual(committed, (await owners.GetOwnedStageKeysAsync(token).ConfigureAwait(false)).Contains(key));
+
+            var blocked = new ProjectedSceneStageReconciliationServiceTests.BlockedOwnerProvider(owners);
+            using var service = new ProjectedSceneStageReconciliationService(
+                ingress, blocked, provider.GetRequiredService<IProjectedSceneStagingReconciler>(),
+                provider.GetRequiredService<RawIngressState>(), provider.GetRequiredService<RawIngressTelemetry>(),
+                TimeProvider.System, lifecycle, NullLogger<ProjectedSceneStageReconciliationService>.Instance);
+            var pass = service.ReconcileOnceAsync(token).AsTask();
+            var timeout = TimeSpan.FromSeconds(10);
+            try
+            {
+                await blocked.Entered.Task.WaitAsync(timeout).ConfigureAwait(false);
+                if (!suspend)
+                {
+                    blocked.Release.SetResult();
+                    Assert.AreEqual(0, (await pass.WaitAsync(timeout).ConfigureAwait(false)).Deleted);
+                }
+                await ingress.InitializeAsync(token).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+                await ingress.BindRecoveredLiveExecutionsAsync(config, token).ConfigureAwait(false);
+                Assert.IsTrue((await owners.GetOwnedStageKeysAsync(token).ConfigureAwait(false)).Contains(key));
+                using var pending = await lifecycle.AcquireReconciliationLeaseAsync(token).ConfigureAwait(false);
+                Assert.IsFalse(pending.ProtectedStageKeys.Contains(key), "Recovery must release the pending reference.");
+            }
+            finally
+            {
+                blocked.Release.TrySetResult();
+            }
+            Assert.AreEqual(0, (await pass.WaitAsync(timeout).ConfigureAwait(false)).Deleted);
+            var reader = provider.GetRequiredService<IProjectedSceneStagingReader>();
+            Assert.IsNotNull(await reader.ReadAsync(key, token).ConfigureAwait(false));
+            var step = new ProjectedSceneCaptureProcessingStep(
+                new CaptureProcessingStepMetadata("projected-scene", "ProjectedScene", 0),
+                new ProjectedSceneCaptureProcessingStepOptions(), provider.GetRequiredService<IProjectedSceneStagingStore>(),
+                reader, new CameraAgentRecipeExecutionAdapter(new ProcessingRecipeExecutor()));
+            var receipt = new RawCaptureReceipt(RawIngressOutcome.Existing, manifest, CaptureContractJson.ComputeManifestSha256(sidecar));
+            var context = new CaptureProcessingContext(config, submission, receipt);
+            await step.ProcessAsync(context, token).ConfigureAwait(false);
+            var outcome = context.ProcessingOutcomes.Single();
+            Assert.AreEqual(ProcessingOutcomeStatus.Produced, outcome.Status, outcome.ReasonCode);
+        }
+        finally { DeletePhysicalQueryRoot(root); }
+    }
+
+    [TestMethod]
+    public async Task PhysicalSceneQuery_InterruptedPayloadWithoutSidecarReleasesStageAfterRecovery()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-physical-query-payload");
+        var token = CancellationToken.None;
+        try
+        {
+            using var provider = CreateProvider(root, configureServices: services =>
+                services.AddSingleton<IRawIngressFaultInjector>(new PhysicalQueryFault(RawIngressFaultPoint.PayloadPublished)));
+            var ingress = provider.GetRequiredService<IRawCaptureIngress>();
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            var config = PhysicalQueryConfiguration();
+            await provider.GetRequiredService<ProcessingGraphOperationsCoordinator>()
+                .EnsureConfiguredBasicAsync(config, token).ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<IOException>(async () => await PhysicalHost(provider, config, new PhysicalSceneCatalog())
+                .PublishAsync(PhysicalQuerySubmission(0), token).ConfigureAwait(false)).ConfigureAwait(false);
+            var stages = Path.Combine(root, "staging", "projected-scenes");
+            var key = Path.GetFileNameWithoutExtension(Directory.EnumerateFiles(stages, "*.json").Single());
+            var lifecycle = provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>();
+            using (var pending = await lifecycle.AcquireReconciliationLeaseAsync(token).ConfigureAwait(false))
+                Assert.IsTrue(pending.ProtectedStageKeys.Contains(key));
+
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            using var resolved = await lifecycle.AcquireReconciliationLeaseAsync(token).ConfigureAwait(false);
+            Assert.IsEmpty(resolved.ProtectedStageKeys);
+            Assert.IsEmpty(Directory.EnumerateFiles(stages, "*.json"));
+        }
+        finally { DeletePhysicalQueryRoot(root); }
+    }
+
+    [TestMethod]
     [DataRow((int)RawIngressFaultPoint.SidecarPublished)]
     [DataRow((int)RawIngressFaultPoint.BeforeJournalCommit)]
     [DataRow((int)RawIngressFaultPoint.AfterJournalCommit)]
@@ -496,6 +603,8 @@ public sealed partial class ProcessingGraphOperationsTests
             var startupStager = new CaptureProjectedSceneStager(provider.GetRequiredService<IProjectedSceneStagingStore>(), catalog);
             var startupStaged = await startupStager.StageAsync(config, submission, CancellationToken.None).ConfigureAwait(false);
             var startupProvenance = startupStaged.Result.Frame!.Metadata.Scene!;
+            await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>()
+                .ResolvePendingAsync(startupProvenance.ProjectedSceneStageKey!).ConfigureAwait(false);
             var stage = await provider.GetRequiredService<IProjectedSceneStagingReader>().ReadAsync(startupProvenance.ProjectedSceneStageKey!, CancellationToken.None).ConfigureAwait(false);
             Assert.IsNotNull(stage);
             await PhysicalHost(provider, config, catalog).PublishAsync(submission, CancellationToken.None).ConfigureAwait(false);
@@ -578,9 +687,13 @@ public sealed partial class ProcessingGraphOperationsTests
             await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
             await Assert.ThrowsExactlyAsync<IOException>(async () => await PhysicalHost(provider, config, new PhysicalSceneCatalog())
                 .PublishAsync(PhysicalQuerySubmission(0), CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+            using var lease = await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().AcquireReconciliationLeaseAsync(
+                provider.GetRequiredService<IProjectedSceneStageOwnerProvider>().GetOwnedStageKeysAsync,
+                CancellationToken.None).ConfigureAwait(false);
+            Assert.IsEmpty(lease!.ProtectedStageKeys);
+            await provider.GetRequiredService<IProjectedSceneStagingReconciler>()
+                .ReconcileAsync(lease.ProtectedStageKeys, CancellationToken.None).ConfigureAwait(false);
             Assert.IsEmpty(Directory.EnumerateFiles(Path.Combine(root, "staging", "projected-scenes"), "*.json"));
-            using var lease = await provider.GetRequiredService<ProjectedSceneStageLifecycleCoordinator>().AcquireReconciliationLeaseAsync(CancellationToken.None).ConfigureAwait(false);
-            Assert.IsEmpty(lease.PendingStageKeys);
         }
         finally { DeletePhysicalQueryRoot(root); }
     }

@@ -265,6 +265,61 @@ public sealed partial class KeycloakAuthenticationTests
     }
 
     [TestMethod]
+    [DataRow("capture/pause")]
+    [DataRow("capture/resume")]
+    [DataRow("schedule/stage")]
+    [DataRow("schedule/activate")]
+    [DataRow("schedule/rollback")]
+    [DataRow("schedule/overrides")]
+    [DataRow("schedule/overrides/clear")]
+    [DataRow("calibration/acquisitions")]
+    [DataRow("calibration/acquisitions/cancel")]
+    [DataRow("calibration/bundles/activate")]
+    [DataRow("calibration/bundles/rollback")]
+    [DataRow("deployment-location/manual")]
+    public async Task JsonMutationSeparatesOidcSessionFromMachineCredentialsAsync(string operation)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        using var identity = new OfflineIdentityProvider();
+        using var fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync(services =>
+        {
+            identity.Install(services);
+            OwnerAuthorizationTests.ConfigureValidationFaults(services);
+        }, OfflineIdentityProvider.Settings(), configureCamera: OwnerAuthorizationTests.WithNativeReadout,
+            useRealAuthentication: true).ConfigureAwait(false);
+        using var browser = fixture.CreateCameraAgentClient(Https);
+        await CompleteLoginAsync(browser, identity, isAdmin: true).ConfigureAwait(false);
+        var token = FormToken(await ReadBodyAsync(browser, ManageKeys).ConfigureAwait(false));
+        var command = await OwnerAuthorizationTests.PrepareMutationAsync(operation, fixture, browser, token).ConfigureAwait(false);
+        var readKey = await CreateKeyAsync(fixture, ApiKeyAccessLevel.Read).ConfigureAwait(false);
+        await command.CheckBrowserAsync(fixture, browser, token,
+            (readKey, HttpStatusCode.Forbidden),
+            (identity.Token(scope: "hvo:sky:read"), HttpStatusCode.Forbidden),
+            ("malformed", HttpStatusCode.Unauthorized),
+            ("hvo_sky_malformed", HttpStatusCode.Unauthorized)).ConfigureAwait(false);
+
+        // Independent stores let both machine credentials commit a fresh command without a cookie or token.
+        await CheckMachineAsync(useApiKey: true).ConfigureAwait(false);
+        await CheckMachineAsync(useApiKey: false).ConfigureAwait(false);
+
+        async Task CheckMachineAsync(bool useApiKey)
+        {
+            using var provider = new OfflineIdentityProvider();
+            using var host = new CameraAgentIntegrationFixture();
+            await host.InitializeAsync(provider.Install, OfflineIdentityProvider.Settings(),
+                configureCamera: OwnerAuthorizationTests.WithNativeReadout, useRealAuthentication: true).ConfigureAwait(false);
+            using var machine = host.CreateCameraAgentClient(Https);
+            var credential = useApiKey
+                ? await CreateKeyAsync(host, ApiKeyAccessLevel.ReadWrite).ConfigureAwait(false)
+                : provider.Token(scope: "hvo:sky:read hvo:sky:write");
+            machine.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+            var mutation = await OwnerAuthorizationTests.PrepareMutationAsync(operation, host, machine, null).ConfigureAwait(false);
+            await mutation.CheckCommitAsync(host, machine, null).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
     public async Task GalleryMaterializationAcceptsWriteCredentialsAndRequiresBrowserAntiforgeryAsync()
     {
         using var identity = new OfflineIdentityProvider();
@@ -475,7 +530,7 @@ public sealed partial class KeycloakAuthenticationTests
             AssertCookieCleared(callback, clearsLocalCookie);
     }
 
-    private static async Task SignInLocalAsync(HttpClient client, bool clearsOidcCookie = false)
+    internal static async Task SignInLocalAsync(HttpClient client, bool clearsOidcCookie = false)
     {
         var html = await ReadBodyAsync(client, LoginPage).ConfigureAwait(false);
         using var login = await PostFormAsync(client, LoginPage, new Dictionary<string, string>

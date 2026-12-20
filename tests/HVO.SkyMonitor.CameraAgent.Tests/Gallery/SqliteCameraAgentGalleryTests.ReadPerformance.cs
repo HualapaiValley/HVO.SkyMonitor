@@ -386,9 +386,10 @@ public sealed partial class SqliteCameraAgentGalleryTests
         using var fixture = await GalleryFixture.CreateAsync().ConfigureAwait(false);
         await fixture.ExecuteAsync("CREATE TABLE sqliteXforeign(value TEXT);").ConfigureAwait(false);
         using var connection = await fixture.OpenAsync().ConfigureAwait(false);
-        Assert.IsTrue(RawIngressBaselineSchema.IsCanonical(connection), "Ordinary preflight uses the existing wildcard fingerprint.");
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => RawIngressBaselineSchema.ReverseReadPerformanceIndexesAsync(
+        Assert.IsFalse(RawIngressBaselineSchema.IsCanonical(connection));
+        var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => RawIngressBaselineSchema.ReverseReadPerformanceIndexesAsync(
             connection, TestContext.CancellationToken)).ConfigureAwait(false);
+        Assert.AreEqual("The stopped raw journal must have canonical Schema 1 before reversing read indexes.", error.Message);
         using var count = connection.CreateCommand();
         count.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE name IN (SELECT value FROM json_each($indexes));";
         count.Parameters.AddWithValue("$indexes", JsonSerializer.Serialize(ProcessingReadIndexSchema.Indexes.Select(index => index.Name)));

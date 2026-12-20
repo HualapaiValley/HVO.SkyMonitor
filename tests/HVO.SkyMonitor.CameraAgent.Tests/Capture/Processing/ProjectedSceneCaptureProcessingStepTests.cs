@@ -455,6 +455,66 @@ public sealed class ProjectedSceneCaptureProcessingStepTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task PostCommit_BlockedSnapshotKeepsInterleavedCommitAndHonorsPause(bool commitDuringRead, bool pauseDuringRead)
+    {
+        using var hold = new HVO.SkyMonitor.CameraAgent.Tests.Capture.MaintenanceHoldRoot();
+        using var admission = await hold.AdmissionAsync(paused: false).ConfigureAwait(false);
+        using var staging = CreateStaging(hold.Path);
+        var scene = await CreateSceneAsync().ConfigureAwait(false);
+        var key = new string('5', 64);
+        var sceneId = new string('D', 64);
+        var token = CancellationToken.None;
+        var timeout = TimeSpan.FromSeconds(5);
+        await staging.StageAsync(key, sceneId, scene, token).ConfigureAwait(false);
+        await staging.Lifecycle.ResolvePendingAsync(key).ConfigureAwait(false);
+        var fixture = CreateContext(hold.Path, new SceneProvenance(
+            sceneId, "rig-v1", "test", "1", new string('0', 64), "EquidistantFisheye",
+            "projection-v1", "astronomy-v1", "sensor-v1",
+            ProjectedSceneStageSchemaVersion: StagedProjectedSceneDocument.CurrentSchemaVersion,
+            ProjectedSceneStageKey: key, CatalogId: "test-catalog"));
+        using var ingress = RawIngress.RawCaptureIngressTests.CreateIngress(hold.Path, new RawIngressState(TimeProvider.System));
+        await ingress.InitializeAsync(token).ConfigureAwait(false);
+        var owners = new ProjectedSceneStageReconciliationServiceTests.BlockedOwnerProvider(ingress);
+        using var services = new ServiceCollection().AddSingleton<IProjectedSceneStageOwnerProvider>(owners).BuildServiceProvider();
+        var step = new ProjectedSceneCaptureProcessingStep(
+            new CaptureProcessingStepMetadata("projected-scene", "ProjectedScene", 0),
+            new ProjectedSceneCaptureProcessingStepOptions(), staging, staging,
+            new CameraAgentRecipeExecutionAdapter(new ProcessingRecipeExecutor()), hold.Gate, services,
+            stageLifecycle: staging.Lifecycle);
+
+        var cleanup = step.OnCommittedAsync(new CaptureDescriptorProcessingContext(fixture.Context), token).AsTask();
+        try
+        {
+            await owners.Entered.Task.WaitAsync(timeout).ConfigureAwait(false);
+            if (commitDuringRead)
+            {
+                await staging.StageAsync(key, sceneId, scene, token).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+                await RawIngress.RawCaptureIngressTests.CommitSceneCaptureAsync(hold.Path, key, ingress: ingress).WaitAsync(timeout).ConfigureAwait(false);
+                await staging.Lifecycle.ResolvePendingAsync(key).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+            }
+            if (pauseDuringRead)
+            {
+                var pause = admission.PauseAsync("stage-cleanup-pause", null, "test", null, token);
+                await owners.Interrupted.Task.WaitAsync(timeout).ConfigureAwait(false);
+                owners.Release.TrySetResult();
+                await pause.WaitAsync(timeout).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            owners.Release.TrySetResult();
+            await cleanup.WaitAsync(timeout).ConfigureAwait(false);
+        }
+
+        var stageDirectory = Path.Combine(hold.Path, "staging", "projected-scenes");
+        Assert.AreEqual(commitDuringRead || pauseDuringRead, File.Exists(Path.Combine(stageDirectory, key + ".json")));
+        Assert.IsFalse(File.Exists(Path.Combine(stageDirectory, key + ".completed.json")));
+    }
+
+    [TestMethod]
     public async Task CompletedDeleteFault_LeavesMarkerThatReconciliationDeletesDespiteRawOwnership()
     {
         var root = CreateRoot();
@@ -946,13 +1006,13 @@ public sealed class ProjectedSceneCaptureProcessingStepTests
         return (new CaptureProcessingContext(contextConfig ?? config, submission, receipt), descriptor, payloadPath);
     }
 
-    private static async ValueTask<VisibleScene> CreateSceneAsync(bool resolvedSun = false)
+    internal static async ValueTask<VisibleScene> CreateSceneAsync(bool resolvedSun = false, DateTimeOffset? utc = null)
     {
         var catalog = new InMemoryCelestialCatalog([new CelestialCatalogObject("star", "Star", 0, 0, 1)]);
         var scene = await (resolvedSun
             ? new VisibleSceneBuilder(catalog, null, new AstronomyEnginePlanetEphemeris())
             : new VisibleSceneBuilder(catalog)).BuildAsync(new VisibleSceneRequest(
-            DateTimeOffset.UnixEpoch, new ObserverLocation(0, 0, 0),
+            utc ?? DateTimeOffset.UnixEpoch, new ObserverLocation(0, 0, 0),
             new EquidistantProjectionContext(1, 1, 1, 1, WidthPixels: 2, HeightPixels: 2),
             new CatalogQuery(6.5, 10),
             new CatalogMetadata("test", "1", new Uri("https://example.invalid"), new string('0', 64), "test", "1"),

@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Mime;
@@ -90,6 +91,7 @@ internal sealed class SiloS3ObjectStore(
         {
             try
             {
+                CameraAgentWorkloadTelemetry.RecordSiloRequest("PutObject");
                 var response = await client.PutObjectAsync(put, token).ConfigureAwait(false);
                 return new SiloPutResult(true, RequireVersion(response.VersionId, "create object", writeMayHaveLanded: true));
             }
@@ -132,6 +134,7 @@ internal sealed class SiloS3ObjectStore(
         {
             try
             {
+                CameraAgentWorkloadTelemetry.RecordSiloRequest("GetObject");
                 var response = await client.GetObjectAsync(new GetObjectRequest
                 {
                     BucketName = Descriptor.Bucket,
@@ -186,6 +189,7 @@ internal sealed class SiloS3ObjectStore(
         {
             try
             {
+                CameraAgentWorkloadTelemetry.RecordSiloRequest("HeadObject");
                 var metadata = await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
                 {
                     BucketName = Descriptor.Bucket,
@@ -212,6 +216,7 @@ internal sealed class SiloS3ObjectStore(
         {
             try
             {
+                CameraAgentWorkloadTelemetry.RecordSiloRequest("HeadObject");
                 var response = await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
                 {
                     BucketName = Descriptor.Bucket,
@@ -248,7 +253,11 @@ internal sealed class SiloS3ObjectStore(
         string? previous = startAfter;
         while (true)
         {
-            var page = await SendAsync("list keys", token => client.ListObjectsV2Async(request, token), cancellationToken)
+            var page = await SendAsync("list keys", token =>
+            {
+                CameraAgentWorkloadTelemetry.RecordSiloRequest("ListObjectsV2");
+                return client.ListObjectsV2Async(request, token);
+            }, cancellationToken)
                 .ConfigureAwait(false);
             foreach (var entry in page.S3Objects ?? [])
             {

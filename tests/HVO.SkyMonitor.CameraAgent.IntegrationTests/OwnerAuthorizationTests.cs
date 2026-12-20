@@ -1,20 +1,31 @@
-using HVO.SkyMonitor.Astronomy;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
-using System.Security.Claims;
-using HVO.SkyMonitor.CameraAgent.Authorization;
-using HVO.SkyMonitor.CameraAgent.Data;
-using HVO.SkyMonitor.CameraAgent.Common.Deployment;
-using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Identity;
-using Microsoft.Extensions.DependencyInjection;
 using System.Net;
-using HVO.SkyMonitor.CameraAgent.Common.Automation;
-using HVO.SkyMonitor.CameraAgent.Common.Gallery;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
+using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.Deployment;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
+using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
+using HVO.SkyMonitor.CameraAgent.Data;
+using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
+using HVO.SkyMonitor.Imaging;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 
@@ -754,31 +765,14 @@ public sealed class OwnerAuthorizationTests
             new Uri("/api/v1/operations/calibration/bundles/missing", UriKind.Relative)).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.NotFound, missingCalibrationDetail.StatusCode);
 
-        using var missingAntiforgery = await ownerClient.PostAsJsonAsync(
-            new Uri("/api/v1/operations/capture/resume", UriKind.Relative),
-            new { reason = "test" }).ConfigureAwait(false);
-        Assert.AreEqual(HttpStatusCode.BadRequest, missingAntiforgery.StatusCode);
-        using var missingScheduleAntiforgery = await ownerClient.PostAsJsonAsync(
-            new Uri("/api/v1/operations/schedule/stage", UriKind.Relative),
-            new { }).ConfigureAwait(false);
-        Assert.AreEqual(HttpStatusCode.BadRequest, missingScheduleAntiforgery.StatusCode);
         using var missingRigAntiforgery = await ownerClient.PostAsJsonAsync(
             new Uri("/api/v1/operations/rig-profiles/profiles", UriKind.Relative),
             new { displayName = "Unprotected rig" }).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.BadRequest, missingRigAntiforgery.StatusCode);
-        using var missingCalibrationAntiforgery = await ownerClient.PostAsJsonAsync(
-            new Uri("/api/v1/operations/calibration/acquisitions", UriKind.Relative),
-            new { }).ConfigureAwait(false);
-        Assert.AreEqual(HttpStatusCode.BadRequest, missingCalibrationAntiforgery.StatusCode);
         using var missingEnvironmentalAntiforgery = await ownerClient.PostAsJsonAsync(
             new Uri("/api/v1/operations/environmental/sources/missing/acquisitions", UriKind.Relative),
             new { reason = "test" }).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.BadRequest, missingEnvironmentalAntiforgery.StatusCode);
-        using var missingManualLocationAntiforgery = await ownerClient.PostAsJsonAsync(
-            new Uri("/api/v1/operations/deployment-location/manual", UriKind.Relative),
-            new { latitudeDegrees = 10, longitudeDegrees = 20, elevationMeters = 30, timeZoneId = "UTC", expectedVersion = 1, expectedManualSequence = 0 })
-            .ConfigureAwait(false);
-        Assert.AreEqual(HttpStatusCode.BadRequest, missingManualLocationAntiforgery.StatusCode);
         using var missingAutomationAntiforgery = await ownerClient.PostAsJsonAsync(
             new Uri("/api/v1/operations/automations/definitions", UriKind.Relative),
             new
@@ -1313,6 +1307,309 @@ public sealed class OwnerAuthorizationTests
             using var response = await retiredRouteClient.GetAsync(new Uri(path, UriKind.Relative)).ConfigureAwait(false);
             Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode, path);
         }
+    }
+
+    [TestMethod]
+    [DataRow("capture/pause")]
+    [DataRow("capture/resume")]
+    [DataRow("schedule/stage")]
+    [DataRow("schedule/activate")]
+    [DataRow("schedule/rollback")]
+    [DataRow("schedule/overrides")]
+    [DataRow("schedule/overrides/clear")]
+    [DataRow("calibration/acquisitions")]
+    [DataRow("calibration/acquisitions/cancel")]
+    [DataRow("calibration/bundles/activate")]
+    [DataRow("calibration/bundles/rollback")]
+    [DataRow("deployment-location/manual")]
+    public async Task LocalIdentityRequiresAntiforgeryForJsonMutationAsync(string operation)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        using var fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync(ConfigureValidationFaults, configureCamera: WithNativeReadout,
+            useRealAuthentication: true).ConfigureAwait(false);
+        using var browser = fixture.CreateCameraAgentClient(new Uri("https://cameraagent.invalid"));
+        await KeycloakAuthenticationTests.SignInLocalAsync(browser).ConfigureAwait(false);
+        var token = await GetAntiforgeryTokenAsync(browser).ConfigureAwait(false);
+        var command = await PrepareMutationAsync(operation, fixture, browser, token).ConfigureAwait(false);
+        await command.CheckBrowserAsync(fixture, browser, token,
+            ("hvo_sky_malformed", HttpStatusCode.Unauthorized)).ConfigureAwait(false);
+    }
+
+    // Virtual calibration acquisition requires the native layout of the fixture's 64 x 48 sensor.
+    internal static string WithNativeReadout(string json)
+    {
+        var camera = JsonNode.Parse(json)!;
+        var options = camera["module"]!["options"]!.AsObject();
+        options.Remove("transientScenario");
+        options.Remove("cloudScenario");
+        camera["rig"]!["readout"] = JsonNode.Parse("""
+            {
+              "roi": { "x": 0, "y": 0, "width": 64, "height": 48 },
+              "binX": 1, "binY": 1, "binningAlgorithm": "IdentityV1",
+              "pixelFormat": "Mono16", "sampleDepthBits": 12, "containerDepthBits": 16,
+              "packing": "ByteAligned", "storedCodeTransform": "RightAlignedV1", "levelCodeSpace": "NativeSample",
+              "blackLevel": 64, "whiteLevel": 4095, "strideBytes": 128, "byteOrder": "LittleEndian", "cfaPattern": "None"
+            }
+            """);
+        return camera.ToJsonString();
+    }
+
+    private sealed class InvalidValidation : IAntiforgeryValidationFeature
+    {
+        public bool IsValid => false;
+        public Exception Error { get; } = new AntiforgeryValidationException("Test validation failure.");
+    }
+
+    // Simulate missing and invalid features after middleware (including the OIDC fallback) has
+    // accepted a real token. Only the marked request in this isolated host is affected.
+    internal static void ConfigureValidationFaults(IServiceCollection services)
+        => services.AddOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>()
+            .Configure<IHttpContextAccessor>((options, accessor) =>
+            {
+                var json = options.SerializerOptions;
+                json.TypeInfoResolver = json.TypeInfoResolver!.WithAddedModifier(info =>
+                {
+                    if (info.Kind != JsonTypeInfoKind.Object ||
+                        info.Type.DeclaringType?.Namespace != "HVO.SkyMonitor.CameraAgent.Endpoints")
+                        return;
+                    info.OnDeserialized = _ =>
+                    {
+                        var context = accessor.HttpContext;
+                        if (context?.Request.Headers.TryGetValue("X-Test-Validation", out var fault) == true)
+                        {
+                            Assert.IsTrue(context.Features.Get<IAntiforgeryValidationFeature>()?.IsValid);
+                            context.Features.Set<IAntiforgeryValidationFeature>(
+                                fault == "missing" ? null : new InvalidValidation());
+                        }
+                    };
+                });
+            });
+
+    internal sealed record Mutation(string Route, object Body)
+    {
+        private readonly string key = $"mutation-{Guid.NewGuid():N}";
+
+        private async Task<HttpResponseMessage> SendAsync(HttpClient client, string? token = null,
+            string? bearer = null, string? validationFault = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri($"/api/v1/operations/{Route}", UriKind.Relative))
+            {
+                Content = JsonContent.Create(Body)
+            };
+            request.Headers.Add("Idempotency-Key", key);
+            if (token is not null) request.Headers.Add("RequestVerificationToken", token);
+            if (bearer is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            if (validationFault is not null) request.Headers.Add("X-Test-Validation", validationFault);
+            return await client.SendAsync(request).ConfigureAwait(false);
+        }
+
+        internal async Task<JsonElement> ApplyAsync(HttpClient client, string? token)
+        {
+            using var response = await SendAsync(client, token).ConfigureAwait(false);
+            var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, $"{Route}: {json}");
+            return JsonSerializer.Deserialize<JsonElement>(json);
+        }
+
+        internal async Task CheckBrowserAsync(CameraAgentIntegrationFixture fixture, HttpClient browser, string token,
+            params (string Credential, HttpStatusCode Status)[] deniedCredentials)
+        {
+            var before = ReadState(fixture);
+            Assert.IsFalse(before.KeyConsumed);
+            foreach (var (credential, status) in deniedCredentials)
+            {
+                using var denied = await SendAsync(browser, token, credential).ConfigureAwait(false);
+                Assert.AreEqual(status, denied.StatusCode, Route);
+                Assert.AreEqual(before, ReadState(fixture), Route);
+            }
+            await RejectAsync(null).ConfigureAwait(false);
+            await RejectAsync("invalid").ConfigureAwait(false);
+            await RejectAsync(token, "missing").ConfigureAwait(false);
+            await RejectAsync(token, "invalid").ConfigureAwait(false);
+            // Reuse the exact body and key. Success alone could be a replay, so check the journal too.
+            await CheckCommitAsync(fixture, browser, token).ConfigureAwait(false);
+
+            async Task RejectAsync(string? value, string? fault = null)
+            {
+                using var rejected = await SendAsync(browser, value, validationFault: fault).ConfigureAwait(false);
+                var scenario = fault is null ? (value is null ? "missing token" : "invalid token") : $"{fault} feature";
+                Assert.AreEqual(HttpStatusCode.BadRequest, rejected.StatusCode, $"{Route} with {scenario}");
+                Assert.AreEqual(before, ReadState(fixture), $"{Route} with {scenario}");
+            }
+        }
+
+        internal async Task CheckCommitAsync(CameraAgentIntegrationFixture fixture, HttpClient client, string? token)
+        {
+            var before = ReadState(fixture);
+            Assert.IsFalse(before.KeyConsumed, Route);
+            await ApplyAsync(client, token).ConfigureAwait(false);
+            var after = ReadState(fixture);
+            Assert.IsTrue(after.KeyConsumed, Route);
+            Assert.AreNotEqual(before.State, after.State, Route);
+        }
+
+        private (string State, bool KeyConsumed) ReadState(CameraAgentIntegrationFixture fixture)
+        {
+            if (Route == "deployment-location/manual")
+            {
+                using var scope = fixture.CreateCameraAgentScope();
+                var manual = scope.ServiceProvider.GetRequiredService<IDeploymentLocationStore>().Manual;
+                return (JsonSerializer.Serialize(manual), manual.History.Any(entry => entry.IdempotencyKey == key));
+            }
+
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = Path.Combine(fixture.StorageRoot, "journal", "raw-ingress.db"),
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false
+            }.ToString());
+            connection.Open();
+            using var query = connection.CreateCommand();
+            query.CommandText = """
+                SELECT json_array(
+                    (SELECT version FROM capture_control_state),
+                    (SELECT version FROM capture_schedule_state),
+                    (SELECT version FROM calibration_library_state),
+                    (SELECT json_group_array(json_array(job_id, state, phase) ORDER BY job_id) FROM calibration_acquisition_jobs)),
+                    EXISTS(SELECT 1 FROM capture_control_commands WHERE idempotency_key = $key
+                           UNION ALL SELECT 1 FROM capture_schedule_commands WHERE idempotency_key = $key
+                           UNION ALL SELECT 1 FROM calibration_library_commands WHERE idempotency_key = $key);
+                """;
+            query.Parameters.AddWithValue("$key", key);
+            using var reader = query.ExecuteReader();
+            Assert.IsTrue(reader.Read());
+            return (reader.GetString(0), reader.GetBoolean(1));
+        }
+    }
+
+    internal static async Task<Mutation> PrepareMutationAsync(string operation, CameraAgentIntegrationFixture fixture,
+        HttpClient client, string? token)
+    {
+        using var scope = fixture.CreateCameraAgentScope();
+        var services = scope.ServiceProvider;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        _ = await services.GetRequiredService<ICameraAgentConfigurationAccessor>()
+            .WaitForConfigurationAsync(deadline.Token).ConfigureAwait(false);
+        if (operation == "deployment-location/manual")
+        {
+            var manual = services.GetRequiredService<IDeploymentLocationStore>().Manual;
+            Assert.IsTrue(manual.Supported);
+            return new(operation, new
+            {
+                latitudeDegrees = 10,
+                longitudeDegrees = 20,
+                elevationMeters = 30,
+                timeZoneId = "UTC",
+                expectedVersion = manual.KnownVersion,
+                expectedManualSequence = manual.ManualSequence
+            });
+        }
+        if (operation.StartsWith("capture/", StringComparison.Ordinal))
+        {
+            var admission = services.GetRequiredService<CaptureAdmissionCoordinator>();
+            await admission.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            if (operation == "capture/resume")
+                await new Mutation("capture/pause", new { expectedVersion = admission.Snapshot.Version })
+                    .ApplyAsync(client, token).ConfigureAwait(false);
+            return new(operation, new { expectedVersion = admission.Snapshot.Version, reason = "operator verification" });
+        }
+        if (operation.StartsWith("schedule/", StringComparison.Ordinal))
+            return await PrepareScheduleAsync(operation, client, token).ConfigureAwait(false);
+        return await PrepareCalibrationAsync(operation, client, token,
+            services.GetRequiredService<SqliteCalibrationLibraryStore>()).ConfigureAwait(false);
+    }
+
+    private static async Task<Mutation> PrepareScheduleAsync(string operation, HttpClient client, string? token)
+    {
+        var state = await client.GetFromJsonAsync<JsonObject>(new Uri("/api/v1/operations/schedule", UriKind.Relative))
+            .ConfigureAwait(false);
+        var active = state!["activeRevision"]!;
+        var basisRevisionId = active["revisionId"]!.GetValue<string>();
+        var expectedVersion = state["stateVersion"]!.GetValue<long>();
+        if (operation.StartsWith("schedule/overrides", StringComparison.Ordinal))
+        {
+            var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds());
+            var temporary = new CaptureScheduleOverride($"closed-{Guid.NewGuid():N}", basisRevisionId,
+                active["scheduleSha256"]!.GetValue<string>(), CaptureScheduleOverrideMode.ForceClosed, start, start.AddHours(1));
+            var add = new Mutation("schedule/overrides", new { expectedVersion, @override = temporary });
+            if (operation == add.Route) return add;
+            var added = await add.ApplyAsync(client, token).ConfigureAwait(false);
+            return new($"schedule/overrides/{temporary.Id}/clear", new { expectedVersion = added.GetProperty("version") });
+        }
+
+        var profile = active["profile"]!;
+        profile["schedule"]!["setpointProfiles"]![0]!["captureInterval"] = "00:00:01";
+        var stage = new Mutation("schedule/stage", new { profile, basisRevisionId, expectedVersion });
+        if (operation == stage.Route)
+        {
+            using var preview = await client.PostAsJsonAsync(new Uri("/api/v1/operations/schedule/preview", UriKind.Relative),
+                new { profile, basisRevisionId }).ConfigureAwait(false);
+            Assert.AreEqual(HttpStatusCode.OK, preview.StatusCode);
+            return stage;
+        }
+        var staged = await stage.ApplyAsync(client, token).ConfigureAwait(false);
+        var activate = new Mutation("schedule/activate", new
+        {
+            revisionId = staged.GetProperty("pendingRevision").GetProperty("revisionId"),
+            expectedVersion = staged.GetProperty("version")
+        });
+        if (operation == activate.Route) return activate;
+        var activated = await activate.ApplyAsync(client, token).ConfigureAwait(false);
+        return new(operation, new { revisionId = basisRevisionId, expectedVersion = activated.GetProperty("version") });
+    }
+
+    private static async Task<Mutation> PrepareCalibrationAsync(string operation, HttpClient client, string? token,
+        SqliteCalibrationLibraryStore store)
+    {
+        var status = await client.GetFromJsonAsync<JsonElement>(new Uri("/api/v1/operations/calibration/status", UriKind.Relative))
+            .ConfigureAwait(false);
+        var version = status.GetProperty("version").GetInt64();
+        static Mutation Acquire(long expectedVersion) => new("calibration/acquisitions", new
+        {
+            expectedVersion,
+            gain = 1,
+            offset = 1,
+            temperatureC = -10,
+            biasExposure = TimeSpan.FromMilliseconds(1),
+            darkExposure = TimeSpan.FromSeconds(2),
+            flatExposure = TimeSpan.FromMilliseconds(100),
+            defectExposure = TimeSpan.FromMilliseconds(3),
+            applicableLightExposure = TimeSpan.FromMilliseconds(10),
+            effectiveFromUtc = DateTimeOffset.UtcNow.AddDays(-1),
+            sourceModel = new VirtualCalibrationSourceModelV1()
+        });
+        var acquire = Acquire(version);
+        if (operation == acquire.Route) return acquire;
+        var first = await acquire.ApplyAsync(client, token).ConfigureAwait(false);
+        if (operation == "calibration/acquisitions/cancel")
+        {
+            // The HTTP acquisition completes inline. Plan a second job with the same sensor layout
+            // so that a successful cancel must transition a live job, not replay a terminal one.
+            var completed = await store.GetAcquisitionJobAsync(first.GetProperty("jobId").GetString()!,
+                CancellationToken.None).ConfigureAwait(false);
+            Assert.IsNotNull(completed);
+            var plan = completed.Plan with { JobId = $"virtual-{Guid.NewGuid():N}" };
+            var request = new VirtualCalibrationAcquisitionRequestV1(
+                VirtualCalibrationAcquisitionRequestV1.CurrentSchemaVersion, plan.JobId, plan.Gain, plan.Offset,
+                plan.TemperatureC, plan.BiasExposure, plan.DarkExposure, plan.FlatExposure, plan.DefectExposure,
+                plan.ApplicableLightExposure, plan.EffectiveFromUtc, plan.EffectiveUntilUtc, plan.SourceModel,
+                "operator", "planned acquisition", version);
+            await store.PlanAcquireAsync(plan, request.IdempotencyKey,
+                VirtualCalibrationAcquisitionContractJson.ComputeRequestIdentitySha256(request),
+                request.Actor, request.Reason, version, CancellationToken.None).ConfigureAwait(false);
+            return new($"calibration/acquisitions/{plan.JobId}/cancel", new { expectedVersion = version });
+        }
+
+        var bundle = first.GetProperty("bundleId").GetString();
+        var activate = new Mutation($"calibration/bundles/{bundle}/activate", new { expectedVersion = version });
+        if (operation == "calibration/bundles/activate") return activate;
+        var activated = await activate.ApplyAsync(client, token).ConfigureAwait(false);
+        version = activated.GetProperty("version").GetInt64();
+        var second = await Acquire(version).ApplyAsync(client, token).ConfigureAwait(false);
+        var replace = new Mutation($"calibration/bundles/{second.GetProperty("bundleId")}/activate", new { expectedVersion = version });
+        var replaced = await replace.ApplyAsync(client, token).ConfigureAwait(false);
+        return new($"calibration/bundles/{bundle}/rollback", new { expectedVersion = replaced.GetProperty("version") });
     }
 
     private static async Task<string> GetAntiforgeryTokenAsync(HttpClient client)

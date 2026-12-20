@@ -67,6 +67,13 @@ internal sealed partial class SiloCatalogIndex
         SiloDisposition.PolicyExpired, SiloDisposition.Conflict
     ];
 
+    internal const string EvaluationCandidatesSql = """
+        SELECT group_id, revision_id, requires_members FROM publications
+        WHERE state <> 'visible' AND (state = 'pending' OR ($retry = 1 AND state = 'closed'
+            AND outcome IN ('temporarily-unavailable', 'unverified', 'missing') AND manifest_status <> 'conflict'))
+        ORDER BY generation, sequence, record_index;
+        """;
+
     /// <summary>
     /// Evaluate publications awaiting P4 in journal order: authority is given (only authenticated records were applied),
     /// then identity, then exact bytes through an eligible locator, each row in its own recovery mode. With
@@ -74,19 +81,16 @@ internal sealed partial class SiloCatalogIndex
     /// revision to P4 with no loss recorded.
     /// </summary>
     public async ValueTask<int> EvaluatePublicationsAsync(
-        SiloStoreSet stores, SiloFreshEvidence? fresh, bool retryClosed, CancellationToken cancellationToken)
+        SiloStoreSet stores, SiloFreshEvidence? fresh, bool retryClosed, CancellationToken cancellationToken, Operation? catchUp = null)
     {
+        using var operation = new Operation(this, catchUp);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             var candidates = new List<(string Group, string Revision, bool RequiresMembers)>();
-            using (var command = CreateCommand(connection, null, """
-                SELECT group_id, revision_id, requires_members FROM publications
-                WHERE state = 'pending' OR ($retry = 1 AND state = 'closed'
-                    AND outcome IN ('temporarily-unavailable', 'unverified', 'missing') AND manifest_status <> 'conflict')
-                ORDER BY generation, sequence, record_index;
-                """, ("$retry", retryClosed ? 1 : 0)))
+            using (var command = CreateCommand(connection, null, EvaluationCandidatesSql, ("$retry", retryClosed ? 1 : 0)))
             using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -123,6 +127,7 @@ internal sealed partial class SiloCatalogIndex
     {
         var awaitingFirstP4 = writer?.AwaitingFirstP4 ?? SiloWriterEvidence.Empty.AwaitingFirstP4;
         var anchored = (anchoredP4 ?? []).Select(static publication => (publication.GroupId, publication.RevisionId)).ToHashSet();
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -167,10 +172,12 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<string?> ConfirmP4Async(
         SiloStoreSet stores, string groupId, string revisionId, SiloFreshEvidence fresh, CancellationToken cancellationToken)
     {
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            using var lease = await _database.RentAsync(cancellationToken).ConfigureAwait(false);
+            var connection = lease.Connection;
             var state = await ScalarStringAsync(connection, null,
                 "SELECT state || '|' || manifest_status FROM publications WHERE group_id = $group AND revision_id = $revision;",
                 cancellationToken, ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false);
@@ -529,6 +536,7 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<int> VerifyRolesAsync(SiloStoreSet stores, int limit, CancellationToken cancellationToken, bool includeAvailable = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -592,6 +600,7 @@ internal sealed partial class SiloCatalogIndex
     internal async ValueTask<CameraAgentSiloVerificationResult> VerifyHistoryAsync(
         SiloStoreSet stores, SiloJournalPosition cutoff, CancellationToken cancellationToken)
     {
+        using var operation = new Operation(this);
         const int batchSize = 16;
         VerificationRow? after = null;
         long verified = 0, unavailable = 0, expired = 0, failed = 0, damaged = 0, missing = 0;
@@ -657,6 +666,7 @@ internal sealed partial class SiloCatalogIndex
         SiloStoreSet stores, string groupId, string revisionId, (string StreamId, string ReferenceCaptureId)? link,
         CancellationToken cancellationToken)
     {
+        using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

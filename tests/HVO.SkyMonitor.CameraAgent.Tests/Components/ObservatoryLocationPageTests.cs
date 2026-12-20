@@ -9,8 +9,11 @@ using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Services;
+using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.JSInterop;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
@@ -30,6 +33,242 @@ public sealed class ObservatoryLocationPageTests
     private static readonly string[] FixtureStarNames = ["Sirius", "Vega"];
     private static readonly string[] AddedBodyNames = ["Jupiter", "Moon"];
     private static readonly string[] FixturePillTexts = ["Lyra", "Orion, not in the image at this instant"];
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task DisposedDuringInventoryDoesNotResolveSettingsOrNavigate(bool unauthorized)
+    {
+        using var context = CreateContext();
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        // Forward the optional lookup to a real scope that closes while the last read is pending.
+        var resolutions = 0;
+        context.Services.AddTransient<CameraAgentSettingsService>(_ =>
+        {
+            resolutions++;
+            return scope.ServiceProvider.GetService<CameraAgentSettingsService>()!;
+        });
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(SkyMapTestData.Result(Instant)));
+        var inventory = new TaskCompletionSource<OperatorUiResult<NamedRigInventory>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rig = Mock.Get(context.Services.GetRequiredService<ICameraAgentNamedRigUiService>());
+        CancellationToken received = default;
+        rig.Setup(service => service.GetInventoryAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken token) =>
+            {
+                received = token;
+                return new ValueTask<OperatorUiResult<NamedRigInventory>>(inventory.Task);
+            });
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var original = navigation.Uri;
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var renders = page.RenderCount;
+        await page.InvokeAsync(() => page.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        scope.Dispose();
+        inventory.SetResult(unauthorized
+            ? OperatorUiResult<NamedRigInventory>.Failure(OperatorUiResultKind.Unauthorized, "Denied")
+            : OperatorUiResult<NamedRigInventory>.Success(new([], [])));
+        boundary.WaitForState(() => page.RenderCount > renders || logger.Invocations.Count != 0);
+        logger.Verify(value => value.LogErrorAsync(It.IsAny<Exception>()), Times.Never);
+        Assert.AreEqual(original, navigation.Uri);
+        Assert.AreEqual(1, resolutions);
+        Assert.IsTrue(received.IsCancellationRequested);
+        Assert.Contains("Reading the site.", boundary.Markup, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow("cancel")]
+    [DataRow("ignore")]
+    [DataRow("live failure")]
+    public async Task InitializationOnlyReportsLiveErrorsToTheBoundary(string outcome)
+    {
+        using var context = CreateContext();
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        var sky = new Mock<ICameraAgentSkyMapUiService>(MockBehavior.Strict);
+        var read = new TaskCompletionSource<OperatorUiResult<CameraAgentSkyMapProjectionResult>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken received = default;
+        sky.Setup(service => service.GetSkyMapAsync(null, It.IsAny<CancellationToken>()))
+            .Returns((DateTimeOffset? _, CancellationToken token) =>
+            {
+                received = token;
+                return new ValueTask<OperatorUiResult<CameraAgentSkyMapProjectionResult>>(
+                    outcome == "cancel" ? read.Task.WaitAsync(token) : read.Task);
+            });
+        context.Services.AddSingleton(sky.Object);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var original = navigation.Uri;
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var renders = page.RenderCount;
+        if (outcome == "live failure")
+        {
+            var failure = new ObjectDisposedException("live read");
+            read.SetException(failure);
+            boundary.WaitForAssertion(() => logger.Verify(value => value.LogErrorAsync(failure), Times.Once));
+            return;
+        }
+
+        await page.InvokeAsync(() => page.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        read.SetResult(OperatorUiResult<CameraAgentSkyMapProjectionResult>.Success(SkyMapTestData.Result(Instant)));
+        // Keep the boundary mounted until ComponentBase has processed the completion.
+        boundary.WaitForState(() => page.RenderCount > renders || logger.Invocations.Count != 0);
+        logger.Verify(value => value.LogErrorAsync(It.IsAny<Exception>()), Times.Never);
+        Assert.IsTrue(received.IsCancellationRequested);
+        sky.Verify(service => service.GetManualLocationAsync(It.IsAny<CancellationToken>()), Times.Never);
+        Assert.AreEqual(original, navigation.Uri);
+        Assert.Contains("Reading the site.", boundary.Markup, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow("interval", "removed")]
+    [DataRow("location", "removed")]
+    [DataRow("profile", "removed")]
+    [DataRow("interval", "removed conflict")]
+    [DataRow("location", "removed conflict")]
+    [DataRow("profile", "removed conflict")]
+    [DataRow("interval", "removed denial")]
+    [DataRow("location", "removed denial")]
+    [DataRow("profile", "removed denial")]
+    [DataRow("interval", "live")]
+    [DataRow("location", "live")]
+    [DataRow("profile", "live")]
+    [DataRow("interval", "live failure")]
+    [DataRow("location", "live failure")]
+    [DataRow("profile", "live failure")]
+    public async Task HeldSaveOnlyReloadsOnTheLiveRenderer(string command, string outcome)
+    {
+        using var context = CreateContext();
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async ValueTask<OperatorUiResult<T>> SaveAsync<T>(T saved)
+        {
+            started.SetResult();
+            await release.Task.ConfigureAwait(false);
+            return outcome switch
+            {
+                "removed conflict" => OperatorUiResult<T>.Failure(OperatorUiResultKind.Conflict, "Changed"),
+                "removed denial" => OperatorUiResult<T>.Failure(OperatorUiResultKind.Unauthorized, "Denied"),
+                _ => OperatorUiResult<T>.Success(saved)
+            };
+        }
+
+        var sky = new Mock<ICameraAgentSkyMapUiService>(MockBehavior.Strict);
+        var readsOnDispatcher = new List<bool>();
+        sky.Setup(service => service.GetSkyMapAsync(null, It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                readsOnDispatcher.Add(context.Renderer.Dispatcher.CheckAccess());
+                return ValueTask.FromResult(OperatorUiResult<CameraAgentSkyMapProjectionResult>.Success(SkyMapTestData.Result(Instant)));
+            });
+        sky.Setup(service => service.GetManualLocationAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(OperatorUiResult<ManualDeploymentLocationState>.Success(ManualState()));
+        sky.Setup(service => service.GetSiteAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(OperatorUiResult<CameraAgentSiteView>.Success(SiteView()));
+        sky.Setup(service => service.SaveCurrentSkyRefreshAsync(120, "v1", CancellationToken.None))
+            .Returns(() => SaveAsync(new CameraAgentCurrentSkyRefreshSetting("v2", "120", false)));
+        sky.Setup(service => service.SaveSiteProfileAsync(It.IsAny<SiteProfileValues>(), "v1", CancellationToken.None))
+            .Returns(() => SaveAsync(new SiteProfileResult(SiteProfileStatus.Applied, null, null, ProfileState("v2"))));
+        sky.Setup(service => service.ApplyManualLocationAsync(It.IsAny<double>(), It.IsAny<double>(), It.IsAny<double>(),
+                It.IsAny<string>(), 3, 0, It.IsAny<string>(), null, CancellationToken.None))
+            .Returns(() => SaveAsync(new ManualDeploymentLocationResult(ManualDeploymentLocationStatus.Applied, null, null, ManualState())));
+        context.Services.AddSingleton(sky.Object);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var original = navigation.Uri;
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        var unhandled = context.Renderer.UnhandledException;
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var save = ClickSaveAsync(page, command);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        // Let the renderer suspend the handler before completing the service call.
+        await page.InvokeAsync(() => Assert.IsFalse(save.IsCompleted)).ConfigureAwait(false);
+        if (outcome is "removed" or "removed conflict" or "removed denial")
+            await context.DisposeComponentsAsync().ConfigureAwait(false);
+
+        var failure = new ObjectDisposedException("live save");
+        if (outcome == "live failure")
+            release.SetException(failure);
+        else
+            release.SetResult();
+        await save.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        if (outcome == "live failure")
+            logger.Verify(value => value.LogErrorAsync(failure), Times.Once);
+        if (outcome == "live")
+            Assert.HasCount(1, page.FindAll(".site-message[role='status']"));
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        logger.VerifyNoOtherCalls();
+        Assert.IsFalse(unhandled.IsCompleted);
+        Assert.AreEqual(original, navigation.Uri);
+        Assert.HasCount(outcome == "live" ? 2 : 1, readsOnDispatcher);
+        Assert.IsTrue(readsOnDispatcher.All(onDispatcher => onDispatcher));
+    }
+
+    [TestMethod]
+    [DataRow("interval")]
+    [DataRow("location")]
+    [DataRow("profile")]
+    public async Task HeldSaveReloadDoesNotPublishANoticeAfterDisposal(string command)
+    {
+        using var context = CreateContext();
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(
+            SkyMapTestData.Result(Instant), manual: ManualState(),
+            applyResults: [OperatorUiResult<ManualDeploymentLocationResult>.Success(
+                new(ManualDeploymentLocationStatus.Applied, null, null, ManualState()))],
+            profileResults: [OperatorUiResult<SiteProfileResult>.Success(new(SiteProfileStatus.Applied, null, null, ProfileState()))]));
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var unhandled = context.Renderer.UnhandledException;
+        var reload = new TaskCompletionSource<OperatorUiResult<NamedRigInventory>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock.Get(context.Services.GetRequiredService<ICameraAgentNamedRigUiService>())
+            .Setup(service => service.GetInventoryAsync(It.IsAny<CancellationToken>()))
+            .Returns((CancellationToken token) =>
+            {
+                started.SetResult(token);
+                return new ValueTask<OperatorUiResult<NamedRigInventory>>(reload.Task);
+            });
+
+        var save = ClickSaveAsync(page, command);
+        var token = await started.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        // Keep the page mounted so an erroneous late notice would render.
+        await page.InvokeAsync(() => page.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        Assert.IsTrue(token.IsCancellationRequested);
+        reload.SetResult(OperatorUiResult<NamedRigInventory>.Success(new([], [])));
+        await save.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.IsEmpty(page.FindAll(".site-message, .site-dialog-message"));
+        logger.VerifyNoOtherCalls();
+        Assert.IsFalse(unhandled.IsCompleted);
+    }
+
+    private static async Task ClickSaveAsync(IRenderedComponent<ObservatoryLocationPage> page, string command)
+    {
+        switch (command)
+        {
+            case "interval":
+                await page.Find("#site-current-sky-refresh").ChangeAsync(new() { Value = "120" }).ConfigureAwait(false);
+                await SettingsButton(page, "Save interval").ClickAsync().ConfigureAwait(false);
+                break;
+            case "location":
+                await page.Find("#site-create-draft").ClickAsync().ConfigureAwait(false);
+                await DialogButton(page, "Save location draft").ClickAsync().ConfigureAwait(false);
+                break;
+            case "profile":
+                await page.Find("#site-edit-profile").ClickAsync().ConfigureAwait(false);
+                await DialogButton(page, "Save profile").ClickAsync().ConfigureAwait(false);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(command));
+        }
+    }
 
     [TestMethod]
     public void Render_ShowsTheProfileLocationCatalogRigAndVisibleSkyWithoutIdentifiers()
@@ -69,6 +308,109 @@ public sealed class ObservatoryLocationPageTests
         Assert.DoesNotContain(OwnerId, cut.Markup, StringComparison.Ordinal);
         Assert.DoesNotContain("hvo-observatory", cut.Markup, StringComparison.Ordinal);
         Assert.DoesNotContain("rig-v1", cut.Markup, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow("failed import")]
+    [DataRow("late success")]
+    [DataRow("failed disposal")]
+    public async Task ModuleImportReportsFailuresOnceAndDisposesOnlyAcquiredModules(string outcome)
+    {
+        using var context = CreateContext();
+        var (boundary, import, logger, _) = RenderWithPendingImport(context);
+        var unhandled = context.Renderer.UnhandledException;
+        var failure = new JSException(outcome);
+        if (outcome == "failed import")
+        {
+            import.SetException(failure);
+            boundary.WaitForElement(".blazor-error-boundary");
+            await context.DisposeComponentsAsync().ConfigureAwait(false);
+            logger.Verify(value => value.LogErrorAsync(failure), Times.Once);
+            logger.VerifyNoOtherCalls();
+            Assert.IsFalse(unhandled.IsCompleted);
+            return;
+        }
+
+        var module = new Mock<IJSObjectReference>(MockBehavior.Strict);
+        module.Setup(value => value.DisposeAsync()).Returns(() => outcome == "failed disposal"
+            ? ValueTask.FromException(failure) : ValueTask.CompletedTask);
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var disposal = outcome == "late success"
+            ? context.DisposeComponentsAsync()
+            : page.InvokeAsync(() => page.Instance.DisposeAsync().AsTask());
+        Assert.IsFalse(disposal.IsCompleted);
+        import.SetResult(module.Object);
+        if (outcome == "failed disposal")
+            Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<JSException>(() => disposal).ConfigureAwait(false));
+        else
+            await disposal.ConfigureAwait(false);
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        module.Verify(value => value.DisposeAsync(), Times.Once);
+        module.VerifyNoOtherCalls();
+        logger.Verify(value => value.LogErrorAsync(It.IsAny<Exception>()), Times.Never);
+        Assert.IsFalse(unhandled.IsCompleted);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task OverlappingMapAndDialogRendersShareOneImportAndReportItsFailureOnce(bool fails)
+    {
+        using var context = CreateContext();
+        var (boundary, import, logger, js) = RenderWithPendingImport(context);
+        var unhandled = context.Renderer.UnhandledException;
+        var page = boundary.FindComponent<ObservatoryLocationPage>();
+        var renders = page.RenderCount;
+        await page.Find("#site-create-draft").ClickAsync().ConfigureAwait(false);
+        page.WaitForElement("dialog.site-dialog");
+        Assert.AreEqual(renders + 1, page.RenderCount);
+        js.Verify(runtime => runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()), Times.Once);
+
+        var failure = new JSException("Shared import failed");
+        var module = new Mock<IJSObjectReference>();
+        if (fails)
+            import.SetException(failure);
+        else
+            import.SetResult(module.Object);
+
+        // Queue the checks behind both render continuations on the dispatcher. The first
+        // boundary report alone would be too early to rule out a second one.
+        await boundary.InvokeAsync(() =>
+        {
+            if (fails)
+                logger.Verify(value => value.LogErrorAsync(failure), Times.Once);
+            else
+            {
+                module.Verify(value => value.InvokeAsync<It.IsAnyType>("watchTiles", It.IsAny<object?[]>()), Times.Once);
+                module.Verify(value => value.InvokeAsync<It.IsAnyType>("showModal", It.IsAny<object?[]>()), Times.Once);
+            }
+            logger.VerifyNoOtherCalls();
+            Assert.IsFalse(unhandled.IsCompleted);
+        }).ConfigureAwait(false);
+
+        await context.DisposeComponentsAsync().ConfigureAwait(false);
+        module.Verify(value => value.DisposeAsync(), fails ? Times.Never() : Times.Once());
+        module.VerifyNoOtherCalls();
+        logger.VerifyNoOtherCalls();
+        Assert.IsFalse(unhandled.IsCompleted);
+    }
+
+    private static (IRenderedComponent<ErrorBoundary> Boundary, TaskCompletionSource<IJSObjectReference> Import,
+        Mock<IErrorBoundaryLogger> Logger, Mock<IJSRuntime> Js) RenderWithPendingImport(BunitContext context)
+    {
+        var logger = new Mock<IErrorBoundaryLogger>();
+        context.Services.AddSingleton(logger.Object);
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(
+            new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState()));
+        var import = new TaskCompletionSource<IJSObjectReference>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var js = new Mock<IJSRuntime>(MockBehavior.Strict);
+        js.Setup(runtime => runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()))
+            .Returns(new ValueTask<IJSObjectReference>(import.Task));
+        context.Services.AddSingleton(js.Object);
+        var boundary = context.Render<ErrorBoundary>(parameters => parameters.AddChildContent<ObservatoryLocationPage>());
+        boundary.WaitForAssertion(() => js.Verify(runtime =>
+            runtime.InvokeAsync<IJSObjectReference>("import", It.IsAny<object?[]>()), Times.Once));
+        return (boundary, import, logger, js);
     }
 
     [TestMethod]

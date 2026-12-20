@@ -1023,10 +1023,12 @@ public sealed class VirtualSkyCameraModule(
                 readoutCompletedUtc < exposureEndedUtc ? exposureEndedUtc : readoutCompletedUtc)
         };
         if (stageKey is null || stagingStore is null) return result;
+        var staged = false;
         try
         {
             var publishedScene = await stagingStore.StageVirtualSceneAsync(stageKey, sceneId, scene, cancellationToken)
                 .ConfigureAwait(false);
+            staged = true;
             cancellationToken.ThrowIfCancellationRequested();
             extra["visibleObjectCount"] = publishedScene.Objects.Count.ToString(CultureInfo.InvariantCulture);
             sceneStore.Put(sceneId, publishedScene);
@@ -1036,7 +1038,15 @@ public sealed class VirtualSkyCameraModule(
         {
             try
             {
-                await stagingStore.DeleteAsync(stageKey, CancellationToken.None).ConfigureAwait(false);
+                if (stagingStore is ProjectedSceneStagingStore durableStaging)
+                {
+                    if (staged) await durableStaging.Lifecycle.ResolvePendingAsync(stageKey).ConfigureAwait(false);
+                    durableStaging.Lifecycle.RequestReconciliation();
+                }
+                else
+                {
+                    await stagingStore.DeleteAsync(stageKey, CancellationToken.None).ConfigureAwait(false);
+                }
             }
             catch (Exception)
             {

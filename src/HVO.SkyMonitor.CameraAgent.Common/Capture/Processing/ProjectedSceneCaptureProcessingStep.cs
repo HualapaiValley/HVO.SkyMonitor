@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
@@ -16,7 +17,8 @@ internal class ProjectedSceneCaptureProcessingStep(
     CameraAgentRecipeExecutionAdapter adapter,
     CaptureMaintenanceGate? maintenance = null,
     IServiceProvider? services = null,
-    CenteredExposureSceneProvider? centeredScenes = null)
+    CenteredExposureSceneProvider? centeredScenes = null,
+    ProjectedSceneStageLifecycleCoordinator? stageLifecycle = null)
     : ConfigurableCaptureProcessingStep<ProjectedSceneCaptureProcessingStepOptions>(metadata, options),
        IDescriptorOnlyCaptureProcessingStep, ICaptureProcessingGraphStep, IDurableCaptureProcessingPostCommit,
        IFrozenAuxiliaryInputCaptureProcessingStep
@@ -263,21 +265,53 @@ internal class ProjectedSceneCaptureProcessingStep(
 
     public async ValueTask OnCommittedAsync(CaptureDescriptorProcessingContext context, CancellationToken cancellationToken)
     {
-        if (IsAstrometryPrediction || IsExposurePrediction || context.SceneProvenance is not
+        if (context.IsReplayExecution || IsAstrometryPrediction || IsExposurePrediction || context.SceneProvenance is not
             {
                 ProjectedSceneStageSchemaVersion: StagedProjectedSceneDocument.CurrentSchemaVersion,
                 ProjectedSceneStageKey: { Length: 64 } stageKey
             }) return;
-        // A snapshot restore can rewind this node, and its re-run reads the stage again, so the stage is removed only
-        // under the capture maintenance barrier; a held removal runs once capture admission opens, and if a restart
-        // forgets it, the node's durable completion releases the stage to stage reconciliation instead.
-        using var lease = maintenance?.TryEnterIfInitialized();
-        if (maintenance is not null && lease is null)
+        // A snapshot restore can rewind this node. Both the live cleanup and reconciliation honor the pause barrier.
+        using var maintenanceEntry = maintenance?.EnterIfInitialized() ?? default;
+        if (maintenanceEntry.Held)
         {
-            maintenance.DeferUntilRunning(token => RemoveStageAsync(stageKey, token));
+            if (stageLifecycle is not null) stageLifecycle.RequestReconciliation();
+            else maintenance!.DeferUntilRunning(token => RemoveStageAsync(stageKey, token));
             return;
         }
-        await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
+
+        if (stageLifecycle is null)
+        {
+            await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var owners = services?.GetService<IProjectedSceneStageOwnerProvider>();
+        if (owners is null)
+        {
+            stageLifecycle.RequestReconciliation();
+            return;
+        }
+
+        using var interruption = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, maintenanceEntry.InterruptionToken);
+        try
+        {
+            using var stageLease = await stageLifecycle.AcquireReconciliationLeaseAsync(
+                owners.GetOwnedStageKeysAsync, interruption.Token).ConfigureAwait(false);
+            if (stageLease is null || stageLease.ProtectedStageKeys.Contains(stageKey))
+            {
+                stageLifecycle.RequestReconciliation();
+                return;
+            }
+
+            interruption.Token.ThrowIfCancellationRequested();
+            await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (maintenanceEntry.InterruptionToken.IsCancellationRequested &&
+            !cancellationToken.IsCancellationRequested)
+        {
+            stageLifecycle.RequestReconciliation();
+        }
     }
 
     private async ValueTask RemoveStageAsync(string stageKey, CancellationToken cancellationToken)

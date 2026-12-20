@@ -258,6 +258,10 @@ internal static class CameraAgentScheduleOperationsEndpoints
                 statusCode: StatusCodes.Status403Forbidden,
                 title: "The schedule command is not authorized.");
         }
+        if (!CameraAgentCredentialAccess.IsForgeryProtected(context))
+        {
+            return Invalid("The schedule command is invalid.");
+        }
         try
         {
             await EnsureInitializedAsync(runtime, configurationAccessor, cancellationToken).ConfigureAwait(false);

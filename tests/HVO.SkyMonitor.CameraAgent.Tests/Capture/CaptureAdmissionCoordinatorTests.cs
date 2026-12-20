@@ -18,6 +18,35 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture;
 public sealed partial class CaptureAdmissionCoordinatorTests
 {
     [TestMethod]
+    public async Task LiveQueuePressureHoldsNewAdmissionAndLetsActiveExposureSettle()
+    {
+        var root = CreateRoot();
+        try
+        {
+            var state = new CaptureLaneState(TimeProvider.System, Options.Create(new CameraAgentHostOptions()));
+            using var fixture = await CoordinatorFixture.CreateAsync(root, laneState: state).ConfigureAwait(false);
+            using var active = await fixture.Coordinator.EnterAsync(CancellationToken.None).ConfigureAwait(false);
+            active.MarkPublished();
+
+            var now = DateTimeOffset.UtcNow;
+            state.Update([new CaptureLaneBacklog("standard", true, 1, 4, now, 0, 0, 0,
+                OldestUnstartedLiveUtc: now.AddMinutes(-8))]);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var waiting = fixture.Coordinator.EnterAsync(cancellation.Token).AsTask();
+            Assert.IsFalse(waiting.IsCompleted);
+            // Pressure gates new exposures without closing the maintenance or durable admission gate.
+            Assert.AreEqual(CaptureAdmissionState.Running, fixture.Coordinator.Snapshot.State);
+            state.Update([]);
+            using var next = await waiting.WaitAsync(cancellation.Token).ConfigureAwait(false);
+            next.MarkNoPublicationRequired();
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
     public async Task StartupInitializerInitializesAdmissionWithoutCaptureWorkerAsync()
     {
         var root = CreateRoot();
@@ -600,7 +629,7 @@ public sealed partial class CaptureAdmissionCoordinatorTests
         internal CaptureRuntimeState RuntimeState { get; }
 
         internal static async Task<CoordinatorFixture> CreateAsync(
-            string root, bool provisioningGate = false, Guid? firstBootPauseId = null)
+            string root, bool provisioningGate = false, Guid? firstBootPauseId = null, CaptureLaneState? laneState = null)
         {
             var telemetry = new CaptureControlTelemetry();
             var runtimeState = new CaptureRuntimeState(TimeProvider.System);
@@ -615,7 +644,8 @@ public sealed partial class CaptureAdmissionCoordinatorTests
                 }),
                 TimeProvider.System,
                 telemetry,
-                runtimeState);
+                runtimeState,
+                laneState: laneState);
             await coordinator.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
             return new CoordinatorFixture(coordinator, telemetry, runtimeState);
         }

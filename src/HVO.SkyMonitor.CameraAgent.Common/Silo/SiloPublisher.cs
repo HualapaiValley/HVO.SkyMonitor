@@ -29,6 +29,7 @@ internal sealed class SiloPublisher(
     internal const string ManifestSpoolLost = "silo.manifest-spool-lost";
     private const string PayloadChecksumRejected = "silo.payload-checksum-rejected";
     private const int MaximumSteps = 12;
+    private const int MemberIoConcurrency = 3;
     private const int SweepBatch = 256;
     // Admission to the active set shares the gate with the durable retention fence. The set also serializes
     // mutations of each revision while allowing independent revisions to perform object I/O concurrently.
@@ -62,6 +63,7 @@ internal sealed class SiloPublisher(
     public async ValueTask<bool> StageAsync(SiloGroupDraft draft,
         Func<SiloDraftMember, CancellationToken, ValueTask<Stream>>? openContent, CancellationToken cancellationToken)
     {
+        using var phase = CameraAgentWorkloadTelemetry.BeginSiloPhase("stage");
         ArgumentNullException.ThrowIfNull(draft);
         ValidateDraft(draft);
         var json = System.Text.Encoding.UTF8.GetString(SiloJson.Serialize(draft));
@@ -381,16 +383,23 @@ internal sealed class SiloPublisher(
                 switch (group.State)
                 {
                     case SiloStagedState.Staged:
-                        await QualifyPayloadsAsync(group, fresh, cancellationToken).ConfigureAwait(false);
+                        using (CameraAgentWorkloadTelemetry.BeginSiloPhase("p1"))
+                            await QualifyPayloadsAsync(group, fresh, cancellationToken).ConfigureAwait(false);
                         break;
                     case SiloStagedState.PayloadsQualified:
-                        await QualifyManifestAsync(group, fresh, cancellationToken).ConfigureAwait(false);
+                        using (CameraAgentWorkloadTelemetry.BeginSiloPhase("p2"))
+                            await QualifyManifestAsync(group, fresh, cancellationToken).ConfigureAwait(false);
                         break;
                     case SiloStagedState.ManifestQualified:
-                        await RecordAsync(group, new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
+                        using (CameraAgentWorkloadTelemetry.BeginSiloPhase("p3"))
+                            await RecordAsync(group, new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
                         break;
                     case SiloStagedState.Recorded:
-                        await IndexAsync(group, new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
+                        bool visible;
+                        using (CameraAgentWorkloadTelemetry.BeginSiloPhase("p4"))
+                            visible = await IndexAsync(group, new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
+                        if (visible)
+                            await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
                         return await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
                     case SiloStagedState.Visible:
                         await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
@@ -456,27 +465,32 @@ internal sealed class SiloPublisher(
         new(store.Descriptor.StoreId, store.Descriptor.Bucket,
             SiloObjectNamespace.ManifestKey(draft.FromUtc, draft.GroupId, draft.RevisionId, manifestSha256), versionId);
 
-    /// <summary>Create, read back and verify one payload from its exact spooled bytes, recording the attempt first.</summary>
-    private async ValueTask<SiloCreated> PutPayloadAsync(
-        SiloStagedGroup group, SiloStagedMember member, SiloFreshEvidence fresh, CancellationToken cancellationToken)
+    /// <summary>Create and read back one payload after the caller has durably recorded its attempt.</summary>
+    private ValueTask<SiloCreated> PutPayloadAsync(SiloStagedMember member, CancellationToken cancellationToken)
     {
         var draft = member.Draft;
-        await state.MarkMemberPutUnresolvedAsync(group.Draft.GroupId, group.Draft.RevisionId, member.Ordinal, cancellationToken).ConfigureAwait(false);
-        var created = await SiloCreateOnly.PutVerifiedAsync(Local, SiloObjectNamespace.PayloadKey(draft.RetentionClass, draft.Sha256), draft.Length,
+        return SiloCreateOnly.PutVerifiedAsync(Local, SiloObjectNamespace.PayloadKey(draft.RetentionClass, draft.Sha256), draft.Length,
             draft.Sha256, token => payloads.OpenAsync(draft.SourceToken, token), null, binding.BindingId, clock,
-            () => faults?.Hit(SiloFaultPoint.AfterPayloadPut), cancellationToken, payloadMediaType: draft.MediaType).ConfigureAwait(false);
-        fresh.Verified(PayloadLocator(Local, draft, created.VersionId), draft.Length, draft.Sha256, created.VerifiedUtc);
-        return created;
+            () => faults?.Hit(SiloFaultPoint.AfterPayloadPut), cancellationToken, payloadMediaType: draft.MediaType);
     }
 
-    /// <summary>P1: create, read back and qualify each payload's content-addressed locator from its exact spooled bytes.</summary>
+    /// <summary>P1: commit every unresolved marker before starting any PUT, then qualify the exact locators together.</summary>
     private async ValueTask QualifyPayloadsAsync(SiloStagedGroup group, SiloFreshEvidence fresh, CancellationToken cancellationToken)
     {
-        foreach (var member in group.Members.Where(static member => member.VersionId is null))
+        var members = group.Members.Where(static member => member.VersionId is null).ToArray();
+        if (members.Length > 0)
         {
-            var created = await PutPayloadAsync(group, member, fresh, cancellationToken).ConfigureAwait(false);
-            await state.SetMemberLocatorAsync(group.Draft.GroupId, group.Draft.RevisionId, member.Ordinal, created.VersionId, created.VerifiedUtc,
-                resolvesPut: true, cancellationToken).ConfigureAwait(false);
+            await state.MarkNewPayloadPutsUnresolvedAsync(group.Draft.GroupId, group.Draft.RevisionId, cancellationToken).ConfigureAwait(false);
+            var qualified = await ReadMembersAsync(members, PutPayloadAsync, cancellationToken).ConfigureAwait(false);
+            var locators = new (int, string, DateTimeOffset)[members.Length];
+            for (var i = 0; i < members.Length; i++)
+            {
+                var (member, created) = (members[i], qualified[i]);
+                fresh.Verified(PayloadLocator(Local, member.Draft, created.VersionId), member.Draft.Length, member.Draft.Sha256, created.VerifiedUtc);
+                locators[i] = (member.Ordinal, created.VersionId, created.VerifiedUtc);
+            }
+            await state.SetMemberLocatorsAsync(group.Draft.GroupId, group.Draft.RevisionId, locators, resolvesPut: true, cancellationToken)
+                .ConfigureAwait(false);
             faults?.Hit(SiloFaultPoint.AfterPayloadVerified);
         }
         await state.MoveAsync(group.Draft.GroupId, group.Draft.RevisionId, SiloStagedState.Staged, SiloStagedState.PayloadsQualified,
@@ -490,30 +504,32 @@ internal sealed class SiloPublisher(
     /// </summary>
     private async ValueTask RevalidatePayloadsAsync(SiloStagedGroup group, SiloFreshEvidence fresh, CancellationToken cancellationToken)
     {
-        foreach (var member in group.Members)
+        var members = group.Members.Where(member =>
         {
-            if (member.VersionId is not { } version)
-            {
-                throw new InvalidOperationException("Every payload is qualified before its manifest is written.");
-            }
-            var locator = PayloadLocator(Local, member.Draft, version);
-            if (fresh.TryGet(locator, member.Draft.Length, member.Draft.Sha256, out _, out _))
-            {
-                continue;
-            }
-            var probe = await ProbeQualifiedVersionAsync(Local, locator, member.Draft.Length, member.Draft.Sha256, clock,
-                cancellationToken).ConfigureAwait(false);
+            var version = member.VersionId ?? throw new InvalidOperationException("Every payload is qualified before its manifest is written.");
+            return !fresh.TryGet(PayloadLocator(Local, member.Draft, version), member.Draft.Length, member.Draft.Sha256, out _, out _);
+        }).ToArray();
+        var probes = await ReadMembersAsync(members, (member, token) => ProbeQualifiedVersionAsync(
+            Local, PayloadLocator(Local, member.Draft, member.VersionId!), member.Draft.Length, member.Draft.Sha256, clock, token),
+            cancellationToken).ConfigureAwait(false);
+        var verified = new List<(int, string, DateTimeOffset)>();
+        for (var i = 0; i < members.Length; i++)
+        {
+            var (member, probe) = (members[i], probes[i]);
+            var version = member.VersionId!;
             switch (probe.Status)
             {
                 case SiloProbeStatus.Verified:
-                    fresh.Verified(locator, member.Draft.Length, member.Draft.Sha256, probe.ObservedUtc);
-                    await state.SetMemberLocatorAsync(group.Draft.GroupId, group.Draft.RevisionId, member.Ordinal, version, probe.ObservedUtc,
-                        resolvesPut: false, cancellationToken).ConfigureAwait(false);
+                    fresh.Verified(PayloadLocator(Local, member.Draft, version), member.Draft.Length, member.Draft.Sha256, probe.ObservedUtc);
+                    verified.Add((member.Ordinal, version, probe.ObservedUtc));
                     break;
                 case SiloProbeStatus.Absent:
                     // Resolve an uncertain manifest write before anything changes, so its exact version can be handed over.
                     var resolved = await ResolveUncertainManifestAsync(group, cancellationToken).ConfigureAwait(false);
-                    var created = await PutPayloadAsync(group, member, fresh, cancellationToken).ConfigureAwait(false);
+                    await state.MarkMemberPutUnresolvedAsync(group.Draft.GroupId, group.Draft.RevisionId, member.Ordinal, cancellationToken)
+                        .ConfigureAwait(false);
+                    var created = await PutPayloadAsync(member, cancellationToken).ConfigureAwait(false);
+                    fresh.Verified(PayloadLocator(Local, member.Draft, created.VersionId), member.Draft.Length, member.Draft.Sha256, created.VerifiedUtc);
                     if (string.Equals(created.VersionId, version, StringComparison.Ordinal))
                     {
                         // The version reads back after all: nothing was replaced.
@@ -528,6 +544,29 @@ internal sealed class SiloPublisher(
                     break;
             }
         }
+        await state.SetMemberLocatorsAsync(group.Draft.GroupId, group.Draft.RevisionId, verified, resolvesPut: false, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    // Members with the same content-addressed key stay ordered. Independent keys can use the store concurrently.
+    private static async ValueTask<T[]> ReadMembersAsync<T>(SiloStagedMember[] members,
+        Func<SiloStagedMember, CancellationToken, ValueTask<T>> read, CancellationToken cancellationToken)
+    {
+        if (members.Length == 0) return [];
+        if (members.Length == 1) return [await read(members[0], cancellationToken).ConfigureAwait(false)];
+        var results = new T[members.Length];
+        var byKey = Enumerable.Range(0, members.Length)
+            .GroupBy(index => (members[index].Draft.RetentionClass, members[index].Draft.Sha256));
+        await Parallel.ForEachAsync(byKey, new ParallelOptions
+        {
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = MemberIoConcurrency
+        }, async (indices, token) =>
+        {
+            foreach (var index in indices)
+                results[index] = await read(members[index], token).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+        return results;
     }
 
     /// <summary>
@@ -710,43 +749,49 @@ internal sealed class SiloPublisher(
     /// The writer's first P4: bring the catalog to the committed head, then confirm this revision by P3 recovery in this
     /// operation. Only a confirmed revision becomes visible to the writer and releases its spooled bytes.
     /// </summary>
-    private async ValueTask IndexAsync(SiloStagedGroup group, SiloFreshEvidence fresh, CancellationToken cancellationToken)
+    private async ValueTask<bool> IndexAsync(SiloStagedGroup group, SiloFreshEvidence fresh, CancellationToken cancellationToken)
     {
-        await catalog.CatchUpAsync(await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false), fresh, cancellationToken)
+        var end = await catalog.CatchUpAsync(await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false), fresh, cancellationToken)
             .ConfigureAwait(false);
+        // A prior P4 attempt can have indexed the group before stopping. Keep its spool until the cursor is readable.
+        if (end.CursorUnavailable)
+            throw new SiloStoreUnavailableException(Local.Descriptor.StoreId, $"exact readback of catalog cursor {end.Last}", writeMayHaveLanded: false);
         var confirmed = await catalog.ConfirmP4Async(group.Draft.GroupId, group.Draft.RevisionId, fresh, cancellationToken).ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterIndexApplied);
         if (confirmed != "visible")
         {
-            return;
+            return false;
         }
         await state.MoveAsync(group.Draft.GroupId, group.Draft.RevisionId, SiloStagedState.Recorded, SiloStagedState.Visible,
             cancellationToken).ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterVisibleCommitted);
-        await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
-    private ValueTask<bool> ReleaseAsync(SiloStagedGroup group, CancellationToken cancellationToken) =>
-        WithPublicationLockAsync(async () =>
+    private async ValueTask ReleaseAsync(SiloStagedGroup group, CancellationToken cancellationToken)
+    {
+        using var phase = CameraAgentWorkloadTelemetry.BeginSiloPhase("release");
+        await WithPublicationLockAsync(async () =>
         {
             await ReleaseLockedAsync(group, cancellationToken).ConfigureAwait(false);
             return true;
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>Release every unreleased member and the manifest spool. Idempotent: a resume finishes an interrupted release.</summary>
     private async ValueTask ReleaseLockedAsync(SiloStagedGroup group, CancellationToken cancellationToken)
     {
-        foreach (var member in group.Members.Where(static member => !member.Released))
+        var tokens = group.Members.Where(static member => !member.Released).Select(static member => member.Draft.SourceToken)
+            .Distinct(StringComparer.Ordinal).ToArray();
+        foreach (var token in tokens)
         {
-            // Staging and release share the publisher gate. Each member gives up its claim, but only the final
-            // claimant unlinks the bytes. If interrupted between unlink and mark, the unlink is safe to retry.
-            if (!await state.HasOtherPayloadOwnerAsync(group.Draft.GroupId, group.Draft.RevisionId, member, cancellationToken)
+            // Staging and release share the publisher gate. All claims from this revision settle together after unlink.
+            if (!await state.HasOtherPayloadOwnerAsync(group.Draft.GroupId, group.Draft.RevisionId, token, cancellationToken)
                 .ConfigureAwait(false))
-            {
-                await payloads.ReleaseAsync(member.Draft.SourceToken, cancellationToken).ConfigureAwait(false);
-            }
-            await state.MarkReleasedAsync(group.Draft.GroupId, group.Draft.RevisionId, member.Ordinal, cancellationToken).ConfigureAwait(false);
+                await payloads.ReleaseAsync(token, cancellationToken).ConfigureAwait(false);
         }
+        if (tokens.Length > 0)
+            await state.MarkReleasedAsync(group.Draft.GroupId, group.Draft.RevisionId, cancellationToken).ConfigureAwait(false);
         if (group.ManifestSha256 is { } sha)
         {
             spool.Delete(SiloObjectSpool.NameOf(sha));

@@ -13,13 +13,18 @@ internal static partial class PathPrograms
 
     internal sealed record Locations(string UserBin, string SharedBin, string MachineInstaller)
     {
-        internal static Locations For(InstallationPaths paths, string productionRoot)
+        internal static Locations For(InstallationPaths paths, string productionRoot, string? userProfile = null, string? sharedBin = null)
             => paths.ProductRoot == productionRoot
-                ? new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"),
-                    "/usr/local/bin", SystemInstaller)
-                : new(Path.Combine(paths.ProductRoot, "programs", "home", ".local", "bin"),
-                    Path.Combine(paths.ProductRoot, "programs", "usr", "local", "bin"),
-                    Path.Combine(paths.ProductRoot, "programs", "usr", "local", "sbin", "hvo-sky-install"));
+                ? Production(Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"), sharedBin)
+                : Isolated(paths.ProductRoot);
+
+        internal static Locations Production(string userBin, string? sharedBin = null)
+            => new(userBin, sharedBin ?? "/usr/local/bin", SystemInstaller);
+
+        internal static Locations Isolated(string root)
+            => new(Path.Combine(root, "programs", "home", ".local", "bin"),
+                Path.Combine(root, "programs", "usr", "local", "bin"),
+                Path.Combine(root, "programs", "usr", "local", "sbin", "hvo-sky-install"));
     }
 
     internal static string Runtime => ReleaseAcquirer.HostImageArchitecture() == "amd64" ? "linux-x64" : "linux-arm64";
@@ -323,7 +328,13 @@ internal static partial class PathPrograms
         if (!File.Exists(path)) return null;
         await using var stream = SafeFileSystem.OpenOwnerFileRead(path);
         var set = await JsonSerializer.DeserializeAsync(stream, DeploymentJsonContext.Default.PathProgramSet, cancellationToken).ConfigureAwait(false);
+        return ValidateSet(set, locations);
+    }
+
+    private static PathProgramSet ValidateSet(PathProgramSet? set, Locations? locations)
+    {
         if (set is null || set.SchemaVersion != 1 || !ProductVersion.IsValid(set.Version) || set.Programs is null || set.Programs.Count != 3 ||
+            set.Programs.Any(static program => program is null || program.Sha256 is null || program.Target is null) ||
             set.Programs.Select(static program => program.Target).Distinct(StringComparer.Ordinal).Count() != 3 ||
             set.Programs.Count(static program => program.Name == "hvo-sky") != 1 ||
             set.Programs.Any(program => program.Name is not ("hvo-sky" or "hvo-sky-install") ||

@@ -791,7 +791,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.complete == 'false' && needs.changes.outputs.cameraagent == 'true'
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       UNIT_FILTER: TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance
       INTEGRATION_FILTER: TestCategory=Integration&TestCategory!=Soak&TestCategory!=Manual&TestCategory!=External&TestCategory!=Hardware

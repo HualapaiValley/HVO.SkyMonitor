@@ -57,15 +57,10 @@ internal sealed class CaptureHostContext(
         }
         catch
         {
-            if (await GetPublicationStateOrUnknownAsync(submission).ConfigureAwait(false) ==
-                RawCapturePublicationState.DefinitelyNotCommitted)
-                await TryDeleteCaptureOwnedStageAsync(submission).ConfigureAwait(false);
+            await HandleFailedPublicationAsync(submission).ConfigureAwait(false);
             throw;
         }
-        finally
-        {
-            await ResolvePendingStageAsync(submission).ConfigureAwait(false);
-        }
+        await ResolvePendingStageAsync(submission).ConfigureAwait(false);
 
         if (environmentalTriggers is not null)
             await environmentalTriggers.AfterCaptureAsync(receipt, submission, cancellationToken).ConfigureAwait(false);
@@ -132,10 +127,7 @@ internal sealed class CaptureHostContext(
         }
         catch
         {
-            var publicationState = await GetPublicationStateOrUnknownAsync(submission).ConfigureAwait(false);
-            if (publicationState == RawCapturePublicationState.DefinitelyNotCommitted)
-                await TryDeleteCaptureOwnedStageAsync(submission).ConfigureAwait(false);
-            await ResolvePendingStageAsync(submission).ConfigureAwait(false);
+            await HandleFailedPublicationAsync(submission).ConfigureAwait(false);
             throw;
         }
         await ResolvePendingStageAsync(submission).ConfigureAwait(false);
@@ -183,6 +175,22 @@ internal sealed class CaptureHostContext(
         _ => "analysis-unavailable"
     };
 
+    private async ValueTask HandleFailedPublicationAsync(CaptureLoopSubmission submission)
+    {
+        var publication = await GetPublicationStateOrUnknownAsync(submission).ConfigureAwait(false);
+        if (publication == RawCapturePublicationState.Unknown)
+        {
+            // The sidecar may still become a durable owner. Transfer this registration to raw recovery.
+            if (projectedSceneLifecycle is not null && TryGetStageKey(submission) is { } key &&
+                _rawCaptureIngress is RawCaptureIngress ingress)
+                ingress.DeferStageResolution(projectedSceneLifecycle, key);
+            return;
+        }
+        await ResolvePendingStageAsync(submission).ConfigureAwait(false);
+        if (publication == RawCapturePublicationState.DefinitelyNotCommitted)
+            await CleanupUnpublishedStageAsync(submission).ConfigureAwait(false);
+    }
+
     private ValueTask ResolvePendingStageAsync(CaptureLoopSubmission submission)
         => projectedSceneLifecycle is not null && TryGetStageKey(submission) is { } stageKey
             ? projectedSceneLifecycle.ResolvePendingAsync(stageKey)
@@ -213,10 +221,17 @@ internal sealed class CaptureHostContext(
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Best-effort cleanup must preserve the original raw publication exception.")]
-    private async ValueTask TryDeleteCaptureOwnedStageAsync(CaptureLoopSubmission submission)
+    private async ValueTask CleanupUnpublishedStageAsync(CaptureLoopSubmission submission)
     {
         if (projectedSceneStaging is null || TryGetStageKey(submission) is not { } stageKey)
             return;
+        if (projectedSceneLifecycle is not null)
+        {
+            // A failed submission may share its stage with another in-flight or durable capture.
+            // Reconciliation checks all owners after this submission's registration is resolved.
+            projectedSceneLifecycle.RequestReconciliation();
+            return;
+        }
         try
         {
             await projectedSceneStaging.DeleteAsync(stageKey, CancellationToken.None).ConfigureAwait(false);

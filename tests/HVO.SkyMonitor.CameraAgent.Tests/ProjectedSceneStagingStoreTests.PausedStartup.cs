@@ -116,7 +116,8 @@ public sealed partial class ProjectedSceneStagingStoreTests
         using var ownedTelemetry = telemetry;
         await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
         await admission.ResumeAsync("startup-wait-resume", null, "test", null, CancellationToken.None).ConfigureAwait(false);
-        var stageLease = await lifecycle.AcquireReconciliationLeaseAsync(CancellationToken.None).ConfigureAwait(false);
+        var stageLease = await lifecycle.AcquireReconciliationLeaseAsync(
+                _ => ValueTask.FromResult<IReadOnlySet<string>>(new HashSet<string>()), CancellationToken.None).ConfigureAwait(false);
         var initialization = ingress.InitializeAsync(CancellationToken.None).AsTask();
         Task? pause = null;
         try
@@ -129,7 +130,7 @@ public sealed partial class ProjectedSceneStagingStoreTests
         }
         finally
         {
-            stageLease.Dispose();
+            stageLease!.Dispose();
             await initialization.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             if (pause is not null) await pause.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }

@@ -104,7 +104,8 @@ internal sealed record CaptureLaneBacklog(
     long QuarantineCount,
     int PressureLevel = 0,
     IReadOnlyList<CaptureLanePendingCapture>? PendingCaptures = null,
-    CaptureLaneActiveBacklog? ActiveWork = null);
+    CaptureLaneActiveBacklog? ActiveWork = null,
+    DateTimeOffset? OldestUnstartedLiveUtc = null);
 
 /// <summary>Pending, leased and retry-wait work only; quarantine remains a separate admission blocker.</summary>
 internal sealed record CaptureLaneActiveBacklog(long Count, long Bytes, DateTimeOffset? OldestUtc);

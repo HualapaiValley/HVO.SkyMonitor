@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using HVO.SkyMonitor.CameraAgent.Common.Logging;
@@ -25,6 +26,8 @@ internal sealed class ProjectedSceneStageReconciliationService(
             await Task.Delay(TimeSpan.FromSeconds(1), timeProvider, stoppingToken).ConfigureAwait(false);
         while (!stoppingToken.IsCancellationRequested)
         {
+            lifecycle.ConsumeReconciliationRequest();
+            var passStarted = timeProvider.GetTimestamp();
             ProjectedSceneStageReconciliationResult? result;
             try
             {
@@ -34,7 +37,7 @@ internal sealed class ProjectedSceneStageReconciliationService(
             {
                 break;
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or SqliteException)
             {
                 logger.ProjectedSceneStageReconciliationFailed(exception);
                 result = new(0, 0, 1);
@@ -54,8 +57,13 @@ internal sealed class ProjectedSceneStageReconciliationService(
             }
             else
             {
-                await Task.Delay(result.BacklogCount > 0 ? BacklogDelay : PeriodicDelay, timeProvider, stoppingToken)
-                    .ConfigureAwait(false);
+                await lifecycle.WaitForReconciliationRequestAsync(
+                    result.BacklogCount > 0 ? BacklogDelay : PeriodicDelay, timeProvider, stoppingToken).ConfigureAwait(false);
+                // A burst of settlements or capacity failures needs one pass. Leave admission a chance
+                // to run between passes even when the signal never goes idle.
+                var remaining = BacklogDelay - timeProvider.GetElapsedTime(passStarted);
+                if (remaining > TimeSpan.Zero)
+                    await Task.Delay(remaining, timeProvider, stoppingToken).ConfigureAwait(false);
             }
         }
     }
@@ -79,11 +87,10 @@ internal sealed class ProjectedSceneStageReconciliationService(
         var passToken = interruption.Token;
         try
         {
-            using var lease = await lifecycle.AcquireReconciliationLeaseAsync(passToken).ConfigureAwait(false);
-            var owned = await ownerProvider.GetOwnedStageKeysAsync(passToken).ConfigureAwait(false);
-            var protectedKeys = new HashSet<string>(owned, StringComparer.Ordinal);
-            protectedKeys.UnionWith(lease.PendingStageKeys);
-            var result = await reconciler.ReconcileAsync(protectedKeys, cancellationToken, maintenance.InterruptionToken).ConfigureAwait(false);
+            using var lease = await lifecycle.AcquireReconciliationLeaseAsync(
+                ownerProvider.GetOwnedStageKeysAsync, passToken).ConfigureAwait(false);
+            if (lease is null) return new(0, 0, 1);
+            var result = await reconciler.ReconcileAsync(lease.ProtectedStageKeys, cancellationToken, maintenance.InterruptionToken).ConfigureAwait(false);
             telemetry.RecordProjectedSceneReconciliation(result);
             state.SetProjectedSceneBacklog(result.BacklogCount);
             return result;

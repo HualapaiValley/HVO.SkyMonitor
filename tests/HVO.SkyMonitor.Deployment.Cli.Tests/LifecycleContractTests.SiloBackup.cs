@@ -252,17 +252,29 @@ public sealed partial class LifecycleContractTests
         }
     }
 
+    private static void AdmitBaselineCapture(string raw, DateTimeOffset admitted, long sequence)
+        => ExecuteSql(raw, FormattableString.Invariant($"""
+            INSERT INTO raw_capture_assignments VALUES ('capture-{sequence}', 'artifact-{sequence}', 'agent', {sequence});
+            INSERT INTO raw_captures (capture_id, raw_artifact_id, agent_id, capture_sequence, descriptor_sha256,
+                manifest_sha256, payload_sha256, payload_length, payload_relative_path, sidecar_relative_path,
+                manifest_json, exposure_started_unix_ms, durable_ingress_unix_ms, committed_unix_ms, state)
+            VALUES ('capture-{sequence}', 'artifact-{sequence}', 'agent', {sequence}, '{sequence:x64}', hex(zeroblob(32)),
+                hex(zeroblob(32)), 0, 'payload-{sequence}', 'sidecar-{sequence}', x'7b7d', 1, {admitted.ToUnixTimeMilliseconds()},
+                {admitted.ToUnixTimeMilliseconds()}, 'committed');
+            """));
+
     private static async Task<BackupRecord> SealSiloFixtureAsync(
-        LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token, bool rotated = false)
+        LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token,
+        bool rotated = false, bool baselineIngress = false)
     {
-        var record = await WriteSiloFixturePartialAsync(fixture, vault, admittedSequence, token, rotated);
+        var record = await WriteSiloFixturePartialAsync(fixture, vault, admittedSequence, token, rotated, baselineIngress: baselineIngress);
         await vault.CommitAsync(record, token);
         return record;
     }
 
     private static async Task<BackupRecord> WriteSiloFixturePartialAsync(
         LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token,
-        bool rotated = false, LifecycleOperationState? pending = null, long highestCaptureSequence = 50)
+        bool rotated = false, LifecycleOperationState? pending = null, long highestCaptureSequence = 50, bool baselineIngress = false)
     {
         var now = pending?.StartedUtc ?? DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var operation = pending?.OperationId ?? Guid.NewGuid();
@@ -304,7 +316,9 @@ public sealed partial class LifecycleContractTests
         }
         var raw = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot);
         Directory.CreateDirectory(Path.GetDirectoryName(raw)!);
-        if (!File.Exists(raw))
+        if (baselineIngress)
+            AdmitBaselineCapture(raw, now.AddSeconds(-1), admittedSequence);
+        else if (!File.Exists(raw))
         {
             using var sqlite = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = raw, Pooling = false }.ToString());
             await sqlite.OpenAsync(token);
