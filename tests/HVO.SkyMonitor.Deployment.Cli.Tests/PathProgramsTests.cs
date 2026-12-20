@@ -353,6 +353,7 @@ public sealed class PathProgramsTests
     [DataRow("cache-after-recovery")]
     [DataRow("untrusted-folder")]
     [DataRow("untrusted-production-home")]
+    [DataRow("untrusted-production-shared")]
     [DataRow("linked-target")]
     [DataRow("changed-target")]
     [DataRow("unowned-previous")]
@@ -396,7 +397,7 @@ public sealed class PathProgramsTests
             "linked-home" or "file-home" or "unsearchable-home" => PathPrograms.Locations.Production(Path.Combine(home, ".local", "bin")),
             _ => from
         };
-        var shared = scenario is "shared" or "foreign-home-shared" or "mixed-homes";
+        var shared = scenario is "shared" or "foreign-home-shared" or "mixed-homes" or "untrusted-production-shared";
         var stage = Path.Combine(target.OperationsRoot, "stage");
         var instance = Path.Combine(stage, "instance");
         var directory = Path.Combine(instance, "state", "deployment");
@@ -453,15 +454,17 @@ public sealed class PathProgramsTests
             inventory.Add(new(BackupArchive.InstancePrefix + Path.GetRelativePath(instance, file), BackupArchiveEntry.FileType,
                 "0600", new FileInfo(file).Length, await PathPrograms.HashAsync(file, token)));
 
-        if (scenario == "untrusted-production-home")
+        if (scenario is "untrusted-production-home" or "untrusted-production-shared")
         {
             using var accounts = new PathProgramAccountScope(privateGroup: false);
-            var local = Directory.CreateDirectory(Path.Combine(userProfile, ".local")).FullName;
-            File.SetUnixFileMode(local, PathPrograms.ProgramMode | UnixFileMode.GroupWrite);
+            var sharedBin = Path.Combine(source.Root, "shared-bin");
+            var folder = shared ? sharedBin : Path.Combine(userProfile, ".local");
+            Directory.CreateDirectory(folder);
+            File.SetUnixFileMode(folder, PathPrograms.ProgramMode | UnixFileMode.GroupWrite);
             var refusal = await Assert.ThrowsExactlyAsync<InstallerException>(() => PathPrograms.PlanRecoveryAsync(
-                stage, instance, source.Manifest, target, target.ProductRoot, resolvedId, inventory, token, userProfile));
+                stage, instance, source.Manifest, target, target.ProductRoot, resolvedId, inventory, token, userProfile, sharedBin));
             Assert.IsTrue(refusal.IsRefusal);
-            StringAssert.Contains(refusal.Message, $"PATH program folder '{local}'", StringComparison.Ordinal);
+            StringAssert.Contains(refusal.Message, $"PATH program folder '{folder}'", StringComparison.Ordinal);
             Assert.IsTrue(File.Exists(current));
             Assert.IsFalse(Directory.Exists(target.InstanceRoot));
             return;
