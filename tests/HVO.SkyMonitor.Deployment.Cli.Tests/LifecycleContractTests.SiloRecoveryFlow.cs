@@ -135,19 +135,19 @@ public sealed partial class LifecycleContractTests
     }
 
     private static async Task<(string[] Source, string[] Destination)> RecordProductionTargetsAsync(
-        LifecycleFixture fixture, string scenario, string foreignBin, string userProfile)
+        LifecycleFixture fixture, string scenario, string foreignBin, string userProfile, string destinationSharedBin)
     {
         // Keep publication inside the fixture. Only the two archived records name host paths.
         var locations = PathPrograms.Locations.Production(Path.Combine(userProfile, ".local", "bin"));
         var sourceBin = scenario == "production-roots" ? locations.UserBin : foreignBin;
         if (scenario != "production-roots")
             Assert.AreNotEqual(locations.UserBin, sourceBin);
-        string[] Targets(string bin) =>
+        string[] Targets(string bin, string sharedBin) =>
         [
-            Path.Combine(scenario == "production-foreign-shared" ? locations.SharedBin : bin, "hvo-sky"),
+            Path.Combine(scenario == "production-foreign-shared" ? sharedBin : bin, "hvo-sky"),
             Path.Combine(bin, "hvo-sky-install"), locations.MachineInstaller
         ];
-        var targets = Targets(sourceBin);
+        var targets = Targets(sourceBin, locations.SharedBin);
         var image = $"path-programs-{fixture.Manifest.Image.ImageId[7..]}.json";
         foreach (var name in new[] { PathPrograms.RecordName, image })
         {
@@ -157,7 +157,7 @@ public sealed partial class LifecycleContractTests
             await SafeFileSystem.WriteJsonAtomicAsync(file, set with { Programs = programs },
                 DeploymentJsonContext.Default.PathProgramSet, CancellationToken.None);
         }
-        return (targets, Targets(locations.UserBin));
+        return (targets, Targets(locations.UserBin, destinationSharedBin));
     }
 
     private static async Task<InstanceManifest> UpgradeWithoutReleaseAsync(LifecycleFixture fixture, ReleaseFixture release)
@@ -372,11 +372,12 @@ public sealed partial class LifecycleContractTests
         if (contradictory)
             await ContradictActiveSetAsync(fixture, programScenario!);
         var productionRoots = programScenario?.StartsWith("production-", StringComparison.Ordinal) == true;
-        // Activation only plans these paths. Use an absent home directly under / so neither
-        // the runner's .local nor a world-writable temporary ancestor participates in trust checks.
+        // Keep the archived shared role at /usr/local/bin. Plan both destination bins under
+        // absent paths so trust checks reach / without depending on the runner's bins or /tmp.
         var userProfile = productionRoots ? $"/hvo-recovery-{Guid.NewGuid():N}" : null;
-        (string[] sourceTargets, string[] destinationTargets) = userProfile is not null
-            ? await RecordProductionTargetsAsync(fixture, programScenario!, foreignBin, userProfile) : ([], []);
+        var sharedBin = productionRoots ? $"/hvo-shared-{Guid.NewGuid():N}/bin" : null;
+        (string[] sourceTargets, string[] destinationTargets) = userProfile is not null && sharedBin is not null
+            ? await RecordProductionTargetsAsync(fixture, programScenario!, foreignBin, userProfile, sharedBin) : ([], []);
         var hostTargets = sourceTargets.Union(destinationTargets).ToArray();
         var hostBefore = hostTargets.Select(NativeLinux.TryGetNodeIdentity).ToArray();
         var publicationId = manifest.Image.ImageId;
@@ -826,7 +827,7 @@ public sealed partial class LifecycleContractTests
                     Assert.AreEqual(target.CatalogRoot, paths.CatalogRoot);
                     Assert.AreEqual(manifest.Catalog with { InstallRoot = target.CatalogRoot }, catalog);
                 }, installRecord: productionRoots ? InstallRecordLocation.For(target.ProductRoot, InstallRequest.DefaultProductRoot) : null,
-                userProfile: userProfile);
+                userProfile: userProfile, sharedBin: sharedBin);
 
             async Task CheckDetachedModelsAsync()
             {

@@ -13,12 +13,13 @@ internal static partial class PathPrograms
 
     internal sealed record Locations(string UserBin, string SharedBin, string MachineInstaller)
     {
-        internal static Locations For(InstallationPaths paths, string productionRoot, string? userProfile = null)
+        internal static Locations For(InstallationPaths paths, string productionRoot, string? userProfile = null, string? sharedBin = null)
             => paths.ProductRoot == productionRoot
-                ? Production(Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"))
+                ? Production(Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"), sharedBin)
                 : Isolated(paths.ProductRoot);
 
-        internal static Locations Production(string userBin) => new(userBin, "/usr/local/bin", SystemInstaller);
+        internal static Locations Production(string userBin, string? sharedBin = null)
+            => new(userBin, sharedBin ?? "/usr/local/bin", SystemInstaller);
 
         internal static Locations Isolated(string root)
             => new(Path.Combine(root, "programs", "home", ".local", "bin"),

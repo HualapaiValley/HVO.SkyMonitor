@@ -22,7 +22,7 @@ internal sealed partial class CameraAgentLifecycleManager
         SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken,
         Func<Uri, IOwnerBootstrapClient>? ownerClientFactory = null, Func<Uri, SiloFirstBootClient>? pauseClientFactory = null,
         Action<InstallationPaths, CatalogInstallationIdentity>? validateCatalog = null, InstallRecordLocation? installRecord = null,
-        string? userProfile = null)
+        string? userProfile = null, string? sharedBin = null)
     {
         var started = Stopwatch.GetTimestamp();
         var captured = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -399,7 +399,7 @@ internal sealed partial class CameraAgentLifecycleManager
 
         Task<PathPrograms.RecoveryPlan> PlanProgramsAsync(string instance) =>
             PathPrograms.PlanRecoveryAsync(stage, instance, retainedManifest, paths, request.ProductionProductRoot,
-                applicationImage.ImageId, archive.Entries, cancellationToken, userProfile);
+                applicationImage.ImageId, archive.Entries, cancellationToken, userProfile, sharedBin);
 
         string RebindEnvironment(string environment, bool rollback)
         {
