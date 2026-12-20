@@ -69,6 +69,11 @@ UNIT_SKIP_ALLOWLIST = {
     ("HVO.SkyMonitor.Deployment.Cli.Tests.LifecycleContractTests."
      "PublicOpenNgcBundleInstallsAndSelectsThroughTheCatalogCommands"):
         (("",), "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE for temporary public-source artifact evidence."),
+    ("HVO.SkyMonitor.Deployment.Cli.Tests.LifecycleContractTests."
+     "SiloReplacementAllowsNormalUninstallAfterCatalogRollback"):
+        ((' ("revisit-evicted")', ' ("revisit-retained")',
+          ' ("revisit-evicted-then-next")', ' ("revisit-retained-then-next")'),
+         "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE for the OpenNGC lifecycle."),
     f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite":
         (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
     f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcLimitsReRunKeepsTheStartedMountAndRemainsIdempotent":
