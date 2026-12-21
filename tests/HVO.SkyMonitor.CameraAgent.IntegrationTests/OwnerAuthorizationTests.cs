@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Deployment;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
@@ -1322,6 +1323,13 @@ public sealed class OwnerAuthorizationTests
     [DataRow("calibration/bundles/activate")]
     [DataRow("calibration/bundles/rollback")]
     [DataRow("deployment-location/manual")]
+    [DataRow("processing-graphs/revisions")]
+    [DataRow("processing-graphs/revisions/activate")]
+    [DataRow("processing-graphs/revisions/rollback")]
+    [DataRow("processing-graphs/revisions/validate")]
+    [DataRow("processing-graphs/revisions/retire")]
+    [DataRow("processing-graphs/replays")]
+    [DataRow("processing-graphs/executions/cancel")]
     public async Task LocalIdentityRequiresAntiforgeryForJsonMutationAsync(string operation)
     {
         ArgumentNullException.ThrowIfNull(operation);
@@ -1386,7 +1394,7 @@ public sealed class OwnerAuthorizationTests
                 });
             });
 
-    internal sealed record Mutation(string Route, object Body)
+    internal sealed record Mutation(string Route, object Body, HttpStatusCode Success = HttpStatusCode.OK)
     {
         private readonly string key = $"mutation-{Guid.NewGuid():N}";
 
@@ -1408,7 +1416,7 @@ public sealed class OwnerAuthorizationTests
         {
             using var response = await SendAsync(client, token).ConfigureAwait(false);
             var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, $"{Route}: {json}");
+            Assert.AreEqual(Success, response.StatusCode, $"{Route}: {json}");
             return JsonSerializer.Deserialize<JsonElement>(json);
         }
 
@@ -1466,16 +1474,32 @@ public sealed class OwnerAuthorizationTests
             }.ToString());
             connection.Open();
             using var query = connection.CreateCommand();
-            query.CommandText = """
-                SELECT json_array(
-                    (SELECT version FROM capture_control_state),
-                    (SELECT version FROM capture_schedule_state),
-                    (SELECT version FROM calibration_library_state),
-                    (SELECT json_group_array(json_array(job_id, state, phase) ORDER BY job_id) FROM calibration_acquisition_jobs)),
-                    EXISTS(SELECT 1 FROM capture_control_commands WHERE idempotency_key = $key
-                           UNION ALL SELECT 1 FROM capture_schedule_commands WHERE idempotency_key = $key
-                           UNION ALL SELECT 1 FROM calibration_library_commands WHERE idempotency_key = $key);
-                """;
+            if (Route.StartsWith("processing-graphs/", StringComparison.Ordinal))
+            {
+                query.CommandText = """
+                    SELECT json_array(
+                        (SELECT json_array(state_version, active_revision_id) FROM processing_graph_registry_state),
+                        (SELECT json_group_array(json_array(revision_id, lifecycle) ORDER BY revision_id)
+                         FROM processing_graph_revisions),
+                        (SELECT json_group_array(json_array(execution_id, status, cancellation_requested) ORDER BY execution_id)
+                         FROM processing_executions WHERE execution_class = 'Replay'),
+                        (SELECT json_group_array(json_array(execution_id, state) ORDER BY execution_id) FROM processing_replay_work)),
+                        EXISTS(SELECT 1 FROM processing_graph_commands WHERE idempotency_key = $key);
+                    """;
+            }
+            else
+            {
+                query.CommandText = """
+                    SELECT json_array(
+                        (SELECT version FROM capture_control_state),
+                        (SELECT version FROM capture_schedule_state),
+                        (SELECT version FROM calibration_library_state),
+                        (SELECT json_group_array(json_array(job_id, state, phase) ORDER BY job_id) FROM calibration_acquisition_jobs)),
+                        EXISTS(SELECT 1 FROM capture_control_commands WHERE idempotency_key = $key
+                               UNION ALL SELECT 1 FROM capture_schedule_commands WHERE idempotency_key = $key
+                               UNION ALL SELECT 1 FROM calibration_library_commands WHERE idempotency_key = $key);
+                    """;
+            }
             query.Parameters.AddWithValue("$key", key);
             using var reader = query.ExecuteReader();
             Assert.IsTrue(reader.Read());
@@ -1491,6 +1515,8 @@ public sealed class OwnerAuthorizationTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         _ = await services.GetRequiredService<ICameraAgentConfigurationAccessor>()
             .WaitForConfigurationAsync(deadline.Token).ConfigureAwait(false);
+        if (operation.StartsWith("processing-graphs/", StringComparison.Ordinal))
+            return await PrepareGraphAsync(operation, services, client, token, deadline.Token).ConfigureAwait(false);
         if (operation == "deployment-location/manual")
         {
             var manual = services.GetRequiredService<IDeploymentLocationStore>().Manual;
@@ -1518,6 +1544,47 @@ public sealed class OwnerAuthorizationTests
             return await PrepareScheduleAsync(operation, client, token).ConfigureAwait(false);
         return await PrepareCalibrationAsync(operation, client, token,
             services.GetRequiredService<SqliteCalibrationLibraryStore>()).ConfigureAwait(false);
+    }
+
+    private static async Task<Mutation> PrepareGraphAsync(string operation, IServiceProvider services,
+        HttpClient client, string? token, CancellationToken cancellationToken)
+    {
+        const string revisions = "processing-graphs/revisions";
+        var graphs = services.GetRequiredService<IProcessingGraphOperations>();
+        var registry = await graphs.GetRegistryAsync(cancellationToken).ConfigureAwait(false);
+        var original = registry.ActiveRevisionId;
+        if (operation is "processing-graphs/replays" or "processing-graphs/executions/cancel")
+        {
+            // Keep the submitted replay pending so cancellation never races the background worker.
+            await services.GetRequiredService<ProcessingReplayWorker>().StopAsync(cancellationToken).ConfigureAwait(false);
+            ProcessingGraphExecutionState? source;
+            while ((source = (await graphs.ReadExecutionsAsync(ProcessingGraphExecutionClass.Live, 64, cancellationToken)
+                .ConfigureAwait(false)).FirstOrDefault(item => item.Status == ProcessingGraphExecutionStatus.Completed)) is null)
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            var submit = new Mutation("processing-graphs/replays",
+                new { source.CaptureId, source.PrimaryArtifactId, graphRevisionId = original }, HttpStatusCode.Accepted);
+            if (operation == submit.Route) return submit;
+            var replay = await submit.ApplyAsync(client, token).ConfigureAwait(false);
+            var executionId = replay.GetProperty("execution").GetProperty("executionId").GetGuid();
+            return new($"processing-graphs/executions/{executionId}/cancel", new { reason = "operator verification" });
+        }
+
+        var pipeline = await graphs.ReadRevisionPipelineAsync(original, cancellationToken).ConfigureAwait(false);
+        Assert.IsNotNull(pipeline);
+        var create = new Mutation(revisions, new { name = "operator-verification", revision = "1", pipeline });
+        if (operation == revisions) return create;
+        var draft = await create.ApplyAsync(client, token).ConfigureAwait(false);
+        var revisionId = draft.GetProperty("revisionId").GetString();
+        var validate = new Mutation($"{revisions}/{revisionId}/validate", new { reason = "operator verification" });
+        if (operation == revisions + "/validate") return validate;
+        await validate.ApplyAsync(client, token).ConfigureAwait(false);
+        var expectedVersion = (await graphs.GetRegistryAsync(cancellationToken).ConfigureAwait(false)).StateVersion;
+        if (operation == revisions + "/retire") return new($"{revisions}/{revisionId}/retire", new { expectedVersion });
+        var activate = new Mutation($"{revisions}/{revisionId}/activate", new { expectedVersion });
+        if (operation == revisions + "/activate") return activate;
+        Assert.AreEqual(revisions + "/rollback", operation);
+        var active = await activate.ApplyAsync(client, token).ConfigureAwait(false);
+        return new($"{revisions}/{original}/rollback", new { expectedVersion = active.GetProperty("stateVersion").GetInt64() });
     }
 
     private static async Task<Mutation> PrepareScheduleAsync(string operation, HttpClient client, string? token)

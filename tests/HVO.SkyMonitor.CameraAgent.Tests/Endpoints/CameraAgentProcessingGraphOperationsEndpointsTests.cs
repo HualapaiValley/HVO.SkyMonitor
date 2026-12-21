@@ -91,6 +91,36 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
     }
 
     [TestMethod]
+    [DataRow("CreateCameraAgentProcessingGraphRevision")]
+    [DataRow("ActivateCameraAgentProcessingGraphRevision")]
+    [DataRow("RollbackCameraAgentProcessingGraphRevision")]
+    [DataRow("ValidateCameraAgentProcessingGraphRevision")]
+    [DataRow("RetireCameraAgentProcessingGraphRevision")]
+    [DataRow("SubmitCameraAgentProcessingReplay")]
+    [DataRow("CancelCameraAgentProcessingReplay")]
+    public async Task MissingAntiforgeryFeatureRejectsSessionBeforeCallingOperations(string endpointName)
+    {
+        var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
+        await using var app = CreateApp(operations.Object, Mock.Of<ICameraAgentArtifactService>());
+        var revisionId = new string('a', 64);
+        object request = endpointName switch
+        {
+            "CreateCameraAgentProcessingGraphRevision" => new { name = "test", revision = "1", pipeline = CapturePipelineConfig.Empty },
+            "SubmitCameraAgentProcessingReplay" => new { captureId = Guid.NewGuid(), graphRevisionId = revisionId },
+            "CancelCameraAgentProcessingReplay" => new { reason = "cancel" },
+            _ => new { expectedVersion = 1, reason = "test" }
+        };
+        var (status, body) = await InvokeForBodyAsync(app, endpointName, HttpMethods.Post, request,
+            new() { ["revisionId"] = revisionId, ["executionId"] = Guid.NewGuid().ToString() },
+            idempotencyKey: Guid.NewGuid().ToString("N"), antiforgeryValidated: false).ConfigureAwait(false);
+
+        Assert.AreEqual(StatusCodes.Status400BadRequest, status);
+        using var problem = JsonDocument.Parse(body);
+        Assert.AreEqual("The processing graph command is invalid.", problem.RootElement.GetProperty("title").GetString());
+        operations.VerifyNoOtherCalls();
+    }
+
+    [TestMethod]
     [DataRow("ActivateCameraAgentProcessingGraphRevision")]
     [DataRow("RollbackCameraAgentProcessingGraphRevision")]
     [DataRow("SubmitCameraAgentProcessingReplay")]
@@ -110,7 +140,7 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
         var request = new { expectedVersion = 1, captureId = Guid.NewGuid(), graphRevisionId = "revision-old" };
 
         var (status, body) = await InvokeForBodyAsync(app, endpointName, HttpMethods.Post, request,
-            new() { ["revisionId"] = "revision-old" }).ConfigureAwait(false);
+            new() { ["revisionId"] = "revision-old" }, antiforgeryValidated: true).ConfigureAwait(false);
 
         Assert.AreEqual(StatusCodes.Status409Conflict, status);
         using var problem = JsonDocument.Parse(body);
@@ -296,7 +326,7 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
         })
         {
             var (status, responseBody) = await InvokeForBodyAsync(
-                app, "CreateCameraAgentProcessingGraphRevision", HttpMethods.Post, body).ConfigureAwait(false);
+                app, "CreateCameraAgentProcessingGraphRevision", HttpMethods.Post, body, antiforgeryValidated: true).ConfigureAwait(false);
             Assert.AreEqual(expected, status);
             Assert.DoesNotContain("secret", responseBody, StringComparison.Ordinal);
         }
@@ -424,6 +454,8 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             User = user ?? CreateUser()
         };
         context.Request.Method = method;
+        if (endpoint.Metadata.GetMetadata<IAntiforgeryMetadata>()?.RequiresValidation == true)
+            context.Features.Set(Mock.Of<IAntiforgeryValidationFeature>(feature => feature.IsValid));
         if (string.Equals(endpointName, "GetCameraAgentProcessingExecutions", StringComparison.Ordinal))
         {
             context.Request.QueryString = new QueryString("?maximumCount=0");
