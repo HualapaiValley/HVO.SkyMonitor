@@ -20,6 +20,167 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed partial class InstallerFlowTests
 {
     [TestMethod]
+    public void RegisteredStackDirectGzipBoundStopsSynchronousReadsAtLimit()
+    {
+        using var source = new MemoryStream([1, 2, 3, 4]);
+        using var bounded = new DockerClient.BoundedReadStream(source, 3);
+        var buffer = new byte[4];
+        Assert.AreEqual(1, bounded.ReadByte());
+        Assert.AreEqual(2, bounded.Read(buffer, 0, buffer.Length));
+        Assert.ThrowsExactly<EndOfStreamException>(() => bounded.ReadByte());
+        Assert.AreEqual(3L, source.Position);
+    }
+
+    [TestMethod]
+    public async Task RegisteredStackDirectGzipBoundStopsAsynchronousReadsAtLimit()
+    {
+        using var source = new MemoryStream([1, 2, 3, 4]);
+        using var bounded = new DockerClient.BoundedReadStream(source, 3);
+        var buffer = new byte[4];
+        Assert.AreEqual(1, await bounded.ReadAsync(buffer.AsMemory(0, 1)));
+        Assert.AreEqual(2, await bounded.ReadAsync(buffer));
+        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => bounded.ReadAsync(buffer).AsTask());
+        Assert.AreEqual(3L, source.Position);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(TarEntryFormat.Ustar, 0)]
+    [DataRow(TarEntryFormat.Ustar, 1)]
+    [DataRow(TarEntryFormat.Pax, 0)]
+    [DataRow(TarEntryFormat.Pax, 1)]
+    [DataRow(TarEntryFormat.Gnu, 0)]
+    [DataRow(TarEntryFormat.Gnu, 1)]
+    public async Task RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders(TarEntryFormat format, int over)
+    {
+        var (bytes, hex, configEnd) = GzipProbeArchive(format);
+        var workspace = Directory.CreateTempSubdirectory("hvo-probe-");
+        var originalError = Console.Error;
+        using var error = new StringWriter();
+        try
+        {
+            var path = Path.Combine(workspace.FullName, "camera.tar.gz");
+            await File.WriteAllBytesAsync(path, bytes);
+            var root = Path.Combine(workspace.FullName, "product");
+            var instanceId = Guid.NewGuid();
+            var id = $"sha256:{hex}";
+            var request = SiloRequest(root, RequireCatalogBundle(), instanceId) with
+            {
+                ImageReference = id,
+                ImageArchive = path,
+                ImageArchiveSha256 = Convert.ToHexStringLower(SHA256.HashData(bytes)),
+                StackPreset = "centered-registered-stack",
+                Json = true
+            };
+            using var runner = new SiloInstallerRunner(id, root, instanceId, uncachedDigest: id);
+            var docker = new DockerClient(runner) { DirectArchiveProbeLimit = configEnd - over };
+            var services = ProgramServices.Production with
+            {
+                Parse = _ => new InstallDeploymentCommand(request),
+                Install = async (install, token) =>
+                {
+                    await docker.PrepareDirectStackImageAsync(install, token);
+                    throw new AssertFailedException("The incompatible image was accepted.");
+                },
+                Wizard = null
+            };
+            Console.SetError(error);
+            var exit = await Program.RunAsync(["cameraagent", "install"], services, CancellationToken.None);
+            Assert.AreEqual(3, exit, error.ToString());
+            using var report = JsonDocument.Parse(error.ToString());
+            Assert.AreEqual("refused", report.RootElement.GetProperty("errorCode").GetString());
+            StringAssert.Contains(error.ToString(), "centered-registered-stack", StringComparison.Ordinal);
+            if (over == 0) Assert.IsEmpty(runner.Mutations);
+            else
+            {
+                // The probe is inconclusive. Docker's ordinary post-load label check must still refuse and clean up.
+                Assert.HasCount(2, runner.Mutations);
+                StringAssert.StartsWith(runner.Mutations[0], "image load ", StringComparison.Ordinal);
+                Assert.AreEqual($"image rm --no-prune {id}", runner.Mutations[1]);
+                Assert.IsEmpty(runner.Held);
+            }
+        }
+        finally
+        {
+            Console.SetError(originalError);
+            DeleteRoot(workspace.FullName);
+        }
+    }
+
+    private static (byte[] Bytes, string Hex, long ConfigEnd) GzipProbeArchive(TarEntryFormat format)
+    {
+        var config = """{"architecture":"amd64","os":"linux","config":{"Labels":{}}}"""u8.ToArray();
+        var hex = Convert.ToHexStringLower(SHA256.HashData(config));
+        using var tar = new MemoryStream();
+        long configEnd;
+        using (var writer = new TarWriter(tar, TarEntryFormat.Ustar, leaveOpen: true))
+        {
+            // One payload byte costs a full block. PAX and GNU also emit metadata hidden by GetNextEntryAsync.
+            TarEntry prefix = format switch
+            {
+                TarEntryFormat.Pax => new PaxTarEntry(TarEntryType.RegularFile, new string('p', 150)),
+                TarEntryFormat.Gnu => new GnuTarEntry(TarEntryType.RegularFile, new string('g', 150)),
+                _ => new UstarTarEntry(TarEntryType.RegularFile, "prefix")
+            };
+            using var data = new MemoryStream([1]);
+            prefix.DataStream = data;
+            writer.WriteEntry(prefix);
+            Assert.IsTrue(format == TarEntryFormat.Ustar ? tar.Position == 1024 : tar.Position > 1024);
+            // The last byte needed for a conclusive probe precedes the config's padding and the manifest.
+            configEnd = tar.Position + 512 + config.Length;
+            using var payload = new MemoryStream(config);
+            writer.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, $"{hex}.json") { DataStream = payload });
+            using var manifest = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new[]
+            {
+                new { Config = $"{hex}.json", RepoTags = Array.Empty<string>(), Layers = Array.Empty<string>() }
+            }));
+            writer.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, "manifest.json") { DataStream = manifest });
+        }
+        using var compressed = new MemoryStream();
+        using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+            gzip.Write(tar.GetBuffer(), 0, (int)tar.Length);
+        return (compressed.ToArray(), hex, configEnd);
+    }
+
+    [TestMethod]
+    [DataRow(TarEntryFormat.Ustar)]
+    [DataRow(TarEntryFormat.Pax)]
+    [DataRow(TarEntryFormat.Gnu)]
+    public async Task RegisteredStackDirectGzipProbeStopsInsidePaddingOrMetadata(TarEntryFormat format)
+    {
+        var (bytes, hex, _) = GzipProbeArchive(format);
+        using var archive = new MemoryStream(bytes);
+        var runner = new ScriptedDocker((_, _) => null);
+        // The 514th byte is padding in USTAR and part of the extended header data in PAX and GNU.
+        var docker = new DockerClient(runner) { DirectArchiveProbeLimit = 514 };
+        await docker.CheckDirectArchiveConfigAsync(archive, hex, CancellationToken.None);
+        Assert.IsEmpty(runner.Calls);
+    }
+
+    [TestMethod]
+    public async Task RegisteredStackDirectGzipProbePropagatesCancellationDuringDecompression()
+    {
+        var (bytes, hex, _) = GzipProbeArchive(TarEntryFormat.Pax);
+        using var cancellation = new CancellationTokenSource();
+        using var archive = new CancelDuringGzipRead(bytes, cancellation);
+        var runner = new ScriptedDocker((_, _) => null);
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            new DockerClient(runner).CheckDirectArchiveConfigAsync(archive, hex, cancellation.Token));
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        Assert.IsEmpty(runner.Calls);
+    }
+
+    private sealed class CancelDuringGzipRead(byte[] bytes, CancellationTokenSource source) : MemoryStream(bytes)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await base.ReadAsync(buffer, cancellationToken);
+            if (Position > 2) await source.CancelAsync(); // Past the magic check, inside gzip.
+            return read;
+        }
+    }
+
+    [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task RegisteredStackDirectArchiveRefusesExactUnsupportedConfigWithoutLoading()
     {
@@ -61,7 +222,18 @@ public sealed partial class InstallerFlowTests
     [DataRow(true, true, "post-load")]
     [DataRow(true, false, "tagged")]
     [DataRow(true, false, "collision")]
-    public async Task RegisteredStackDirectArchiveProtectsPreexistingSibling(bool gzip, bool siblingFirst, string scenario)
+    public Task RegisteredStackDirectArchiveProtectsPreexistingSibling(bool gzip, bool siblingFirst, string scenario)
+        => CheckDirectArchiveAsync(gzip, siblingFirst, scenario, json: true, cancel: false);
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public Task RegisteredStackDirectArchivePreservesUntaggedParent(bool json, bool cancel)
+        => CheckDirectArchiveAsync(gzip: true, siblingFirst: false, "parent", json, cancel);
+
+    private static async Task CheckDirectArchiveAsync(bool gzip, bool siblingFirst, string scenario, bool json, bool cancel)
     {
         var bundle = RequireCatalogBundle();
         var workspace = Directory.CreateTempSubdirectory("hvo-stack-");
@@ -73,14 +245,18 @@ public sealed partial class InstallerFlowTests
         {
             var archive = Path.Combine(workspace.FullName, gzip ? "camera.tgz" : "camera.tar");
             var images = new DirectArchiveImages(archive, gzip, siblingFirst, scenario);
-            using var runner = new SiloInstallerRunner(images.RequestedId, root, instanceId) { ArchiveImages = images };
+            using var cancellation = new CancellationTokenSource();
+            using var runner = new SiloInstallerRunner(images.RequestedId, root, instanceId,
+                cancelDuringImport: cancel ? cancellation : null)
+            { ArchiveImages = images };
+            var before = images.Answer(["image", "ls"]).StandardOutput;
             var request = SiloRequest(root, bundle, instanceId) with
             {
                 ImageReference = images.RequestedId,
                 ImageArchive = archive,
                 ImageArchiveSha256 = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(archive))),
                 StackPreset = "centered-registered-stack",
-                Json = true
+                Json = json
             };
             var services = ProgramServices.Production with
             {
@@ -91,13 +267,17 @@ public sealed partial class InstallerFlowTests
                 Wizard = null
             };
             Console.SetError(error);
-            var exit = await Program.RunAsync(["cameraagent", "install"], services, CancellationToken.None);
+            var exit = await Program.RunAsync(["cameraagent", "install"], services, cancellation.Token);
             var diagnostic = error.ToString();
-            using var report = JsonDocument.Parse(diagnostic);
             var early = scenario == "exact";
-            Assert.AreEqual(early ? 3 : 1, exit, diagnostic);
-            Assert.AreEqual(early ? "refused" : "installation-failed", report.RootElement.GetProperty("errorCode").GetString());
-            StringAssert.Contains(diagnostic, early ? "centered-registered-stack" : "docker image ls --all --digests", StringComparison.Ordinal);
+            var expectedExit = scenario switch { "parent" => cancel ? 130 : 3, "exact" => 3, _ => 1 };
+            Assert.AreEqual(expectedExit, exit, diagnostic);
+            if (json)
+            {
+                using var report = JsonDocument.Parse(diagnostic);
+                Assert.AreEqual(exit switch { 3 => "refused", 130 => "canceled", _ => "installation-failed" },
+                    report.RootElement.GetProperty("errorCode").GetString());
+            }
             Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
             Assert.IsFalse(File.Exists(runner.Paths.StatePath));
 
@@ -109,6 +289,23 @@ public sealed partial class InstallerFlowTests
                 return inspect.RootElement[0].GetProperty("Id").GetString();
             }
 
+            if (scenario == "parent")
+            {
+                if (!cancel) StringAssert.Contains(diagnostic, "first-boot pause contract", StringComparison.Ordinal);
+                Assert.HasCount(2, runner.Mutations);
+                StringAssert.StartsWith(runner.Mutations[0], "image load ", StringComparison.Ordinal);
+                Assert.AreEqual($"image rm --no-prune {(cancel ? images.RequestedId : "camera:new")}", runner.Mutations[1]);
+                Assert.IsTrue(runner.Calls.FindLastIndex(args => args is ["image", "ls", ..]) >
+                    runner.Calls.FindLastIndex(args => args is ["image", "rm", ..]));
+                Assert.AreEqual(before, images.Answer(["image", "ls"]).StandardOutput);
+                Assert.IsNotNull(images.ParentId);
+                Assert.AreEqual(images.ParentId, await InspectAsync(images.ParentId));
+                Assert.IsNull(await InspectAsync(images.RequestedId));
+                Assert.IsNull(await InspectAsync("camera:new"));
+                return;
+            }
+
+            StringAssert.Contains(diagnostic, early ? "centered-registered-stack" : "docker image ls --all --digests", StringComparison.Ordinal);
             Assert.AreEqual(images.SiblingId, await InspectAsync(DirectArchiveImages.DigestReference), "Lost the original repository digest.");
             Assert.AreEqual(images.SiblingId, await InspectAsync(images.SiblingId));
             if (early)
@@ -128,7 +325,7 @@ public sealed partial class InstallerFlowTests
                 }
                 StringAssert.Contains(diagnostic, "protect a preexisting Docker image", StringComparison.Ordinal);
                 Assert.HasCount(2, runner.Mutations);
-                Assert.AreEqual("image rm camera:new", runner.Mutations[1]);
+                Assert.AreEqual("image rm --no-prune camera:new", runner.Mutations[1]);
                 Assert.IsTrue(runner.Calls.FindLastIndex(args => args is ["image", "ls", ..]) >
                     runner.Calls.FindLastIndex(args => args is ["image", "rm", ..]), "Docker was not checked after cleanup.");
                 Assert.AreEqual(images.SiblingId, await InspectAsync("camera:extra"));
@@ -152,20 +349,25 @@ public sealed partial class InstallerFlowTests
         private readonly Dictionary<string, string> tags = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> loaded = new(StringComparer.Ordinal);
         private bool digestHeld = true;
+        private bool parentHeld;
+        private readonly Dictionary<string, string> requestedLabels = new(StringComparer.Ordinal);
+        public string? ParentId { get; }
         public string RequestedId { get; }
         public string SiblingId { get; }
 
         public DirectArchiveImages(string path, bool gzip, bool siblingFirst, string scenario)
         {
-            static byte[] Config(string name) => JsonSerializer.SerializeToUtf8Bytes(new
+            static byte[] Config(Dictionary<string, string> labels) => JsonSerializer.SerializeToUtf8Bytes(new
             {
                 architecture = "amd64",
                 os = "linux",
-                config = new { Labels = new { name } },
+                config = new { Labels = labels },
                 rootfs = new { type = "layers", diff_ids = Array.Empty<string>() }
             });
-            var requested = Config("requested");
-            var sibling = Config("sibling");
+            requestedLabels["name"] = "requested";
+            if (scenario == "parent") requestedLabels[CameraConfiguration.StackLabel] = "centered-registered-stack";
+            var requested = Config(requestedLabels);
+            var sibling = Config(new() { ["name"] = "sibling" });
             RequestedId = $"sha256:{Convert.ToHexStringLower(SHA256.HashData(requested))}";
             SiblingId = $"sha256:{Convert.ToHexStringLower(SHA256.HashData(sibling))}";
             if (scenario is "tagged" or "collision") tags["camera:stable"] = SiblingId;
@@ -186,11 +388,23 @@ public sealed partial class InstallerFlowTests
                 manifest.Add(new JsonObject { ["Config"] = configPath, ["RepoTags"] = new JsonArray(tag), ["Layers"] = new JsonArray() });
             }
             void AddSibling() => Add("camera:extra", SiblingId, $"{SiblingId[7..]}.json", sibling);
+            if (scenario == "parent")
+            {
+                // Only an untagged parent is held. The child supports the stack but lacks the first-boot label.
+                digestHeld = false;
+                parentHeld = true;
+                var parent = Config(new() { ["name"] = "parent" });
+                ParentId = $"sha256:{Convert.ToHexStringLower(SHA256.HashData(parent))}";
+                var parentPath = $"{ParentId[7..]}.json";
+                Write(parentPath, parent);
+                manifest.Add(new JsonObject { ["Config"] = parentPath, ["RepoTags"] = null, ["Layers"] = new JsonArray() });
+            }
             if (siblingFirst) AddSibling();
             // A manifest can name a config by a path that does not reveal the image ID to the pre-load probe.
             Add(scenario == "collision" ? "camera:stable" : "camera:new", RequestedId,
-                scenario == "exact" ? $"{RequestedId[7..]}.json" : "requested.json", requested);
-            if (!siblingFirst && scenario != "collision") AddSibling();
+                scenario is "exact" or "parent" ? $"{RequestedId[7..]}.json" : "requested.json", requested);
+            if (ParentId is not null) manifest[^1]!["Parent"] = ParentId;
+            else if (!siblingFirst && scenario != "collision") AddSibling();
             Write("manifest.json", JsonSerializer.SerializeToUtf8Bytes(manifest));
         }
 
@@ -210,20 +424,30 @@ public sealed partial class InstallerFlowTests
                     Tag = pair.Key["camera:".Length..],
                     Digest = pair.Value == SiblingId ? Digest : "<none>"
                 })).ToList();
+                if (parentHeld) rows.Add(LifecycleContractTests.FakeRunner.ListingLine(ParentId!, ParentId!));
                 if (digestHeld && !tags.ContainsValue(SiblingId))
                     rows.Add(LifecycleContractTests.FakeRunner.ListingLine(SiblingId, DigestReference));
                 return ScriptedDocker.Ok(string.Join('\n', rows));
             }
             if (args is ["image", "inspect", var name])
             {
-                var id = digestHeld && (name == DigestReference || name == SiblingId) ? SiblingId :
+                var id = parentHeld && name == ParentId ? ParentId :
+                    digestHeld && (name == DigestReference || name == SiblingId) ? SiblingId :
                     tags.ContainsValue(name) ? name : tags.GetValueOrDefault(name);
                 return id is null ? ScriptedDocker.NoSuch("image", name) :
-                    ScriptedDocker.Ok(JsonSerializer.Serialize(new[] { new { Id = id, Architecture = "amd64", Os = "linux", Config = new { } } }));
+                    ScriptedDocker.Ok(JsonSerializer.Serialize(new[] { new
+                    {
+                        Id = id, Architecture = "amd64", Os = "linux",
+                        Config = new { Labels = id == RequestedId ? requestedLabels : null }
+                    } }));
             }
-            if (args is ["image", "rm", var removed] && tags.Remove(removed, out var removedId))
+            if (args is ["image", "rm", _] or ["image", "rm", "--no-prune", _])
             {
+                // An interrupted load has not reported its tag yet. Docker also accepts the single-tag child by ID.
+                var removed = args[^1] == RequestedId ? "camera:new" : args[^1];
+                if (!tags.Remove(removed, out var removedId)) return ScriptedDocker.NoSuch("image", removed);
                 if (removedId == SiblingId && !tags.ContainsValue(SiblingId)) digestHeld = false;
+                if (removedId == RequestedId && !tags.ContainsValue(RequestedId) && args.Length == 3) parentHeld = false;
                 return ScriptedDocker.Ok($"Untagged: {removed}");
             }
             throw new AssertFailedException(string.Join(' ', args));
@@ -309,7 +533,7 @@ public sealed partial class InstallerFlowTests
             else
             {
                 StringAssert.StartsWith(runner.Mutations[0], archive ? "image load " : "image pull ", StringComparison.Ordinal);
-                Assert.AreEqual($"image rm {reference}", runner.Mutations[1]);
+                Assert.AreEqual($"image rm --no-prune {reference}", runner.Mutations[1]);
             }
         }
         finally
@@ -351,7 +575,7 @@ public sealed partial class InstallerFlowTests
             Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
             Assert.IsTrue(error.IsRefusal);
             if (needsPull && !dryRun)
-                CollectionAssert.AreEqual(new[] { $"image pull {digest}", $"image rm {digest}" }, runner.Mutations);
+                CollectionAssert.AreEqual(new[] { $"image pull {digest}", $"image rm --no-prune {digest}" }, runner.Mutations);
             else
                 Assert.IsEmpty(runner.Mutations);
             Assert.AreEqual(InstallationOutcome.Installed, (await Install(request)).Outcome);
@@ -918,7 +1142,13 @@ public sealed partial class InstallerFlowTests
             if (ArchiveImages is not null && args is ["image", "inspect" or "load" or "rm" or "ls", ..])
             {
                 if (args[1] is "load" or "rm") Mutations.Add(string.Join(' ', args));
-                return ArchiveImages.Answer(args);
+                var result = ArchiveImages.Answer(args);
+                if (args[1] == "load" && inner.CancelDuringImport is { } source)
+                {
+                    await source.CancelAsync();
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                return result;
             }
             if (inner.Held is not null && args is ["image", "pull" or "load" or "rm" or "ls", ..])
             {
@@ -927,6 +1157,8 @@ public sealed partial class InstallerFlowTests
                     return new ProcessResult(CleanupScenario == "remove-fails" ? 1 : 0, string.Empty, "busy");
                 if (args[1] == "ls" && CleanupScenario == "listing-fails" && inner.Removed.Count > 0)
                     return new ProcessResult(1, string.Empty, "unavailable");
+                // The single-image fake has no ancestors and accepts only the positional image name.
+                if (args is ["image", "rm", "--no-prune", var removed]) args = ["image", "rm", removed];
                 return await inner.RunAsync(fileName, args, cancellationToken);
             }
             if (args is ["image", "load", "--input", var archivePath])

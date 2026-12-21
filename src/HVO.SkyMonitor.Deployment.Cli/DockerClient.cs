@@ -173,7 +173,8 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
                     protectedReference = true;
                     continue;
                 }
-                var result = await RunDockerRawAsync(["image", "rm", name], CancellationToken.None).ConfigureAwait(false);
+                // Even a new child can have an untagged parent that predates this import.
+                var result = await RunDockerRawAsync(["image", "rm", "--no-prune", name], CancellationToken.None).ConfigureAwait(false);
                 failed |= result.ExitCode != 0;
             }
             var after = await ListImagesAsync(CancellationToken.None).ConfigureAwait(false);
@@ -624,9 +625,60 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         return result.ExitCode == 0 ? result : null;
     }
 
+    // A forward-only view. Limit each request before decompression, even when a read spans the boundary.
+    internal sealed class BoundedReadStream(Stream source, long limit) : Stream
+    {
+        public long Remaining { get; private set; } = limit;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        private int Allowed(int count)
+        {
+            if (Remaining <= 0) throw new EndOfStreamException();
+            return (int)Math.Min(count, Remaining);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty) return 0;
+            var read = source.Read(buffer[..Allowed(buffer.Length)]);
+            Remaining -= read;
+            return read;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (buffer.IsEmpty) return 0;
+            var read = await source.ReadAsync(buffer[..Allowed(buffer.Length)], cancellationToken).ConfigureAwait(false);
+            Remaining -= read;
+            return read;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    internal long DirectArchiveProbeLimit { get; init; } = 2L * 1024 * 1024 * 1024;
+
     // A docker save archive can name the exact requested config by its SHA-256. Only that
     // content can justify an early refusal. Other formats and manifest IDs still require Docker inspection.
-    private static async Task CheckDirectArchiveConfigAsync(Stream archive, string hex, CancellationToken cancellationToken)
+    internal async Task CheckDirectArchiveConfigAsync(Stream archive, string hex, CancellationToken cancellationToken)
     {
         archive.Position = 0;
         try
@@ -637,17 +689,14 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
             await using var gzip = magic is [0x1f, 0x8b]
                 ? new GZipStream(archive, CompressionMode.Decompress, leaveOpen: true)
                 : null;
-            await using var reader = new TarReader(gzip ?? archive, leaveOpen: true);
-            // Unlike seekable tar files, gzip requires expanding every layer before the config.
-            // Bound this optional probe and fall back to Docker for larger archives.
-            var remaining = 2L * 1024 * 1024 * 1024;
+            // TarReader consumes padding and extended headers before returning an entry. Bound the actual
+            // gzip output, including skipped data, and leave plain tar seekable.
+            await using var bounded = gzip is null ? null : new BoundedReadStream(gzip, DirectArchiveProbeLimit);
+            await using var reader = new TarReader((Stream?)bounded ?? archive, leaveOpen: true);
             while (await reader.GetNextEntryAsync(copyData: false, cancellationToken).ConfigureAwait(false) is { } entry)
             {
-                if (gzip is not null)
-                {
-                    if (entry.Length > remaining - 512) return;
-                    remaining -= 512 + entry.Length;
-                }
+                // Avoid expanding a large layer when even its payload cannot fit in the remaining allowance.
+                if (bounded is not null && entry.Length > bounded.Remaining) return;
                 if ((entry.Name != $"blobs/sha256/{hex}" && entry.Name != $"{hex}.json") ||
                     entry.Length > 4 * 1024 * 1024 || entry.DataStream is not { } data) continue;
                 var bytes = new byte[entry.Length];
@@ -666,7 +715,7 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         }
         catch (Exception exception) when (exception is InvalidDataException or FormatException or EndOfStreamException or JsonException)
         {
-            // Other archive formats still get the immutable ID and label checks after Docker loads them.
+            // Other formats and probes that reach the limit still get the ID and label checks after Docker loads them.
         }
     }
 
