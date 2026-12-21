@@ -234,6 +234,38 @@ public sealed class ProcessingExecutionPagesTests
     }
 
     [TestMethod]
+    public void DetailPage_RecentCaptureKeepsSequenceAndFullSiteTimeInSelectedLink()
+    {
+        using var context = new BunitContext();
+        ConfigureTransientRun(context);
+        context.Services.AddSingleton<IObservingDayCalendarProvider>(new FixedObservingDayCalendarProvider(
+            ObservingDayCalendar.Create("America/Phoenix")));
+        var run = Execution(CompletedId, ProcessingGraphExecutionClass.Live, ProcessingGraphExecutionStatus.Completed) with
+        {
+            AcceptedUtc = new DateTimeOffset(2026, 12, 20, 14, 40, 40, TimeSpan.Zero)
+        };
+        context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new GraphUiService
+        {
+            Detail = new(Now, CameraAgentProcessingExecutionProjection.Summarize(run), "shared", "local", []),
+            Executions = View([run], [])
+        });
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
+        {
+            DetailHandler = (id, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(
+                OperatorUiTestData.Capture(id) with { CaptureSequence = 26728 }))
+        });
+
+        var cut = context.Render<ProcessingExecutionDetailPage>(parameters => parameters.Add(page => page.ExecutionId, CompletedId));
+        cut.WaitForAssertion(() =>
+        {
+            var card = cut.Find(".run-list a[aria-current='page']");
+            Assert.AreEqual("Capture #26728", card.QuerySelector("strong")!.TextContent);
+            Assert.AreEqual("20 Dec 2026 07:40:40 -07:00 (America/Phoenix)", card.QuerySelector("time")!.TextContent);
+            Assert.IsNotNull(card.QuerySelector(".status-icon.success"));
+        });
+    }
+
+    [TestMethod]
     public void DetailPage_ShowsIdentityNodesInputsAttemptsAndOutputsWithoutLeaseOwners()
     {
         using var context = new BunitContext();
