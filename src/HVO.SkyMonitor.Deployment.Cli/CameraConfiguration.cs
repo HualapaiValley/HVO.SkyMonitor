@@ -105,6 +105,13 @@ internal static class CameraConfiguration
             Pipeline = pipeline,
             config.Schedule
         });
+        if (request.StackPreset is not null)
+        {
+            ValidateStackPreset(request.StackPreset);
+            var centered = JsonObject.Create(element)!;
+            ApplyRegisteredStack(centered);
+            element = JsonSerializer.SerializeToElement(centered);
+        }
         var json = JsonSerializer.Serialize(element, IndentedJson);
         var sha256 = Convert.ToHexStringLower(Convert.FromHexString(
             CaptureContractJson.ComputeCanonicalJsonSha256(element)));
@@ -120,6 +127,73 @@ internal static class CameraConfiguration
             rig.ProfileVersion,
             schedule.SchemaVersion,
             "enabled");
+    }
+
+    internal const string StackLabel = "io.hvo.skymonitor.stack-preset";
+
+    internal static void ValidateStackPreset(string? value)
+    {
+        if (value is not (null or CenteredExposureProfile.RegisteredStack))
+            throw new InstallUsageException("--stack-preset must be centered-registered-stack.");
+    }
+
+    internal static async Task RequireStackSupportAsync(DockerClient docker, string image, CancellationToken token)
+    {
+        var (_, preset) = await docker.TryReadImageLabelAsync(image, StackLabel, token).ConfigureAwait(false);
+        if (preset != CenteredExposureProfile.RegisteredStack)
+            throw InstallerException.Refused("Upgrade to a CameraAgent image supporting centered-registered-stack before selecting this preset.");
+    }
+
+    // Keep all previously shipped defaults byte-stable. Only an explicit selection replaces
+    // the installer graph. Unknown graphs require reconciliation rather than dropping nodes.
+    internal static void ApplyRegisteredStack(JsonObject document)
+    {
+        if (document.ContainsKey("centeredExposure") ||
+            document["module"]?["type"]?.GetValue<string>() is not ("VirtualSky" or "ZwoAsi") ||
+            document["pipeline"] is not JsonObject pipeline ||
+            pipeline["steps"] is not JsonArray steps || !IsInstallerPipeline(pipeline))
+            throw InstallerException.Refused("The registered stack switch needs the original Silo installer rolling-mean pipeline in camera-module.json.");
+
+        var selected = new JsonArray();
+        foreach (var step in steps.OfType<JsonObject>())
+        {
+            switch (step["type"]!.GetValue<string>())
+            {
+                case "Calibration":
+                    step["required"] = false;
+                    step["publication"] = new JsonObject { ["persistence"] = "durable-local" };
+                    break;
+                case "Storage":
+                    step["dependsOn"] = new JsonArray("$raw");
+                    break;
+                case "Telemetry":
+                    step["dependsOn"] = new JsonArray("LocalStorage", "ArchiveStorage");
+                    break;
+                case "ProjectedScene" or "Preview" or "CloudAssessment":
+                    break;
+                default:
+                    continue;
+            }
+            selected.Add(step.DeepClone());
+        }
+        pipeline["steps"] = selected;
+        pipeline["dependencyPolicy"] = "reject-enabled-hard-dependent-v1";
+        document["centeredExposure"] = JsonObject.Create(CaptureContractJson.SerializeToElement(
+            new CenteredExposureProfile("primary", CenteredExposureProfile.CurrentExecutionVersion)
+            { StackPreset = CenteredExposureProfile.RegisteredStack }));
+    }
+
+    private static bool IsInstallerPipeline(JsonObject pipeline)
+    {
+        foreach (var generation in CameraConfigurationDefaults.Shipped)
+        {
+            var expected = new CapturePipelineConfig(CreateProcessingSteps(generation.Number, CameraAgentStorageLayout.Silo),
+                DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
+            var json = JsonObject.Create(CaptureContractJson.SerializeToElement(expected))!;
+            if (generation.Number < 4) json["dependencyPolicy"] = HistoricalDependencyPolicy.Value;
+            if (JsonNode.DeepEquals(json, pipeline)) return true;
+        }
+        return false;
     }
 
     private static CameraRigConfig CreateRig() => new(

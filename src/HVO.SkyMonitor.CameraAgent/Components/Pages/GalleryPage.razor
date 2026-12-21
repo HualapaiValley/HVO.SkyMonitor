@@ -62,7 +62,7 @@
         <label><span>Image product</span>
             <select id="galleryProduct" value="@_draftProduct" @onchange="SetDraftProduct">
                 <option value="all">All products</option>
-                <option value="registered" disabled>Registered stack / design target</option>
+                <option value="registered" disabled>Registered stack / see capture cards</option>
                 <option value="Combined">Unregistered live mean</option>
                 <option value="Calibrated">Single frame</option>
                 <option value="Raw">Raw only</option>
@@ -121,6 +121,7 @@
                              DetailUrl="@DetailUrl(capture.CaptureId)"
                              RunUrl="@RunUrl(capture.CaptureId)"
                              RunUnavailableReason="@(CardLinks(capture.CaptureId)?.RunUnavailableReason ?? "The pipeline run identity is unavailable.")"
+                             Centered="@CardLinks(capture.CaptureId)?.Centered"
                              DisplayProduct="@CardProduct(capture.CaptureId)"
                              CandidateIds="@(CardLinks(capture.CaptureId)?.CandidateIds ?? [])" />
             }

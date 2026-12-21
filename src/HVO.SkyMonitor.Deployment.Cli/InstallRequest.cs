@@ -90,6 +90,7 @@ internal sealed record InstallRequest
     /// identities, including for installations resumed or re-run with an older answers file.
     /// </summary>
     public string? IlluminationMode { get; init; }
+    public string? StackPreset { get; init; }
 
     /// <summary>Optional digest of a separately admitted native script companion for this release and instance.</summary>
     public string? ScriptCompanionSha256 { get; init; }
@@ -148,6 +149,7 @@ internal sealed record InstallRequest
             Release is null || InstanceId is null || InstanceId == Guid.Empty || StorageLayout != CameraAgentStorageLayout.Silo ||
             ReplayProfile != CameraAgentReplayProfile.InProcess))
             throw new InstallUsageException("scriptCompanionSha256 requires an uppercase SHA-256, a named instance and a Silo release installation.");
+        CameraConfiguration.ValidateStackPreset(StackPreset);
         if (IlluminationMode is not null && !IlluminationModes.Contains(IlluminationMode, StringComparer.Ordinal))
         {
             throw new InstallUsageException("--illumination-mode must be LegacyScalarSolar, SolarDriven or ControlledNight.");

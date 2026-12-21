@@ -111,7 +111,8 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
         }
         return _page.Items.Where(capture =>
             FormattableString.Invariant($"#{capture.CaptureSequence}").Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            ArchiveCardFacts.ProductLabel(capture, CardPresentation(capture)).Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            (ArchiveCardFacts.CenteredLabel(CardLinks(capture.CaptureId)?.Centered) ??
+             ArchiveCardFacts.ProductLabel(capture, CardPresentation(capture))).Contains(query, StringComparison.OrdinalIgnoreCase) ||
             capture.RawState.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
     }
 
@@ -186,6 +187,16 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
                     {
                         AccessDenied();
                         return;
+                    }
+                    if (capture.ProcessingNodes.Any(static node => node.NodeId == Processing.ExposureMeasurementProducts.StepAlias))
+                    {
+                        var centered = await ArchiveCards.GetCenteredAsync(capture.CaptureId, token);
+                        if (generation != Volatile.Read(ref _generation)) return;
+                        if (centered is not null)
+                        {
+                            links[capture.CaptureId] = links[capture.CaptureId] with { Centered = centered };
+                            continue;
+                        }
                     }
                     if (ArchiveCardFacts.DisplayArtifact(capture, CardPresentation(capture)) is { } artifact)
                     {
@@ -444,7 +455,9 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
             returnUrl = "/gallery";
         }
         return new Uri(QueryHelpers.AddQueryString(
-            FormattableString.Invariant($"/gallery/{captureId:D}"),
+            CardLinks(captureId)?.Centered is { } view
+                ? CenteredViewLinks.Archive(captureId, view.Base.BaseId, view.DefaultRevisionId)
+                : FormattableString.Invariant($"/gallery/{captureId:D}"),
             "returnUrl",
             returnUrl), UriKind.Relative);
     }

@@ -115,6 +115,15 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await reopened.GotoAsync("/operations/pipeline/running").ConfigureAwait(false);
         await Assertions.Expect(reopened.GetByRole(AriaRole.Link, new() { Name = "Open exact stack revision" })).ToHaveAttributeAsync("href", enrichedHref).ConfigureAwait(false);
         await AssertOperationsArchiveAsync(cold, firstHref, first.View, 4).ConfigureAwait(false);
+        await reopened.GotoAsync("/gallery").ConfigureAwait(false);
+        var card = reopened.Locator(".capture-card").Filter(new() { HasText = "Capture #103" });
+        await Assertions.Expect(card).ToContainTextAsync("Centered registered stack").ConfigureAwait(false);
+        var preview = card.Locator(".capture-image img");
+        await Assertions.Expect(preview).ToBeVisibleAsync().ConfigureAwait(false);
+        StringAssert.Contains(await preview.GetAttributeAsync("src").ConfigureAwait(false), enriched.View.Base.BaseId, StringComparison.Ordinal);
+        await card.Locator(".capture-image").ClickAsync().ConfigureAwait(false);
+        StringAssert.Contains(reopened.Url, enriched.View.Base.BaseId, StringComparison.Ordinal);
+        StringAssert.Contains(reopened.Url, enriched.View.Revision.RevisionId, StringComparison.Ordinal);
         await diagnostics.CompleteAsync().ConfigureAwait(false);
     }
 

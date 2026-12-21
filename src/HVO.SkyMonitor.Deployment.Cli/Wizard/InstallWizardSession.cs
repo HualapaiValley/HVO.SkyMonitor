@@ -168,6 +168,7 @@ internal sealed partial class InstallWizardSession
             SiloArchiveCaFile = GivenValue("--silo-archive-ca-file") ?? savedSilo?.SiloArchiveCaFile,
             SiloArchiveCredentialFile = GivenValue("--silo-archive-credential-file") ?? savedSilo?.SiloArchiveCredentialFile,
             IlluminationMode = a.IlluminationMode,
+            StackPreset = a.StackPreset,
             Cpus = Blank(a.Cpus) is { } cpus ? decimal.Parse(cpus, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture) : null,
             Memory = Given("--memory") ? GivenValue("--memory") : Blank(a.Memory)
         };
@@ -512,6 +513,7 @@ internal sealed partial class InstallWizardSession
                 : GivenValue("--replay-profile") is { } replay
                     ? CommandLine.ParseReplayProfile(replay)
                     : saved?.ReplayProfile ?? CameraAgentReplayProfile.InProcess,
+            StackPreset = GivenValue("--stack-preset") ?? saved?.StackPreset,
             IlluminationMode = GivenValue("--illumination-mode") ?? saved?.IlluminationMode,
             Password = password,
             PasswordFile = Text("--password-file", saved?.PasswordFile, string.Empty)
@@ -560,6 +562,7 @@ internal sealed class WizardAnswers
     public string Memory { get; set; } = string.Empty;
     public CameraAgentReplayProfile ReplayProfile { get; set; } = CameraAgentReplayProfile.InProcess;
     public string? IlluminationMode { get; set; }
+    public string? StackPreset { get; set; }
     public OwnerPasswordChoice Password { get; set; } = OwnerPasswordChoice.Default;
     public string PasswordFile { get; set; } = string.Empty;
 }

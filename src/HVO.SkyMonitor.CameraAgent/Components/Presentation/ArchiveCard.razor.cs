@@ -13,6 +13,13 @@ namespace HVO.SkyMonitor.CameraAgent.Components.Presentation;
 /// </summary>
 public static class ArchiveCardFacts
 {
+    public static string? CenteredLabel(CenteredViewArchiveBase? view) => view?.Base.Definition.Kind switch
+    {
+        CenteredViewKind.Stack => "Centered registered stack",
+        CenteredViewKind.Single => "Centered single exposure",
+        _ => null
+    };
+
     public static CameraAgentPresentationSlot? SelectedSlot(CameraAgentCapturePresentation presentation)
     {
         ArgumentNullException.ThrowIfNull(presentation);
@@ -112,24 +119,32 @@ public sealed partial class ArchiveCard : SiteTimeComponent
     [Parameter] public IReadOnlyList<Guid> CandidateIds { get; set; } = [];
     [Parameter] public CameraAgentProduct? DisplayProduct { get; set; }
 
+    [Parameter] public CenteredViewArchiveBase? Centered { get; set; }
+
+    private string? PreviewSource => Centered is { } view
+        ? CenteredViewLinks.Preview(view.Base.BaseId, view.DefaultRevisionId)
+        : SelectedSlot?.PreviewUrl?.OriginalString;
+
     private CameraAgentPresentationSlot? SelectedSlot => ArchiveCardFacts.SelectedSlot(Presentation);
 
     private bool PreviewFailed =>
-        _failedSource is not null && SelectedSlot?.PreviewUrl?.OriginalString == _failedSource;
+        _failedSource is not null && PreviewSource == _failedSource;
 
-    private string ImageAlt => $"{SelectedSlot?.Label} sky capture from {SiteTime.Format(Capture.ExposureStartedUtc)}";
+    private string ImageAlt => $"{ArchiveCardFacts.CenteredLabel(Centered) ?? SelectedSlot?.Label} sky capture from {SiteTime.Format(Capture.ExposureStartedUtc)}";
 
     private string ImageLinkLabel => PreviewFailed
         ? $"Open capture {Capture.CaptureSequence} detail. Image preview unavailable."
-        : SelectedSlot?.PreviewUrl is null
+        : PreviewSource is null
             ? $"Open capture {Capture.CaptureSequence} detail. {UnavailableTitle}."
             : $"Open capture {Capture.CaptureSequence} detail.";
 
     private string CaptureTime => SiteTime.Format(Capture.ExposureStartedUtc, "HH:mm:ss");
 
-    private string ProductClass => ArchiveCardFacts.ProductClass(Capture, Presentation);
+    private string ProductClass => Centered is { } view
+        ? view.Base.Definition.Kind == CenteredViewKind.Stack ? "registered" : "single"
+        : ArchiveCardFacts.ProductClass(Capture, Presentation);
 
-    private string ProductLabel => ArchiveCardFacts.ProductLabel(Capture, Presentation);
+    private string ProductLabel => ArchiveCardFacts.CenteredLabel(Centered) ?? ArchiveCardFacts.ProductLabel(Capture, Presentation);
 
     private int ProvenSourceCount => ArchiveCardFacts.ProvenSourceCount(Capture, Presentation);
 
@@ -147,6 +162,7 @@ public sealed partial class ArchiveCard : SiteTimeComponent
             {
                 return "The preview bytes are unavailable; the capture facts below remain valid.";
             }
+            if (Centered is not null) return null;
             if (SelectedSlot?.Stage == CameraAgentPresentationStage.Raw)
             {
                 return "Raw evidence only; no displayable calibrated or combined derivative was retained.";
@@ -167,7 +183,9 @@ public sealed partial class ArchiveCard : SiteTimeComponent
         }
     }
 
-    private string SourceLabel => IsCausal
+    private string SourceLabel => Centered?.Base.Definition is { Kind: CenteredViewKind.Stack } stack
+        ? $"{stack.Contributors.Count} frames / reference #{Capture.CaptureSequence}"
+        : Centered is null && IsCausal
         ? ProvenSourceCount > 0
             ? $"{ProvenSourceCount} frames / endpoint #{Capture.CaptureSequence}"
             : "Source lineage not retained"
@@ -177,6 +195,12 @@ public sealed partial class ArchiveCard : SiteTimeComponent
     {
         get
         {
+            if (Centered?.Base.Definition is { } definition)
+            {
+                var seconds = definition.Contributors.Sum(static contributor =>
+                    contributor.Exposure.Input.Raw.Controls.EffectiveExposure.TotalSeconds);
+                return FormattableString.Invariant($"{seconds:0.###} s");
+            }
             if (DisplayProduct is { } product && product.CaptureId == Capture.CaptureId &&
                 product.ArtifactId == ArchiveCardFacts.DisplayArtifact(Capture, Presentation)?.ArtifactId &&
                 product.TotalIntegration > TimeSpan.Zero)
@@ -286,11 +310,11 @@ public sealed partial class ArchiveCard : SiteTimeComponent
 
     protected override void OnParametersSet()
     {
-        if (_failedSource is not null && _failedSource != SelectedSlot?.PreviewUrl?.OriginalString)
+        if (_failedSource is not null && _failedSource != PreviewSource)
         {
             _failedSource = null;
         }
     }
 
-    private void MarkPreviewFailed() => _failedSource = SelectedSlot?.PreviewUrl?.OriginalString;
+    private void MarkPreviewFailed() => _failedSource = PreviewSource;
 }

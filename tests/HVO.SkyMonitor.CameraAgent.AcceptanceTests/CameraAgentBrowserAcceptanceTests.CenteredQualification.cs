@@ -168,6 +168,10 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             },
             scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
 
+        // This fixture removes the background scrub worker. Complete its location
+        // reconciliation explicitly before asking the initializer to publish capture.
+        _ = await host.Services.GetRequiredService<ICameraAgentConfigurationLoader>()
+            .LoadForRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
         await host.Services.GetRequiredService<CameraAgentConfigurationInitializer>().StartAsync(token).ConfigureAwait(false);
         var activeConfig = await host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>()
             .WaitForConfigurationAsync(token).ConfigureAwait(false);

@@ -1,0 +1,87 @@
+using System.Text.Json.Nodes;
+using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Deployment;
+using HVO.SkyMonitor.Deployment.Contracts;
+
+namespace HVO.SkyMonitor.Deployment.Cli.Tests;
+
+public sealed partial class LifecycleContractTests
+{
+    [TestMethod]
+    [DataRow("success")]
+    [DataRow("resume")]
+    [DataRow("verification-failure")]
+    [DataRow("unsupported")]
+    [DataRow("edited")]
+    [DoNotParallelize]
+    public async Task RegisteredStackTransitionPreservesTheInstallationAndRollback(string scenario)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        var token = CancellationToken.None;
+        var image = fixture.Manifest.Image;
+        var lifecycle = ConfigureSiloLifecycle(fixture);
+        var compose = Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml");
+        var model = await File.ReadAllTextAsync(compose, token) + SiloRuntimeProfile.ComposeService + "\n";
+        await File.WriteAllTextAsync(compose, model, token);
+        var composeHash = ComposeDeployment.ComputeSha256(model);
+        var silo = fixture.Manifest.Silo!;
+        Directory.CreateDirectory(silo.DataRoot);
+        var retained = Path.Combine(silo.DataRoot, "retained-capture");
+        await File.WriteAllTextAsync(retained, "before", token);
+        const string preset = CenteredExposureProfile.RegisteredStack;
+        if (scenario != "unsupported") fixture.Runner.CandidateLabels[CameraConfiguration.StackLabel] = preset;
+        var upgrade = UpgradeRequest(fixture) with { ImageReference = image.ImmutableReference, StackPreset = preset };
+        var install = new InstallRequest { FriendlyName = fixture.Manifest.FriendlyName };
+        var legacy = CameraConfiguration.Generate(install, fixture.ApplicationIdentity, 6);
+        StringAssert.Contains(legacy.Json, "installer-virtualsky-v4", StringComparison.Ordinal);
+        StringAssert.Contains(legacy.Json, "rolling-mean", StringComparison.Ordinal);
+        var path = Path.Combine(fixture.Paths.ConfigRoot, "camera-module.json");
+        var original = scenario == "edited" ? legacy.Json.Replace("rolling-mean", "custom", StringComparison.Ordinal) : legacy.Json;
+        SafeFileSystem.WriteTextAtomic(path, original);
+        var result = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, token, allowSiloLayout: true);
+        await CameraAgentLifecycleManager.WriteRecoverySnapshotAsync(fixture.Paths,
+            fixture.Manifest with { ComposeModelSha256 = composeHash, ConfigurationSha256 = legacy.Sha256, RigProfileSha256 = legacy.RigProfileSha256, ScheduleSha256 = legacy.ScheduleSha256 },
+            result with { ComposeModelSha256 = composeHash, ConfigurationSha256 = legacy.Sha256, RigProfileSha256 = legacy.RigProfileSha256, ScheduleSha256 = legacy.ScheduleSha256 }, token);
+
+        var owner = new FakeOwnerClient(fixture.ApplicationIdentity) { RejectNextVerification = scenario == "verification-failure" };
+        Task<LifecycleResult> ExecuteAsync(LifecycleRequest command) => CameraAgentLifecycleManager.ExecuteAsync(
+            command, fixture.Runner, _ => lifecycle, _ => owner, fixture.Uid, fixture.Gid, token);
+
+        if (scenario is "unsupported" or "edited" or "verification-failure")
+        {
+            await Assert.ThrowsExactlyAsync<InstallerException>(() => ExecuteAsync(upgrade));
+            if (scenario != "verification-failure") Assert.AreEqual(0, lifecycle.PauseCount);
+            Assert.AreEqual(original, await File.ReadAllTextAsync(path, token));
+            Assert.AreEqual(legacy.Sha256, (await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true)).ConfigurationSha256);
+            return;
+        }
+
+        var plan = await ExecuteAsync(upgrade with { DryRun = true });
+        Assert.AreEqual(DeploymentPlanAction.Change, plan.Plan!.Items.Single(item => item.Target == path).Action);
+        Assert.AreEqual(original, await File.ReadAllTextAsync(path, token));
+        if (scenario == "resume")
+        {
+            lifecycle.WithRunningCapture(fixture.Paths).RejectNextResume = true;
+            await Assert.ThrowsExactlyAsync<InstallerException>(() => ExecuteAsync(upgrade));
+        }
+        var upgraded = await ExecuteAsync(upgrade with { Resume = scenario == "resume" });
+        Assert.AreEqual("completed", upgraded.Outcome);
+        var centered = CameraConfiguration.Generate(install with { StackPreset = preset }, fixture.ApplicationIdentity);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(centered.Json), JsonNode.Parse(await File.ReadAllTextAsync(path, token))));
+        var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+        Assert.AreEqual(centered.Sha256, manifest.ConfigurationSha256);
+        Assert.AreEqual(legacy.RigProfileSha256, manifest.RigProfileSha256);
+        Assert.AreEqual(legacy.ScheduleSha256, manifest.ScheduleSha256);
+        Assert.AreEqual(silo, manifest.Silo);
+        await File.AppendAllTextAsync(retained, "-after", token);
+        var pauses = lifecycle.PauseCount;
+        var repeat = await ExecuteAsync(upgrade with { DryRun = true });
+        Assert.AreEqual(DeploymentPlanAction.Unchanged, repeat.Plan!.Items.Single(item => item.Target == path).Action);
+        Assert.AreEqual("unchanged", (await ExecuteAsync(upgrade)).Outcome);
+        Assert.AreEqual(pauses, lifecycle.PauseCount);
+        Assert.AreEqual("completed", (await ExecuteAsync(fixture.Request(LifecycleOperationKind.Rollback))).Outcome);
+        Assert.AreEqual("before-after", await File.ReadAllTextAsync(retained, token));
+        Assert.AreEqual(original, await File.ReadAllTextAsync(path, token));
+        Assert.AreEqual(legacy.Sha256, (await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true)).ConfigurationSha256);
+    }
+}

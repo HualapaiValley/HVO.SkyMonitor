@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
@@ -204,7 +205,16 @@ public sealed class SqliteCaptureScheduleStore(
                     lastFile = lastFileId is null ? null :
                         await ReadRevisionAsync(connection, transaction, lastFileId, cancellationToken).ConfigureAwait(false);
                 }
-                if (!namedRigPending && !string.Equals(fileSha256, lastFile?.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
+                var wasRegistered = lastFile?.Profile.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack;
+                var registered = fileProfile.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack;
+                if (!preserveFileIdentity && wasRegistered != registered &&
+                    (registered && snapshot.ActiveRevision.Profile.CenteredExposure is null ||
+                     wasRegistered && fileProfile.CenteredExposure is null))
+                {
+                    snapshot = await SwitchStackAsync(connection, transaction, snapshot, configuration, fileProfile,
+                        namedRigPending, validateBootstrap, cancellationToken).ConfigureAwait(false);
+                }
+                else if (!namedRigPending && !string.Equals(fileSha256, lastFile?.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(fileSha256, snapshot.ActiveRevision.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(fileSha256, snapshot.PendingRevision?.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&
                     !IsInstallerPresentationUpdate(lastFile?.Profile, configuration, fileSha256))
@@ -578,36 +588,99 @@ public sealed class SqliteCaptureScheduleStore(
                     throw new CaptureScheduleStoreConflictException(
                         "An activation target must be newer than the active capture schedule revision.");
                 }
-                var nextVersion = snapshot.Version + 1;
-                await ExecuteAsync(connection, transaction, """
-                    UPDATE capture_schedule_state
-                    SET active_revision_id = $active,
-                        pending_revision_id = CASE WHEN pending_revision_id = $active THEN NULL ELSE pending_revision_id END,
-                        version = $version,
-                        updated_unix_ms = $now
-                    WHERE state_key = 1;
-                    INSERT INTO capture_schedule_activations(
-                        idempotency_key, from_revision_id, to_revision_id, actor, reason,
-                        state_version, activated_unix_ms)
-                    VALUES ($operation, $from, $active, $actor, $reason, $version, $now);
-                    """, token,
-                    ("$active", target.RevisionId),
-                    ("$version", nextVersion),
-                    ("$now", now.ToUnixTimeMilliseconds()),
-                    ("$operation", idempotencyKey),
-                    ("$from", snapshot.ActiveRevision.RevisionId),
-                    ("$actor", actor),
-                    ("$reason", (object?)reason ?? DBNull.Value)).ConfigureAwait(false);
-                return snapshot with
-                {
-                    ActiveRevision = target,
-                    PendingRevision = snapshot.PendingRevision?.RevisionId == target.RevisionId
-                        ? null
-                        : snapshot.PendingRevision,
-                    Version = nextVersion,
-                    UpdatedUtc = now
-                };
+                return await RecordActivationAsync(connection, transaction, snapshot, target, now, idempotencyKey,
+                    actor, reason, token).ConfigureAwait(false);
             }, cancellationToken);
+
+    private static async Task<CaptureScheduleStoreSnapshot> RecordActivationAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CaptureScheduleStoreSnapshot snapshot,
+        CaptureScheduleRevisionSnapshot target, DateTimeOffset now, string idempotencyKey,
+        string actor, string? reason, CancellationToken token)
+    {
+        var nextVersion = snapshot.Version + 1;
+        await ExecuteAsync(connection, transaction, """
+            UPDATE capture_schedule_state
+            SET active_revision_id = $active,
+                pending_revision_id = CASE WHEN pending_revision_id = $active THEN NULL ELSE pending_revision_id END,
+                version = $version,
+                updated_unix_ms = $now
+            WHERE state_key = 1;
+            INSERT INTO capture_schedule_activations(
+                idempotency_key, from_revision_id, to_revision_id, actor, reason,
+                state_version, activated_unix_ms)
+            VALUES ($operation, $from, $active, $actor, $reason, $version, $now);
+            """, token,
+            ("$active", target.RevisionId),
+            ("$version", nextVersion),
+            ("$now", now.ToUnixTimeMilliseconds()),
+            ("$operation", idempotencyKey),
+            ("$from", snapshot.ActiveRevision.RevisionId),
+            ("$actor", actor),
+            ("$reason", (object?)reason ?? DBNull.Value)).ConfigureAwait(false);
+        return snapshot with
+        {
+            ActiveRevision = target,
+            PendingRevision = snapshot.PendingRevision?.RevisionId == target.RevisionId
+                ? null
+                : snapshot.PendingRevision,
+            Version = nextVersion,
+            UpdatedUtc = now
+        };
+    }
+
+    private async Task<CaptureScheduleStoreSnapshot> SwitchStackAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CaptureScheduleStoreSnapshot snapshot,
+        CameraModuleConfig configuration, LocalCaptureProfileDefinition fileProfile, bool namedRigPending,
+        Action<CameraModuleConfig>? validateBootstrap, CancellationToken token)
+    {
+        var active = snapshot.ActiveRevision;
+        var now = Now();
+        if (namedRigPending || snapshot.PendingRevision is not null ||
+            await ScalarLongAsync(connection, transaction, """
+                SELECT COUNT(*) FROM capture_schedule_overrides
+                WHERE schedule_revision_id = $active AND cleared_unix_ms IS NULL AND end_unix_ms > $now;
+                """, token, ("$active", active.RevisionId), ("$now", now.ToUnixTimeMilliseconds())).ConfigureAwait(false) != 0)
+            throw new CaptureScheduleStoreConflictException("Resolve pending profiles and schedule overrides before switching stack presets.");
+
+        // Keep the selected equipment, control envelope and operator's schedule. File defaults
+        // are only the source of processing steps. Never overwrite a staged operator edit.
+        var next = active.Profile with
+        {
+            ProcessingSteps = fileProfile.ProcessingSteps,
+            DependencyPolicy = fileProfile.DependencyPolicy,
+            CenteredExposure = fileProfile.CenteredExposure
+        };
+        if (active.Profile.Module.Type == "ZwoAsi" && active.Profile.Rig.Readout != fileProfile.Rig.Readout)
+        {
+            if (active.Profile.Rig.Readout is not { } original || fileProfile.Rig.Readout is not { } specified ||
+                !SameEquipment(active.Profile, fileProfile.Module, fileProfile.Rig with { Readout = original }) ||
+                original with
+                {
+                    StoredCodeTransform = specified.StoredCodeTransform,
+                    LevelCodeSpace = specified.LevelCodeSpace,
+                    BlackLevel = specified.BlackLevel,
+                    WhiteLevel = specified.WhiteLevel
+                } != specified)
+                throw new CaptureScheduleStoreConflictException("Only the active physical camera's ADC declaration can change during a stack switch.");
+            next = next with { Rig = next.Rig with { Readout = specified } };
+        }
+        var effective = next.ApplyTo(configuration);
+        if (effective.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack)
+            CenteredStackPreset.ValidateReadout(effective);
+        FileCameraAgentConfigurationLoader.ValidateConfig(effective);
+        validateBootstrap?.Invoke(effective);
+        const string reason = "installer stack preset switch";
+        var target = await InsertRevisionAsync(connection, transaction, fileProfile, "file-draft", "system", reason, token)
+            .ConfigureAwait(false);
+        if (target.ProfileSha256 != LocalCaptureProfileContract.ComputeSha256(next))
+            target = await InsertRevisionAsync(connection, transaction, next, "stack-preset", "system", reason, token)
+                .ConfigureAwait(false);
+        if (active.Profile.Rig.Readout != target.Profile.Rig.Readout)
+            await SqliteNamedRigProfileStore.RecordStackReadoutAsync(connection, transaction, active.Profile, target,
+                now.ToUnixTimeMilliseconds(), token).ConfigureAwait(false);
+        return await RecordActivationAsync(connection, transaction, snapshot, target, now,
+            $"stack-preset:{target.RevisionId}", "system", reason, token).ConfigureAwait(false);
+    }
 
     public async Task PersistPreviewAsync(
         CaptureScheduleRevisionSnapshot revision,

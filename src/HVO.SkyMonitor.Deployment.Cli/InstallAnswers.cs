@@ -49,6 +49,7 @@ internal sealed record InstallAnswers
     public string? SiloArchiveCaFile { get; init; }
     public string? SiloArchiveCredentialFile { get; init; }
     public string? IlluminationMode { get; init; }
+    public string? StackPreset { get; init; }
 
     /// <summary>Optional digest of a separately admitted native script companion for this release and instance.</summary>
     public string? ScriptCompanionSha256 { get; init; }
@@ -152,6 +153,7 @@ internal sealed record InstallAnswers
         SiloArchiveCaFile = SiloArchiveCaFile,
         SiloArchiveCredentialFile = SiloArchiveCredentialFile,
         IlluminationMode = IlluminationMode,
+        StackPreset = StackPreset,
         ScriptCompanionSha256 = ScriptCompanionSha256,
         Cpus = Cpus,
         Memory = Memory

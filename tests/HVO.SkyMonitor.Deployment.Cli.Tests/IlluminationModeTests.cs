@@ -10,6 +10,32 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed class IlluminationModeTests
 {
     private static readonly Guid ApplicationIdentity = Guid.Parse("65c0dd43-6490-4f10-b972-0f68c79e45a8");
+
+    [TestMethod]
+    public void RegisteredStackIsAnExplicitRequestAndLeavesTheRigAndLightingIntact()
+    {
+        const string preset = CenteredExposureProfile.RegisteredStack;
+        var request = CommandLine.Parse([.. Arguments, "--illumination-mode", "ControlledNight", "--stack-preset", preset],
+            false, InstallRequest.DefaultProductRoot);
+        var answers = JsonNode.Parse(AnswersJson("ControlledNight"))!.AsObject();
+        answers["stackPreset"] = preset;
+        var saved = InstallAnswers.Parse(System.Text.Encoding.UTF8.GetBytes(answers.ToJsonString()), "camera.answers.json");
+        Assert.AreEqual(preset, saved.ToRequest(InstallRequest.DefaultProductRoot).StackPreset);
+        var legacy = request with { StackPreset = null };
+        Assert.AreNotEqual(CameraAgentInstaller.ComputeRequestSha256(legacy, InstanceId),
+            CameraAgentInstaller.ComputeRequestSha256(request, InstanceId));
+        var before = JsonNode.Parse(CameraConfiguration.Generate(legacy, ApplicationIdentity).Json)!;
+        var after = JsonNode.Parse(CameraConfiguration.Generate(request, ApplicationIdentity).Json)!;
+        Assert.IsNull(before["centeredExposure"]);
+        Assert.AreEqual(preset, after["centeredExposure"]!["stackPreset"]!.GetValue<string>());
+        foreach (var key in new[] { "module", "rig", "schedule" }) Assert.IsTrue(JsonNode.DeepEquals(before[key], after[key]));
+        var types = after["pipeline"]!["steps"]!.AsArray().Select(step => step!["type"]!.GetValue<string>()).ToArray();
+        CollectionAssert.DoesNotContain(types, "RollingCombination");
+        CollectionAssert.Contains(types, "Calibration");
+        CollectionAssert.Contains(types, "Storage");
+        Assert.ThrowsExactly<InstallUsageException>(() =>
+            CommandLine.Parse([.. Arguments, "--stack-preset", "unknown"], false, InstallRequest.DefaultProductRoot));
+    }
     private static readonly Guid InstanceId = Guid.Parse("e8260a29-0717-4730-a9ea-7780b3a8d377");
     private static readonly string?[] Modes = [null, "LegacyScalarSolar", "SolarDriven", "ControlledNight"];
     private static readonly string[] Arguments =

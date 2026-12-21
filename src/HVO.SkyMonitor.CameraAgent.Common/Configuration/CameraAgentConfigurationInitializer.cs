@@ -20,7 +20,8 @@ public sealed partial class CameraAgentConfigurationInitializer(
     DeploymentLocation.IDeploymentLocationStore? deploymentLocationStore = null,
     IHostApplicationLifetime? hostLifetime = null,
     Func<CameraModuleConfig, CancellationToken, Task>? applyProductDefaults = null,
-    Func<CancellationToken, Task>? seedNightlyDefaults = null) : IHostedService
+    Func<CancellationToken, Task>? seedNightlyDefaults = null,
+    IProcessingGraphOperations? graphs = null) : IHostedService
 {
     private readonly ICameraAgentConfigurationLoader _loader = loader;
     private readonly ICameraAgentConfigurationAccessor _accessor = accessor;
@@ -29,6 +30,11 @@ public sealed partial class CameraAgentConfigurationInitializer(
     private readonly SqliteCaptureScheduleStore? _scheduleStore = scheduleStore;
     private readonly SqliteCalibrationLibraryStore? _calibrationLibrary = calibrationLibrary;
     private readonly SqliteNamedRigProfileStore? _namedRigProfiles = namedRigProfiles;
+
+    private CameraModuleConfig StartupProfile(CameraModuleConfig configuration)
+        => configuration.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack && graphs is not null
+            ? graphs.ExpandConfiguredProfile(configuration)
+            : configuration;
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Optional product initialization failures must leave capture available; no exception detail is exposed.")]
@@ -51,7 +57,7 @@ public sealed partial class CameraAgentConfigurationInitializer(
         if (_scheduleStore is not null)
         {
             var schedule = await _scheduleStore.InitializeAsync(config,
-                configuration => _pipelineFactory.CreateBootstrapGraph(configuration).DisposeSteps(), cancellationToken).ConfigureAwait(false);
+                configuration => _pipelineFactory.CreateBootstrapGraph(StartupProfile(configuration)).DisposeSteps(), cancellationToken).ConfigureAwait(false);
             if (_namedRigProfiles is not null)
             {
                 var startupSelection = (await _namedRigProfiles.GetAsync(cancellationToken).ConfigureAwait(false)).Selection;
@@ -77,7 +83,8 @@ public sealed partial class CameraAgentConfigurationInitializer(
         {
             await _calibrationLibrary.InitializeAsync(cancellationToken).ConfigureAwait(false);
         }
-        var graph = _scheduleStore is null ? _pipelineFactory.CreateBootstrapGraph(config) : _pipelineFactory.CreateActiveProfileGraph(config);
+        var expanded = StartupProfile(config);
+        var graph = _scheduleStore is null ? _pipelineFactory.CreateBootstrapGraph(expanded) : _pipelineFactory.CreateActiveProfileGraph(expanded);
         _pipelineFactory.RecordStartupPresentationOmissions(graph);
         graph.DisposeSteps();
         try

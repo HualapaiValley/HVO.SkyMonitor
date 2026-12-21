@@ -1,3 +1,5 @@
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
+
 namespace HVO.SkyMonitor.CameraAgent.Services;
 
 internal sealed record CameraAgentArchiveCardLinks(
@@ -5,18 +7,31 @@ internal sealed record CameraAgentArchiveCardLinks(
     string RunUnavailableReason,
     IReadOnlyList<Guid> CandidateIds,
     bool CandidateLinksAvailable,
-    bool AuthorizationDenied = false);
+    bool AuthorizationDenied = false,
+    CenteredViewArchiveBase? Centered = null);
 
 internal interface ICameraAgentArchiveCardUiService
 {
+    ValueTask<CenteredViewArchiveBase?> GetCenteredAsync(Guid captureId, CancellationToken cancellationToken);
     ValueTask<CameraAgentArchiveCardLinks> GetLinksAsync(Guid captureId, CancellationToken cancellationToken);
 }
 
 /// <summary>Resolves this capture's links through the existing authorized, durable read boundaries.</summary>
 internal sealed class CameraAgentArchiveCardUiService(
     ICameraAgentProcessingGraphUiService processing,
-    ICameraAgentTransientUiService transients) : ICameraAgentArchiveCardUiService
+    ICameraAgentTransientUiService transients,
+    ICenteredViewLookup? centered = null) : ICameraAgentArchiveCardUiService
 {
+    public async ValueTask<CenteredViewArchiveBase?> GetCenteredAsync(Guid captureId, CancellationToken cancellationToken)
+    {
+        if (centered is null) return null;
+        var retained = await centered.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false);
+        return retained.Where(entry => entry.Base.Definition.Reference.Capture.CaptureId == captureId &&
+                entry.Base.Definition.RecomputedFromBaseId is null)
+            .OrderByDescending(static entry => entry.Base.Definition.Kind == CenteredViewKind.Stack)
+            .FirstOrDefault();
+    }
+
     public async ValueTask<CameraAgentArchiveCardLinks> GetLinksAsync(Guid captureId, CancellationToken cancellationToken)
     {
         var run = await processing.GetLiveExecutionIdAsync(captureId, cancellationToken).ConfigureAwait(false);

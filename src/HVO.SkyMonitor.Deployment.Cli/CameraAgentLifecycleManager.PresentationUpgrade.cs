@@ -111,13 +111,45 @@ internal sealed partial class CameraAgentLifecycleManager
         return ParseConfigurationFile(migrated.ToJsonString(IndentedConfiguration));
     }
 
+    private static bool Registered(ConfigurationFile file) =>
+        file.Document["centeredExposure"] is JsonObject exposure &&
+        InstallerPresentationGraph.StringValue(exposure["stackPreset"]) == CenteredExposureProfile.RegisteredStack;
+
+    private static ConfigurationFile RegisteredConfiguration(ConfigurationFile file)
+    {
+        var candidate = (JsonObject)file.Document.DeepClone();
+        CameraConfiguration.ApplyRegisteredStack(candidate);
+        return ParseConfigurationFile(candidate.ToJsonString(IndentedConfiguration));
+    }
+
+    private static bool MatchesTransition(ConfigurationFile original, ConfigurationFile candidate, Guid instanceId)
+        => Registered(candidate) && !Registered(original)
+            ? RegisteredConfiguration(original).Sha256 == candidate.Sha256
+            : MigratePresentation(original, instanceId)?.Sha256 == candidate.Sha256;
+
     private static async Task<ConfigurationTransition?> PlanConfigurationTransitionAsync(
         InstallationPaths paths, InstanceManifest manifest, ImageInstallationIdentity candidate, DockerClient docker,
-        bool rollback, CancellationToken cancellationToken, string? releaseConfigurationDefaults = null)
+        bool rollback, CancellationToken cancellationToken, string? releaseConfigurationDefaults = null, string? stackPreset = null)
     {
         if (!rollback)
         {
             var current = await ReadConfigurationFileAsync(ConfigurationPath(paths), cancellationToken).ConfigureAwait(false);
+            if (stackPreset is not null)
+            {
+                if (current is null || current.Sha256 != manifest.ConfigurationSha256)
+                    throw InstallerException.Refused("Restore the recorded camera-module.json before switching stack presets.");
+                // A previous image cannot consume the new retained capture profiles. Upgrade the
+                // runtime first so the retained rollback target understands both profile forms.
+                if (manifest.Image.ImageId != candidate.ImageId)
+                    throw InstallerException.Refused("Upgrade the image first, then repeat the upgrade on the active image with --stack-preset.");
+                await CameraConfiguration.RequireStackSupportAsync(docker, candidate.ImmutableReference, cancellationToken).ConfigureAwait(false);
+                return Registered(current) ? null : new(current, RegisteredConfiguration(current));
+            }
+            if (current is not null && Registered(current))
+            {
+                await CameraConfiguration.RequireStackSupportAsync(docker, candidate.ImmutableReference, cancellationToken).ConfigureAwait(false);
+                return null;
+            }
             if (current?.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
 
             // Earlier releases keep their existing re-run contract. The beta.4 target declares the
@@ -145,8 +177,8 @@ internal sealed partial class CameraAgentLifecycleManager
         var priorOriginal = await ReadConfigurationFileAsync(Path.Combine(previousRoot, PreviousConfigurationFileName),
             cancellationToken, retained: true).ConfigureAwait(false);
         if (priorOriginal is null ||
-            MigratePresentation(priorOriginal, manifest.InstanceId)?.Sha256 != priorCandidate.Sha256 &&
-            MigratePresentation(priorCandidate, manifest.InstanceId)?.Sha256 != priorOriginal.Sha256)
+            !MatchesTransition(priorOriginal, priorCandidate, manifest.InstanceId) &&
+            !MatchesTransition(priorCandidate, priorOriginal, manifest.InstanceId))
             throw new InstallerException("The previous image's camera-module.json backup cannot be verified.");
         return new(live, priorOriginal);
     }

@@ -370,6 +370,8 @@ internal sealed partial class CameraAgentInstaller
             CameraAgentStateContract.RequireCurrent(image.StateContract);
             if (!IsValid(image, request.ReplayProfile))
                 throw new InstallerException("The CameraAgent image does not declare the required current configuration and catalog contracts.");
+            if (request.StackPreset is not null)
+                await CameraConfiguration.RequireStackSupportAsync(docker, image.ImageId, cancellationToken).ConfigureAwait(false);
             EnsureImageSupportsCatalog(image, catalog.CatalogId);
             var deepSkyCatalog = ValidateRetainedDeepSkyCatalog(paths, image, existingManifest);
             if (daemon != preflightDaemon)
@@ -1418,6 +1420,8 @@ internal sealed partial class CameraAgentInstaller
                 request.ScriptCompanionSha256
             })));
         }
+        if (request.StackPreset is not null)
+            sha256 = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { request = sha256, request.StackPreset })));
         if (request.IlluminationMode is not null)
         {
             // Only explicit lighting joins the identity: omitted lighting must still resume older installations.

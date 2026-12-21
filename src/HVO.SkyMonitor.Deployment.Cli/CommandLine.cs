@@ -17,7 +17,7 @@ internal static class CommandLine
         "--config", "--instance-id", "--friendly-name", "--owner-email", "--bind-address", "--port",
         "--product-root", "--catalog-bundle", "--release", "--image-source", "--image-ref", "--image-archive",
         "--image-archive-sha256", "--password-file", "--latitude", "--longitude",
-        "--elevation", "--time-zone", "--replay-profile", "--illumination-mode", "--cpus", "--memory", "--storage-layout",
+        "--elevation", "--time-zone", "--replay-profile", "--illumination-mode", "--stack-preset", "--cpus", "--memory", "--storage-layout",
         "--silo-image-archive", "--silo-archive-endpoint", "--silo-archive-bucket", "--silo-archive-ca-file",
         "--silo-archive-credential-file"
     ];
@@ -117,7 +117,7 @@ internal static class CommandLine
             StateResetValueOptions, StateResetFlags),
         new(["cameraagent", "upgrade"], null,
             "Move an instance to a release's image (--release) or an immutable one (--image-ref).",
-            [.. InstanceValueOptions, "--release", "--image-source", "--image-ref", "--image-archive", "--image-archive-sha256"],
+            [.. InstanceValueOptions, "--stack-preset", "--release", "--image-source", "--image-ref", "--image-archive", "--image-archive-sha256"],
             ["--plan", "--dry-run", "--resume", "--json", "--no-download", "--allow-quarantined-readiness"],
             PlanScratchNote),
         new(["cameraagent", "rollback"], null,
@@ -191,6 +191,7 @@ internal static class CommandLine
         ["--silo-archive-bucket"] = ("<name>", "The archive bucket, which must be versioned."),
         ["--silo-archive-ca-file"] = ("<path>", "A PEM certificate authority the archive endpoint must chain to."),
         ["--silo-archive-credential-file"] = ("<path>", "An owner-only file with the archive access key ID and secret on two lines."),
+        ["--stack-preset"] = ("<preset>", "Select centered-registered-stack for aligned previews."),
         ["--illumination-mode"] = ("<mode>", "VirtualSky lighting: LegacyScalarSolar (default), SolarDriven or ControlledNight."),
         ["--cpus"] = ("<count>", "The container's CPU limit."),
         ["--memory"] = ("<size>", "The container's memory limit, such as 4g."),
@@ -641,6 +642,7 @@ internal static class CommandLine
                 SiloArchiveBucket = Get(values, "--silo-archive-bucket"),
                 SiloArchiveCaFile = Get(values, "--silo-archive-ca-file"),
                 SiloArchiveCredentialFile = Get(values, "--silo-archive-credential-file"),
+                StackPreset = Get(values, "--stack-preset"),
                 IlluminationMode = Get(values, "--illumination-mode"),
                 Cpus = ParseCpus(Get(values, "--cpus")),
                 Memory = Get(values, "--memory")
@@ -869,6 +871,7 @@ internal static class CommandLine
             ConfirmationInstanceId = ParseGuid(Get(values, "--confirm-instance-id"), "--confirm-instance-id"),
             ConfirmRemovedOperationId = ParseGuid(
                 Get(values, "--confirm-removed-operation-id"), "--confirm-removed-operation-id"),
+            StackPreset = Get(values, "--stack-preset"),
             AllowQuarantinedReadiness = flags.Contains("--allow-quarantined-readiness"),
             Abort = flags.Contains("--abort"),
             CatalogBundle = Get(values, "--catalog-bundle"),

@@ -77,6 +77,7 @@ public sealed class ProgramOutputTests
           --time-zone <zone>                     The camera's IANA time zone (default UTC).
           --replay-profile in-process            CameraAgent runs archived replay in process.
           --illumination-mode <mode>             VirtualSky lighting: LegacyScalarSolar (default), SolarDriven or ControlledNight.
+          --stack-preset <preset>                Select centered-registered-stack for aligned previews.
           --cpus <count>                         The container's CPU limit.
           --memory <size>                        The container's memory limit, such as 4g.
           --storage-layout silo                  A new instance uses Silo storage.

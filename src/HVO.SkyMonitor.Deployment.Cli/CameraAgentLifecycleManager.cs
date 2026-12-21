@@ -367,8 +367,17 @@ internal sealed partial class CameraAgentLifecycleManager
             if (candidate?.ImageId != manifest.Image.ImageId)
                 throw InstallerException.Refused("The active image changed during upgrade admission. Retry cameraagent upgrade.");
             if (await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false,
-                    cancellationToken, signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false) is null)
-                throw InstallerException.Refused(AlreadyActive);
+                    cancellationToken, signedImage?.ConfigurationDefaultsLabel, request.StackPreset).ConfigureAwait(false) is null)
+            {
+                if (request.StackPreset is null) throw InstallerException.Refused(AlreadyActive);
+                var unchanged = Result(LifecycleOperationKind.Upgrade, request.DryRun ? "planned" : "unchanged", null,
+                    paths, manifest, manifest.DockerDaemon, null, null);
+                return request.DryRun ? unchanged with
+                {
+                    Plan = DeploymentPlan.Of([new(DeploymentPlanAction.Unchanged, "file", ConfigurationPath(paths),
+                        "centered-registered-stack is already selected")])
+                } : unchanged;
+            }
             activeCandidate = candidate;
         }
         // A release candidate was checked, and a registry image pulled, before the locks (AdmitBeforeWritingAsync).
@@ -554,7 +563,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var configuration = operation.MutationStarted
             ? await ReadConfigurationTransitionAsync(operationRoot, operation, cancellationToken).ConfigureAwait(false)
             : await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback, cancellationToken,
-                signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false);
+                signedImage?.ConfigurationDefaultsLabel, request.StackPreset).ConfigureAwait(false);
         if (candidate.ImageId == manifest.Image.ImageId && configuration is null)
             throw InstallerException.Refused(AlreadyActive);
         RequireLifecycleImageContract(manifest, candidate);

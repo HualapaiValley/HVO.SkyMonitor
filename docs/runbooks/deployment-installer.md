@@ -480,6 +480,88 @@ continues to hash that baseline file. Upgrade and reinstall preserve it and its
 canonical identity. Canonical JSON hashing ignores whitespace and property order.
 Use the active-rig setting to change lighting on an existing installation.
 
+### Centered registered stacking
+
+A rolling mean averages detector pixels while stars move. To align the sky to
+the middle exposure, choose `centered-registered-stack`. The preset requires
+a compatible CameraAgent image, the installed stellar catalog complete through
+magnitude 5, and a characterized 16-bit readout up to 6,500,000 delivered pixels.
+Leaving out the option keeps the existing choice on upgrade. New VirtualSky
+installs without it keep the historical rolling mean.
+
+For a new site, add `--stack-preset centered-registered-stack` to the usual
+`cameraagent install` command, or set `"stackPreset": "centered-registered-stack"`
+in the install answers. For example, with a verified release and catalog bundle
+and an interactive terminal for the remaining site settings, run
+
+```bash
+hvo-sky-install cameraagent install --friendly-name "North All-Sky Camera" \
+  --release "$release" --catalog-bundle "$catalog" --stack-preset centered-registered-stack
+```
+
+For an installed Silo site such as `cameraagent01`, use the instance UUID
+from `hvo-sky-install status`. Keep the installed catalog available, finish or
+discard pending schedule and rig edits, and clear temporary overrides. Use
+configured-basic or the unmodified Reference astrometry preset. For a custom
+named graph, save the revision ID and select configured-basic first. Record the
+active graph revision and take a [backup](#backup-and-restore) before starting.
+
+1. Upgrade the runtime normally to a release supporting this preset (beta.9
+   or later). Verify the instance is healthy before changing its pipeline.
+   Skip this image upgrade if already on that release.
+2. Use the **currently running immutable image ID** for the separate switch.
+   This keeps both sides of rollback readable by the same runtime. Set `id` to
+   the instance UUID and `container` to its running CameraAgent container name.
+
+```bash
+image=$(docker inspect --format '{{.Image}}' "$container")
+hvo-sky-install cameraagent upgrade --instance-id "$id" --image-ref "$image" \
+  --stack-preset centered-registered-stack --plan
+hvo-sky-install cameraagent upgrade --instance-id "$id" --image-ref "$image" \
+  --stack-preset centered-registered-stack
+```
+
+Check the plan for the `camera-module.json` change. The switch requires the
+recorded installer pipeline and refuses changes to the recorded file. Resolve
+drift before retrying. Never remove the journal or reinitialize Silo to fix a
+graph conflict. The installer drains capture, keeps the previous configuration,
+and verifies the replacement. An interrupted switch uses the same arguments
+with `--resume`. Repeating the completed switch on that image leaves the
+installation and rollback point unchanged. Use ordinary image upgrades
+without the flag thereafter. A new image must support the preset.
+
+The active rig, setpoints, schedule, raw evidence and old graph revisions stay
+available. The new configured-basic graph replaces the trailing mean and its
+presentation chain. An active Reference astrometry selection is identified by
+its creation record. Its old revision is retained. New captures use fixed
+exposure measurements and an independent catalog prediction. Do not add a
+second Reference astrometry preset.
+
+Allow five captures for the first complete window. At 25 s spacing the center
+is two acquisitions behind the latest frame, plus processing time. Check the
+reference number and contributor count on Current Sky, then open the matching
+Gallery card to inspect its archived view. Low signal, missing neighbors or
+unverified registration can leave a single exposure. Check the window reasons
+and processing backlog before changing cadence. A successful installation
+alone cannot establish alignment for a particular field.
+
+To undo the most recent switch, inspect and then run
+
+```bash
+hvo-sky-install cameraagent rollback --instance-id "$id" --plan
+hvo-sky-install cameraagent rollback --instance-id "$id"
+```
+
+Verify the plan restores the prior configuration. Rollback keeps the capture
+history and returns to the configured rolling pipeline. Reselect the retained
+Reference astrometry revision if desired. A later upgrade replaces this
+one-step rollback point. Keep the backup for longer-term recovery and avoid
+running older images against retained centered profiles.
+
+For a separately provisioned physical module, follow the
+[ZwoAsi configuration steps](zwo-asi-sdk.md#registered-stack-preset).
+The installer creates VirtualSky instances and does not provision USB devices.
+
 ### Nightly products and time-lapses
 
 Fresh installs enable `NightlyProducts` and `TimeLapses`. At startup, CameraAgent
