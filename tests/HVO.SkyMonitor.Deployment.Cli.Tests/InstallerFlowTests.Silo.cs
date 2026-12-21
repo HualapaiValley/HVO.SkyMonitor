@@ -1,3 +1,5 @@
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -45,6 +47,187 @@ public sealed partial class InstallerFlowTests
         StringAssert.Contains(error.Message, "centered-registered-stack", StringComparison.Ordinal);
         Assert.IsEmpty(runner.Mutations);
         Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false, false, "exact")]
+    [DataRow(false, true, "exact")]
+    [DataRow(true, false, "exact")]
+    [DataRow(true, true, "exact")]
+    [DataRow(false, false, "post-load")]
+    [DataRow(false, true, "post-load")]
+    [DataRow(true, false, "post-load")]
+    [DataRow(true, true, "post-load")]
+    [DataRow(true, false, "tagged")]
+    [DataRow(true, false, "collision")]
+    public async Task RegisteredStackDirectArchiveProtectsPreexistingSibling(bool gzip, bool siblingFirst, string scenario)
+    {
+        var bundle = RequireCatalogBundle();
+        var workspace = Directory.CreateTempSubdirectory("hvo-stack-");
+        var root = Path.Combine(workspace.FullName, "product");
+        var instanceId = Guid.NewGuid();
+        var originalError = Console.Error;
+        using var error = new StringWriter();
+        try
+        {
+            var archive = Path.Combine(workspace.FullName, gzip ? "camera.tgz" : "camera.tar");
+            var images = new DirectArchiveImages(archive, gzip, siblingFirst, scenario);
+            using var runner = new SiloInstallerRunner(images.RequestedId, root, instanceId) { ArchiveImages = images };
+            var request = SiloRequest(root, bundle, instanceId) with
+            {
+                ImageReference = images.RequestedId,
+                ImageArchive = archive,
+                ImageArchiveSha256 = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(archive))),
+                StackPreset = "centered-registered-stack",
+                Json = true
+            };
+            var services = ProgramServices.Production with
+            {
+                Parse = _ => new InstallDeploymentCommand(request),
+                Install = (install, token) => CameraAgentInstaller.InstallAsync(
+                    install, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, token,
+                    portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment()),
+                Wizard = null
+            };
+            Console.SetError(error);
+            var exit = await Program.RunAsync(["cameraagent", "install"], services, CancellationToken.None);
+            var diagnostic = error.ToString();
+            using var report = JsonDocument.Parse(diagnostic);
+            var early = scenario == "exact";
+            Assert.AreEqual(early ? 3 : 1, exit, diagnostic);
+            Assert.AreEqual(early ? "refused" : "installation-failed", report.RootElement.GetProperty("errorCode").GetString());
+            StringAssert.Contains(diagnostic, early ? "centered-registered-stack" : "docker image ls --all --digests", StringComparison.Ordinal);
+            Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
+            Assert.IsFalse(File.Exists(runner.Paths.StatePath));
+
+            async Task<string?> InspectAsync(string name)
+            {
+                var result = await runner.RunAsync("docker", ["image", "inspect", name], CancellationToken.None);
+                if (result.ExitCode != 0) return null;
+                using var inspect = JsonDocument.Parse(result.StandardOutput);
+                return inspect.RootElement[0].GetProperty("Id").GetString();
+            }
+
+            Assert.AreEqual(images.SiblingId, await InspectAsync(DirectArchiveImages.DigestReference), "Lost the original repository digest.");
+            Assert.AreEqual(images.SiblingId, await InspectAsync(images.SiblingId));
+            if (early)
+            {
+                Assert.IsEmpty(runner.Mutations);
+                Assert.IsNull(await InspectAsync("camera:extra"));
+            }
+            else
+            {
+                StringAssert.StartsWith(runner.Mutations[0], "image load ", StringComparison.Ordinal);
+                if (scenario == "collision")
+                {
+                    // The load rebound a preexisting name. Never remove that name during cleanup.
+                    Assert.HasCount(1, runner.Mutations);
+                    Assert.AreEqual(images.RequestedId, await InspectAsync("camera:stable"));
+                    return;
+                }
+                StringAssert.Contains(diagnostic, "protect a preexisting Docker image", StringComparison.Ordinal);
+                Assert.HasCount(2, runner.Mutations);
+                Assert.AreEqual("image rm camera:new", runner.Mutations[1]);
+                Assert.IsTrue(runner.Calls.FindLastIndex(args => args is ["image", "ls", ..]) >
+                    runner.Calls.FindLastIndex(args => args is ["image", "rm", ..]), "Docker was not checked after cleanup.");
+                Assert.AreEqual(images.SiblingId, await InspectAsync("camera:extra"));
+                if (scenario == "tagged") Assert.AreEqual(images.SiblingId, await InspectAsync("camera:stable"));
+            }
+            Assert.IsNull(await InspectAsync(images.RequestedId));
+            Assert.IsNull(await InspectAsync("camera:new"));
+        }
+        finally
+        {
+            Console.SetError(originalError);
+            DeleteRoot(workspace.FullName);
+        }
+    }
+
+    // The classic store can drop a repository digest and its image when the last tag is removed (Engine 26.1.5).
+    private sealed class DirectArchiveImages
+    {
+        private static readonly string Digest = $"sha256:{new string('d', 64)}";
+        public static readonly string DigestReference = $"camera@{Digest}";
+        private readonly Dictionary<string, string> tags = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> loaded = new(StringComparer.Ordinal);
+        private bool digestHeld = true;
+        public string RequestedId { get; }
+        public string SiblingId { get; }
+
+        public DirectArchiveImages(string path, bool gzip, bool siblingFirst, string scenario)
+        {
+            static byte[] Config(string name) => JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                architecture = "amd64",
+                os = "linux",
+                config = new { Labels = new { name } },
+                rootfs = new { type = "layers", diff_ids = Array.Empty<string>() }
+            });
+            var requested = Config("requested");
+            var sibling = Config("sibling");
+            RequestedId = $"sha256:{Convert.ToHexStringLower(SHA256.HashData(requested))}";
+            SiblingId = $"sha256:{Convert.ToHexStringLower(SHA256.HashData(sibling))}";
+            if (scenario is "tagged" or "collision") tags["camera:stable"] = SiblingId;
+
+            using var file = File.Create(path);
+            using var compressed = gzip ? new GZipStream(file, CompressionLevel.Fastest, leaveOpen: true) : null;
+            using var tar = new TarWriter((Stream?)compressed ?? file, TarEntryFormat.Ustar);
+            var manifest = new JsonArray();
+            void Write(string name, byte[] bytes)
+            {
+                using var data = new MemoryStream(bytes);
+                tar.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, name) { DataStream = data });
+            }
+            void Add(string tag, string id, string configPath, byte[] bytes)
+            {
+                loaded.Add(tag, id);
+                Write(configPath, bytes);
+                manifest.Add(new JsonObject { ["Config"] = configPath, ["RepoTags"] = new JsonArray(tag), ["Layers"] = new JsonArray() });
+            }
+            void AddSibling() => Add("camera:extra", SiblingId, $"{SiblingId[7..]}.json", sibling);
+            if (siblingFirst) AddSibling();
+            // A manifest can name a config by a path that does not reveal the image ID to the pre-load probe.
+            Add(scenario == "collision" ? "camera:stable" : "camera:new", RequestedId,
+                scenario == "exact" ? $"{RequestedId[7..]}.json" : "requested.json", requested);
+            if (!siblingFirst && scenario != "collision") AddSibling();
+            Write("manifest.json", JsonSerializer.SerializeToUtf8Bytes(manifest));
+        }
+
+        public ProcessResult Answer(string[] args)
+        {
+            if (args is ["image", "load", ..])
+            {
+                foreach (var (tag, id) in loaded) tags[tag] = id;
+                return ScriptedDocker.Ok(string.Join('\n', loaded.Keys.Select(tag => $"Loaded image: {tag}")));
+            }
+            if (args is ["image", "ls", ..])
+            {
+                var rows = tags.Select(pair => JsonSerializer.Serialize(new
+                {
+                    ID = pair.Value,
+                    Repository = "camera",
+                    Tag = pair.Key["camera:".Length..],
+                    Digest = pair.Value == SiblingId ? Digest : "<none>"
+                })).ToList();
+                if (digestHeld && !tags.ContainsValue(SiblingId))
+                    rows.Add(LifecycleContractTests.FakeRunner.ListingLine(SiblingId, DigestReference));
+                return ScriptedDocker.Ok(string.Join('\n', rows));
+            }
+            if (args is ["image", "inspect", var name])
+            {
+                var id = digestHeld && (name == DigestReference || name == SiblingId) ? SiblingId :
+                    tags.ContainsValue(name) ? name : tags.GetValueOrDefault(name);
+                return id is null ? ScriptedDocker.NoSuch("image", name) :
+                    ScriptedDocker.Ok(JsonSerializer.Serialize(new[] { new { Id = id, Architecture = "amd64", Os = "linux", Config = new { } } }));
+            }
+            if (args is ["image", "rm", var removed] && tags.Remove(removed, out var removedId))
+            {
+                if (removedId == SiblingId && !tags.ContainsValue(SiblingId)) digestHeld = false;
+                return ScriptedDocker.Ok($"Untagged: {removed}");
+            }
+            throw new AssertFailedException(string.Join(' ', args));
+        }
     }
 
     [TestMethod]
@@ -694,6 +877,7 @@ public sealed partial class InstallerFlowTests
         public SiloHarness Silo => silo;
 
         public HashSet<string> Held => inner.Held!;
+        public DirectArchiveImages? ArchiveImages { get; init; }
         public string? CleanupScenario { get; init; }
         public List<string[]> Calls { get; } = [];
         public List<string> Mutations { get; } = [];
@@ -731,6 +915,11 @@ public sealed partial class InstallerFlowTests
                 return CachedSiloImage is { } cached && cached.Id == image
                     ? ScriptedDocker.Ok(new JsonArray(SiloImage(cached.Id, cached.Platform)))
                     : ScriptedDocker.NoSuch("image", image);
+            if (ArchiveImages is not null && args is ["image", "inspect" or "load" or "rm" or "ls", ..])
+            {
+                if (args[1] is "load" or "rm") Mutations.Add(string.Join(' ', args));
+                return ArchiveImages.Answer(args);
+            }
             if (inner.Held is not null && args is ["image", "pull" or "load" or "rm" or "ls", ..])
             {
                 if (args[1] != "ls") Mutations.Add(string.Join(' ', args));

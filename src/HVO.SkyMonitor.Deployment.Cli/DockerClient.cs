@@ -1,5 +1,6 @@
 using System.Formats.Tar;
 using System.Globalization;
+using System.IO.Compression;
 using System.Text.Json;
 using HVO.SkyMonitor.Deployment.Contracts;
 
@@ -154,19 +155,24 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
     private async Task UndoDirectImportAsync(
         IReadOnlyList<ListedImage> before, HashSet<string> imports, Exception cause)
     {
+        var protectedReference = false;
         try
         {
             // An interrupted import may have completed without returning its output. Never infer ownership of
             // unrelated images from the difference between listings, or remove a preexisting name or ID.
             var held = await ListImagesAsync(CancellationToken.None).ConfigureAwait(false);
+            var preexistingIds = before.Select(image => image.Id).ToHashSet(StringComparer.Ordinal);
             var failed = false;
             foreach (var name in imports)
             {
                 if (before.Any(image => image.Shows(name)) || !held.Any(image => image.Shows(name))) continue;
-                // Removing the last reference can delete a previously dangling image. Leave it for the
-                // operator if we cannot untag safely. The final comparison will report the changed state.
-                if (held.Any(image => image.Shows(name) && before.Any(original =>
-                    original.Id == image.Id && original.Repository == "<none>"))) continue;
+                // Removing a newly loaded tag can also delete the original repository digest and image.
+                // Protect every pre-import ID regardless of how Docker originally listed it.
+                if (held.Any(image => image.Shows(name) && preexistingIds.Contains(image.Id)))
+                {
+                    protectedReference = true;
+                    continue;
+                }
                 var result = await RunDockerRawAsync(["image", "rm", name], CancellationToken.None).ConfigureAwait(false);
                 failed |= result.ExitCode != 0;
             }
@@ -180,7 +186,10 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
                 cause);
         }
         throw new InstallerException(
-            "Docker could not cleanly remove the direct CameraAgent image and restore the original image listing. Check 'docker image ls --all --digests' before retrying.",
+            (protectedReference
+                ? "Skipped removal of a new reference to protect a preexisting Docker image. The original image listing was not restored. "
+                : "Docker could not cleanly remove the direct CameraAgent image and restore the original image listing. ") +
+            "Check 'docker image ls --all --digests' before retrying.",
             cause);
     }
 
@@ -615,16 +624,30 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         return result.ExitCode == 0 ? result : null;
     }
 
-    // An uncompressed docker save archive can name the exact requested config by its SHA-256. Only that
+    // A docker save archive can name the exact requested config by its SHA-256. Only that
     // content can justify an early refusal. Other formats and manifest IDs still require Docker inspection.
     private static async Task CheckDirectArchiveConfigAsync(Stream archive, string hex, CancellationToken cancellationToken)
     {
         archive.Position = 0;
         try
         {
-            await using var reader = new TarReader(archive, leaveOpen: true);
+            var magic = new byte[2];
+            await archive.ReadExactlyAsync(magic, cancellationToken).ConfigureAwait(false);
+            archive.Position = 0;
+            await using var gzip = magic is [0x1f, 0x8b]
+                ? new GZipStream(archive, CompressionMode.Decompress, leaveOpen: true)
+                : null;
+            await using var reader = new TarReader(gzip ?? archive, leaveOpen: true);
+            // Unlike seekable tar files, gzip requires expanding every layer before the config.
+            // Bound this optional probe and fall back to Docker for larger archives.
+            var remaining = 2L * 1024 * 1024 * 1024;
             while (await reader.GetNextEntryAsync(copyData: false, cancellationToken).ConfigureAwait(false) is { } entry)
             {
+                if (gzip is not null)
+                {
+                    if (entry.Length > remaining - 512) return;
+                    remaining -= 512 + entry.Length;
+                }
                 if ((entry.Name != $"blobs/sha256/{hex}" && entry.Name != $"{hex}.json") ||
                     entry.Length > 4 * 1024 * 1024 || entry.DataStream is not { } data) continue;
                 var bytes = new byte[entry.Length];
@@ -643,7 +666,7 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         }
         catch (Exception exception) when (exception is InvalidDataException or FormatException or EndOfStreamException or JsonException)
         {
-            // Docker also accepts compressed archives. It still checks the immutable ID and labels after load.
+            // Other archive formats still get the immutable ID and label checks after Docker loads them.
         }
     }
 
