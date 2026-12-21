@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Deployment;
@@ -7,6 +8,142 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
 public sealed partial class LifecycleContractTests
 {
+    [TestMethod]
+    [DataRow(1, false)]
+    [DataRow(2, false)]
+    [DataRow(2, true)]
+    [DoNotParallelize]
+    public async Task RegisteredStackTransitionAfterPresentationMigration(int generation, bool customCloud)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        var token = CancellationToken.None;
+        var image = fixture.Manifest.Image;
+        var lifecycle = ConfigureSiloLifecycle(fixture);
+        var compose = Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml");
+        var model = await File.ReadAllTextAsync(compose, token) + SiloRuntimeProfile.ComposeService + "\n";
+        await File.WriteAllTextAsync(compose, model, token);
+        var composeHash = ComposeDeployment.ComputeSha256(model);
+        var silo = fixture.Manifest.Silo!;
+        Directory.CreateDirectory(silo.DataRoot);
+        var retained = Path.Combine(silo.DataRoot, "retained-capture");
+        await File.WriteAllTextAsync(retained, "before", token);
+
+        fixture.Runner.CandidateLabels[CameraConfigurationDefaults.ImageLabel] = CameraConfigurationDefaultsVersion.LatestId;
+        fixture.Runner.CandidateLabels[CameraConfiguration.StackLabel] = CenteredExposureProfile.RegisteredStack;
+        var install = new InstallRequest { FriendlyName = fixture.Manifest.FriendlyName, StorageLayout = CameraAgentStorageLayout.Silo };
+        var historical = CameraConfiguration.Generate(install, fixture.ApplicationIdentity, generation);
+        var original = JsonNode.Parse(historical.Json)!;
+        if (customCloud)
+        {
+            // The presentation migration preserves this producer edit and records the migrated
+            // hash. Refusal must therefore come from the graph check, rather than file drift.
+            var cloud = original["pipeline"]!["steps"]!.AsArray()
+                .Single(step => step!["id"]!.GetValue<string>() == "CloudPresentation")!;
+            cloud["options"]!["widthPixels"] = 1920;
+        }
+        var originalText = original.ToJsonString();
+        var originalSha = CameraConfigurationDefaultsTests.CanonicalSha256(originalText);
+        var path = Path.Combine(fixture.Paths.ConfigRoot, "camera-module.json");
+        SafeFileSystem.WriteTextAtomic(path, originalText);
+        var result = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, token, allowSiloLayout: true);
+        await CameraAgentLifecycleManager.WriteRecoverySnapshotAsync(fixture.Paths,
+            fixture.Manifest with { ComposeModelSha256 = composeHash, ConfigurationSha256 = originalSha, RigProfileSha256 = historical.RigProfileSha256, ScheduleSha256 = historical.ScheduleSha256 },
+            result with { ComposeModelSha256 = composeHash, ConfigurationSha256 = originalSha, RigProfileSha256 = historical.RigProfileSha256, ScheduleSha256 = historical.ScheduleSha256 }, token);
+
+        var owner = new FakeOwnerClient(fixture.ApplicationIdentity);
+        var services = ProgramServices.Production with
+        {
+            Parse = args => CommandLine.ParseCommand(args, allowTestProductRoot: true),
+            Lifecycle = (request, cancellationToken) => CameraAgentLifecycleManager.ExecuteAsync(
+                request, fixture.Runner, _ => lifecycle, _ => owner, fixture.Uid, fixture.Gid, cancellationToken)
+        };
+        async Task<(int Exit, string Output, string Error)> RunAsync(string command, params string[] args)
+        {
+            var originalOutput = Console.Out;
+            var originalError = Console.Error;
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Console.SetOut(output);
+            Console.SetError(error);
+            try
+            {
+                var exit = await Program.RunAsync(
+                    ["cameraagent", command, "--instance-id", fixture.InstanceId.ToString("D"), "--product-root", fixture.Root, "--json", .. args],
+                    services, token);
+                return (exit, output.ToString(), error.ToString());
+            }
+            finally
+            {
+                Console.SetOut(originalOutput);
+                Console.SetError(originalError);
+            }
+        }
+
+        async Task<LifecycleResult> RunSuccessfullyAsync(string command, params string[] args)
+        {
+            var (exit, output, error) = await RunAsync(command, args);
+            Assert.AreEqual(0, exit, error);
+            return JsonSerializer.Deserialize(output, DeploymentJsonContext.Default.LifecycleResult)!;
+        }
+
+        var migration = await RunSuccessfullyAsync("upgrade", "--image-ref", image.ImmutableReference);
+        Assert.AreEqual("completed", migration.Outcome);
+        var migratedBytes = await File.ReadAllBytesAsync(path, token);
+        var migratedText = await File.ReadAllTextAsync(path, token);
+        var migratedSha = CameraConfigurationDefaultsTests.CanonicalSha256(migratedText);
+        var migratedManifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+        Assert.AreNotEqual(originalSha, migratedSha);
+        Assert.AreEqual(migratedSha, migratedManifest.ConfigurationSha256);
+        string[] presetArgs = ["--image-ref", image.ImmutableReference, "--stack-preset", CenteredExposureProfile.RegisteredStack];
+        var beforePlan = FileSystemActivity.Snapshot(fixture.Root);
+        if (customCloud)
+        {
+            var pauses = lifecycle.PauseCount;
+            foreach (var args in new[] { presetArgs, [.. presetArgs, "--plan"] })
+            {
+                var (exit, _, error) = await RunAsync("upgrade", args);
+                Assert.AreEqual(3, exit, error);
+                StringAssert.Contains(error, "needs the original Silo installer rolling-mean pipeline", StringComparison.Ordinal);
+            }
+            Assert.AreEqual(pauses, lifecycle.PauseCount);
+            FileSystemActivity.AssertUnchanged(beforePlan, FileSystemActivity.Snapshot(fixture.Root), "custom preset refusal");
+            return;
+        }
+
+        var expectedMigration = CameraAgentLifecycleManager.RecognizeMigratedPresentation(historical);
+        Assert.AreEqual(expectedMigration.Sha256, migratedSha);
+        var plan = await RunSuccessfullyAsync("upgrade", [.. presetArgs, "--plan"]);
+        Assert.AreEqual("planned", plan.Outcome);
+        Assert.AreEqual(DeploymentPlanAction.Change, plan.Plan!.Items.Single(item => item.Target == path).Action);
+        FileSystemActivity.AssertUnchanged(beforePlan, FileSystemActivity.Snapshot(fixture.Root), "preset plan");
+        var upgraded = await RunSuccessfullyAsync("upgrade", presetArgs);
+        Assert.AreEqual("completed", upgraded.Outcome);
+        Assert.AreEqual(image.ImageId, upgraded.Image!.ImageId);
+        var centered = CameraConfiguration.Generate(install with { StackPreset = CenteredExposureProfile.RegisteredStack },
+            fixture.ApplicationIdentity, generation);
+        Assert.AreEqual(centered.Sha256, CameraConfigurationDefaultsTests.CanonicalSha256(await File.ReadAllTextAsync(path, token)));
+        Assert.AreEqual("before", await File.ReadAllTextAsync(retained, token));
+        await File.AppendAllTextAsync(retained, "-after", token);
+
+        beforePlan = FileSystemActivity.Snapshot(fixture.Root);
+        var rollbackPlan = await RunSuccessfullyAsync("rollback", "--plan");
+        Assert.AreEqual("planned", rollbackPlan.Outcome);
+        Assert.AreEqual(DeploymentPlanAction.Change, rollbackPlan.Plan!.Items.Single(item => item.Target == path).Action);
+        FileSystemActivity.AssertUnchanged(beforePlan, FileSystemActivity.Snapshot(fixture.Root), "rollback plan");
+        Assert.AreEqual("completed", (await RunSuccessfullyAsync("rollback")).Outcome);
+        CollectionAssert.AreEqual(migratedBytes, await File.ReadAllBytesAsync(path, token));
+        Assert.AreEqual("before-after", await File.ReadAllTextAsync(retained, token));
+        var restored = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
+        Assert.AreEqual(migratedSha, restored.ConfigurationSha256);
+        Assert.AreEqual(migratedManifest.RigProfileSha256, restored.RigProfileSha256);
+        Assert.AreEqual(migratedManifest.ScheduleSha256, restored.ScheduleSha256);
+        Assert.AreEqual(silo, restored.Silo);
+
+        Assert.AreEqual("completed", (await RunSuccessfullyAsync("rollback")).Outcome);
+        Assert.AreEqual(centered.Sha256, CameraConfigurationDefaultsTests.CanonicalSha256(await File.ReadAllTextAsync(path, token)));
+        Assert.AreEqual("before-after", await File.ReadAllTextAsync(retained, token));
+    }
+
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow("archive", "supported")]

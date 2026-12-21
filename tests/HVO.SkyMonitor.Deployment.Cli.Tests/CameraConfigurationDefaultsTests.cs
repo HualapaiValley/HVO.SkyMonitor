@@ -138,6 +138,64 @@ public sealed class CameraConfigurationDefaultsTests
     }
 
     [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    public void RegisteredStackAcceptsTheMigratedInstallerPipeline(int generation)
+    {
+        var request = new InstallRequest { FriendlyName = "Migrated Silo", StorageLayout = CameraAgentStorageLayout.Silo };
+        var historical = CameraConfiguration.Generate(request, ApplicationIdentity, generation);
+        var migrated = CameraAgentLifecycleManager.RecognizeMigratedPresentation(historical);
+        var document = JsonNode.Parse(migrated.Json)!.AsObject();
+        var pipeline = document["pipeline"]!;
+        var steps = pipeline["steps"]!.AsArray();
+        JsonNode? FindStep(string id) => steps.SingleOrDefault(step => step!["id"]!.GetValue<string>() == id);
+
+        Assert.AreEqual("reject-enabled-dependent-v1", pipeline["dependencyPolicy"]!.GetValue<string>());
+        Assert.AreEqual("SceneStylePresentationLayerV1", FindStep("ScenePresentation")!["type"]!.GetValue<string>());
+        var facts = FindStep("EnvironmentPresentation")!;
+        Assert.AreEqual("FrameFactsPresentationLayerV1", facts["type"]!.GetValue<string>());
+        Assert.IsFalse(facts["options"]!.AsObject().ContainsKey("widthPixels"));
+        Assert.IsFalse(facts["options"]!.AsObject().ContainsKey("heightPixels"));
+        var cloud = FindStep("CloudPresentation");
+        if (generation == 2)
+        {
+            Assert.IsNotNull(cloud);
+            Assert.AreEqual("CloudPresentationLayer", cloud["type"]!.GetValue<string>());
+            Assert.AreEqual(1936, cloud["options"]!["widthPixels"]!.GetValue<int>());
+            Assert.AreEqual(1216, cloud["options"]!["heightPixels"]!.GetValue<int>());
+            Assert.IsTrue(JsonNode.DeepEquals(new JsonArray("CloudAssessment"), cloud["dependsOn"]));
+        }
+        else
+        {
+            Assert.IsNull(cloud);
+        }
+
+        CameraConfiguration.ApplyRegisteredStack(document);
+
+        var expected = CameraConfiguration.Generate(request with { StackPreset = CenteredExposureProfile.RegisteredStack },
+            ApplicationIdentity, generation);
+        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(expected.Json), document));
+    }
+
+    [TestMethod]
+    public void RegisteredStackRefusesEditedMigratedPresentation()
+    {
+        var request = new InstallRequest { FriendlyName = "Migrated Silo", StorageLayout = CameraAgentStorageLayout.Silo };
+        var historical = CameraConfiguration.Generate(request, ApplicationIdentity, 2);
+        var migrated = CameraAgentLifecycleManager.RecognizeMigratedPresentation(historical);
+        var document = JsonNode.Parse(migrated.Json)!.AsObject();
+        var facts = document["pipeline"]!["steps"]!.AsArray()
+            .Single(step => step!["id"]!.GetValue<string>() == "EnvironmentPresentation")!;
+        facts["options"]!["topLeftTemplate"] = "Operator template";
+        var before = document.DeepClone();
+
+        var error = Assert.ThrowsExactly<InstallerException>(() => CameraConfiguration.ApplyRegisteredStack(document));
+
+        Assert.IsTrue(error.IsRefusal);
+        Assert.IsTrue(JsonNode.DeepEquals(before, document));
+    }
+
+    [TestMethod]
     public void TheDependencyPolicyGeneration_ChangesOnlyThePolicyAndRequiresImageSupport()
     {
         var presentation = CameraConfigurationDefaults.Shipped[2];
