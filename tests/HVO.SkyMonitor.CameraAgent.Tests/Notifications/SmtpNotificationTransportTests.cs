@@ -463,6 +463,47 @@ public sealed class SmtpNotificationTransportTests
         Assert.AreEqual(NotificationReasonCodes.MailpitProhibited, result.ReasonCode);
     }
 
+    [TestMethod]
+    public async Task CaptureServerDisposeAsync_RepeatedTeardownWhileAccepting_NeverThrowsAsync()
+    {
+        // Varies how far the accept loop has progressed when disposal starts.
+        for (var i = 0; i < 2000; i++)
+        {
+            var server = await InProcessSmtpCaptureServer.StartAsync(new SmtpServerBehavior()).ConfigureAwait(false);
+            if (i % 2 == 1) await Task.Yield();
+            if (i % 5 == 0) Thread.SpinWait(i);
+            await server.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
+    public async Task CaptureServerDisposeAsync_SocketErrorCausedByShutdown_IsIgnoredAsync()
+    {
+        var accepting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = await InProcessSmtpCaptureServer.StartAsync(new SmtpServerBehavior(), async (_, token) =>
+        {
+            accepting.SetResult();
+            await Task.Delay(Timeout.Infinite, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw new SocketException((int)SocketError.InvalidArgument);
+        }).ConfigureAwait(false);
+        await accepting.Task.ConfigureAwait(false);
+
+        await server.DisposeAsync().ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task CaptureServerDisposeAsync_SocketErrorBeforeShutdown_IsSurfacedAsync()
+    {
+        var server = await InProcessSmtpCaptureServer.StartAsync(
+            new SmtpServerBehavior(),
+            (_, _) => throw new SocketException((int)SocketError.InvalidArgument)).ConfigureAwait(false);
+        // Let the loop fail before disposal requests cancellation.
+        await server.AcceptLoop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        var error = await Assert.ThrowsExactlyAsync<SocketException>(() => server.DisposeAsync().AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(SocketError.InvalidArgument, error.SocketErrorCode);
+    }
+
     private static X509Certificate2 CreateEphemeralLoopbackCertificate()
     {
         using var rsa = RSA.Create(2048);
@@ -500,31 +541,42 @@ public sealed class SmtpNotificationTransportTests
         private readonly TcpListener _listener;
         private readonly SmtpServerBehavior _behavior;
         private readonly CancellationTokenSource _cts = new();
+        private readonly Func<TcpListener, CancellationToken, ValueTask<TcpClient>> _acceptAsync;
         private readonly Task _acceptLoop;
         private readonly List<CapturedSmtpMessage> _messages = [];
         private readonly object _gate = new();
 
         public int Port { get; }
         public bool ReceivedAnyAuthCommand { get; private set; }
+        public Task AcceptLoop => _acceptLoop;
 
         public IReadOnlyList<CapturedSmtpMessage> CapturedMessages
         {
             get { lock (_gate) return [.. _messages]; }
         }
 
-        private InProcessSmtpCaptureServer(TcpListener listener, SmtpServerBehavior behavior)
+        private InProcessSmtpCaptureServer(
+            TcpListener listener,
+            SmtpServerBehavior behavior,
+            Func<TcpListener, CancellationToken, ValueTask<TcpClient>> acceptAsync)
         {
+            _acceptAsync = acceptAsync;
             _listener = listener;
             _behavior = behavior;
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             _acceptLoop = Task.Run(AcceptLoopAsync);
         }
 
-        public static Task<InProcessSmtpCaptureServer> StartAsync(SmtpServerBehavior behavior)
+        public static Task<InProcessSmtpCaptureServer> StartAsync(
+            SmtpServerBehavior behavior,
+            Func<TcpListener, CancellationToken, ValueTask<TcpClient>>? acceptAsync = null)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            return Task.FromResult(new InProcessSmtpCaptureServer(listener, behavior));
+            return Task.FromResult(new InProcessSmtpCaptureServer(
+                listener,
+                behavior,
+                acceptAsync ?? (static (l, token) => l.AcceptTcpClientAsync(token))));
         }
 
         private async Task AcceptLoopAsync()
@@ -534,14 +586,15 @@ public sealed class SmtpNotificationTransportTests
                 TcpClient client;
                 try
                 {
-                    client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                    client = await _acceptAsync(_listener, _cts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
-                catch (ObjectDisposedException)
+                catch (Exception ex) when (_cts.IsCancellationRequested && ex is SocketException or ObjectDisposedException)
                 {
+                    // Shutdown-induced only; the same errors before disposal fault the loop.
                     break;
                 }
 
@@ -704,16 +757,17 @@ public sealed class SmtpNotificationTransportTests
         public async ValueTask DisposeAsync()
         {
             await _cts.CancelAsync().ConfigureAwait(false);
-            _listener.Stop();
             try
             {
+                // Cancellation ends the pending accept. Stopping the listener before the loop
+                // exits races it (EINVAL, OperationAborted or "Not listening" on Linux).
                 await _acceptLoop.ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            finally
             {
-                // Expected.
+                _listener.Stop();
+                _cts.Dispose();
             }
-            _cts.Dispose();
         }
     }
 }
