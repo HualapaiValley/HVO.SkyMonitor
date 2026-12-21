@@ -147,7 +147,8 @@ internal sealed partial class RawCaptureIngress :
             centeredProductChanges,
             processingStore is null ? null : processingStore.NotifyLiveAstrometryPublished,
             siloArtifacts,
-            _projectedSceneLifecycle is null ? null : _projectedSceneLifecycle.RequestReconciliation);
+            _projectedSceneLifecycle is null ? null : _projectedSceneLifecycle.RequestReconciliation,
+            _projectedSceneLifecycle is null ? null : _projectedSceneLifecycle.ConsumeStageRemoval);
     }
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
@@ -234,13 +235,22 @@ internal sealed partial class RawCaptureIngress :
                         await stage.Lifecycle.ResolvePendingAsync(stage.Key).ConfigureAwait(false);
                 }
                 var projectedSceneBacklog = 0;
+                var projectedSceneOwnershipBlocked = false;
                 var heldBy = HeldBy();
                 if (reconciliation.MaintenanceDeferred > 0)
                 {
                     _logger.MaintenanceHeld("Raw-ingress evidence quarantine", heldBy);
                 }
                 var stagesHeld = false;
-                if (_projectedSceneStaging is not null)
+                if (_projectedSceneStaging is not null && _projectedSceneLifecycle is null)
+                {
+                    // Without the coordinator shared with stage writers, a pending stage cannot be excluded from
+                    // deletion. Keep every stage and leave capture admission available.
+                    _logger.ProjectedSceneStageCoordinatorMissing();
+                    projectedSceneBacklog = 1;
+                    reconciliation = reconciliation with { ProjectedSceneStageBacklog = projectedSceneBacklog };
+                }
+                else if (_projectedSceneStaging is not null)
                 {
                     // Stage cleanup deletes unowned stages, so it runs only under the maintenance barrier, as the
                     // background reconciliation does.
@@ -255,9 +265,7 @@ internal sealed partial class RawCaptureIngress :
                         using var stageInterruption = CancellationTokenSource.CreateLinkedTokenSource(waitToken, maintenance.InterruptionToken);
                         try
                         {
-                            var lifecycle = _projectedSceneLifecycle
-                                ?? throw new InvalidOperationException("Projected-scene startup reconciliation requires a lifecycle coordinator.");
-                            using var stageLease = await lifecycle.AcquireReconciliationLeaseAsync(
+                            using var stageLease = await _projectedSceneLifecycle!.AcquireReconciliationLeaseAsync(
                                 GetOwnedStageKeysAsync, stageInterruption.Token).ConfigureAwait(false);
                             projectedSceneBacklog = stageLease is null ? 1 :
                                 (await _projectedSceneStaging.ReconcileAsync(
@@ -271,7 +279,12 @@ internal sealed partial class RawCaptureIngress :
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
                             InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
                         {
-                            _logger.ProjectedSceneStageReconciliationFailed(exception);
+                            projectedSceneOwnershipBlocked = _projectedSceneLifecycle!.OwnershipBlocked;
+                            if (projectedSceneOwnershipBlocked && exception is InvalidDataException)
+                                _logger.ProjectedSceneStageOwnershipBlocked(_projectedSceneLifecycle.OwnershipFailures,
+                                    _projectedSceneLifecycle.OwnershipRetryDelay.TotalSeconds, exception);
+                            else
+                                _logger.ProjectedSceneStageReconciliationFailed(exception);
                             projectedSceneBacklog = 1;
                         }
                         reconciliation = reconciliation with { ProjectedSceneStageBacklog = projectedSceneBacklog };
@@ -307,7 +320,7 @@ internal sealed partial class RawCaptureIngress :
                     health.QuarantineBytes,
                     held.Oldest);
                 CheckSiloPressure(held.Count, held.Bytes, held.Count > 0 ? checked(held.LargestAdmissionBytes + 64) : 0);
-                _state.SetProjectedSceneBacklog(projectedSceneBacklog);
+                _state.SetProjectedSceneBacklog(projectedSceneBacklog, projectedSceneOwnershipBlocked);
                 if (baseAvailability == RawIngressAvailability.Unhealthy)
                 {
                     Volatile.Write(ref _evidenceUnavailable, true);

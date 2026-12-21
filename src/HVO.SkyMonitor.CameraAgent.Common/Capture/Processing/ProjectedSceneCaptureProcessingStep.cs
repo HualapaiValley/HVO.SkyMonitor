@@ -286,7 +286,7 @@ internal class ProjectedSceneCaptureProcessingStep(
         }
 
         var owners = services?.GetService<IProjectedSceneStageOwnerProvider>();
-        if (owners is null)
+        if (owners is null || !stageLifecycle.TryBeginImmediateCleanup())
         {
             stageLifecycle.RequestReconciliation();
             return;
@@ -305,7 +305,8 @@ internal class ProjectedSceneCaptureProcessingStep(
             }
 
             interruption.Token.ThrowIfCancellationRequested();
-            await RemoveStageAsync(stageKey, cancellationToken).ConfigureAwait(false);
+            if (await stagingStore.RemoveUnownedAsync(stageKey, cancellationToken).ConfigureAwait(false))
+                stageLifecycle.RecordStageRemoved(stageKey);
         }
         catch (OperationCanceledException) when (maintenanceEntry.InterruptionToken.IsCancellationRequested &&
             !cancellationToken.IsCancellationRequested)

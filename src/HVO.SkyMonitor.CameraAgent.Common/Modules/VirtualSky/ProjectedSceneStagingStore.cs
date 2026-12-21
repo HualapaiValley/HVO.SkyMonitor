@@ -86,6 +86,17 @@ public interface IProjectedSceneStagingStore
     ValueTask DeleteAsync(string stageKey, CancellationToken cancellationToken);
     ValueTask MarkCompletedAsync(string stageKey, CancellationToken cancellationToken);
     ValueTask DeleteCompletedAsync(string stageKey, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Removes a stage that the caller has proved unowned and holds excluded from registration.
+    /// </summary>
+    /// <returns>Whether the store verified that no file remains for the stage.</returns>
+    async ValueTask<bool> RemoveUnownedAsync(string stageKey, CancellationToken cancellationToken)
+    {
+        await MarkCompletedAsync(stageKey, cancellationToken).ConfigureAwait(false);
+        await DeleteCompletedAsync(stageKey, cancellationToken).ConfigureAwait(false);
+        return false;
+    }
 }
 
 public sealed record CaptureProjectedSceneStageFacts(
@@ -516,6 +527,53 @@ internal sealed class ProjectedSceneStagingStore :
         }
     }
 
+    /// <summary>
+    /// The deletion lease and the durable node completion already make this stage reclaimable, as they do for a
+    /// reconciliation pass. One integrity mutation replaces the marker publication and the marker deletion.
+    /// </summary>
+    public async ValueTask<bool> RemoveUnownedAsync(string stageKey, CancellationToken cancellationToken)
+    {
+        ValidateKey(stageKey, nameof(stageKey));
+        if (OperatingSystem.IsLinux())
+        {
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                using var directory = OpenLinuxStageDirectory(create: false);
+                if (directory is null) return true;
+                using var completed = LinuxOpenAtFile(directory, $"{stageKey}.completed.json");
+                if (completed is null)
+                {
+                    var name = $"{stageKey}.json";
+                    using var active = LinuxOpenAtFile(directory, name);
+                    if (active is not null)
+                    {
+                        EnsureLinuxRegularFile(active);
+                        if (!await ProjectedSceneStageSchemaReader.CanReclaimAsync(active, cancellationToken).ConfigureAwait(false))
+                            return false;
+                        // Keep the integrity intent open until the unlink is durable.
+                        using var integrity = RetainedIntegrityLedger.BeginDelete(Path.Combine(_root, name));
+                        _ = LinuxUnlink(directory, name);
+                        SyncLinuxDirectory(directory);
+                        return true;
+                    }
+                    // Absence can follow an unlink whose directory barrier failed.
+                    SyncLinuxDirectory(directory);
+                    return true;
+                }
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        // An interrupted cleanup left a marker. Compare it with any active evidence before deleting either.
+        await MarkCompletedAsync(stageKey, cancellationToken).ConfigureAwait(false);
+        await DeleteCompletedAsync(stageKey, cancellationToken).ConfigureAwait(false);
+        return false;
+    }
+
     public async ValueTask<ProjectedSceneStageReconciliationResult> ReconcileAsync(
         IReadOnlySet<string> ownedStageKeys,
         CancellationToken cancellationToken,
@@ -611,15 +669,22 @@ internal sealed class ProjectedSceneStagingStore :
         return key.Length == 64 && key.All(Uri.IsHexDigit);
     }
 
+    private const int MaximumCursorBytes = 512;
+
     private ReconciliationCursor? ReadCursor()
     {
         try
         {
             if (!File.Exists(_cursorPath)) return null;
             EnsureAncestorChainHasNoLinks(Path.GetDirectoryName(_cursorPath)!);
-            var value = File.ReadAllBytes(_cursorPath);
-            if (value.Length is < 2 or > 512) return null;
-            var cursor = JsonSerializer.Deserialize<ReconciliationCursor>(value, SerializerOptions);
+            using var file = OperatingSystem.IsLinux()
+                ? LinuxOpen(_cursorPath, LinuxFileFlags(), directory: false)
+                : File.OpenHandle(_cursorPath);
+            if (OperatingSystem.IsLinux() && !IsLinuxRegularFile(file)) return null;
+            Span<byte> buffer = stackalloc byte[MaximumCursorBytes + 1];
+            var length = RandomAccess.Read(file, buffer, 0);
+            if (length is < 2 or > MaximumCursorBytes) return null;
+            var cursor = JsonSerializer.Deserialize<ReconciliationCursor>(buffer[..length], SerializerOptions);
             return cursor is { RemainingInspections: >= 0 } &&
                 (cursor.LastName is null || cursor.LastName.Length is > 0 and <= 128 && !cursor.LastName.Any(char.IsControl))
                 ? cursor
@@ -866,9 +931,14 @@ internal sealed class ProjectedSceneStagingStore :
     private static StagingOpenFlags LinuxNoFollowFlag()
         => (StagingOpenFlags)HVO.SkyMonitor.LocalFiles.LinuxOpenFlags.NoFollow;
 
+    // Opening a FIFO that has no writer blocks without O_NONBLOCK. The regular-file check runs only after the open
+    // returns, and the caller can hold the lifecycle lease. The flag does not change reads of a regular file.
+    private static StagingOpenFlags LinuxFileFlags()
+        => StagingOpenFlags.ReadOnly | LinuxNoFollowFlag() | StagingOpenFlags.CloseOnExec |
+            (StagingOpenFlags)HVO.SkyMonitor.LocalFiles.LinuxOpenFlags.NonBlock;
+
     private static SafeFileHandle? LinuxOpenAtFile(SafeFileHandle parent, string name)
-        => LinuxOpenAt(parent, name, StagingOpenFlags.ReadOnly | LinuxNoFollowFlag() |
-            StagingOpenFlags.CloseOnExec, directory: false);
+        => LinuxOpenAt(parent, name, LinuxFileFlags(), directory: false);
 
     private async ValueTask PublishLinuxAsync(
         string temporaryName,
@@ -971,9 +1041,12 @@ internal sealed class ProjectedSceneStagingStore :
 
     private static void EnsureLinuxRegularFile(SafeFileHandle handle)
     {
-        if (StatX(handle, string.Empty, 0x1000, 0x1, out var stat) != 0 || (stat.Mode & 0xF000) != 0x8000)
+        if (!IsLinuxRegularFile(handle))
             throw new InvalidDataException("Projected-scene stage is not a regular file.");
     }
+
+    private static bool IsLinuxRegularFile(SafeFileHandle handle)
+        => StatX(handle, string.Empty, 0x1000, 0x1, out var stat) == 0 && (stat.Mode & 0xF000) == 0x8000;
 
     private static bool LinuxUnlink(SafeFileHandle directory, string name)
     {

@@ -915,6 +915,32 @@ public sealed class ProjectedSceneCaptureProcessingStepTests
         }
     }
 
+    /// <summary>Runs the live post-commit cleanup for a capture whose raw provenance names the stage.</summary>
+    internal static async Task CompleteStageAsync(
+        ProjectedSceneStagingStore staging, IServiceProvider services, string stageKey)
+    {
+        var root = CreateRoot();
+        try
+        {
+            var fixture = CreateContext(root, new SceneProvenance(
+                new string('A', 64), "rig-v1", "test", "1", new string('0', 64), "EquidistantFisheye",
+                "projection-v1", "astronomy-v1", "sensor-v1",
+                ProjectedSceneStageSchemaVersion: StagedProjectedSceneDocument.CurrentSchemaVersion,
+                ProjectedSceneStageKey: stageKey, CatalogId: "test-catalog"));
+            var step = new ProjectedSceneCaptureProcessingStep(
+                new CaptureProcessingStepMetadata("projected-scene", "ProjectedScene", 0),
+                new ProjectedSceneCaptureProcessingStepOptions(), staging, staging,
+                new CameraAgentRecipeExecutionAdapter(new ProcessingRecipeExecutor()), services: services,
+                stageLifecycle: staging.Lifecycle);
+            await step.OnCommittedAsync(new CaptureDescriptorProcessingContext(fixture.Context), CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     private static ProjectedSceneCaptureProcessingStep CreateStep(
         ProjectedSceneStagingStore staging,
         IProjectedSceneStagingStore? stagingStore = null,

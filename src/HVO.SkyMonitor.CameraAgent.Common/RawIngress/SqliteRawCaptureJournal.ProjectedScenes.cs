@@ -14,11 +14,68 @@ internal sealed partial class SqliteRawCaptureJournal
 {
     // Owned by this open journal. Supported restore stops the instance and a new journal rebuilds
     // the inventory from the restored snapshot. The inventory is never published partway through a read.
-    private ConcurrentDictionary<string, StageException>? _stageExceptions;
+    private StageExceptionInventory? _stageExceptions;
 
-    private sealed record StageException(string ManifestSha256, string? StageKey, bool UnknownSchema)
+    /// <summary>The unresolved admissions one open journal can add to its startup inventory.</summary>
+    internal int MaximumStageExceptionGrowth { get; init; } = 4096;
+
+    /// <summary>The retained exceptions, or null once this journal reads them from durable rows instead.</summary>
+    internal int? StageExceptionCount => Volatile.Read(ref _stageExceptions) is { Overflowed: false } inventory
+        ? inventory.Count : null;
+
+    // Compared by reference, so a retried admission is never mistaken for the entry it replaced.
+    private sealed class StageException(string manifestSha256, string? stageKey, bool unknownSchema, bool admitted)
     {
-        internal bool InvalidManifest => StageKey is null;
+        private volatile bool _admissionEnded = admitted;
+        internal string ManifestSha256 => manifestSha256;
+        internal string? StageKey => stageKey;
+        internal bool Unconditional => unknownSchema || stageKey is null;
+
+        /// <summary>
+        /// Whether the admission has committed or can no longer commit. A snapshot that starts afterwards shows
+        /// its row or proves that there is none.
+        /// </summary>
+        internal bool AdmissionEnded => _admissionEnded;
+
+        internal void EndAdmission() => _admissionEnded = true;
+    }
+
+    /// <summary>Ends after the admission's transaction commit returns or fails.</summary>
+    private readonly struct StageAdmission(StageException? exception) : IDisposable
+    {
+        public void Dispose() => exception?.EndAdmission();
+    }
+
+    internal Action? StageAdmissionRegisteredForTest { get; set; }
+
+    private sealed class StageExceptionInventory(ConcurrentDictionary<string, StageException> entries, int maximumGrowth)
+    {
+        private readonly int _capacity = checked(entries.Count + maximumGrowth);
+        private volatile bool _overflowed;
+
+        internal bool Overflowed => _overflowed;
+        internal int Count => entries.Count;
+
+        internal void Add(string captureId, StageException exception)
+        {
+            if (!_overflowed)
+            {
+                entries[captureId] = exception;
+                if (entries.Count <= _capacity) return;
+                // Publish the overflow before dropping entries. A reader checks it after enumerating them.
+                _overflowed = true;
+            }
+            entries.Clear();
+        }
+
+        /// <summary>Returns every entry, or null when only the durable rows are complete.</summary>
+        internal KeyValuePair<string, StageException>[]? Read()
+        {
+            var read = entries.ToArray();
+            return _overflowed ? null : read;
+        }
+
+        internal void Retire(KeyValuePair<string, StageException> entry) => entries.TryRemove(entry);
     }
 
     private const string NoLiveExecution = """
@@ -53,6 +110,13 @@ internal sealed partial class SqliteRawCaptureJournal
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var snapshot = BeginStageReadSnapshot(connection);
         var (hasExecutions, _) = await ReadStageSchemaAsync(connection, snapshot, cancellationToken).ConfigureAwait(false);
+        var exceptions = await ReadStageExceptionsAsync(connection, snapshot, hasExecutions, cancellationToken).ConfigureAwait(false);
+        Volatile.Write(ref _stageExceptions, new StageExceptionInventory(exceptions, MaximumStageExceptionGrowth));
+    }
+
+    private static async Task<ConcurrentDictionary<string, StageException>> ReadStageExceptionsAsync(
+        SqliteConnection connection, SqliteTransaction snapshot, bool hasExecutions, CancellationToken cancellationToken)
+    {
         using var command = CreateStageExceptionInventoryCommand(connection, snapshot, hasExecutions);
         var exceptions = new ConcurrentDictionary<string, StageException>(StringComparer.Ordinal);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -61,10 +125,10 @@ internal sealed partial class SqliteRawCaptureJournal
             cancellationToken.ThrowIfCancellationRequested();
             var captureId = reader.GetString(0);
             var manifestJson = await reader.GetFieldValueAsync<byte[]>(2, cancellationToken).ConfigureAwait(false);
-            if (ReadStageException(captureId, reader.GetString(1), manifestJson, reader.GetBoolean(3)) is { } reference)
+            if (ReadStageException(captureId, reader.GetString(1), manifestJson, reader.GetBoolean(3), admitted: true) is { } reference)
                 exceptions[captureId] = reference;
         }
-        Volatile.Write(ref _stageExceptions, exceptions);
+        return exceptions;
     }
 
     [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
@@ -118,30 +182,36 @@ internal sealed partial class SqliteRawCaptureJournal
         return command;
     }
 
-    private void TrackStageAdmission(RawIngressJournalEntry entry, bool hasLiveExecution, IReadOnlyList<CaptureLaneDefinition> lanes)
+    /// <summary>Registers an exception before its row can commit. The caller disposes the scope after the commit returns.</summary>
+    private StageAdmission TrackStageAdmission(RawIngressJournalEntry entry, bool hasLiveExecution, IReadOnlyList<CaptureLaneDefinition> lanes)
     {
         var exceptions = Volatile.Read(ref _stageExceptions);
-        if (exceptions is null) return; // Serialized startup inventories these admissions after raw recovery.
+        if (exceptions is null) return default; // Serialized startup inventories these admissions after raw recovery.
         var captureId = entry.CaptureId.ToString("N");
         var mayLackConsumerMetadata = !hasLiveExecution && !lanes.Any(static lane => lane.Enabled && lane.Name == "standard");
-        if (ReadStageException(captureId, entry.ManifestSha256, entry.ManifestJson, mayLackConsumerMetadata) is { } reference)
-            exceptions[captureId] = reference;
+        var reference = ReadStageException(captureId, entry.ManifestSha256, entry.ManifestJson, mayLackConsumerMetadata, admitted: false);
+        if (reference is not null) exceptions.Add(captureId, reference);
+        StageAdmissionRegisteredForTest?.Invoke();
+        return new(reference);
     }
 
-    private static StageException? ReadStageException(string captureId, string hash, byte[] json, bool mayLackConsumerMetadata)
+    private static StageException? ReadStageException(
+        string captureId, string hash, byte[] json, bool mayLackConsumerMetadata, bool admitted)
     {
         var manifest = ParseStageManifest(captureId, hash, json);
-        if (manifest is null) return new(hash, null, false);
+        if (manifest is null) return new(hash, null, false, admitted);
         if (ReadStageKey(manifest) is not { } key) return null;
         var unknown = manifest.Scene!.ProjectedSceneStageSchemaVersion != StagedProjectedSceneDocument.CurrentSchemaVersion;
-        return unknown || mayLackConsumerMetadata ? new(hash, key, unknown) : null;
+        return unknown || mayLackConsumerMetadata ? new(hash, key, unknown, admitted) : null;
     }
 
     [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
     internal async Task<IReadOnlySet<string>> ReadOwnedStageKeysAsync(CancellationToken cancellationToken)
     {
-        var exceptions = Volatile.Read(ref _stageExceptions)
+        var inventory = Volatile.Read(ref _stageExceptions)
             ?? throw new InvalidDataException("Projected-scene stage ownership has not been inventoried.");
+        // Read this before pinning the snapshot, which then shows the outcome of each of these admissions.
+        var ended = inventory.Read()?.Where(static entry => entry.Value.AdmissionEnded).Select(static entry => entry.Value).ToHashSet();
         var owned = new HashSet<string>(StringComparer.Ordinal);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var snapshot = BeginStageReadSnapshot(connection);
@@ -155,37 +225,58 @@ internal sealed partial class SqliteRawCaptureJournal
                 cancellationToken.ThrowIfCancellationRequested();
                 var manifestJson = await reader.GetFieldValueAsync<byte[]>(2, cancellationToken).ConfigureAwait(false);
                 var manifest = ParseStageManifest(reader.GetString(0), reader.GetString(1), manifestJson)
-                    ?? throw new InvalidDataException("A projected-scene stage candidate has an invalid raw manifest.");
+                    ?? throw new InvalidDataException(
+                        $"The raw manifest of runnable capture '{reader.GetString(0)}' is invalid and prevents projected-scene stage ownership verification.");
                 if (ReadStageKey(manifest) is { } key) owned.Add(key);
             }
         }
 
         // Admission records exceptions before publishing their immutable row. The snapshot above is
         // already pinned, so every exception visible to it has been registered. Match the hash to
-        // ignore registrations left by an interrupted transaction.
-        if (!exceptions.IsEmpty)
+        // ignore registrations left by an interrupted transaction. After an overflow, the same
+        // snapshot supplies the exceptions from their durable rows.
+        var exceptions = inventory.Read();
+        var durable = exceptions is null;
+        exceptions ??= (await ReadStageExceptionsAsync(connection, snapshot, hasExecutions, cancellationToken).ConfigureAwait(false)).ToArray();
+        if (exceptions.Length > 0)
         {
+            var retired = durable ? null : exceptions.Where(entry => ended?.Contains(entry.Value) == true)
+                .ToDictionary(StringComparer.Ordinal);
+            string? invalidCapture = null;
             using var lookup = CreateStageExceptionLookupCommand(connection, snapshot, hasExecutions, hasNodes);
             lookup.Parameters.AddWithValue("$exceptions", JsonSerializer.Serialize(exceptions.Select(static pair => new
             {
                 capture = pair.Key,
                 hash = pair.Value.ManifestSha256,
-                unconditional = pair.Value.UnknownSchema || pair.Value.InvalidManifest,
+                unconditional = pair.Value.Unconditional,
                 key = pair.Value.StageKey
             })));
-            using var reader = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            using (var reader = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (await reader.IsDBNullAsync(0, cancellationToken).ConfigureAwait(false))
-                    throw new InvalidDataException("A retained raw manifest prevents projected-scene stage ownership verification.");
-                owned.Add(reader.GetString(0));
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var captureId = reader.GetString(0);
+                    if (!reader.GetBoolean(3)) retired?.Remove(captureId);
+                    if (!reader.GetBoolean(2)) continue;
+                    if (await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false)) invalidCapture ??= captureId;
+                    else owned.Add(reader.GetString(1));
+                }
             }
+            // What remains has no matching row, or its row reached a disposition that a restart would not inventory.
+            if (retired is not null)
+                foreach (var entry in retired) inventory.Retire(entry);
+            if (invalidCapture is not null)
+                throw new InvalidDataException(
+                    $"The retained raw manifest of capture '{invalidCapture}' is invalid and prevents projected-scene stage ownership verification.");
         }
         cancellationToken.ThrowIfCancellationRequested();
         return owned;
     }
 
+    // Retire only on dispositions that cannot be reversed while this journal is open: a write-off, or consumer
+    // metadata that the recurring candidate query follows. Retention can delete a completed node, so canonical
+    // completion releases the stage but keeps the entry.
     [SuppressMessage("Security", "CA2100", Justification = "Only fixed schema capability clauses are interpolated.")]
     internal static SqliteCommand CreateStageExceptionLookupCommand(
         SqliteConnection connection, SqliteTransaction? snapshot, bool hasExecutions, bool hasNodes)
@@ -193,15 +284,19 @@ internal sealed partial class SqliteRawCaptureJournal
         var lookup = connection.CreateCommand();
         lookup.Transaction = snapshot;
         lookup.CommandText = $"""
-            SELECT json_extract(exception.value, '$.key')
+            SELECT r.capture_id, json_extract(exception.value, '$.key'),
+                   {RecoverableRawEvidence} AND (json_extract(exception.value, '$.unconditional') OR (
+                       {(hasExecutions ? NoLiveExecution : "1")} AND {(hasNodes ? NoCanonicalCompletion : "1")}
+                       AND NOT EXISTS (
+                            SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id
+                                AND w.lane_name = 'standard' AND w.state IN ('completed', 'abandoned')))) AS owned,
+                   NOT ({RecoverableRawEvidence}) OR NOT json_extract(exception.value, '$.unconditional') AND NOT (
+                       {(hasExecutions ? NoLiveExecution : "1")} AND NOT EXISTS (
+                            SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id
+                                AND w.lane_name = 'standard')) AS retired
             FROM json_each($exceptions) exception
             CROSS JOIN raw_captures r ON r.capture_id = json_extract(exception.value, '$.capture')
-            WHERE r.manifest_sha256 = json_extract(exception.value, '$.hash') AND {RecoverableRawEvidence}
-              AND (json_extract(exception.value, '$.unconditional') OR (
-                   {(hasExecutions ? NoLiveExecution : "1")} AND {(hasNodes ? NoCanonicalCompletion : "1")}
-                   AND NOT EXISTS (
-                        SELECT 1 FROM capture_lane_work w WHERE w.raw_capture_row_id = r.raw_capture_row_id
-                            AND w.lane_name = 'standard' AND w.state IN ('completed', 'abandoned'))));
+            WHERE r.manifest_sha256 = json_extract(exception.value, '$.hash');
             """;
         if (hasNodes) BindCanonicalSceneParameters(lookup);
         return lookup;

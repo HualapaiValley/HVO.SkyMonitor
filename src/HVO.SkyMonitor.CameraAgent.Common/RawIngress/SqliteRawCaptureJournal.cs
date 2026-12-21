@@ -571,7 +571,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         _laneFaultInjector.Inject(CaptureLaneFaultPoint.AfterWorkRowsInserted);
         _faultInjector.Inject(RawIngressFaultPoint.AfterJournalRowInserted);
         _faultInjector.Inject(RawIngressFaultPoint.BeforeJournalTransactionCommit);
-        TrackStageAdmission(entry, liveExecution is not null, laneDefinitions);
+        using var stageAdmission = TrackStageAdmission(entry, liveExecution is not null, laneDefinitions);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
         if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();
@@ -1684,7 +1684,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         var centeredProductPublished = centered is not null &&
             await SqliteCaptureProcessingStore.PublishMissingCenteredLinearAsync(
                 connection, transaction, centered.Execution.ExecutionId, cancellationToken).ConfigureAwait(false);
-        TrackStageAdmission(entry, centered is not null, laneDefinitions);
+        using var stageAdmission = TrackStageAdmission(entry, centered is not null, laneDefinitions);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
         if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();

@@ -60,6 +60,16 @@ can still make the check Unhealthy.
 | `live-cadence-warning` | `ProcessingGraphs:LiveCadenceWarningFraction` (default 0.8, range 0.05–1.0) warns after three consecutive successful Live executions each use at least that fraction of the capture interval. Three samples below 75% of the threshold clear the warning. Gaps between executions longer than the greater of 60 s and five capture intervals clear the sample history. Cancellation or failure interrupts the streak. Continuous capture and nonpositive intervals use the queue-age and gate signals. Replay leaves the sample history alone. | `LiveCadenceWarning`, `LiveExecutionCadenceRatio` (present after a paced Live sample) |
 | `projected-scene-gate-pressure` | A current projected-scene lifecycle gate hold reaches the lesser of 30 s and the queue-age warning threshold. Check projected-scene reconciliation and storage latency. Releasing the gate clears this signal. | `ProjectedSceneGateActiveHoldSeconds` for the current hold, `ProjectedSceneGateSeconds` for cumulative wait plus hold time from completed gate operations |
 
+### Projected-scene stage cleanup
+
+The `raw-ingress` health check reports `projected-scene-ownership-blocked` as
+Degraded when an invalid retained capture manifest prevents CameraAgent from
+proving which staged scenes are still needed. Capture continues and no stage is
+deleted. Log event 2106 names the capture. CameraAgent retries after 5 seconds
+and doubles the delay up to 5 minutes. Log event 2107 reports that cleanup
+resumed. Compare the named capture's raw evidence with a backup before you
+change it. Leave the staged files in place.
+
 ### Collection policy
 
 - Scrape every 30 seconds with a 5-second timeout. Qualify a 15-second cadence

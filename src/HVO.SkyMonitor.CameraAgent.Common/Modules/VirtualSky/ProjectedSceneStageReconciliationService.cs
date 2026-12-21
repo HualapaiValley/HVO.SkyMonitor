@@ -17,13 +17,14 @@ internal sealed class ProjectedSceneStageReconciliationService(
     ILogger<ProjectedSceneStageReconciliationService> logger,
     Capture.CaptureAdmissionCoordinator? admission = null) : BackgroundService
 {
-    private static readonly TimeSpan BacklogDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan BacklogDelay = ProjectedSceneStageLifecycleCoordinator.MinimumPassInterval;
     private static readonly TimeSpan PeriodicDelay = TimeSpan.FromMinutes(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!await rawIngress.InitializeForOperationsAsync(stoppingToken).ConfigureAwait(false))
             await Task.Delay(TimeSpan.FromSeconds(1), timeProvider, stoppingToken).ConfigureAwait(false);
+        var blockReported = false;
         while (!stoppingToken.IsCancellationRequested)
         {
             lifecycle.ConsumeReconciliationRequest();
@@ -32,6 +33,11 @@ internal sealed class ProjectedSceneStageReconciliationService(
             try
             {
                 result = await TryReconcileOnceAsync(stoppingToken).ConfigureAwait(false);
+                if (blockReported && result is not null && !lifecycle.OwnershipBlocked)
+                {
+                    logger.ProjectedSceneStageOwnershipRestored();
+                    blockReported = false;
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -39,9 +45,19 @@ internal sealed class ProjectedSceneStageReconciliationService(
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or SqliteException)
             {
-                logger.ProjectedSceneStageReconciliationFailed(exception);
+                var blocked = lifecycle.OwnershipBlocked;
+                if (blocked && exception is InvalidDataException)
+                {
+                    logger.ProjectedSceneStageOwnershipBlocked(
+                        lifecycle.OwnershipFailures, lifecycle.OwnershipRetryDelay.TotalSeconds, exception);
+                    blockReported = true;
+                }
+                else
+                {
+                    logger.ProjectedSceneStageReconciliationFailed(exception);
+                }
                 result = new(0, 0, 1);
-                state.SetProjectedSceneBacklog(1);
+                state.SetProjectedSceneBacklog(1, blocked);
             }
             if (result is null)
             {
@@ -57,14 +73,31 @@ internal sealed class ProjectedSceneStageReconciliationService(
             }
             else
             {
-                await lifecycle.WaitForReconciliationRequestAsync(
-                    result.BacklogCount > 0 ? BacklogDelay : PeriodicDelay, timeProvider, stoppingToken).ConfigureAwait(false);
+                if (lifecycle.OwnershipBlocked)
+                    await WaitForOwnershipRetryAsync(stoppingToken).ConfigureAwait(false);
+                else
+                    await lifecycle.WaitForReconciliationRequestAsync(
+                        result.BacklogCount > 0 ? BacklogDelay : PeriodicDelay, timeProvider, stoppingToken).ConfigureAwait(false);
                 // A burst of settlements or capacity failures needs one pass. Leave admission a chance
                 // to run between passes even when the signal never goes idle.
                 var remaining = BacklogDelay - timeProvider.GetElapsedTime(passStarted);
                 if (remaining > TimeSpan.Zero)
                     await Task.Delay(remaining, timeProvider, stoppingToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    // Settlements and staging pressure cannot repair retained evidence, so their requests do not shorten the
+    // backoff. Another reader that verifies ownership ends the block and its request ends this wait.
+    private async ValueTask WaitForOwnershipRetryAsync(CancellationToken stoppingToken)
+    {
+        var delay = lifecycle.OwnershipRetryDelay;
+        var started = timeProvider.GetTimestamp();
+        while (lifecycle.OwnershipBlocked)
+        {
+            var remaining = delay - timeProvider.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) return;
+            await lifecycle.WaitForReconciliationRequestAsync(remaining, timeProvider, stoppingToken).ConfigureAwait(false);
         }
     }
 

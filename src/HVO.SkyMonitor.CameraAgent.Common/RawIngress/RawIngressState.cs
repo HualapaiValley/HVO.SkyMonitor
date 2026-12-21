@@ -50,7 +50,11 @@ public sealed class RawIngressState(TimeProvider timeProvider)
     private long _quarantineCount;
     private long _quarantineBytes;
     private DateTimeOffset? _oldestPendingUtc;
+    /// <summary>The degraded reason while an invalid retained manifest blocks projected-scene stage cleanup.</summary>
+    public const string ProjectedSceneOwnershipBlockedReason = "projected-scene-ownership-blocked";
+
     private int _projectedSceneBacklog;
+    private bool _projectedSceneOwnershipBlocked;
     private RawIngressSnapshot _snapshot = new(
         RawIngressAvailability.Initializing,
         "initializing",
@@ -133,12 +137,13 @@ public sealed class RawIngressState(TimeProvider timeProvider)
         }
     }
 
-    internal void SetProjectedSceneBacklog(int backlog)
+    internal void SetProjectedSceneBacklog(int backlog, bool ownershipBlocked = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(backlog);
         lock (_gate)
         {
             _projectedSceneBacklog = backlog;
+            _projectedSceneOwnershipBlocked = ownershipBlocked && backlog > 0;
             PublishSnapshot();
         }
     }
@@ -149,7 +154,8 @@ public sealed class RawIngressState(TimeProvider timeProvider)
             _baseAvailability == RawIngressAvailability.Accepting;
         Volatile.Write(ref _snapshot, new RawIngressSnapshot(
             backlogOnlyDegradation ? RawIngressAvailability.Degraded : _baseAvailability,
-            backlogOnlyDegradation ? "projected-scene-backlog" : _baseReason,
+            !backlogOnlyDegradation ? _baseReason
+                : _projectedSceneOwnershipBlocked ? ProjectedSceneOwnershipBlockedReason : "projected-scene-backlog",
             _pendingCount,
             _pendingBytes,
             _quarantineCount,

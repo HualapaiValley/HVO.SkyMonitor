@@ -765,7 +765,8 @@ public sealed partial class ProjectedSceneStagingStoreTests
         string root,
         int maximumFileCount = 128,
         int maximumReconciliationEntries = 512,
-        Func<CancellationToken, ValueTask>? beforeNonLinuxPublish = null)
+        Func<CancellationToken, ValueTask>? beforeNonLinuxPublish = null,
+        ProjectedSceneStageLifecycleCoordinator? lifecycle = null)
     {
         var options = Options.Create(new CameraAgentHostOptions
         {
@@ -779,7 +780,7 @@ public sealed partial class ProjectedSceneStagingStoreTests
         });
         return new ProjectedSceneStagingStore(
             options,
-            lifecycle: null,
+            lifecycle,
             beforeNonLinuxPublish: beforeNonLinuxPublish);
     }
 

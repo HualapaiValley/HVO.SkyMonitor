@@ -36,6 +36,15 @@ internal static partial class CameraAgentLog
     [LoggerMessage(EventId = 2088, Level = LogLevel.Warning, Message = "Projected-scene stage reconciliation pass failed")]
     public static partial void ProjectedSceneStageReconciliationFailed(this ILogger logger, Exception exception);
 
+    [LoggerMessage(EventId = 2106, Level = LogLevel.Error, Message = "Projected-scene stage cleanup is blocked because a retained capture manifest is invalid. No stage was deleted. Consecutive refusals: {Failures}. Next attempt in at most {RetrySeconds} s")]
+    public static partial void ProjectedSceneStageOwnershipBlocked(this ILogger logger, int failures, double retrySeconds, Exception exception);
+
+    [LoggerMessage(EventId = 2107, Level = LogLevel.Information, Message = "Projected-scene stage cleanup resumed after stage ownership was verified")]
+    public static partial void ProjectedSceneStageOwnershipRestored(this ILogger logger);
+
+    [LoggerMessage(EventId = 2108, Level = LogLevel.Warning, Message = "Startup projected-scene stage reconciliation was skipped because its lifecycle coordinator is missing. No stage was deleted")]
+    public static partial void ProjectedSceneStageCoordinatorMissing(this ILogger logger);
+
     [LoggerMessage(EventId = 2089, Level = LogLevel.Warning, Message = "Optional capture projected-scene staging is unavailable with reason {Reason}")]
     public static partial void ProjectedSceneStagingUnavailable(this ILogger logger, string reason);
 
