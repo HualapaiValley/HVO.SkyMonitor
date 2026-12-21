@@ -118,6 +118,32 @@ public sealed class GalleryPageTests
     }
 
     [TestMethod]
+    public void FullPageUsesOneGridProbeAndHandlesEachFailedPreviewIndependently()
+    {
+        using var context = new BunitContext();
+        var service = Configure(context, configureGrid: false);
+        var probe = context.JSInterop.SetupModule("./Components/Pages/GalleryPage.razor.js")
+            .SetupVoid("reportFailedPreviews", _ => true);
+        probe.SetVoidResult();
+        var captures = Enumerable.Range(1, 50).Select(sequence =>
+            OperatorUiTestData.Capture(Guid.NewGuid()) with { CaptureSequence = sequence }).ToArray();
+        service.GalleryHandler = (_, _) => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentGalleryPage>.Success(new(captures, null)));
+        service.ProductDetailHandler = (_, _) => throw new AssertFailedException("Unexpected product detail lookup.");
+        var cut = context.Render<GalleryPage>();
+        cut.WaitForAssertion(() => Assert.HasCount(1, probe.Invocations));
+        Assert.HasCount(50, cut.FindAll(".capture-image img"));
+
+        cut.Find(".capture-image img").TriggerEvent("onerror", EventArgs.Empty);
+        cut.WaitForAssertion(() =>
+        {
+            Assert.HasCount(1, cut.FindAll(".capture-image-placeholder"));
+            Assert.HasCount(49, cut.FindAll(".capture-image img"));
+            Assert.HasCount(1, probe.Invocations);
+        });
+    }
+
+    [TestMethod]
     public void PreviewFailureShowsPlaceholderAndRetainsFacts()
     {
         using var context = new BunitContext();
@@ -506,8 +532,9 @@ public sealed class GalleryPageTests
         service.GalleryHandler = (_, _) => ValueTask.FromResult(
             OperatorUiResult<CameraAgentGalleryPage>.Success(new([capture], null)));
         var cards = new Mock<ICameraAgentArchiveCardUiService>(MockBehavior.Strict);
-        cards.Setup(card => card.GetLinksAsync(capture.CaptureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CameraAgentArchiveCardLinks(executionId, string.Empty, [candidateId], true));
+        cards.Setup(card => card.GetLinksAsync(It.Is<IReadOnlyList<Guid>>(ids => ids.Count == 1 && ids[0] == capture.CaptureId), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(OperatorUiResult<IReadOnlyDictionary<Guid, CameraAgentArchiveCardLinks>>.Success(
+                new Dictionary<Guid, CameraAgentArchiveCardLinks> { [capture.CaptureId] = new(executionId, string.Empty, [candidateId], true) }));
         context.Services.AddSingleton(cards.Object);
 
         var cut = context.Render<GalleryPage>();
@@ -549,14 +576,16 @@ public sealed class GalleryPageTests
         var service = Configure(context);
         var capture = OperatorUiTestData.Capture();
         var artifact = ArchiveCardFacts.DisplayArtifact(capture, service.Project(capture))!;
-        var product = CardProduct(capture, artifact, TimeSpan.FromSeconds(7.5));
+        capture = capture with
+        {
+            Artifacts = capture.Artifacts.Select(item => item with
+            {
+                TotalIntegration = TimeSpan.FromSeconds(item.ArtifactId == artifact.ArtifactId ? 7.5 : 99)
+            }).ToArray()
+        };
         service.GalleryHandler = (_, _) => ValueTask.FromResult(
             OperatorUiResult<CameraAgentGalleryPage>.Success(new([capture], null)));
-        service.ProductDetailHandler = (id, _) => ValueTask.FromResult(
-            id == artifact.ArtifactId
-                ? OperatorUiResult<CameraAgentProductDetail>.Success(new(product, capture.ExposureStartedUtc,
-                    ObservingDayCalendar.Utc.Resolve(capture.ExposureStartedUtc), capture.RigId, [], false, null, []))
-                : OperatorUiResult<CameraAgentProductDetail>.Failure(OperatorUiResultKind.NotFound, "The product was not found."));
+        service.ProductDetailHandler = (_, _) => throw new AssertFailedException("Cards must not hydrate product details.");
 
         var cut = context.Render<GalleryPage>();
 
@@ -565,55 +594,48 @@ public sealed class GalleryPageTests
     }
 
     [TestMethod]
-    public void IntegrationRejectsAProductThatBelongsToAnotherCapture()
+    public void IntegrationDoesNotBorrowTotalsFromOtherCardsOrSiblingArtifacts()
     {
         using var context = new BunitContext();
         var service = Configure(context);
         var capture = OperatorUiTestData.Capture();
-        var artifact = ArchiveCardFacts.DisplayArtifact(capture, service.Project(capture))!;
-        var product = CardProduct(capture, artifact, TimeSpan.FromSeconds(7.5)) with { CaptureId = Guid.NewGuid() };
-        service.GalleryHandler = (_, _) => ValueTask.FromResult(
-            OperatorUiResult<CameraAgentGalleryPage>.Success(new([capture], null)));
-        service.ProductDetailHandler = (_, _) => ValueTask.FromResult(
-            OperatorUiResult<CameraAgentProductDetail>.Success(new(product, capture.ExposureStartedUtc,
-                ObservingDayCalendar.Utc.Resolve(capture.ExposureStartedUtc), capture.RigId, [], false, null, [])));
+        var sibling = capture.Artifacts[0] with { TotalIntegration = TimeSpan.FromSeconds(99) };
+        var other = capture with
+        {
+            CaptureId = Guid.NewGuid(),
+            Artifacts = [sibling, capture.Artifacts[1] with { TotalIntegration = TimeSpan.FromSeconds(7.5) }]
+        };
+        service.GalleryHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryPage>.Success(
+            new([capture with { Artifacts = [sibling, capture.Artifacts[1]] }, other], null)));
 
         var cut = context.Render<GalleryPage>();
 
-        cut.WaitForAssertion(() => Assert.IsFalse(cut.Find(".capture-card-facts").TextContent.Contains("7.5", StringComparison.Ordinal)));
+        cut.WaitForAssertion(() =>
+        {
+            var cards = cut.FindAll(".capture-card-facts");
+            Assert.HasCount(2, cards);
+            StringAssert.Contains(cards[0].TextContent, "Integration1 s", StringComparison.Ordinal);
+            StringAssert.Contains(cards[1].TextContent, "Integration7.5 s", StringComparison.Ordinal);
+        });
     }
 
-    private static CameraAgentProduct CardProduct(CameraAgentGalleryCapture capture, CameraAgentGalleryArtifact artifact, TimeSpan integration)
-        => new(artifact.ArtifactId, new string('A', 64), capture.CaptureId, capture.CaptureSequence, capture.AgentId,
-            "preview", artifact.Role, artifact.Variant, OperatorUiTestData.Now, OperatorUiTestData.Now, artifact.MediaType,
-            artifact.ChecksumSha256, artifact.ByteLength, new("preview", "1", "1", new string('B', 64), new string('C', 64)),
-            [], null, null, null, "Available", null, integration, 3, 640, 480, "Live", false);
-
     [TestMethod]
-    [DataRow("run")]
-    [DataRow("candidate")]
-    [DataRow("product")]
-    public void AuthorizationRevokedDuringCardReadsWithholdsTheLoadedPage(string deniedRead)
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(3)]
+    public void AuthorizationRevokedDuringCardReadsWithholdsTheLoadedPage(int deniedRead)
     {
         using var context = new BunitContext();
         var service = Configure(context);
         var capture = OperatorUiTestData.Capture();
         service.GalleryHandler = (_, _) => ValueTask.FromResult(
             OperatorUiResult<CameraAgentGalleryPage>.Success(new([capture], null)));
-        service.ProductDetailHandler = (_, _) => ValueTask.FromResult(
-            OperatorUiResult<CameraAgentProductDetail>.Failure(
-                deniedRead == "product" ? OperatorUiResultKind.Unauthorized : OperatorUiResultKind.Unavailable, "Unavailable"));
-        var runs = new Mock<ICameraAgentProcessingGraphUiService>();
-        runs.Setup(run => run.GetLiveExecutionIdAsync(capture.CaptureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(deniedRead == "run"
-                ? OperatorUiResult<CameraAgentLiveRunLink>.Failure(OperatorUiResultKind.Unauthorized, "Denied")
-                : OperatorUiResult<CameraAgentLiveRunLink>.Success(new(Guid.NewGuid())));
-        var transients = new Mock<ICameraAgentTransientUiService>();
-        transients.Setup(transient => transient.GetCaptureStagesAsync(capture.CaptureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(deniedRead == "candidate"
-                ? OperatorUiResult<TransientCaptureStageView>.Failure(OperatorUiResultKind.Unauthorized, "Denied")
-                : OperatorUiResult<TransientCaptureStageView>.Success(new(capture.CaptureId, [])));
-        context.Services.AddSingleton<ICameraAgentArchiveCardUiService>(new CameraAgentArchiveCardUiService(runs.Object, transients.Object));
+        var fixture = new Services.CameraAgentArchiveCardUiServiceTests.Fixture(deniedRead);
+        fixture.Processing.Setup(run => run.ReadLiveExecutionIdsAsync(It.IsAny<IReadOnlyList<Guid>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<Guid, Guid> { [capture.CaptureId] = Guid.NewGuid() });
+        fixture.Transients.Setup(reader => reader.ReadCaptureCandidateIdsAsync(It.IsAny<IReadOnlyList<Guid>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<Guid>().ToLookup(static id => id));
+        context.Services.AddSingleton(fixture.Service);
 
         var cut = context.Render<GalleryPage>();
 
@@ -679,15 +701,21 @@ public sealed class GalleryPageTests
         StringAssert.Contains(cut.Markup, reason, StringComparison.Ordinal);
     }
 
-    private static TestOperatorUiService Configure(BunitContext context)
+    private static TestOperatorUiService Configure(BunitContext context, bool configureGrid = true)
     {
-        RetainedPreviewImageTestSupport.Configure(context);
+        if (configureGrid)
+        {
+            context.JSInterop.SetupModule("./Components/Pages/GalleryPage.razor.js")
+                .SetupVoid("reportFailedPreviews", _ => true).SetVoidResult();
+        }
         var service = new TestOperatorUiService();
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
         context.Services.AddSingleton<ICameraAgentCapturePresentationProjector>(service);
         var cards = new Moq.Mock<ICameraAgentArchiveCardUiService>();
-        cards.Setup(card => card.GetLinksAsync(Moq.It.IsAny<Guid>(), Moq.It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CameraAgentArchiveCardLinks(null, "The pipeline run identity is not resolved for this card.", [], false));
+        cards.Setup(card => card.GetLinksAsync(It.IsAny<IReadOnlyList<Guid>>(), Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyList<Guid> ids, CancellationToken _) =>
+                OperatorUiResult<IReadOnlyDictionary<Guid, CameraAgentArchiveCardLinks>>.Success(ids.ToDictionary(
+                    static id => id, static _ => new CameraAgentArchiveCardLinks(null, "The pipeline run identity is not resolved for this card.", [], false))));
         context.Services.AddSingleton(cards.Object);
         context.Services.AddSingleton<TimeProvider>(new FixedTimeProvider(OperatorUiTestData.Now));
         return service;

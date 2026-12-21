@@ -278,7 +278,7 @@ internal sealed class GalleryPerformanceFixture : IDisposable
                 Directory.CreateDirectory(Path.GetDirectoryName(payloadPath)!);
                 await File.WriteAllBytesAsync(payloadPath, previewPayload).ConfigureAwait(false);
                 await File.WriteAllBytesAsync(sidecarPath, previewEvidence).ConfigureAwait(false);
-                previewSeeds.Add(new PreviewSeed(previewArtifactId, previewPayload, previewManifest.Descriptor.Artifact.ChecksumSha256));
+                previewSeeds.Add(new PreviewSeed(previewManifest.Descriptor, outputIdentity, previewPayload, previewEvidence));
             }
         }
         transaction.Commit();
@@ -430,5 +430,8 @@ internal sealed class GalleryPerformanceFixture : IDisposable
         }
     }
 
-    internal sealed record PreviewSeed(Guid ArtifactId, byte[] Payload, string ChecksumSha256);
+    internal sealed record PreviewSeed(ReconstructionDescriptor Descriptor, string OutputIdentity, byte[] Payload, byte[] Evidence)
+    {
+        internal Guid ArtifactId => Descriptor.Artifact.ArtifactId;
+    }
 }

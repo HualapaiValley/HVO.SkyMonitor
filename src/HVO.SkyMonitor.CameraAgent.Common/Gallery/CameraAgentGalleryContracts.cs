@@ -185,7 +185,12 @@ public sealed record CameraAgentGalleryArtifact(
     int? EncodedWidth = null,
     int? EncodedHeight = null,
     CameraPixelFormat? PixelFormat = null,
-    bool PreviewReconstructionSupported = false);
+    bool PreviewReconstructionSupported = false)
+{
+    // The in-process card consumes the already validated output. Keep the gallery wire contract unchanged.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TimeSpan? TotalIntegration { get; init; }
+}
 
 public sealed record CameraAgentGalleryAlgorithm(string Name, string Version);
 

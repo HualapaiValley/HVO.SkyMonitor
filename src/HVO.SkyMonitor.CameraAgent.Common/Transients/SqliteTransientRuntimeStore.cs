@@ -119,6 +119,9 @@ public interface ITransientRuntimeManagement
 {
     /// <summary>Reads the separate transient lane's retained state for one capture, if any.</summary>
     ValueTask<TransientCaptureRunState?> ReadCaptureRunAsync(Guid captureId, CancellationToken cancellationToken);
+    ValueTask<ILookup<Guid, Guid>> ReadCaptureCandidateIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken);
+
     ValueTask<IReadOnlyList<TransientStageEvent>> ReadCaptureStageEventsAsync(Guid captureId, CancellationToken cancellationToken);
 
     /// <summary>
@@ -149,6 +152,13 @@ internal sealed class TransientRuntimeManagement(
     {
         await rawIngress.InitializeAsync(cancellationToken).ConfigureAwait(false);
         return await store.ReadCaptureRunAsync(captureId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<ILookup<Guid, Guid>> ReadCaptureCandidateIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken)
+    {
+        await rawIngress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        return await store.ReadCaptureCandidateIdsAsync(captureIds, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<IReadOnlyList<TransientStageEvent>> ReadCaptureStageEventsAsync(
@@ -445,6 +455,33 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             });
         }
         return events;
+    }
+
+    // The card needs the same distinct candidate IDs as the capture's stage history, without
+    // materializing every stage event or opening a connection for every capture.
+    public async ValueTask<ILookup<Guid, Guid>> ReadCaptureCandidateIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(captureIds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(captureIds.Count, Gallery.SqliteCameraAgentGallery.MaximumPageSize);
+        cancellationToken.ThrowIfCancellationRequested();
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT DISTINCT raw.capture_id, event.candidate_id
+            FROM raw_captures raw
+            JOIN raw_capture_stage_events event ON event.raw_capture_row_id = raw.raw_capture_row_id
+            WHERE raw.capture_id IN (SELECT value FROM json_each($captures)) AND event.candidate_id <> '';
+            """;
+        command.Parameters.AddWithValue("$captures", JsonSerializer.Serialize(captureIds.Select(static id => id.ToString("N"))));
+        var links = new List<(Guid Capture, Guid Candidate)>();
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            links.Add((Guid.ParseExact(reader.GetString(0), "N"), Guid.ParseExact(reader.GetString(1), "N")));
+        }
+        return links.ToLookup(static link => link.Capture, static link => link.Candidate);
     }
 
     private static readonly Lazy<IReadOnlyDictionary<string, string>> CanonicalRuntimeSchemaDefinitions =
