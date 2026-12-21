@@ -203,23 +203,33 @@ def trx_path(directory, slot, kind="unit"):
 
 
 def unapproved_unit_skips(trx, skipped):
+    return check_unit_skips(ET.parse(trx).getroot(), skipped)
+
+
+def check_unit_skips(run, planned, extra_skips=()):
+    """Use discovery names where available. V1's non-sharded tests have only TRX definitions."""
     namespace = V1["TRX"]
     case_id = V1["case_id"]
-    run = ET.parse(trx).getroot()
-    methods = {case_id(test.attrib["id"]): test.find("trx:TestMethod", namespace)
-               for test in run.findall("trx:TestDefinitions/trx:UnitTest", namespace)}
+    methods = {}
+    for test in run.findall("trx:TestDefinitions/trx:UnitTest", namespace):
+        identifier = case_id(test.attrib["id"])
+        if identifier in methods:
+            raise ValueError(f"repeated test definition: {identifier}")
+        methods[identifier] = test.find("trx:TestMethod", namespace)
     unapproved = []
     for result in run.findall("trx:Results/trx:UnitTestResult[@outcome='NotExecuted']", namespace):
         identifier = case_id(result.attrib["testId"])
-        qualified_name = skipped[identifier]
+        method = methods[identifier]
+        qualified_name = (planned[identifier] if planned is not None
+                          else f"{method.attrib['className']}.{method.attrib['name']}")
         class_name, _, method_name = qualified_name.rpartition(".")
         display_name = result.get("testName")
         message = result.findtext("trx:Output/trx:ErrorInfo/trx:Message", namespaces=namespace)
         suffixes, approved_message = UNIT_SKIP_ALLOWLIST.get(qualified_name, ((), None))
-        method = methods[identifier]
+        approved = (display_name in {method_name + suffix for suffix in suffixes} and message == approved_message)
         if (method.get("className") != class_name or method.get("name") != method_name
-                or display_name not in {method_name + suffix for suffix in suffixes}
-                or message != approved_message):
+                or (planned is None and Path(method.attrib["codeBase"]).name != class_name.rpartition(".")[0] + ".dll")
+                or not (approved or (qualified_name, display_name, message) in extra_skips)):
             unapproved.append(f"{qualified_name} ({identifier}, testName={display_name!r})")
     return unapproved
 

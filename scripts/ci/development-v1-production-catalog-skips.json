@@ -1,0 +1,456 @@
+{
+  "HVO.SkyMonitor.Deployment.Cli.Tests.InstallerFlowTests": {
+    "Assert.Inconclusive. HVO_PRODUCTION_CATALOG_BUNDLE is required for the installer flow contract.": {
+      "AGenerationThatWouldMoveTheRigProfile_IsRefusedByName": [
+        "AGenerationThatWouldMoveTheRigProfile_IsRefusedByName"
+      ],
+      "AMultiGenerationJump_AdoptsEveryGenerationInOrderAndKeepsTheInstalledLighting": [
+        "AMultiGenerationJump_AdoptsEveryGenerationInOrderAndKeepsTheInstalledLighting (\"ControlledNight\")",
+        "AMultiGenerationJump_AdoptsEveryGenerationInOrderAndKeepsTheInstalledLighting (\"LegacyScalarSolar\")",
+        "AMultiGenerationJump_AdoptsEveryGenerationInOrderAndKeepsTheInstalledLighting (null)"
+      ],
+      "ARecordedRigOrScheduleDescriptionThatDisagrees_IsRefusedAndChangesNothing": [
+        "ARecordedRigOrScheduleDescriptionThatDisagrees_IsRefusedAndChangesNothing (\"manifest\",\"rigProfileName\",False)",
+        "ARecordedRigOrScheduleDescriptionThatDisagrees_IsRefusedAndChangesNothing (\"manifest\",\"rigProfileName\",True)",
+        "ARecordedRigOrScheduleDescriptionThatDisagrees_IsRefusedAndChangesNothing (\"manifest\",\"scheduleSchemaVersion\",True)",
+        "ARecordedRigOrScheduleDescriptionThatDisagrees_IsRefusedAndChangesNothing (\"manifest\",\"scheduleState\",False)",
+        "ARecordedRigOrScheduleDescriptionThatDisagrees_IsRefusedAndChangesNothing (\"result\",\"rigProfileName\",False)",
+        "ARecordedRigOrScheduleDescriptionThatDisagrees_IsRefusedAndChangesNothing (\"result\",\"rigProfileVersion\",True)"
+      ],
+      "AdoptionCancelledAtRecordSettlement_IsCommittedAndTheNextRunSettlesTheRecord": [
+        "AdoptionCancelledAtRecordSettlement_IsCommittedAndTheNextRunSettlesTheRecord (False)",
+        "AdoptionCancelledAtRecordSettlement_IsCommittedAndTheNextRunSettlesTheRecord (True)"
+      ],
+      "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn": [
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"compose-up\",False)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"compose-up\",True)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"file-publication\",False)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"file-publication\",True)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"file-publication-cancelled\",False)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"file-publication-cancelled\",True)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"health\",False)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"health\",True)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"verification\",False)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"verification\",True)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"verified-cancelled\",False)",
+        "AdoptionFailingBeforeItsCommit_RestoresTheRecordedConfigurationAndAReRunCarriesOn (\"verified-cancelled\",True)"
+      ],
+      "AdoptionFailureOfAnInstanceRecordedWithoutLimits_NamesTheRealCause": [
+        "AdoptionFailureOfAnInstanceRecordedWithoutLimits_NamesTheRealCause (False)",
+        "AdoptionFailureOfAnInstanceRecordedWithoutLimits_NamesTheRealCause (True)"
+      ],
+      "AdoptionInterruptedAfterItsManifestCommit_IsSettledByTheNextRun": [
+        "AdoptionInterruptedAfterItsManifestCommit_IsSettledByTheNextRun (False)",
+        "AdoptionInterruptedAfterItsManifestCommit_IsSettledByTheNextRun (True)"
+      ],
+      "AdoptionWhoseRestoreAlsoFails_IsCarriedOnByTheNextRun": [
+        "AdoptionWhoseRestoreAlsoFails_IsCarriedOnByTheNextRun"
+      ],
+      "AdoptionWithNewLimitsThatFails_NamesTheCauseAndTheRemedyWhole": [
+        "AdoptionWithNewLimitsThatFails_NamesTheCauseAndTheRemedyWhole (False,False)",
+        "AdoptionWithNewLimitsThatFails_NamesTheCauseAndTheRemedyWhole (False,True)",
+        "AdoptionWithNewLimitsThatFails_NamesTheCauseAndTheRemedyWhole (True,False)",
+        "AdoptionWithNewLimitsThatFails_NamesTheCauseAndTheRemedyWhole (True,True)"
+      ],
+      "AnAdoptionInterruptedBeforeANewerGenerationWasRegistered_IsCarriedOnToTheNewest": [
+        "AnAdoptionInterruptedBeforeANewerGenerationWasRegistered_IsCarriedOnToTheNewest (\"newer-generation\")",
+        "AnAdoptionInterruptedBeforeANewerGenerationWasRegistered_IsCarriedOnToTheNewest (\"newer-generation-other-lighting\")",
+        "AnAdoptionInterruptedBeforeANewerGenerationWasRegistered_IsCarriedOnToTheNewest (\"older-generation\")"
+      ],
+      "AnOlderInstaller_ReRunningAnInstanceANewerInstallerAdopted_RefusesAndChangesNothing": [
+        "AnOlderInstaller_ReRunningAnInstanceANewerInstallerAdopted_RefusesAndChangesNothing"
+      ],
+      "ChangedAnswers_AreAllNamedWithBothValues_HoweverLongTheList": [
+        "ChangedAnswers_AreAllNamedWithBothValues_HoweverLongTheList"
+      ],
+      "ChangedAnswers_AreRefusedBeforeAnyDefaultIsAdopted": [
+        "ChangedAnswers_AreRefusedBeforeAnyDefaultIsAdopted"
+      ],
+      "DuplicatedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing": [
+        "DuplicatedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"json\")",
+        "DuplicatedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"plan\")",
+        "DuplicatedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"run\")",
+        "DuplicatedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"json\")",
+        "DuplicatedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"plan\")",
+        "DuplicatedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"run\")"
+      ],
+      "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing": [
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"conflicting\",\"json\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"conflicting\",\"plan\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"conflicting\",\"run\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"identical\",\"json\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"identical\",\"plan\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"identical\",\"run\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"conflicting\",\"json\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"conflicting\",\"plan\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"conflicting\",\"run\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"identical\",\"json\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"identical\",\"plan\")",
+        "DuplicatedTextConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"identical\",\"run\")"
+      ],
+      "EachClassOfConfigurationDifference_HasItsExitCode_AndOnlyAFailedStepExitsOne": [
+        "EachClassOfConfigurationDifference_HasItsExitCode_AndOnlyAFailedStepExitsOne"
+      ],
+      "F3_B_Pre1722Install_BaselineReRunWithNewLimits_AdoptsTheCloudStepsAndNamesThemInEveryPlan": [
+        "F3_B_Pre1722Install_BaselineReRunWithNewLimits_AdoptsTheCloudStepsAndNamesThemInEveryPlan"
+      ],
+      "F3_B_Pre1722Install_OnARunningImageWithoutTheCloudFix_IsRefusedAndNothingChanges": [
+        "F3_B_Pre1722Install_OnARunningImageWithoutTheCloudFix_IsRefusedAndNothingChanges (\"cloud\")",
+        "F3_B_Pre1722Install_OnARunningImageWithoutTheCloudFix_IsRefusedAndNothingChanges (\"installer-defaults-1\")",
+        "F3_B_Pre1722Install_OnARunningImageWithoutTheCloudFix_IsRefusedAndNothingChanges (null)"
+      ],
+      "F3_B_Pre1722Install_RepairReRunWithTheInstalledAnswers_AdoptsAndASecondReRunChangesNothing": [
+        "F3_B_Pre1722Install_RepairReRunWithTheInstalledAnswers_AdoptsAndASecondReRunChangesNothing"
+      ],
+      "F3_B_Pre1722Install_WithOnlyTheRecordedConfigurationHashMoved_IsRefusedAsUnexplained": [
+        "F3_B_Pre1722Install_WithOnlyTheRecordedConfigurationHashMoved_IsRefusedAsUnexplained"
+      ],
+      "F3_B_UpgradedInstall_ReRunWithNewLimits_AdoptsOnlyWhenTheUpgradedImageIncludesTheCloudFix": [
+        "F3_B_UpgradedInstall_ReRunWithNewLimits_AdoptsOnlyWhenTheUpgradedImageIncludesTheCloudFix (False)",
+        "F3_B_UpgradedInstall_ReRunWithNewLimits_AdoptsOnlyWhenTheUpgradedImageIncludesTheCloudFix (True)"
+      ],
+      "F3_Control_EachInstallerReRunsItsOwnInstallWithNothingToChange": [
+        "F3_Control_EachInstallerReRunsItsOwnInstallWithNothingToChange (False)",
+        "F3_Control_EachInstallerReRunsItsOwnInstallWithNothingToChange (True)"
+      ],
+      "F3_Control_ReRunWithNewLimits_SucceedsWithThisInstaller": [
+        "F3_Control_ReRunWithNewLimits_SucceedsWithThisInstaller"
+      ],
+      "HandEditedConfigurationMovedAside_IsWrittenAgainByTheReRun": [
+        "HandEditedConfigurationMovedAside_IsWrittenAgainByTheReRun (False)",
+        "HandEditedConfigurationMovedAside_IsWrittenAgainByTheReRun (True)"
+      ],
+      "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns": [
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (\"ControlledNight\",\"SolarDriven\",False)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (\"LegacyScalarSolar\",\"LegacyScalarSolar\",False)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (\"LegacyScalarSolar\",\"LegacyScalarSolar\",True)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (\"LegacyScalarSolar\",null,False)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (\"LegacyScalarSolar\",null,True)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (null,\"ControlledNight\",False)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (null,\"ControlledNight\",True)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (null,\"LegacyScalarSolar\",False)",
+        "IlluminationModeChange_IsRefusedAndNamed_AndTheSameLightingReRuns (null,null,False)"
+      ],
+      "InstallAsync_AsRoot_IsRefusedBeforeAnythingIsCreated": [
+        "InstallAsync_AsRoot_IsRefusedBeforeAnythingIsCreated"
+      ],
+      "InstallAsync_CatalogBundleWithABadManifest_IsRefusedByThePlanAsByTheRun": [
+        "InstallAsync_CatalogBundleWithABadManifest_IsRefusedByThePlanAsByTheRun (\"malformed\")",
+        "InstallAsync_CatalogBundleWithABadManifest_IsRefusedByThePlanAsByTheRun (\"unsupported\")"
+      ],
+      "InstallAsync_CompletedInstanceRecordedWithoutLimits_ReRunKeepsTheOriginalLimits": [
+        "InstallAsync_CompletedInstanceRecordedWithoutLimits_ReRunKeepsTheOriginalLimits"
+      ],
+      "InstallAsync_CompletedReRunKeepsTheRetainedSnapshotAndAnyOtherInstallDropsIt": [
+        "InstallAsync_CompletedReRunKeepsTheRetainedSnapshotAndAnyOtherInstallDropsIt"
+      ],
+      "InstallAsync_DefaultLimits_AreRecordedRenderedAndKeptByAnIdenticalReRun": [
+        "InstallAsync_DefaultLimits_AreRecordedRenderedAndKeptByAnIdenticalReRun"
+      ],
+      "InstallAsync_DockerHostWithLessMemoryThanTheLimit_InstallsWithTheLimitItAskedFor": [
+        "InstallAsync_DockerHostWithLessMemoryThanTheLimit_InstallsWithTheLimitItAskedFor"
+      ],
+      "InstallAsync_FreshThenCompletedRerun_PreservesEveryIdentity": [
+        "InstallAsync_FreshThenCompletedRerun_PreservesEveryIdentity (\"ControlledNight\")",
+        "InstallAsync_FreshThenCompletedRerun_PreservesEveryIdentity (null)"
+      ],
+      "InstallAsync_GeneratePassword_SeedsARandomTemporaryPasswordAndNamesItsFile": [
+        "InstallAsync_GeneratePassword_SeedsARandomTemporaryPasswordAndNamesItsFile"
+      ],
+      "InstallAsync_HumanInstallOnAHostWithLessMemoryThanTheLimit_RendersTheAdvisoryOnStandardError": [
+        "InstallAsync_HumanInstallOnAHostWithLessMemoryThanTheLimit_RendersTheAdvisoryOnStandardError"
+      ],
+      "InstallAsync_JsonDryRun_ReportsTheMemoryAdvisoryAsAWarningAndNoneOnASupportedHost": [
+        "InstallAsync_JsonDryRun_ReportsTheMemoryAdvisoryAsAWarningAndNoneOnASupportedHost"
+      ],
+      "InstallAsync_JsonInstallOnAHostWithLessMemoryThanTheLimit_ReportsTheAdvisoryAsAWarning": [
+        "InstallAsync_JsonInstallOnAHostWithLessMemoryThanTheLimit_ReportsTheAdvisoryAsAWarning"
+      ],
+      "InstallAsync_LimitsChangeCancelledAtRecordPublication_IsCommittedAndTheNextRunSettlesTheRecord": [
+        "InstallAsync_LimitsChangeCancelledAtRecordPublication_IsCommittedAndTheNextRunSettlesTheRecord"
+      ],
+      "InstallAsync_LimitsChangeCancelledRightAfterItIsVerified_RestoresTheRecordedLimits": [
+        "InstallAsync_LimitsChangeCancelledRightAfterItIsVerified_RestoresTheRecordedLimits"
+      ],
+      "InstallAsync_LimitsChangeInterruptedAfterItsManifest_IsFinishedByTheNextReRun": [
+        "InstallAsync_LimitsChangeInterruptedAfterItsManifest_IsFinishedByTheNextReRun"
+      ],
+      "InstallAsync_LimitsChangeLostBeforeItsManifest_IsSettledByTheNextRun": [
+        "InstallAsync_LimitsChangeLostBeforeItsManifest_IsSettledByTheNextRun"
+      ],
+      "InstallAsync_LimitsChangeThatFailsVerification_RestoresTheRecordedLimitsAndAReRunCarriesOn": [
+        "InstallAsync_LimitsChangeThatFailsVerification_RestoresTheRecordedLimitsAndAReRunCarriesOn"
+      ],
+      "InstallAsync_LimitsChangeWhoseRestoreFails_IsRedeployedFromTheRecordsByTheNextRun": [
+        "InstallAsync_LimitsChangeWhoseRestoreFails_IsRedeployedFromTheRecordsByTheNextRun"
+      ],
+      "InstallAsync_OperatorLimits_AreRecordedAsOperatorSetAndAReRunThatLeavesThemOutKeepsThem": [
+        "InstallAsync_OperatorLimits_AreRecordedAsOperatorSetAndAReRunThatLeavesThemOutKeepsThem"
+      ],
+      "InstallAsync_OwnerAuthenticationFailureThenResume_PreservesPasswordAuthorityUntilSeeded": [
+        "InstallAsync_OwnerAuthenticationFailureThenResume_PreservesPasswordAuthorityUntilSeeded"
+      ],
+      "InstallAsync_PasswordFileWithSignificantSpaces_AuthenticatesWithThePasswordCameraAgentSeeds": [
+        "InstallAsync_PasswordFileWithSignificantSpaces_AuthenticatesWithThePasswordCameraAgentSeeds (\"  leading and inner\\n\",\"  leading and inner\",False)",
+        "InstallAsync_PasswordFileWithSignificantSpaces_AuthenticatesWithThePasswordCameraAgentSeeds (\"  leading and inner\\r\\n\",\"  leading and inner\",False)",
+        "InstallAsync_PasswordFileWithSignificantSpaces_AuthenticatesWithThePasswordCameraAgentSeeds (\" skymonitor\\n\",\" skymonitor\",False)",
+        "InstallAsync_PasswordFileWithSignificantSpaces_AuthenticatesWithThePasswordCameraAgentSeeds (\"skymonitor\\r\\n\",\"skymonitor\",True)",
+        "InstallAsync_PasswordFileWithSignificantSpaces_AuthenticatesWithThePasswordCameraAgentSeeds (\"trailing and inner  \\n\",\"trailing and inner  \",False)",
+        "InstallAsync_PasswordFileWithSignificantSpaces_AuthenticatesWithThePasswordCameraAgentSeeds (\"trailing and inner  \\r\\n\",\"trailing and inner  \",False)"
+      ],
+      "InstallAsync_PlanOfAFreshInstall_CreatesNoFileAnywhereNotEvenATemporaryOne": [
+        "InstallAsync_PlanOfAFreshInstall_CreatesNoFileAnywhereNotEvenATemporaryOne"
+      ],
+      "InstallAsync_PlanOfAFreshInstall_ListsWhatItWouldCreateAndCreatesNothing": [
+        "InstallAsync_PlanOfAFreshInstall_ListsWhatItWouldCreateAndCreatesNothing"
+      ],
+      "InstallAsync_PlanOfAReRun_CreatesNoFileDirectoryLockOrTemporaryFile": [
+        "InstallAsync_PlanOfAReRun_CreatesNoFileDirectoryLockOrTemporaryFile"
+      ],
+      "InstallAsync_PlanOfAReRun_SaysWhatWouldChangeAndChangesNothing": [
+        "InstallAsync_PlanOfAReRun_SaysWhatWouldChangeAndChangesNothing"
+      ],
+      "InstallAsync_ProbesHealthAndOwnerBootstrapAtTheBoundAddress": [
+        "lan-bind",
+        "wildcard-bind"
+      ],
+      "InstallAsync_ProductRootStorageThreshold_IsTwiceTheBundleAndArchivePlusHeadroom": [
+        "InstallAsync_ProductRootStorageThreshold_IsTwiceTheBundleAndArchivePlusHeadroom"
+      ],
+      "InstallAsync_ReRunAndItsPlanWithAnUnreadableIdentityDatabase_AreBothRefusedWithNothingChanged": [
+        "InstallAsync_ReRunAndItsPlanWithAnUnreadableIdentityDatabase_AreBothRefusedWithNothingChanged"
+      ],
+      "InstallAsync_ReRunDescribingADifferentInstance_IsRefusedAndNamesWhatDiffers": [
+        "InstallAsync_ReRunDescribingADifferentInstance_IsRefusedAndNamesWhatDiffers"
+      ],
+      "InstallAsync_ReRunGivingALimitToAnInstanceRecordedWithoutLimits_MovesTheOtherToTheDefault": [
+        "InstallAsync_ReRunGivingALimitToAnInstanceRecordedWithoutLimits_MovesTheOtherToTheDefault"
+      ],
+      "InstallAsync_ReRunWithLimitsTheHostCannotEnforce_IsRefusedBeforeAnythingChanges": [
+        "InstallAsync_ReRunWithLimitsTheHostCannotEnforce_IsRefusedBeforeAnythingChanges"
+      ],
+      "InstallAsync_ReRunWithNewLimits_RecreatesTheContainerAndRecordsThem": [
+        "InstallAsync_ReRunWithNewLimits_RecreatesTheContainerAndRecordsThem"
+      ],
+      "InstallAsync_ReRunWithNothingToChange_LeavesEveryFileUntouchedAndDeploysNothing": [
+        "InstallAsync_ReRunWithNothingToChange_LeavesEveryFileUntouchedAndDeploysNothing"
+      ],
+      "InstallAsync_ReRunWithTheSameAnswers_ReportsNothingToChangeAndWritesNothing": [
+        "InstallAsync_ReRunWithTheSameAnswers_ReportsNothingToChangeAndWritesNothing"
+      ],
+      "InstallAsync_RefusalAfterTheInstallHasWritten_IsAFailureNotARefusal": [
+        "InstallAsync_RefusalAfterTheInstallHasWritten_IsAFailureNotARefusal"
+      ],
+      "InstallAsync_UnmetHostPrerequisites_RefuseInstallAndDryRunBeforeAnythingIsCreated": [
+        "InstallAsync_UnmetHostPrerequisites_RefuseInstallAndDryRunBeforeAnythingIsCreated"
+      ],
+      "InstallAsync_WithoutOwnerEmailOrPasswordOption_SeedsTheDocumentedDefaultSignIn": [
+        "InstallAsync_WithoutOwnerEmailOrPasswordOption_SeedsTheDocumentedDefaultSignIn"
+      ],
+      "InstallRecord_HoldsNoSecretBearingFieldOrValue": [
+        "InstallRecord_HoldsNoSecretBearingFieldOrValue"
+      ],
+      "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade": [
+        "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade (1,3)",
+        "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade (1,4)",
+        "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade (2,3)",
+        "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade (2,4)",
+        "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade (3,4)",
+        "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade (4,6)",
+        "InstalledDefaults_AreRecognizedAndAdoptedAfterImageUpgrade (5,6)"
+      ],
+      "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing": [
+        "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"configurationSha256\",\"text\",\"not a lowercase SHA-256\")",
+        "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"configurationSha256\",\"uppercase\",\"not a lowercase SHA-256\")",
+        "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"rigProfileName\",\"empty\",\"empty\")",
+        "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"manifest\",\"scheduleSha256\",\"number\",\"not text\")",
+        "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"configurationSha256\",\"null\",\"missing\")",
+        "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"rigProfileSha256\",\"removed\",\"missing\")",
+        "MalformedConfigurationMetadata_IsRefusedNamingTheRecordAndChangesNothing (\"result\",\"scheduleState\",\"empty\",\"empty\")"
+      ],
+      "PowerLossAfterTheAdoptedConfigurationWasPublished_IsCarriedOnByTheNextRun": [
+        "PowerLossAfterTheAdoptedConfigurationWasPublished_IsCarriedOnByTheNextRun"
+      ],
+      "PowerLossDuringARestoreAfterTheManifestWasReplaced_IsCarriedForwardByTheNextRun": [
+        "PowerLossDuringARestoreAfterTheManifestWasReplaced_IsCarriedForwardByTheNextRun"
+      ],
+      "ReformattedConfiguration_IsWrittenBackAsRecordedNotRefused": [
+        "ReformattedConfiguration_IsWrittenBackAsRecordedNotRefused"
+      ],
+      "SyntheticDefaultChangeNeedingTheImage_IsAdoptedOnlyOnAnImageThatDeclaresIt": [
+        "SyntheticDefaultChangeNeedingTheImage_IsAdoptedOnlyOnAnImageThatDeclaresIt (\"installer-defaults-2\",False)",
+        "SyntheticDefaultChangeNeedingTheImage_IsAdoptedOnlyOnAnImageThatDeclaresIt (\"installer-defaults-3\",True)",
+        "SyntheticDefaultChangeNeedingTheImage_IsAdoptedOnlyOnAnImageThatDeclaresIt (\"installer-defaults-4\",True)"
+      ],
+      "SyntheticDefaultChange_OnTopOfTheCurrentGeneration_IsAdoptedAndNamed": [
+        "SyntheticDefaultChange_OnTopOfTheCurrentGeneration_IsAdoptedAndNamed"
+      ],
+      "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing": [
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"hand-edited\",False)",
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"hand-edited\",True)",
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"result-ahead-of-manifest\",True)",
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"result-other-lighting\",True)",
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"result-unknown\",False)",
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"unknown-generation\",False)",
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"unknown-generation\",True)",
+        "UnexplainedConfiguration_IsRefusedNamingTheFileOrRecordAndChangesNothing (\"unreadable\",False)"
+      ]
+    },
+    "Assert.Inconclusive. HVO_PRODUCTION_CATALOG_BUNDLE is required for the release install contract.": {
+      "AnInstalledFilesystemInstance_IsNeverConvertedToTheSiloLayoutInPlace": [
+        "AnInstalledFilesystemInstance_IsNeverConvertedToTheSiloLayoutInPlace"
+      ],
+      "Correction1_CompletedLegacyReleaseInstall_ReRunPublishesPrograms": [
+        "Correction1_CompletedLegacyReleaseInstall_ReRunPublishesPrograms"
+      ],
+      "InstallAsync_ArchiveLoadDockerRejects_ClaimsNothingAndTheSameInstallThenCompletes": [
+        "InstallAsync_ArchiveLoadDockerRejects_ClaimsNothingAndTheSameInstallThenCompletes"
+      ],
+      "InstallAsync_CancelledWhileTheReleaseImageIsImported_RemovesItAndClaimsNothing": [
+        "InstallAsync_CancelledWhileTheReleaseImageIsImported_RemovesItAndClaimsNothing (False)",
+        "InstallAsync_CancelledWhileTheReleaseImageIsImported_RemovesItAndClaimsNothing (True)"
+      ],
+      "InstallAsync_ImageThatIsNotTheReleaseImage_FailsBeforeComposeStarts": [
+        "InstallAsync_ImageThatIsNotTheReleaseImage_FailsBeforeComposeStarts (False)",
+        "InstallAsync_ImageThatIsNotTheReleaseImage_FailsBeforeComposeStarts (True)"
+      ],
+      "InstallAsync_LoadedImageNotLabelledAsTheRelease_IsRemovedBeforeComposeStartsAndRecordsNothing": [
+        "InstallAsync_LoadedImageNotLabelledAsTheRelease_IsRemovedBeforeComposeStartsAndRecordsNothing (\"io.hvo.skymonitor.component\",\"OtherProduct\")",
+        "InstallAsync_LoadedImageNotLabelledAsTheRelease_IsRemovedBeforeComposeStartsAndRecordsNothing (\"org.opencontainers.image.created\",\"2026-10-17T18:00:01Z\")",
+        "InstallAsync_LoadedImageNotLabelledAsTheRelease_IsRemovedBeforeComposeStartsAndRecordsNothing (\"org.opencontainers.image.revision\",\"ffffffffffffffffffffffffffffffffffffffff\")",
+        "InstallAsync_LoadedImageNotLabelledAsTheRelease_IsRemovedBeforeComposeStartsAndRecordsNothing (\"org.opencontainers.image.version\",\"9.9.9\")"
+      ],
+      "InstallAsync_PlanOfARegistryReleaseDockerDoesNotHoldYet_IsPlannedFromTheRegistryAndPullsNothing": [
+        "InstallAsync_PlanOfARegistryReleaseDockerDoesNotHoldYet_IsPlannedFromTheRegistryAndPullsNothing"
+      ],
+      "InstallAsync_PlanUnderTheContainerdImageStore_NamesTheImageTheInstallReports": [
+        "InstallAsync_PlanUnderTheContainerdImageStore_NamesTheImageTheInstallReports (False)",
+        "InstallAsync_PlanUnderTheContainerdImageStore_NamesTheImageTheInstallReports (True)"
+      ],
+      "InstallAsync_PulledImageDockerReportsAsAnotherRelease_IsRemovedBeforeAnythingIsClaimed": [
+        "InstallAsync_PulledImageDockerReportsAsAnotherRelease_IsRemovedBeforeAnythingIsClaimed"
+      ],
+      "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed": [
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"buildx-too-old\",\"The installer cannot read {reference} from its registry before pulling it, so it pulls nothing (unknown flag: --format). Install from the release's offline archive, the default image source (leave out --image-source registry), or let this user read the registry with 'docker buildx imagetools inspect' (buildx 0.8 or later).\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"catalog-label\",\"The CameraAgent image does not declare the required current configuration and catalog contracts.\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"contract-label\",\"The CameraAgent image does not declare the required current configuration and catalog contracts.\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"created-label\",\"The CameraAgent image {reference} in its registry is not labelled as CameraAgent {version} from commit {commit}, created {created}, as release v{version} requires. Nothing was pulled.\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"other-config\",\"The CameraAgent image {reference} in its registry is not the {platform} image release v{version} names: its {platform} configuration is not the one release.json names. Nothing was pulled.\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"other-content\",\"The CameraAgent image {reference} in its registry is not the {platform} image release v{version} names: its image is not the content {digest} names. Nothing was pulled.\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"other-manifest\",\"The CameraAgent image {reference} in its registry is not the {platform} image release v{version} names: its {platform} manifest is not the one release.json names. Nothing was pulled.\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"other-platform\",\"The CameraAgent image {reference} in its registry is not the {platform} image release v{version} names: its configuration is not for {platform}. Nothing was pulled.\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"unavailable\",\"The installer cannot read {reference} from its registry before pulling it, so it pulls nothing (docker: 'buildx' is not a docker command.). Install from the release's offline archive, the default image source (leave out --image-source registry), or let this user read the registry with 'docker buildx imagetools inspect' (buildx 0.8 or later).\")",
+        "InstallAsync_RegistryReleaseImageThatIsRefused_IsRefusedBeforeAnythingIsPulledOrClaimed (\"version-label\",\"The CameraAgent image {reference} in its registry is not labelled as CameraAgent {version} from commit {commit}, created {created}, as release v{version} requires. Nothing was pulled.\")"
+      ],
+      "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded": [
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"absolute-alias\",\"holds an entry named '/index.json', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"backslash-alias\",\"holds an entry named '{backslash-alias}', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"catalog-label\",\"!The CameraAgent image does not declare the required current configuration and catalog contracts.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"classic-config\",\"is not the image release v{version} names: its manifest.json does not describe that image under {reference} alone.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"classic-manifest-alias\",\"holds an entry named 'blobs/../manifest.json', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"classic-repotags-long-s\",\"!The installer will not use the offline archive {name}'s manifest.json: an object in it names a property with a character outside ASCII, which Docker's JSON decoder can read as another property's name.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"classic-repotags-lowercase\",\"!The installer will not use the offline archive {name}'s manifest.json: an object in it names one property in two spellings, which Docker's JSON decoder reads as the same name.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"classic-tag\",\"is not the image release v{version} names: its manifest.json does not describe that image under {reference} alone.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"classic-unknown-field\",\"is not the image release v{version} names: its manifest.json has a field 'Parent', which the installer does not accept.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"component-label\",\"holds an image that is not labelled as CameraAgent {version} from commit {commit}, created {created}, as release v{version} requires.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"config-alias\",\"holds an entry named '{config-alias}', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"config-kelvin-alias\",\"!The installer will not use the offline archive {name}'s {platform} configuration: an object in it names a property with a character outside ASCII, which Docker's JSON decoder can read as another property's name.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"config-property-twice\",\"!The installer will not use the offline archive {name}'s {platform} configuration: an object in it names the same property twice.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"containerd-name\",\"is not the image release v{version} names: its OCI layout would name the loaded image something other than {reference}.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"contract-label\",\"!The CameraAgent image does not declare the required current configuration and catalog contracts.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"corrupt-layer\",\"is not the image release v{version} names: its {platform} layer {layer} is not the blob that digest names.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"created-label\",\"holds an image that is not labelled as CameraAgent {version} from commit {commit}, created {created}, as release v{version} requires.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"created-other\",\"holds an image that is not labelled as CameraAgent {version} from commit {commit}, created {created}, as release v{version} requires.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"dot-alias\",\"holds an entry named './index.json', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"extra-blob\",\"is not the image release v{version} names: it holds {extra}, which its image does not use.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"index-alias\",\"holds an entry named 'metadata/../index.json', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"layer-alias\",\"holds an entry named '{layer-alias}', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"layer-link\",\"holds {layer-name} as something other than a file.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"layout-link\",\"holds index.json as something other than a file.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"layout-twice\",\"holds index.json twice.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"layout-unknown-field\",\"is not the image release v{version} names: its OCI layout index's image has a field 'urls', which the installer does not accept.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"layout-version\",\"is not the image release v{version} names: its OCI layout is not version 1.0.0.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"manifest-of-another-platform\",\"is not the image release v{version} names: its image index does not list {platform} once, as {manifest}.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"manifest-unknown-field\",\"is not the image release v{version} names: its {platform} manifest has a field 'subject', which the installer does not accept.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"missing-config\",\"is not the image release v{version} names: it holds no {platform} configuration.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"missing-layer\",\"is not the image release v{version} names: it holds no {platform} layer {layer}.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"no-classic-manifest\",\"is not the image release v{version} names: it holds no manifest.json.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"no-layout-version\",\"is not the image release v{version} names: it holds no OCI layout version.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"oci-layout-unknown-field\",\"is not the image release v{version} names: its oci-layout has a field 'extensions', which the installer does not accept.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"other-image\",\"is not the image release v{version} names: its OCI layout names an image other than {digest}.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"repeated-slash-directory\",\"holds an entry named 'blobs//', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"revision-label\",\"holds an image that is not labelled as CameraAgent {version} from commit {commit}, created {created}, as release v{version} requires.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"short-layer\",\"is not the image release v{version} names: its {platform} layer {layer} is not the size its manifest gives.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"tampered-config\",\"is not the image release v{version} names: its {platform} configuration is not the blob {config} names.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"trailing-slash-file\",\"holds an entry named 'index.json/', which is not the canonical spelling of a path.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"unknown-entry\",\"holds an entry named 'repositories', which is not part of an OCI image layout.\")",
+        "InstallAsync_ReleaseArchiveNotHoldingTheReleasesImage_IsRefusedBeforeAnythingIsClaimedOrLoaded (\"version-label\",\"holds an image that is not labelled as CameraAgent {version} from commit {commit}, created {created}, as release v{version} requires.\")"
+      ],
+      "InstallAsync_ReleaseFolder_LoadsItsOfflineArchiveAndRecordsTheRelease": [
+        "InstallAsync_ReleaseFolder_LoadsItsOfflineArchiveAndRecordsTheRelease"
+      ],
+      "InstallAsync_ReleaseFromTheRegistry_PullsItsDigestAndRecordsTheRelease": [
+        "InstallAsync_ReleaseFromTheRegistry_PullsItsDigestAndRecordsTheRelease"
+      ],
+      "InstallAsync_ReleaseJsonNamingAPropertyTwice_IsRefusedBeforeDockerOrTheFileSystem": [
+        "InstallAsync_ReleaseJsonNamingAPropertyTwice_IsRefusedBeforeDockerOrTheFileSystem"
+      ],
+      "InstallAsync_TamperedOfflineArchive_IsRefusedBeforeDockerOrTheProductRootIsTouched": [
+        "InstallAsync_TamperedOfflineArchive_IsRefusedBeforeDockerOrTheProductRootIsTouched"
+      ],
+      "OfflineSiloInstall_UsesPreloadedOrVerifiedStagedImageWithoutPulling": [
+        "OfflineSiloInstall_UsesPreloadedOrVerifiedStagedImageWithoutPulling (False)",
+        "OfflineSiloInstall_UsesPreloadedOrVerifiedStagedImageWithoutPulling (True)"
+      ],
+      "PathPrograms_InstallAndPlan_ReportVerifiedProgramsAndRecordThem": [
+        "PathPrograms_InstallAndPlan_ReportVerifiedProgramsAndRecordThem (False)",
+        "PathPrograms_InstallAndPlan_ReportVerifiedProgramsAndRecordThem (True)"
+      ],
+      "PathPrograms_MismatchedReleaseProgram_IsRefusedBeforeDockerOrWrites": [
+        "PathPrograms_MismatchedReleaseProgram_IsRefusedBeforeDockerOrWrites (\"hvo-sky\")",
+        "PathPrograms_MismatchedReleaseProgram_IsRefusedBeforeDockerOrWrites (\"hvo-sky-install\")"
+      ],
+      "SiloInstall_NeverBootstrapsWhileAnotherContainerReachesItsDataRoot": [
+        "SiloInstall_NeverBootstrapsWhileAnotherContainerReachesItsDataRoot (\"bind-volume-of-the-data-root\",\"a bind of\")",
+        "SiloInstall_NeverBootstrapsWhileAnotherContainerReachesItsDataRoot (\"link-to-the-data-root\",\"which is the data root, lies inside it or holds it\")",
+        "SiloInstall_NeverBootstrapsWhileAnotherContainerReachesItsDataRoot (\"tmpfs-typed-bind-volume-of-the-data-root\",\"a bind of\")"
+      ],
+      "SiloInstall_NeverStartsCameraAgentWhenThePersistedPauseCannotBeProven": [
+        "SiloInstall_NeverStartsCameraAgentWhenThePersistedPauseCannotBeProven (\"not-in-force\")",
+        "SiloInstall_NeverStartsCameraAgentWhenThePersistedPauseCannotBeProven (\"not-persisted\")"
+      ],
+      "SiloInstall_PlansWithoutChange_ProvesThePauseBeforeCameraAgentStarts_AndPlansItsReRunReadOnly": [
+        "SiloInstall_PlansWithoutChange_ProvesThePauseBeforeCameraAgentStarts_AndPlansItsReRunReadOnly"
+      ],
+      "SiloInstall_RefusesACameraAgentImageWithoutTheFirstBootContract": [
+        "SiloInstall_RefusesACameraAgentImageWithoutTheFirstBootContract (\"cameraagent-first-boot-pause-v0\")",
+        "SiloInstall_RefusesACameraAgentImageWithoutTheFirstBootContract (null)"
+      ],
+      "SiloInstall_ResumedAfterCameraAgentStarted_KeepsTheSettingsTheRunningProcessLoaded": [
+        "SiloInstall_ResumedAfterCameraAgentStarted_KeepsTheSettingsTheRunningProcessLoaded"
+      ]
+    }
+  },
+  "HVO.SkyMonitor.Deployment.Cli.Tests.LifecycleContractTests": {
+    "Assert.Inconclusive. Set HVO_PRODUCTION_CATALOG_BUNDLE to run catalog transitions.": {
+      "CatalogSelectAndRollback_CurrentContractsConverge": [
+        "CatalogSelectAndRollback_CurrentContractsConverge (False)",
+        "CatalogSelectAndRollback_CurrentContractsConverge (True)"
+      ]
+    }
+  },
+  "HVO.SkyMonitor.Deployment.Cli.Tests.ProductPreparationTests": {
+    "Assert.Inconclusive. HVO_PRODUCTION_CATALOG_BUNDLE is required for the catalog install contract.": {
+      "CatalogInstall_SharedRootDeniedToTheRuntimeUser_PreparesThroughTheHelperAndInstalls": [
+        "CatalogInstall_SharedRootDeniedToTheRuntimeUser_PreparesThroughTheHelperAndInstalls"
+      ]
+    }
+  },
+  "HVO.SkyMonitor.Deployment.Distribution.Tests.ReleaseAssetsToolTests": {
+    "Assert.Inconclusive. Set HVO_PRODUCTION_CATALOG_BUNDLE to attach the approved catalog.": {
+      "CreateRelease_CatalogBundle_IsAttachedUnderItsOwnVersionWithItsFilesChecksums": [
+        "CreateRelease_CatalogBundle_IsAttachedUnderItsOwnVersionWithItsFilesChecksums"
+      ]
+    }
+  }
+}
