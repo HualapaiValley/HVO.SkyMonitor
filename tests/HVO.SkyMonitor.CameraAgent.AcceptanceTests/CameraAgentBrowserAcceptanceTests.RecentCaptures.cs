@@ -1,5 +1,8 @@
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Playwright;
 
 namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests;
@@ -12,19 +15,19 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
         await using var host = await CameraAgentKestrelFixture.CreateAsync(prepareRoot: ConfigureLiveArchiveCadenceAsync).ConfigureAwait(false);
+        var executionId = await PrepareRecentCaptureAsync(host).ConfigureAwait(false);
+
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new() { BaseURL = host.BaseAddress.AbsoluteUri }).ConfigureAwait(false);
         var page = await context.NewPageAsync().ConfigureAwait(false);
         await LoginAsync(page, CameraAgentKestrelFixture.OwnerEmail, CameraAgentKestrelFixture.OwnerPassword).ConfigureAwait(false);
-        await WaitForGalleryCapturesAsync(page, minimumCards: 4).ConfigureAwait(false);
-        var route = await page.Locator(".capture-card .run-link").Nth(3).GetAttributeAsync("href").ConfigureAwait(false);
-        Assert.IsNotNull(route);
-        await WaitForCompletedExecutionAsync(host, Guid.Parse(new Uri(host.BaseAddress, route).Segments[^1])).ConfigureAwait(false);
+        var route = $"/operations/pipeline/executions/{executionId:D}";
         await page.GotoAsync(route).ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
-        var card = page.Locator(".run-list .run-item:has(.status-icon.success)").First;
-        await Assertions.Expect(card.Locator("strong")).ToContainTextAsync("Capture #").ConfigureAwait(false);
+        var card = page.Locator(".run-list .run-item.selected:has(.status-icon.success)");
+        await Assertions.Expect(card.Locator("strong"))
+            .ToContainTextAsync("Capture #", new() { Timeout = DefaultTimeoutMilliseconds }).ConfigureAwait(false);
 
         // VirtualSky starts at small sequence numbers. Use the reported strings on the real run card.
         var failures = new List<string>();
@@ -70,5 +73,28 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         }
         Assert.IsEmpty(failures, string.Join(Environment.NewLine, failures));
         await diagnostics.CompleteAsync().ConfigureAwait(false);
+    }
+
+    private async Task<Guid> PrepareRecentCaptureAsync(CameraAgentKestrelFixture host)
+    {
+        // Pause as soon as there are multiple cards, before waiting for processing to catch up.
+        var operations = host.Services.GetRequiredService<IProcessingGraphOperations>();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMilliseconds(DefaultTimeoutMilliseconds));
+        while ((await operations.ReadExecutionsAsync(ProcessingGraphExecutionClass.Live, 2, deadline.Token)
+            .ConfigureAwait(false)).Count < 2)
+        {
+            await Task.Delay(100, deadline.Token).ConfigureAwait(false);
+        }
+
+        var paused = await host.Services.GetRequiredService<CaptureAdmissionCoordinator>()
+            .PauseAsync("recent-captures-layout", null, "test", null, deadline.Token).ConfigureAwait(false);
+        Assert.AreEqual(CaptureAdmissionState.Paused, paused.State);
+
+        // Match the sidebar's snapshot after admission drains. The oldest run has the least work ahead of it.
+        var recent = await operations.ReadExecutionsAsync(ProcessingGraphExecutionClass.Live, 10, deadline.Token).ConfigureAwait(false);
+        var executionId = recent[^1].ExecutionId;
+        await WaitForCompletedExecutionAsync(host, executionId).ConfigureAwait(false);
+        return executionId;
     }
 }
