@@ -277,6 +277,13 @@ public sealed partial class KeycloakAuthenticationTests
     [DataRow("calibration/bundles/activate")]
     [DataRow("calibration/bundles/rollback")]
     [DataRow("deployment-location/manual")]
+    [DataRow("processing-graphs/revisions")]
+    [DataRow("processing-graphs/revisions/activate")]
+    [DataRow("processing-graphs/revisions/rollback")]
+    [DataRow("processing-graphs/revisions/validate")]
+    [DataRow("processing-graphs/revisions/retire")]
+    [DataRow("processing-graphs/replays")]
+    [DataRow("processing-graphs/executions/cancel")]
     public async Task JsonMutationSeparatesOidcSessionFromMachineCredentialsAsync(string operation)
     {
         ArgumentNullException.ThrowIfNull(operation);

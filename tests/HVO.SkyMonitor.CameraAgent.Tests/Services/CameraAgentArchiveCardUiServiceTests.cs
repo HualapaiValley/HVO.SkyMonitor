@@ -1,5 +1,11 @@
+using System.Security.Claims;
+using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Services;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Services;
@@ -10,90 +16,95 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Services;
 public sealed class CameraAgentArchiveCardUiServiceTests
 {
     [TestMethod]
-    public async Task ExactCaptureResolvesItsLiveRunAndDistinctLocalCandidatesAsync()
+    public async Task OneBatchResolvesOnlyExactLiveRunsAndDistinctOrderedLocalCandidatesAsync()
     {
-        var captureId = Guid.NewGuid();
-        var otherCaptureId = Guid.NewGuid();
-        var executionId = Guid.NewGuid();
-        var candidateId = Guid.NewGuid();
-        var processing = new Mock<ICameraAgentProcessingGraphUiService>(MockBehavior.Strict);
-        processing.Setup(service => service.GetLiveExecutionIdAsync(captureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(OperatorUiResult<CameraAgentLiveRunLink>.Success(new(executionId)));
-        var transients = new Mock<ICameraAgentTransientUiService>(MockBehavior.Strict);
-        transients.Setup(service => service.GetCaptureStagesAsync(captureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(OperatorUiResult<TransientCaptureStageView>.Success(new(captureId,
-            [
-                new("causal", candidateId, "Succeeded", "local", DateTimeOffset.UtcNow),
-                new("centered", candidateId, "Succeeded", "local", DateTimeOffset.UtcNow),
-                new("none", null, "Succeeded", "local", DateTimeOffset.UtcNow),
-                new("invalid", Guid.Empty, "Succeeded", "local", DateTimeOffset.UtcNow)
-            ])));
+        var fixture = new Fixture();
+        var ids = Enumerable.Range(0, 50).Select(static _ => Guid.NewGuid()).ToArray();
+        var run = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        fixture.Processing.Setup(service => service.ReadLiveExecutionIdsAsync(ids, CancellationToken.None))
+            .ReturnsAsync(new Dictionary<Guid, Guid> { [ids[0]] = run, [other] = Guid.NewGuid() });
+        fixture.Transients.Setup(service => service.ReadCaptureCandidateIdsAsync(ids, CancellationToken.None))
+            .ReturnsAsync(new[] { (ids[0], first), (ids[0], second), (ids[0], first), (ids[1], Guid.Empty), (other, first) }
+                .ToLookup(static pair => pair.Item1, static pair => pair.Item2));
 
-        var links = await new CameraAgentArchiveCardUiService(processing.Object, transients.Object)
-            .GetLinksAsync(captureId, CancellationToken.None).ConfigureAwait(false);
-
-        Assert.AreEqual(executionId, links.ExecutionId);
-        CollectionAssert.AreEqual(new[] { candidateId }, links.CandidateIds.ToArray());
-        Assert.IsTrue(links.CandidateLinksAvailable);
-        processing.Verify(service => service.GetLiveExecutionIdAsync(otherCaptureId, It.IsAny<CancellationToken>()), Times.Never);
-        transients.Verify(service => service.GetCaptureStagesAsync(otherCaptureId, It.IsAny<CancellationToken>()), Times.Never);
+        var result = await fixture.Service.GetLinksAsync(ids, new HashSet<Guid>(), CancellationToken.None).ConfigureAwait(false);
+        Assert.IsTrue(result.IsSuccess);
+        Assert.IsNotNull(result.Value);
+        Assert.HasCount(50, result.Value);
+        Assert.AreEqual(run, result.Value[ids[0]].ExecutionId);
+        CollectionAssert.AreEqual(new[] { first, second }.Order().ToArray(), result.Value[ids[0]].CandidateIds.ToArray());
+        Assert.IsNull(result.Value[ids[1]].ExecutionId);
+        Assert.AreEqual("No live pipeline run was recorded for this capture.", result.Value[ids[1]].RunUnavailableReason);
+        Assert.IsEmpty(result.Value[ids[1]].CandidateIds);
+        Assert.IsTrue(result.Value[ids[1]].CandidateLinksAvailable);
+        fixture.Processing.Verify(service => service.ReadLiveExecutionIdsAsync(ids, CancellationToken.None), Times.Once);
+        fixture.Transients.Verify(service => service.ReadCaptureCandidateIdsAsync(ids, CancellationToken.None), Times.Once);
     }
 
     [TestMethod]
-    public async Task MissingRunAndMismatchedCaptureDoNotBorrowEvidenceAsync()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task UnavailableReadsDegradeIndependentlyWithoutRevealingInternalDetailsAsync(bool missingRuns)
     {
-        var captureId = Guid.NewGuid();
-        var processing = new Mock<ICameraAgentProcessingGraphUiService>();
-        processing.Setup(service => service.GetLiveExecutionIdAsync(captureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(OperatorUiResult<CameraAgentLiveRunLink>.Failure(OperatorUiResultKind.NotFound, "internal detail"));
-        var transients = new Mock<ICameraAgentTransientUiService>();
-        transients.Setup(service => service.GetCaptureStagesAsync(captureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(OperatorUiResult<TransientCaptureStageView>.Success(new(Guid.NewGuid(),
-                [new("causal", Guid.NewGuid(), "Succeeded", "local", DateTimeOffset.UtcNow)])));
+        var fixture = new Fixture();
+        var ids = new[] { Guid.NewGuid() };
+        var run = Guid.NewGuid();
+        var candidate = Guid.NewGuid();
+        var runs = fixture.Processing.Setup(service => service.ReadLiveExecutionIdsAsync(ids, CancellationToken.None));
+        var candidates = fixture.Transients.Setup(service => service.ReadCaptureCandidateIdsAsync(ids, CancellationToken.None));
+        if (missingRuns)
+        {
+            runs.ThrowsAsync(new IOException("/private/state"));
+            candidates.ReturnsAsync(ids.ToLookup(static id => id, _ => candidate));
+        }
+        else
+        {
+            runs.ReturnsAsync(new Dictionary<Guid, Guid> { [ids[0]] = run });
+            candidates.ThrowsAsync(new IOException("/private/state"));
+        }
 
-        var links = await new CameraAgentArchiveCardUiService(processing.Object, transients.Object)
-            .GetLinksAsync(captureId, CancellationToken.None).ConfigureAwait(false);
-
-        Assert.IsNull(links.ExecutionId);
-        Assert.AreEqual("No live pipeline run was recorded for this capture.", links.RunUnavailableReason);
-        Assert.HasCount(0, links.CandidateIds);
-        Assert.IsFalse(links.CandidateLinksAvailable);
-    }
-
-    [TestMethod]
-    public async Task UnavailableReadsDoNotExposeInternalMessagesOrInventZeroReviewAsync()
-    {
-        var captureId = Guid.NewGuid();
-        var processing = new Mock<ICameraAgentProcessingGraphUiService>();
-        processing.Setup(service => service.GetLiveExecutionIdAsync(captureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(OperatorUiResult<CameraAgentLiveRunLink>.Failure(OperatorUiResultKind.Unavailable, "/private/state"));
-        var transients = new Mock<ICameraAgentTransientUiService>();
-        transients.Setup(service => service.GetCaptureStagesAsync(captureId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(OperatorUiResult<TransientCaptureStageView>.Failure(OperatorUiResultKind.Unauthorized, "/private/state"));
-
-        var links = await new CameraAgentArchiveCardUiService(processing.Object, transients.Object)
-            .GetLinksAsync(captureId, CancellationToken.None).ConfigureAwait(false);
-
-        Assert.IsNull(links.ExecutionId);
+        var result = await fixture.Service.GetLinksAsync(ids, new HashSet<Guid>(), CancellationToken.None).ConfigureAwait(false);
+        Assert.IsNotNull(result.Value);
+        var links = result.Value[ids[0]];
+        Assert.AreEqual(missingRuns ? (Guid?)null : run, links.ExecutionId);
         Assert.AreEqual("The pipeline run identity is unavailable.", links.RunUnavailableReason);
-        Assert.IsFalse(links.CandidateLinksAvailable);
-        Assert.IsTrue(links.AuthorizationDenied);
+        Assert.AreEqual(missingRuns, links.CandidateLinksAvailable);
+        CollectionAssert.AreEqual(missingRuns ? new[] { candidate } : Array.Empty<Guid>(), links.CandidateIds.ToArray());
     }
 
     [TestMethod]
     public async Task CancellationStopsBeforeTheNextEvidenceReadAsync()
     {
-        var captureId = Guid.NewGuid();
+        var fixture = new Fixture();
+        var ids = new[] { Guid.NewGuid() };
         using var cancellation = new CancellationTokenSource();
-        await cancellation.CancelAsync().ConfigureAwait(false);
-        var processing = new Mock<ICameraAgentProcessingGraphUiService>(MockBehavior.Strict);
-        processing.Setup(service => service.GetLiveExecutionIdAsync(captureId, cancellation.Token))
-            .ThrowsAsync(new OperationCanceledException(cancellation.Token));
-        var transients = new Mock<ICameraAgentTransientUiService>(MockBehavior.Strict);
-
+        fixture.Processing.Setup(service => service.ReadLiveExecutionIdsAsync(ids, cancellation.Token))
+            .Callback(cancellation.Cancel).ReturnsAsync(new Dictionary<Guid, Guid>());
         await Assert.ThrowsAsync<OperationCanceledException>(async () =>
-            await new CameraAgentArchiveCardUiService(processing.Object, transients.Object)
-                .GetLinksAsync(captureId, cancellation.Token).ConfigureAwait(false)).ConfigureAwait(false);
-        transients.VerifyNoOtherCalls();
+            await fixture.Service.GetLinksAsync(ids, new HashSet<Guid>(), cancellation.Token).ConfigureAwait(false)).ConfigureAwait(false);
+        fixture.Transients.VerifyNoOtherCalls();
+    }
+
+    internal sealed class Fixture
+    {
+        internal Mock<IProcessingGraphOperations> Processing { get; } = new(MockBehavior.Strict);
+        internal Mock<ITransientRuntimeManagement> Transients { get; } = new(MockBehavior.Strict);
+        internal ICameraAgentArchiveCardUiService Service { get; }
+
+        internal Fixture(int denyOnRead = 0)
+        {
+            var principal = new ClaimsPrincipal();
+            var authentication = new Mock<AuthenticationStateProvider>();
+            authentication.Setup(service => service.GetAuthenticationStateAsync()).ReturnsAsync(new AuthenticationState(principal));
+            var authorization = new Mock<IAuthorizationService>(MockBehavior.Strict);
+            var reads = 0;
+            authorization.Setup(service => service.AuthorizeAsync(principal, null, CameraAgentAuthorizationPolicyNames.OperationsReadV1))
+                .ReturnsAsync(() => ++reads == denyOnRead ? AuthorizationResult.Failed() : AuthorizationResult.Success());
+            Service = new CameraAgentArchiveCardUiService(Processing.Object, Transients.Object,
+                authentication.Object, authorization.Object, NullLogger<CameraAgentArchiveCardUiService>.Instance);
+        }
     }
 }

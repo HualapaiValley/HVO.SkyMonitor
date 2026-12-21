@@ -1421,7 +1421,10 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
                     (output.ProductManifest as DurableEncodedProductManifestV2)?.EncodedWidth,
                     (output.ProductManifest as DurableEncodedProductManifestV2)?.EncodedHeight,
                     output.Descriptor?.Layout,
-                    (output.ProductManifest as DurableEncodedProductManifestV2)?.EncodedPixelFormat));
+                    (output.ProductManifest as DurableEncodedProductManifestV2)?.EncodedPixelFormat) with
+                {
+                    TotalIntegration = output.Capture.CaptureId == row.CaptureId ? output.TotalIntegration : null
+                });
             }
             nodes.Add(new CameraAgentGalleryProcessingNode(
                 node.NodeId,

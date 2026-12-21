@@ -117,7 +117,6 @@ public sealed partial class ArchiveCard : SiteTimeComponent
     [Parameter] public Uri? RunUrl { get; set; }
     [Parameter] public string RunUnavailableReason { get; set; } = "The pipeline run identity is not resolved for this card.";
     [Parameter] public IReadOnlyList<Guid> CandidateIds { get; set; } = [];
-    [Parameter] public CameraAgentProduct? DisplayProduct { get; set; }
 
     [Parameter] public CenteredViewArchiveBase? Centered { get; set; }
 
@@ -201,11 +200,10 @@ public sealed partial class ArchiveCard : SiteTimeComponent
                     contributor.Exposure.Input.Raw.Controls.EffectiveExposure.TotalSeconds);
                 return FormattableString.Invariant($"{seconds:0.###} s");
             }
-            if (DisplayProduct is { } product && product.CaptureId == Capture.CaptureId &&
-                product.ArtifactId == ArchiveCardFacts.DisplayArtifact(Capture, Presentation)?.ArtifactId &&
-                product.TotalIntegration > TimeSpan.Zero)
+            if (ArchiveCardFacts.DisplayArtifact(Capture, Presentation)?.TotalIntegration is { } integration &&
+                integration > TimeSpan.Zero)
             {
-                return FormattableString.Invariant($"{product.TotalIntegration.TotalSeconds:0.#} s");
+                return FormattableString.Invariant($"{integration.TotalSeconds:0.#} s");
             }
             // Frame count proves lineage, not equal exposure: changing schedules can give each source
             // a different integration. Only the retained output's summed integration establishes that total.
@@ -316,5 +314,8 @@ public sealed partial class ArchiveCard : SiteTimeComponent
         }
     }
 
-    private void MarkPreviewFailed() => _failedSource = PreviewSource;
+    private void MarkPreviewFailed(string source)
+    {
+        if (source == PreviewSource) _failedSource = source;
+    }
 }

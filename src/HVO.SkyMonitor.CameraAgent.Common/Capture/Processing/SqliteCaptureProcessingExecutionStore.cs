@@ -1023,6 +1023,31 @@ internal sealed partial class SqliteCaptureProcessingStore
         return await ReadExecutionAsync(connection, null, executionId, cancellationToken).ConfigureAwait(false);
     }
 
+    internal async ValueTask<IReadOnlyDictionary<Guid, Guid>> ReadLiveExecutionIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(captureIds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(captureIds.Count, Gallery.SqliteCameraAgentGallery.MaximumPageSize);
+        cancellationToken.ThrowIfCancellationRequested();
+        var runs = new Dictionary<Guid, Guid>();
+        if (captureIds.Count == 0) return runs;
+
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT capture_id, execution_id FROM processing_executions INDEXED BY ix_processing_executions_live_capture
+            WHERE capture_id IN (SELECT value FROM json_each($captures)) AND execution_class = 'Live';
+            """;
+        command.Parameters.AddWithValue("$captures", JsonSerializer.Serialize(captureIds.Select(static id => id.ToString("N"))));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            runs.Add(Guid.ParseExact(reader.GetString(0), "N"), Guid.ParseExact(reader.GetString(1), "N"));
+        }
+        return runs;
+    }
+
     internal async ValueTask<Guid?> ReadLiveExecutionIdAsync(Guid captureId, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfEqual(captureId, Guid.Empty);

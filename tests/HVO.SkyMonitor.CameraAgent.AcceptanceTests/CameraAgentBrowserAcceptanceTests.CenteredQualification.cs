@@ -168,8 +168,8 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             },
             scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
 
-        // This fixture removes the background scrub worker. Complete its location
-        // reconciliation explicitly before asking the initializer to publish capture.
+        // This fixture removes the hosted scrub worker and owns its post-start initialization.
+        // Join the retained evidence check before the initializer tests location readiness.
         _ = await host.Services.GetRequiredService<ICameraAgentConfigurationLoader>()
             .LoadForRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
         await host.Services.GetRequiredService<CameraAgentConfigurationInitializer>().StartAsync(token).ConfigureAwait(false);
@@ -282,8 +282,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                     .ConfigureAwait(false);
                 if (view is null) return null;
                 Assert.AreEqual(latest.LatestRevisionId, view.Revision.RevisionId);
-                // Expire after the real archive and exact revision reads, before accepting visibility.
-                if (forcedDeadline is not null)
+                // Silo may still expose an earlier revision. Force expiry only after reading
+                // the published marker itself, before the waiter can accept it.
+                if (forcedDeadline is not null && view.Revision.RevisionId == publication.RevisionId)
                     await forcedDeadline.CancelAsync().ConfigureAwait(false);
                 return view.Revision;
             }

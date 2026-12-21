@@ -6,6 +6,7 @@ using HVO.SkyMonitor.CameraAgent.Security;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 
@@ -32,15 +33,17 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     private long _generation;
     private bool _isLoading;
     private bool _interactive;
+    private ElementReference _grid;
+    private IReadOnlyList<CameraAgentGalleryCapture>? _checkedItems;
     private IReadOnlyList<CameraAgentGalleryCapture>? _visibleCache;
     private CameraAgentGalleryPage? _visibleCachePage;
     private string? _visibleCacheSearch;
-    private Dictionary<Guid, CameraAgentArchiveCardLinks> _cardLinks = [];
-    private Dictionary<Guid, CameraAgentProduct> _cardProducts = [];
+    private IReadOnlyDictionary<Guid, CameraAgentArchiveCardLinks> _cardLinks = new Dictionary<Guid, CameraAgentArchiveCardLinks>();
 
     [Inject] internal ICameraAgentOperatorUiService OperatorService { get; set; } = default!;
     [Inject] internal ICameraAgentCapturePresentationProjector CapturePresentation { get; set; } = default!;
     [Inject] internal ICameraAgentArchiveCardUiService ArchiveCards { get; set; } = default!;
+    [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
 
     [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
@@ -75,6 +78,29 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
             _interactive = true;
             StateHasChanged();
         }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_isLoading || _errorMessage is not null || VisibleItems.Count == 0)
+        {
+            _checkedItems = null;
+            return;
+        }
+        if (ReferenceEquals(_checkedItems, VisibleItems)) return;
+        _checkedItems = VisibleItems;
+        // Probe the whole grid once for errors that predate Blazor attachment. All later failures
+        // go directly to the matching image handler, even if the optional probe fails.
+        var grid = _grid;
+        try
+        {
+            await using var module = await JSRuntime.InvokeAsync<IJSObjectReference>(
+                "import", "./Components/Pages/GalleryPage.razor.js");
+            await module.InvokeVoidAsync("reportFailedPreviews", grid);
+        }
+        catch (JSDisconnectedException) { }
+        catch (JSException) { }
+        catch (TaskCanceledException) { }
     }
 
     // Search filters only the loaded bounded page; it never implies a server-side text query exists.
@@ -129,9 +155,6 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     private CameraAgentArchiveCardLinks? CardLinks(Guid captureId)
         => _cardLinks.TryGetValue(captureId, out var links) ? links : null;
 
-    private CameraAgentProduct? CardProduct(Guid captureId)
-        => _cardProducts.TryGetValue(captureId, out var product) ? product : null;
-
     private Uri? RunUrl(Guid captureId)
         => CardLinks(captureId)?.ExecutionId is { } id
             ? new Uri(FormattableString.Invariant($"/operations/pipeline/executions/{id:D}"), UriKind.Relative)
@@ -173,56 +196,22 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
             }
             else if (result.IsSuccess && result.Value is not null)
             {
-                var links = new Dictionary<Guid, CameraAgentArchiveCardLinks>();
-                var products = new Dictionary<Guid, CameraAgentProduct>();
-                foreach (var capture in result.Value.Items)
-                {
-                    token.ThrowIfCancellationRequested();
-                    links[capture.CaptureId] = await ArchiveCards.GetLinksAsync(capture.CaptureId, token);
-                    if (generation != Volatile.Read(ref _generation))
-                    {
-                        return;
-                    }
-                    if (links[capture.CaptureId].AuthorizationDenied)
-                    {
-                        AccessDenied();
-                        return;
-                    }
-                    if (capture.ProcessingNodes.Any(static node => node.NodeId == Processing.ExposureMeasurementProducts.StepAlias))
-                    {
-                        var centered = await ArchiveCards.GetCenteredAsync(capture.CaptureId, token);
-                        if (generation != Volatile.Read(ref _generation)) return;
-                        if (centered is not null)
-                        {
-                            links[capture.CaptureId] = links[capture.CaptureId] with { Centered = centered };
-                            continue;
-                        }
-                    }
-                    if (ArchiveCardFacts.DisplayArtifact(capture, CardPresentation(capture)) is { } artifact)
-                    {
-                        var product = await OperatorService.GetProductDetailAsync(artifact.ArtifactId, token);
-                        if (generation != Volatile.Read(ref _generation))
-                        {
-                            return;
-                        }
-                        if (product.Kind == OperatorUiResultKind.Unauthorized)
-                        {
-                            AccessDenied();
-                            return;
-                        }
-                        if (product.IsSuccess && product.Value?.Product is { } retained &&
-                            retained.CaptureId == capture.CaptureId && retained.ArtifactId == artifact.ArtifactId)
-                        {
-                            products[capture.CaptureId] = retained;
-                        }
-                    }
-                }
+                var links = await ArchiveCards.GetLinksAsync(
+                    result.Value.Items.Select(static capture => capture.CaptureId).ToArray(),
+                    result.Value.Items.Where(static capture => capture.ProcessingNodes.Any(
+                        static node => node.NodeId == Processing.ExposureMeasurementProducts.StepAlias))
+                        .Select(static capture => capture.CaptureId).ToHashSet(), token);
+                token.ThrowIfCancellationRequested();
                 if (generation != Volatile.Read(ref _generation))
                 {
                     return;
                 }
-                _cardLinks = links;
-                _cardProducts = products;
+                if (links.Kind == OperatorUiResultKind.Unauthorized)
+                {
+                    AccessDenied();
+                    return;
+                }
+                _cardLinks = links.Value ?? new Dictionary<Guid, CameraAgentArchiveCardLinks>();
                 _page = result.Value;
             }
             else
@@ -246,8 +235,7 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     private void AccessDenied()
     {
         _page = null;
-        _cardLinks = [];
-        _cardProducts = [];
+        _cardLinks = new Dictionary<Guid, CameraAgentArchiveCardLinks>();
         _errorMessage = null;
         NavigationManager.NavigateTo("/Account/AccessDenied");
     }

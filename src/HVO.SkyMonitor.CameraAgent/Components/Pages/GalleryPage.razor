@@ -113,16 +113,15 @@
         {
             <p class="large-state" role="status">This is a bounded page. Additional capture history remains unloaded.</p>
         }
-        <section id="galleryGrid" class="prototype-gallery-grid @(_compact ? "compact" : "")" aria-label="Capture results">
+        <section @ref="_grid" id="galleryGrid" class="prototype-gallery-grid @(_compact ? "compact" : "")" aria-label="Capture results">
             @foreach (var capture in VisibleItems)
             {
-                <ArchiveCard Capture="@capture"
+                <ArchiveCard @key="capture.CaptureId" Capture="@capture"
                              Presentation="@CardPresentation(capture)"
                              DetailUrl="@DetailUrl(capture.CaptureId)"
                              RunUrl="@RunUrl(capture.CaptureId)"
                              RunUnavailableReason="@(CardLinks(capture.CaptureId)?.RunUnavailableReason ?? "The pipeline run identity is unavailable.")"
                              Centered="@CardLinks(capture.CaptureId)?.Centered"
-                             DisplayProduct="@CardProduct(capture.CaptureId)"
                              CandidateIds="@(CardLinks(capture.CaptureId)?.CandidateIds ?? [])" />
             }
         </section>

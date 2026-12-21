@@ -7,6 +7,7 @@ using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Playwright;
@@ -394,7 +395,12 @@ public sealed class CameraAgentGalleryPerformanceTests
                                 || !(parseFloat(style.opacity) > 0)) return null;
                         }
                         const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
+                        const navigation = performance.getEntriesByType('navigation')[0];
                         return {
+                            ResponseStart: navigation.responseStart,
+                            ResponseEnd: navigation.responseEnd,
+                            DomReady: navigation.domContentLoadedEventEnd,
+                            LoadEnd: navigation.loadEventEnd,
                             CardCount: cards.length,
                             RenderedBytes: new TextEncoder().encode(doctype + document.documentElement.outerHTML).length
                         };
@@ -405,7 +411,9 @@ public sealed class CameraAgentGalleryPerformanceTests
                 {
                     var render = await snapshot.JsonValueAsync<JsonElement>().ConfigureAwait(false);
                     return new BrowserRenderResult(timer.Elapsed.TotalMilliseconds,
-                        render.GetProperty("RenderedBytes").GetInt32(), render.GetProperty("CardCount").GetInt32());
+                        render.GetProperty("RenderedBytes").GetInt32(), render.GetProperty("CardCount").GetInt32(),
+                        render.GetProperty("ResponseStart").GetDouble(), render.GetProperty("ResponseEnd").GetDouble(),
+                        render.GetProperty("DomReady").GetDouble(), render.GetProperty("LoadEnd").GetDouble());
                 }
                 finally
                 {
@@ -446,7 +454,8 @@ public sealed class CameraAgentGalleryPerformanceTests
                 rssBefore,
                 rssAfter,
                 perSessionGrowth,
-                concurrency / Math.Max(overall.Elapsed.TotalSeconds, 0.000_001)));
+                concurrency / Math.Max(overall.Elapsed.TotalSeconds, 0.000_001),
+                renders));
             if (measurePreviewFailures)
             {
                 previewFailureMeasurements.Add(await MeasurePreviewFailuresAsync(
@@ -777,9 +786,14 @@ public sealed class CameraAgentGalleryPerformanceTests
     private static async Task<PreviewCacheEvidence> MeasurePreviewCacheAsync(GalleryPerformanceFixture fixture)
     {
         var encoder = new CountingPreviewEncoder();
-        using var store = new SqliteCaptureProcessingStore(fixture.Options);
-        using var service = new CameraAgentArtifactService(fixture.Options, store, encoder);
+        // Production preview reads require published Silo members, including their exact journal evidence.
+        using var provider = SiloInfrastructureFixture.OpenStore(fixture.Root);
+        var storage = provider.GetRequiredService<SiloArtifactStorage>();
         var artifact = fixture.PreviewSeeds[0];
+        await SiloInfrastructureFixture.PublishArtifactAsync(storage, artifact.Descriptor, artifact.OutputIdentity,
+            artifact.Payload, SiloArtifactStorage.ProductEvidenceRevision, artifact.Evidence, CancellationToken.None).ConfigureAwait(false);
+        using var store = new SqliteCaptureProcessingStore(fixture.Options, silo: storage);
+        using var service = new CameraAgentArtifactService(fixture.Options, store, encoder, silo: storage);
         var first = await service.GetPreviewAsync(artifact.ArtifactId, CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentArtifactReadStatus.Found, first.Status);
         var firstChecksum = first.ChecksumSha256;
@@ -1274,7 +1288,11 @@ public sealed class CameraAgentGalleryPerformanceTests
     private sealed record BrowserRenderResult(
         double ElapsedMilliseconds,
         int RenderedBytes,
-        int CardCount);
+        int CardCount,
+        double ResponseStartMilliseconds,
+        double ResponseEndMilliseconds,
+        double DomReadyMilliseconds,
+        double LoadEndMilliseconds);
 
     private sealed record BrowserRenderMeasurement(
         int CaptureCount,
@@ -1294,7 +1312,8 @@ public sealed class CameraAgentGalleryPerformanceTests
         long RssBeforeBytes,
         long RssAfterBytes,
         long PerSessionWorkingSetGrowthBytes,
-        double ThroughputPagesPerSecond);
+        double ThroughputPagesPerSecond,
+        IReadOnlyList<BrowserRenderResult> Sessions);
 
     private sealed record BrowserSessionMeasurements(
         IReadOnlyList<BrowserRenderMeasurement> Renders,
