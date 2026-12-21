@@ -640,6 +640,9 @@ public sealed partial class SqliteCameraAgentGalleryTests
         var outputArtifact = detail.Artifacts.Single(artifact => artifact.Role == FrameArtifactRole.Preview);
         CollectionAssert.AreEqual(new[] { rawArtifact.ArtifactId }, outputArtifact.SourceArtifactIds.ToArray());
         Assert.AreEqual(output.Artifact.ArtifactId, outputArtifact.ArtifactId);
+        Assert.IsNull(rawArtifact.TotalIntegration);
+        Assert.AreEqual(TimeSpan.FromSeconds(1), outputArtifact.TotalIntegration);
+        Assert.IsFalse(JsonSerializer.Serialize(outputArtifact).Contains("TotalIntegration", StringComparison.OrdinalIgnoreCase));
         Assert.IsNotNull(outputArtifact.Algorithms);
         Assert.IsNotEmpty(outputArtifact.Algorithms);
         Assert.AreEqual("preview", outputArtifact.ProcessingNodeId);

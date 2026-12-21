@@ -2852,6 +2852,17 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                     heading,
                     (await page.Locator("main#mainContent h1").First.InnerTextAsync().ConfigureAwait(false)).Trim(),
                     $"Unexpected level-1 heading on {route} at {viewport.Width}x{viewport.Height}.");
+                if (route == "/schedule")
+                {
+                    // The heading can render before the history table, or while Blazor replaces its prerender.
+                    await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
+                    await VisibleAsync(page.Locator("section[aria-labelledby='schedule-history-heading'] tr.current-row"))
+                        .ConfigureAwait(false);
+                    var overflow = await page.EvaluateAsync<int>(
+                        "() => document.documentElement.scrollWidth - document.documentElement.clientWidth").ConfigureAwait(false);
+                    TestContext.WriteLine($"Schedule {viewport.Width}x{viewport.Height} overflow={overflow}px");
+                    Assert.AreEqual(0, overflow, $"Schedule overflow at {viewport.Width}x{viewport.Height}");
+                }
                 var overflowing = await page.EvaluateAsync<string>("""
                     () => {
                       const limit = document.documentElement.clientWidth + 1;

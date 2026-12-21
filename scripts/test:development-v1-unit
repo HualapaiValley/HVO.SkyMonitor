@@ -35,7 +35,8 @@ def discovered(number, area, categories=("Unit",), name=f"{CLASS_NAME}.Parameter
     return {"Id": str(UUID(int=number)), "Name": name, "Areas": [area], "Categories": categories}
 
 
-def write_results(evidence, shard, assembly, cases):
+def write_results(evidence, shard, assembly, cases, skips=None):
+    skips = skips or {}
     namespace = driver["TRX"]["trx"]
     run = ET.Element("TestRun", xmlns=namespace)
     definitions = ET.SubElement(run, "TestDefinitions")
@@ -44,13 +45,23 @@ def write_results(evidence, shard, assembly, cases):
     for number, case in enumerate(cases, 1):
         execution = str(UUID(int=number))
         test = ET.SubElement(definitions, "UnitTest", id=case)
-        ET.SubElement(test, "TestMethod", codeBase=str(assembly))
+        method = ET.SubElement(test, "TestMethod", codeBase=str(assembly))
         ET.SubElement(test, "Execution", id=execution)
-        ET.SubElement(results, "UnitTestResult", testId=case, executionId=execution, outcome="Passed")
+        result = ET.SubElement(results, "UnitTestResult", testId=case, executionId=execution, outcome="Passed")
+        if case in skips:
+            name, display, message = skips[case]
+            owner, _, method_name = name.rpartition(".")
+            method.set("className", owner)
+            method.set("name", method_name)
+            result.set("testName", display)
+            result.set("outcome", "NotExecuted")
+            error = ET.SubElement(ET.SubElement(result, "Output"), "ErrorInfo")
+            ET.SubElement(error, "Message").text = message
         ET.SubElement(entries, "TestEntry", testId=case, executionId=execution)
     count = str(len(cases))
     summary = ET.SubElement(run, "ResultSummary", outcome="Completed")
-    ET.SubElement(summary, "Counters", total=count, passed=count, executed=count)
+    passed = str(len(cases) - len(skips))
+    ET.SubElement(summary, "Counters", total=count, passed=passed, executed=passed, failed="0", notExecuted="0")
     ET.ElementTree(run).write(evidence / "unit" / f"{shard}.trx")
 
 
@@ -64,7 +75,8 @@ class UnitContractTests(unittest.TestCase):
         self.manifest = {"areaGroups": self.areas}
 
     def test_distribution_pilot_runs_only_its_project_and_requires_fresh_evidence(self):
-        for case in ("passed with attachment copy", "no passing tests", "missing coverage", "stale results"):
+        for case in ("passed with attachment copy", "no passing tests", "missing coverage", "stale results",
+                     "unapproved skip"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 evidence = Path(directory)
                 results = evidence / "unit"
@@ -79,11 +91,11 @@ class UnitContractTests(unittest.TestCase):
                     self.assertIn("--collect:XPlat Code Coverage", command)
                     self.assertEqual(cwd, REPO_ROOT)
                     self.assertTrue(check)
-                    (results / "distribution-unit.trx").write_text(
-                        f'<TestRun xmlns="{driver["TRX"]["trx"]}"><ResultSummary>'
-                        f'<Counters passed="{int(case != "no passing tests")}" failed="0"/>'
-                        "</ResultSummary></TestRun>"
-                    )
+                    one, two = str(UUID(int=1)), str(UUID(int=2))
+                    cases = [] if case == "no passing tests" else [one, two]
+                    skips = {one: (f"{project}.Fixture.NewTest", "NewTest", "Assert.Inconclusive. Unexpected")}
+                    write_results(evidence, "distribution-unit", f"{project}.dll", cases,
+                                  skips if case == "unapproved skip" else {})
                     if case != "missing coverage":
                         for parent in ("collector", "trx-stage/In/attachments"):
                             (results / parent).mkdir(parents=True)
@@ -97,6 +109,95 @@ class UnitContractTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             main(["--distribution-only", str(evidence)])
                     self.assertEqual(invoke.call_count, int(case != "stale results"))
+
+    def test_v1_accepts_full_unit_and_production_catalog_skips(self):
+        full = runpy.run_path(str(DRIVER_PATH.with_name("ci:full-unit")))
+        rows = {}
+        for name, (suffixes, message) in full["UNIT_SKIP_ALLOWLIST"].items():
+            project = name.rsplit(".", 2)[0]
+            for suffix in suffixes:
+                rows.setdefault(project, []).append((name, name.rpartition(".")[2] + suffix, message))
+        cli = "HVO.SkyMonitor.Deployment.Cli.Tests"
+        self.assertEqual(len(rows[cli]), 15)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HVO_PRODUCTION_CATALOG_BUNDLE=""):
+            evidence = Path(directory)
+            plan = self.write_execution_plan(evidence)
+
+            def verify_rows():
+                for project, approved in rows.items():
+                    skips = {str(UUID(int=i)): row for i, row in enumerate(approved, 1)}
+                    write_results(evidence, project, f"{project}.dll", skips, skips)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    verify(evidence, plan, names)
+
+            verify_rows()
+            # V1 encounters the production prerequisite first in the installer.
+            for index, (name, display, reason) in enumerate(rows[cli]):
+                if reason == full["OPENNGC_INSTALLER_SKIP"]:
+                    rows[cli][index] = (name, display, "Assert.Inconclusive. HVO_PRODUCTION_CATALOG_BUNDLE "
+                                                      "is required for the installer flow contract.")
+            inventory = REPO_ROOT / "scripts/ci/development-v1-production-catalog-skips.json"
+            for owner, reasons in json.loads(inventory.read_text()).items():
+                for reason, methods in reasons.items():
+                    for method, displays in methods.items():
+                        rows[owner.rpartition(".")[0]].extend((f"{owner}.{method}", d, reason) for d in displays)
+            self.assertEqual(len(rows[cli]), 295)
+            self.assertEqual(sum(map(len, rows.values())), 299)
+            verify_rows()
+            with patch.dict(os.environ, HVO_PRODUCTION_CATALOG_BUNDLE="/bundle"), \
+                    self.assertRaisesRegex(ValueError, "unapproved unit NotExecuted"):
+                driver["verify_unit_skips"](evidence / "unit" / f"{cli}.trx")
+
+    def test_v1_rejects_missing_full_unit_approvals_even_when_production_masks_openngc(self):
+        full = runpy.run_path(str(DRIVER_PATH.with_name("ci:full-unit")))
+        project = "HVO.SkyMonitor.Deployment.Cli.Tests"
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HVO_PRODUCTION_CATALOG_BUNDLE=""):
+            evidence = Path(directory)
+            plan = self.write_execution_plan(evidence)
+            for method in ("LifecycleContractTests.SiloReplacementAllowsNormalUninstallAfterCatalogRollback",
+                           "InstallerFlowTests.InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite"):
+                name = f"{project}.{method}"
+                suffixes, reason = full["UNIT_SKIP_ALLOWLIST"][name]
+                if method.startswith("InstallerFlowTests."):
+                    reason = "Assert.Inconclusive. HVO_PRODUCTION_CATALOG_BUNDLE is required for the installer flow contract."
+                skips = {str(UUID(int=i)): (name, name.rpartition(".")[2] + suffix, reason)
+                         for i, suffix in enumerate(suffixes, 1)}
+                write_results(evidence, "other", f"{project}.dll", skips, skips)
+                with self.subTest(method=method), patch("runpy.run_path", return_value=full), \
+                        patch.dict(full["UNIT_SKIP_ALLOWLIST"]), contextlib.redirect_stdout(io.StringIO()):
+                    del full["UNIT_SKIP_ALLOWLIST"][name]
+                    with self.assertRaisesRegex(ValueError, "unapproved unit NotExecuted") as failed:
+                        verify(evidence, plan, names)
+                    for _, display, _ in skips.values():
+                        self.assertIn(display, str(failed.exception))
+
+    def test_v1_rejects_unapproved_method_row_or_reason(self):
+        project = "HVO.SkyMonitor.Deployment.Cli.Tests"
+        owner = f"{project}.InstallerFlowTests"
+        method = "InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite"
+        production = "Assert.Inconclusive. HVO_PRODUCTION_CATALOG_BUNDLE is required for the installer flow contract."
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HVO_PRODUCTION_CATALOG_BUNDLE=""):
+            evidence = Path(directory)
+            (evidence / "unit").mkdir()
+            identifier = str(UUID(int=1))
+            for name, display, reason in (("NewCase", "NewCase", production),
+                                          (method, method + " (Other)", production),
+                                          (method, method + " (True)", production + "!")):
+                skips = {identifier: (f"{owner}.{name}", display, reason)}
+                write_results(evidence, "other", f"{project}.dll", skips, skips)
+                with self.subTest(display=display), self.assertRaisesRegex(ValueError, "unapproved unit NotExecuted"):
+                    driver["verify_unit_skips"](evidence / "unit/other.trx")
+
+    def test_v1_rejects_unapproved_cameraagent_skip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            plan = self.write_execution_plan(evidence)
+            shard = plan[names[0]]
+            identifier = next(iter(shard["cases"]))
+            write_results(evidence, names[0], shard["assembly"], shard["cases"],
+                          {identifier: (shard["cases"][identifier], "Parameterized", "Assert.Inconclusive. New")})
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "unapproved unit NotExecuted"):
+                verify(evidence, plan, names)
 
     def test_partition_accounts_by_case_identity(self):
         plan, _ = partition(self.manifest, self.cases)

@@ -634,6 +634,10 @@ public interface IProcessingGraphOperations
         Guid executionId,
         CancellationToken cancellationToken);
 
+    /// <summary>Reads only recorded live runs for one bounded page of capture identities.</summary>
+    ValueTask<IReadOnlyDictionary<Guid, Guid>> ReadLiveExecutionIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken);
+
     /// <summary>Finds the one live execution for a capture through the durable unique capture index.</summary>
     ValueTask<Guid?> ReadLiveExecutionIdAsync(Guid captureId, CancellationToken cancellationToken);
 

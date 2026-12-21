@@ -367,8 +367,17 @@ internal sealed partial class CameraAgentLifecycleManager
             if (candidate?.ImageId != manifest.Image.ImageId)
                 throw InstallerException.Refused("The active image changed during upgrade admission. Retry cameraagent upgrade.");
             if (await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false,
-                    cancellationToken, signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false) is null)
-                throw InstallerException.Refused(AlreadyActive);
+                    cancellationToken, signedImage?.Capabilities, request.StackPreset).ConfigureAwait(false) is null)
+            {
+                if (request.StackPreset is null) throw InstallerException.Refused(AlreadyActive);
+                var unchanged = Result(LifecycleOperationKind.Upgrade, request.DryRun ? "planned" : "unchanged", null,
+                    paths, manifest, manifest.DockerDaemon, null, null);
+                return request.DryRun ? unchanged with
+                {
+                    Plan = DeploymentPlan.Of([new(DeploymentPlanAction.Unchanged, "file", ConfigurationPath(paths),
+                        "centered-registered-stack is already selected")])
+                } : unchanged;
+            }
             activeCandidate = candidate;
         }
         // A release candidate was checked, and a registry image pulled, before the locks (AdmitBeforeWritingAsync).
@@ -506,6 +515,7 @@ internal sealed partial class CameraAgentLifecycleManager
             return Result(operation.Kind, "completed", operation.OperationId, paths, manifest, manifest.DockerDaemon, true, true);
         }
         ImageInstallationIdentity candidate;
+        var plannedWithoutImport = false;
         if (rollback)
         {
             var target = manifest.PreviousImage!;
@@ -534,6 +544,7 @@ internal sealed partial class CameraAgentLifecycleManager
             {
                 // A plan imports nothing: a release image Docker does not hold yet is described as it was read and
                 // checked from the release's archive or registry, under the ID the upgrade will report (#1384).
+                plannedWithoutImport = true;
                 candidate = await docker.PlannedReleaseImageAsync(signedImage.Image, checkedImage, cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -554,7 +565,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var configuration = operation.MutationStarted
             ? await ReadConfigurationTransitionAsync(operationRoot, operation, cancellationToken).ConfigureAwait(false)
             : await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback, cancellationToken,
-                signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false);
+                signedImage?.Capabilities, request.StackPreset, beforeImport: plannedWithoutImport).ConfigureAwait(false);
         if (candidate.ImageId == manifest.Image.ImageId && configuration is null)
             throw InstallerException.Refused(AlreadyActive);
         RequireLifecycleImageContract(manifest, candidate);
@@ -1821,10 +1832,10 @@ internal sealed partial class CameraAgentLifecycleManager
             return release;
         }
         // Reading the registry pulls nothing, so a plan reads and checks it too, as the command does (#1315).
-        var (registryImage, selection, configurationDefaultsLabel) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
+        var (registryImage, selection, capabilities) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
             .ConfigureAwait(false);
         ValidateReleaseCandidate(manifest, registryImage);
-        return release with { Image = selection, RegistryImage = registryImage, ConfigurationDefaultsLabel = configurationDefaultsLabel };
+        return release with { Image = selection, RegistryImage = registryImage, Capabilities = capabilities };
     }
 
     /// <summary>

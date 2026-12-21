@@ -551,6 +551,14 @@ public sealed partial class TransientWorkerRuntimeTests
             var targetId = Guid.ParseExact((string)(await targetQuery.ExecuteScalarAsync().ConfigureAwait(false))!, "N");
             var runEvents = await provider.GetRequiredService<ITransientRuntimeManagement>()
                 .ReadCaptureStageEventsAsync(targetId, CancellationToken.None).ConfigureAwait(false);
+            var runtime = provider.GetRequiredService<ITransientRuntimeManagement>();
+            var other = Guid.NewGuid();
+            var links = await runtime.ReadCaptureCandidateIdsAsync([targetId, other, targetId], CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEquivalent(runEvents.Select(static stage => stage.CandidateId).OfType<Guid>().Distinct().ToArray(),
+                links[targetId].ToArray());
+            Assert.IsEmpty(links[other]);
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+                await runtime.ReadCaptureCandidateIdsAsync(new Guid[101], CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
             var expiryEvidence = await provider.GetRequiredService<SqliteTransientRuntimeStore>()
                 .ReadCompletedNoDetectionAsync([targetId.ToString("N")], CancellationToken.None).ConfigureAwait(false);
             Assert.IsEmpty(expiryEvidence, "A durable candidate must never qualify for shortened expiry.");

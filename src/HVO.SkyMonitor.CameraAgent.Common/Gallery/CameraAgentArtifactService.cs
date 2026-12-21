@@ -125,7 +125,7 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
     private long _evidenceValidationReads;
     private long _jpegValidationReads;
     private long _journalConnectionOpens;
-    private int _disposed;
+    private bool _disposed;
 
     public CameraAgentArtifactService(
         IOptions<CameraAgentHostOptions> options,
@@ -278,7 +278,9 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
         // Coalesce the complete read, including reference validation, even with one preview slot and no cache.
         // This key lives only for overlapping requests; subsequent requests must validate evidence again.
         var requestKey = new PreviewRequestKey(artifactId, displayReference);
-        var requestGate = AddPreviewRequestWaiter(requestKey);
+        cancellationToken.ThrowIfCancellationRequested();
+        var requestGate = TryAddPreviewRequestWaiter(requestKey);
+        if (requestGate is null) return new(CameraAgentArtifactReadStatus.Unavailable);
         try
         {
             await requestGate.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1113,10 +1115,11 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
         }
     }
 
-    private PreviewGenerationGate AddPreviewRequestWaiter(PreviewRequestKey key)
+    private PreviewGenerationGate? TryAddPreviewRequestWaiter(PreviewRequestKey key)
     {
         lock (_cacheGate)
         {
+            if (_disposed) return null;
             if (!_previewRequestGates.TryGetValue(key, out var gate))
             {
                 gate = new PreviewGenerationGate();
@@ -1136,6 +1139,7 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
             {
                 _previewRequestGates.Remove(key);
                 gate.Semaphore.Dispose();
+                if (_disposed && _previewRequestGates.Count == 0) _previewGate.Dispose();
             }
         }
     }
@@ -1175,22 +1179,13 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
 
     public void Dispose()
     {
-        // The concrete and public service registrations share this singleton.
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-
-        _previewGate.Dispose();
         lock (_cacheGate)
         {
-            foreach (var gate in _previewGenerationGates.Values)
-            {
-                gate.Semaphore.Dispose();
-            }
-            _previewGenerationGates.Clear();
-            foreach (var gate in _previewRequestGates.Values)
-            {
-                gate.Semaphore.Dispose();
-            }
-            _previewRequestGates.Clear();
+            if (_disposed) return;
+            _disposed = true;
+            // Every generation and slot lease is nested inside a request. Each keyed gate
+            // disposes on its last waiter, and the last request also retires the shared slot gate.
+            if (_previewRequestGates.Count == 0) _previewGate.Dispose();
         }
     }
 

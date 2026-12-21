@@ -466,7 +466,8 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<SqliteNamedRigProfileStore>(), provider.GetService<IDeploymentLocationStore>(),
             provider.GetService<IHostApplicationLifetime>(),
             useInstallerNightlyDefaults ? provider.GetRequiredService<InstalledNightlyDefaults>().ApplyInstalledProductPresetsAsync : null,
-            useInstallerNightlyDefaults ? provider.GetRequiredService<InstalledNightlyDefaults>().SeedAsync : null));
+            useInstallerNightlyDefaults ? provider.GetRequiredService<InstalledNightlyDefaults>().SeedAsync : null,
+            provider.GetRequiredService<IProcessingGraphOperations>()));
         services.AddHostedService(provider => provider.GetRequiredService<CameraAgentConfigurationInitializer>());
         services.AddHostedService(provider => new RetainedIntegrityScrubService(
             provider.GetRequiredService<ICameraAgentConfigurationLoader>(), provider.GetRequiredService<ILogger<RetainedIntegrityScrubService>>(),

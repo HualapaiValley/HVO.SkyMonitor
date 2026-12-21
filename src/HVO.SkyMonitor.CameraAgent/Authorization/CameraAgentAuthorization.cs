@@ -184,7 +184,7 @@ internal sealed class SiteOwnerAuthorizationHandler(
         SiteOwnerRequirement requirement)
     {
         var ownerId = CanonicalCredentialClaims.GetOwnerId(context.User);
-        if (ownerId is null || _stopping.IsCancellationRequested)
+        if (ownerId is null)
         {
             return;
         }
@@ -194,8 +194,7 @@ internal sealed class SiteOwnerAuthorizationHandler(
             await using var scope = scopeFactory.CreateAsyncScope();
             var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
             var user = await userManager.FindByIdAsync(ownerId).ConfigureAwait(false);
-            if (_stopping.IsCancellationRequested ||
-                user?.IsSiteOwner != true ||
+            if (user?.IsSiteOwner != true ||
                 (requirement.RequireReadyOwner && user.PasswordChangeRequired) ||
                 string.IsNullOrWhiteSpace(user.NormalizedEmail) ||
                 !string.Equals(user.NormalizedEmail, _configuredNormalizedEmail, StringComparison.Ordinal) ||
@@ -207,15 +206,13 @@ internal sealed class SiteOwnerAuthorizationHandler(
         }
         catch (ObjectDisposedException) when (_stopping.IsCancellationRequested)
         {
-            // Navigation alone cannot establish that the host's identity services are shutting down.
+            // Fail closed if identity services are disposed during drain. Surface live faults.
             return;
         }
 
-        // Scope teardown can itself race shutdown. Defer success until it has finished.
-        if (!_stopping.IsCancellationRequested)
-        {
-            context.Succeed(requirement);
-        }
+        // Kestrel drains in-flight requests after ApplicationStopping. Only succeed once
+        // the owner checks and scope disposal have both completed.
+        context.Succeed(requirement);
     }
 
     private static async Task<bool> HasCurrentSecurityStampAsync(

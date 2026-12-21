@@ -85,6 +85,8 @@ internal sealed partial class CameraAgentLifecycleManager
         if (configuration is not null)
         {
             items.Add(new(DeploymentPlanAction.Change, "file", ConfigurationPath(paths),
+                Registered(configuration.Candidate) ? "select centered-registered-stack" :
+                Registered(configuration.Original) ? "restore the previous stack configuration" :
                 rollback ? "restore the previous presentation configuration" : "migrate retired presentation steps"));
         }
         items.Add(new(DeploymentPlanAction.Create, "snapshot", Path.Combine(paths.OperationsRoot, "lifecycle"),

@@ -258,6 +258,7 @@ internal sealed record LifecycleRequest : DeploymentCommand
     /// backup journaled before the flag existed still resumes when the flag is supplied.
     /// </summary>
     public bool AllowQuarantinedReadiness { get; init; }
+    public string? StackPreset { get; init; }
 
     /// <summary>
     /// Abandon an incomplete <c>cameraagent backup</c> without committing its archive. It is excluded from the request
@@ -287,6 +288,9 @@ internal sealed record LifecycleRequest : DeploymentCommand
         if (CatalogVersion == DeepSkyCatalogSelection.DisabledVersion &&
             (Operation != LifecycleOperationKind.CatalogSelect || CatalogFamily != "deep-sky"))
             throw new InstallUsageException("The disabled target applies only to catalog select --catalog-family deep-sky.");
+        CameraConfiguration.ValidateStackPreset(StackPreset);
+        if (StackPreset is not null && Operation != LifecycleOperationKind.Upgrade)
+            throw new InstallUsageException("--stack-preset requires cameraagent install or upgrade.");
         if (TargetRelease is not null && Operation != LifecycleOperationKind.Upgrade)
         {
             throw new InstallUsageException("A release's upgrade notes apply only to an upgrade.");
@@ -367,6 +371,7 @@ internal sealed record LifecycleRequest : DeploymentCommand
             AssetBaseUrl = (string?)null,
             Channel = 0
         });
+        if (StackPreset is not null) value += JsonSerializer.Serialize(new { StackPreset });
         if (CatalogFamily is not null) value += JsonSerializer.Serialize(new { CatalogFamily });
         // The release selection is appended only when it is used, for the same reason.
         if (Release is not null)

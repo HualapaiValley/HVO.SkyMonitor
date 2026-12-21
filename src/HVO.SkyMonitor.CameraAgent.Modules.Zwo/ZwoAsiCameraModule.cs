@@ -317,6 +317,8 @@ public sealed class ZwoAsiCameraModule :
                 AbortActiveExposureAfterFailure();
                 throw;
             }
+            if (_configuration.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack)
+                CheckStoredCodes(pixels, readout.Profile);
             var readoutCompletedUtc = _timeProvider.GetUtcNow().ToUniversalTime();
             var processingLatency = _timeProvider.GetElapsedTime(exposureEndedTimestamp);
             var temperatureC = ReadTemperature();
@@ -415,15 +417,26 @@ public sealed class ZwoAsiCameraModule :
         var readout = configuration.Rig.Readout is { } profile
             ? SensorReadoutResolver.Resolve(configuration.Rig.Sensor, profile)
             : throw new ArgumentException("The ZWO ASI module requires an explicit physical sensor readout.", nameof(configuration));
-        ValidateConfiguredProfile(configuration.Rig.Sensor, readout);
+        ValidateConfiguredProfile(configuration.Rig.Sensor, readout,
+            configuration.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack);
         return new ValidatedConfiguration(options, readout);
     }
 
     private static void ValidateConfiguredProfile(
         SensorProfile sensor,
-        ResolvedSensorReadout readout)
+        ResolvedSensorReadout readout,
+        bool registeredStack)
     {
         var profile = readout.Profile;
+        // Never infer the ADC mapping from a model name or the SDK bit depth.
+        var supportedCodes = registeredStack
+            ? profile.StoredCodeTransform is FrameStoredCodeTransform.LeftShiftedV1 or FrameStoredCodeTransform.RightAlignedV1 &&
+              profile.LevelCodeSpace == FrameLevelCodeSpace.NativeSample &&
+              profile.BlackLevel is >= 0 && profile.WhiteLevel > profile.BlackLevel &&
+              profile.WhiteLevel <= (1 << profile.SampleDepthBits) - 1
+            : profile.StoredCodeTransform == FrameStoredCodeTransform.OpaqueContainerV1 &&
+              profile.LevelCodeSpace == FrameLevelCodeSpace.StoredContainer &&
+              profile.BlackLevel == 0 && profile.WhiteLevel == 65535;
         var color = sensor.ColorMode == SensorColorMode.Color;
         var pixelFormat = color ? CameraPixelFormat.BayerRggb16 : CameraPixelFormat.Mono16;
         if (sensor.WidthPixels < 1 || sensor.HeightPixels < 1 ||
@@ -445,13 +458,23 @@ public sealed class ZwoAsiCameraModule :
             (color && (profile.CfaOriginX != 0 || profile.CfaOriginY != 0)) ||
             (!color && (profile.CfaOriginX is not null || profile.CfaOriginY is not null)) ||
             profile.StrideBytes is not { } stride || (long)stride != (long)sensor.WidthPixels * 2 ||
-            profile.StoredCodeTransform != FrameStoredCodeTransform.OpaqueContainerV1 ||
-            profile.LevelCodeSpace != FrameLevelCodeSpace.StoredContainer ||
-            profile.BlackLevel != 0 || profile.WhiteLevel != 65535)
+            !supportedCodes)
         {
             throw new NotSupportedException(
-                "The configured ASI mode must be full-frame bin-1 RAW16 mono or RGGB with an opaque stored-container mapping.");
+                registeredStack
+                    ? "Registered ASI requires full-frame bin-1 RAW16 with characterized alignment and native black and white levels."
+                    : "The configured ASI mode must be full-frame bin-1 RAW16 mono or RGGB with an opaque stored-container mapping.");
         }
+    }
+
+    private static void CheckStoredCodes(byte[] pixels, SensorReadoutProfile profile)
+    {
+        var unused = profile.StoredCodeTransform == FrameStoredCodeTransform.LeftShiftedV1
+            ? (1 << (16 - profile.SampleDepthBits)) - 1
+            : ushort.MaxValue << profile.SampleDepthBits;
+        foreach (var code in MemoryMarshal.Cast<byte, ushort>(pixels))
+            if ((code & unused) != 0)
+                throw new InvalidDataException("ASI RAW16 data contradicts the configured ADC alignment.");
     }
 
     private static void ValidatePlatform()

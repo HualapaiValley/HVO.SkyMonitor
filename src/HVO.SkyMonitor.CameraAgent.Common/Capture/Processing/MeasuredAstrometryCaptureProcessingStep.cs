@@ -190,11 +190,13 @@ internal sealed class ExposureAstrometryCaptureProcessingStep(CaptureProcessingS
     }
 }
 
-public sealed class MeasuredAstrometryCaptureOptions : IValidatableObject
+internal sealed class ExposureAstrometryCaptureOptions : MeasuredAstrometryCaptureOptions;
+
+public class MeasuredAstrometryCaptureOptions : IValidatableObject
 {
     [Required, MinLength(1), MaxLength(96)]
     public string OutputVariant { get; init; } = "measured-astrometry-v1";
-    [Range(60, 1_000_000)]
+    [Range(1, 1_000_000)]
     public int CaptureStride { get; init; } = 60;
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool UseAstrometryPrediction { get; init; }
@@ -207,6 +209,8 @@ public sealed class MeasuredAstrometryCaptureOptions : IValidatableObject
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
+        if (CaptureStride < 60 && this is not ExposureAstrometryCaptureOptions)
+            yield return new ValidationResult("Sampled astrometry requires a capture stride of at least 60.");
         if ((Catalog is null) == (CatalogSelection is null))
             yield return new ValidationResult("Supply exactly one frozen catalog or pinned installed catalog selection.");
         if (CatalogSelection is { } selection) selection.Validate();

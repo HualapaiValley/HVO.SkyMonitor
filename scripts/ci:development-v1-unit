@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -198,6 +199,48 @@ def read_results(path, planned, assembly):
     return by_id
 
 
+def production_catalog_skips(full):
+    # V1 does not restore the delivery shard's production bundle. Only list
+    # rows that pass with that bundle, separately from full Unit approvals.
+    # The inventory records class -> exact MSTest message -> method -> display
+    # names, including custom names. Compare the same rows in both lanes before
+    # adding exceptions so a second missing prerequisite cannot hide drift.
+    if os.environ.get("HVO_PRODUCTION_CATALOG_BUNDLE"):
+        return set()
+    path = ROOT / "scripts/ci/development-v1-production-catalog-skips.json"
+    production = json.loads(path.read_text(), object_pairs_hook=unique_keys)
+    rows = set()
+    for owner, reasons in production.items():
+        for reason, methods in reasons.items():
+            for method, displays in methods.items():
+                name = f"{owner}.{method}"
+                if "HVO_PRODUCTION_CATALOG_BUNDLE" not in reason or name in full["UNIT_SKIP_ALLOWLIST"]:
+                    raise ValueError(f"invalid v1-only production catalog skip: {name}")
+                rows.update((name, display, reason) for display in displays)
+
+    # These installer tests require production before they check OpenNGC.
+    # Even with the first prerequisite missing, enforce the same method and rows.
+    for name, (suffixes, message) in full["UNIT_SKIP_ALLOWLIST"].items():
+        if name.startswith(full["OPENNGC_INSTALLER"] + ".") and message == full["OPENNGC_INSTALLER_SKIP"]:
+            method = name.rpartition(".")[2]
+            reason = "Assert.Inconclusive. HVO_PRODUCTION_CATALOG_BUNDLE is required for the installer flow contract."
+            rows.update((name, method + suffix, reason) for suffix in suffixes)
+    return rows
+
+
+def verify_unit_skips(path, planned=None):
+    run = ET.parse(path).getroot()
+    if run.tag != f"{{{TRX['trx']}}}TestRun":
+        raise ValueError(f"{path.name} is not a TRX test run")
+    if run.find("trx:Results/trx:UnitTestResult[@outcome='NotExecuted']", TRX) is None:
+        return
+    # Load only at verification time. Full Unit also uses this driver's shard helpers.
+    full = runpy.run_path(str(ROOT / "scripts/ci:full-unit"))
+    unapproved = full["check_unit_skips"](run, planned, production_catalog_skips(full))
+    if unapproved:
+        raise ValueError(f"{path.name}: unapproved unit NotExecuted cases: " + ", ".join(unapproved))
+
+
 def verify(evidence, plan, shard_names):
     expected = set(shard_names)
     if plan.keys() != expected or any(not isinstance(item["cases"], dict) or not item["cases"] for item in plan.values()):
@@ -216,8 +259,13 @@ def verify(evidence, plan, shard_names):
             raise ValueError(f"{len(overlap)} CameraAgent cases appear in multiple shard TRXs")
         reported.update(results)
         counts = collections.Counter(results.values())
+        if counts["NotExecuted"]:
+            verify_unit_skips(unit_results / f"{shard}.trx", item["cases"])
         print(f"{shard}: {len(results)} accounted cases, {counts['Passed']} passed, "
               f"{counts['NotExecuted']} runner-reported skips.", flush=True)
+    for path in sorted(unit_results.glob("*.trx")):
+        if path.stem not in expected:
+            verify_unit_skips(path)
     print(f"CameraAgent shards cover all {len(reported)} discovered Unit cases with zero duplicates or omissions.", flush=True)
 
 
@@ -312,6 +360,7 @@ def run_distribution(evidence):
     counters = ET.parse(results / "distribution-unit.trx").find("trx:ResultSummary/trx:Counters", TRX)
     if counters is None or int(counters.attrib["passed"]) <= 0 or counters.attrib["failed"] != "0":
         raise ValueError("Distribution Unit must report passing tests and zero failures")
+    verify_unit_skips(results / "distribution-unit.trx")
     # VSTest can also retain a copy inside its TRX attachment staging tree.
     reports = list(results.glob("*/coverage.cobertura.xml"))
     if len(reports) != 1 or ET.parse(reports[0]).getroot().tag != "coverage":

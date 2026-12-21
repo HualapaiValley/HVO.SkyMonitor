@@ -110,7 +110,8 @@ internal sealed partial class SqliteCaptureProcessingStore
 
     internal async ValueTask<ProcessingGraphRegistryState> UpsertConfiguredBasicRevisionAsync(
         ProcessingGraphRevisionSnapshot revision,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool switchReferencePreset = false)
     {
         ArgumentNullException.ThrowIfNull(revision);
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
@@ -140,9 +141,19 @@ internal sealed partial class SqliteCaptureProcessingStore
             insert.Parameters.AddWithValue("$now", now);
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        else if (!string.Equals(state.ConfiguredBasicRevisionId, revision.State.RevisionId, StringComparison.Ordinal))
+        else
         {
-            if (state.Mode == ProcessingGraphRegistryMode.ConfiguredBasic)
+            // The preset receipt, not a user-editable graph name, identifies a legacy selection.
+            // Change both pointers in the same transaction, retaining the old revision for rollback.
+            var switchPreset = switchReferencePreset && state.Mode != ProcessingGraphRegistryMode.ConfiguredBasic &&
+                await WasCreatedByReferenceAstrometryPresetAsync(connection, transaction, state.ActiveRevisionId, cancellationToken)
+                    .ConfigureAwait(false);
+            if (!switchPreset && state.ConfiguredBasicRevisionId == revision.State.RevisionId)
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return await ReadRegistryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            if (switchPreset || state.Mode == ProcessingGraphRegistryMode.ConfiguredBasic)
             {
                 await SetRevisionLifecycleAsync(
                     connection, transaction, state.ActiveRevisionId, ProcessingGraphRevisionLifecycle.Validated, now,
@@ -156,11 +167,13 @@ internal sealed partial class SqliteCaptureProcessingStore
             update.CommandText = """
                 UPDATE processing_graph_registry_state
                 SET configured_basic_revision_id = $configured,
-                    active_revision_id = CASE WHEN selection_mode = 'ConfiguredBasic' THEN $configured ELSE active_revision_id END,
+                    selection_mode = CASE WHEN $switch THEN 'ConfiguredBasic' ELSE selection_mode END,
+                    active_revision_id = CASE WHEN $switch OR selection_mode = 'ConfiguredBasic' THEN $configured ELSE active_revision_id END,
                     state_version = state_version + 1,
                     updated_unix_ms = $now
                 WHERE state_key = 1;
                 """;
+            update.Parameters.AddWithValue("$switch", switchPreset);
             update.Parameters.AddWithValue("$configured", revision.State.RevisionId);
             update.Parameters.AddWithValue("$now", now);
             await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -1008,6 +1021,31 @@ internal sealed partial class SqliteCaptureProcessingStore
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         return await ReadExecutionAsync(connection, null, executionId, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask<IReadOnlyDictionary<Guid, Guid>> ReadLiveExecutionIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(captureIds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(captureIds.Count, Gallery.SqliteCameraAgentGallery.MaximumPageSize);
+        cancellationToken.ThrowIfCancellationRequested();
+        var runs = new Dictionary<Guid, Guid>();
+        if (captureIds.Count == 0) return runs;
+
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT capture_id, execution_id FROM processing_executions INDEXED BY ix_processing_executions_live_capture
+            WHERE capture_id IN (SELECT value FROM json_each($captures)) AND execution_class = 'Live';
+            """;
+        command.Parameters.AddWithValue("$captures", JsonSerializer.Serialize(captureIds.Select(static id => id.ToString("N"))));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            runs.Add(Guid.ParseExact(reader.GetString(0), "N"), Guid.ParseExact(reader.GetString(1), "N"));
+        }
+        return runs;
     }
 
     internal async ValueTask<Guid?> ReadLiveExecutionIdAsync(Guid captureId, CancellationToken cancellationToken)

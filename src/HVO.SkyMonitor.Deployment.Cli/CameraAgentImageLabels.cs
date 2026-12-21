@@ -3,11 +3,20 @@ using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment;
 
+/// <summary>Configuration capabilities read from a verified OCI config, including absent labels.</summary>
+internal sealed record ReleaseImageCapabilities(string? ConfigurationDefaults, string? StackPreset)
+{
+    public static ReleaseImageCapabilities Read(JsonElement labels) => new(
+        CameraAgentImageLabels.Label(labels, CameraAgentImageLabels.ConfigurationDefaultsLabel),
+        CameraAgentImageLabels.Label(labels, CameraAgentImageLabels.StackPresetLabel));
+}
+
 /// <summary>Reads the installation identity a CameraAgent image declares through its OCI labels.</summary>
 internal static class CameraAgentImageLabels
 {
     public const string FirstBootContractLabel = "io.hvo.skymonitor.first-boot-contract";
     public const string ConfigurationDefaultsLabel = "io.hvo.skymonitor.configuration-defaults";
+    public const string StackPresetLabel = "io.hvo.skymonitor.stack-preset";
 
     public static ImageInstallationIdentity Identity(
         string source,

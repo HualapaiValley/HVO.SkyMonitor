@@ -60,5 +60,9 @@ public static class CaptureAnalysisOptionDescriptors
         "exposure-measured-astrometry-options-v1", CenteredAstrometryAlias, MeasuredAstrometryRecipe.AlgorithmVersion,
         "Exposure measured astrometry",
         "Configure sampled assessments of retained exposure centroids. The retained catalog, clock and solver settings are preserved.",
-        Astrometry.Options.Where(static option => option.Key != "useAstrometryPrediction"));
+        [
+            .. Astrometry.Options.Where(static option => option.Key == "outputVariant"),
+            ProcessingOptionDescriptor.WholeNumber("captureStride", "captureStride", "Capture stride",
+                "Use 1 to assess every centered exposure for plate-pair registration.", 60, 1, 1_000_000, "captures")
+        ]);
 }

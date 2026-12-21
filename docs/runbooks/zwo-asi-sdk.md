@@ -144,6 +144,45 @@ do not claim exact sensor start/end timing. `ASIGetDataAfterExp` is synchronous;
 the module retains exclusive camera and destination-buffer ownership until the
 native call returns and cannot safely cancel an in-flight call.
 
+### Registered stack preset
+
+Use a stack-capable CameraAgent with an installed HYG catalog and Silo. Start
+with the physical module document for the attached device, for example
+`cameraagent.zwo-asi178mc.sample.json`. Preserve the USB selection, rig,
+calibration, controls and schedule. Back up the site and save the original
+document. Stop capture and drain work before replacing the configuration.
+
+A qualified readout must be full-frame bin-1 RAW16, mono or RGGB, at most
+6,500,000 pixels. Check the device's alignment and native black and white levels
+independently at the selected settings. Set `rig.readout.storedCodeTransform` to
+the verified `RightAlignedV1` or `LeftShiftedV1`, `levelCodeSpace` to
+`NativeSample`, and `blackLevel` and `whiteLevel` to those measured ADC codes.
+Keep the correct `sampleDepthBits`. The original opaque samples remain
+unqualified. Without that evidence keep the original mode. The module checks
+unused bits on every read and rejects a contradictory frame.
+
+Select configured-basic, finish pending rig or schedule changes, then add this
+top-level property to the module document.
+
+```json
+"centeredExposure": {
+  "cameraId": "primary",
+  "executionVersion": "cameraagent-centered-exposure-v1",
+  "stackPreset": "centered-registered-stack"
+}
+```
+
+For the empty sample graph leave `pipeline.steps` empty. CameraAgent supplies
+normalization, local storage, measurement, prediction and per-exposure
+astrometry. For an existing manual graph remove `RollingCombination`,
+`CombinedPreview` and dependent overlays. Keep storage dependent on `$raw`.
+Use a single calibration step with a raw dependency, or omit it for explicit
+normalization only. Restart CameraAgent, verify the active readout and inspect
+Current Sky and the archived Gallery card after five frames. Restore the saved
+document as a unit and restart on the same image to revert. If an installation
+has a separately selected equipment revision, ensure it matches the document
+before switching. This configuration path does not qualify any physical camera.
+
 ## Docker
 
 The container needs the USB bus read/write and the reviewed library mounted at

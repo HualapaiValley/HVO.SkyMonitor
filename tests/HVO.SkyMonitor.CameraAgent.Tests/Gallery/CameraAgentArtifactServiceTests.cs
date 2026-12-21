@@ -672,6 +672,55 @@ public sealed partial class CameraAgentArtifactServiceTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task PreviewDisposalDrainsAdmittedRequestsWithoutMaskingCancellationAsync(bool cancelActive)
+    {
+        var encoder = new BlockingPreviewEncoder();
+        using var fixture = await ArtifactFixture.CreateAsync(
+            artifactRead: new ArtifactReadOptions { MaximumConcurrentPreviews = 1 }, encoder: encoder).ConfigureAwait(false);
+        var raw = await fixture.AddRawAsync().ConfigureAwait(false);
+        var preview = await fixture.AddOutputAsync(raw.Manifest, FrameArtifactRole.Preview).ConfigureAwait(false);
+        using var cancellation = new CancellationTokenSource();
+        var service = fixture.Service;
+        var active = Task.Run(async () => await service.GetPreviewAsync(
+            preview.ArtifactId, cancellation.Token).ConfigureAwait(false));
+        Task<CameraAgentArtifactPreviewResult> queued;
+        Task<CameraAgentArtifactPreviewResult> late;
+        try
+        {
+            await encoder.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            queued = service.GetPreviewAsync(preview.ArtifactId, CancellationToken.None).AsTask();
+            Assert.AreEqual(2, service.PreviewRequestWaiters);
+            service.Dispose();
+            service.Dispose();
+            late = service.GetPreviewAsync(preview.ArtifactId, CancellationToken.None).AsTask();
+            if (cancelActive) await cancellation.CancelAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            encoder.Release.TrySetResult();
+        }
+
+        if (cancelActive)
+        {
+            var canceled = await Assert.ThrowsAsync<OperationCanceledException>(() => active).ConfigureAwait(false);
+            Assert.AreEqual(cancellation.Token, canceled.CancellationToken);
+        }
+        else
+        {
+            Assert.AreEqual(CameraAgentArtifactReadStatus.Found, (await active.ConfigureAwait(false)).Status);
+        }
+        Assert.AreEqual(CameraAgentArtifactReadStatus.Found,
+            (await queued.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false)).Status);
+        Assert.AreEqual(CameraAgentArtifactReadStatus.Unavailable, (await late.ConfigureAwait(false)).Status);
+        Assert.AreEqual(1, encoder.Count);
+        Assert.AreEqual(0, service.PreviewRequestWaiters);
+        Assert.AreEqual(CameraAgentArtifactReadStatus.Unavailable,
+            (await service.GetPreviewAsync(preview.ArtifactId, CancellationToken.None).ConfigureAwait(false)).Status);
+    }
+
+    [TestMethod]
     public async Task ActivePreviewCancellationIsObservedBeforeCachingAsync()
     {
         var blockingEncoder = new BlockingPreviewEncoder();

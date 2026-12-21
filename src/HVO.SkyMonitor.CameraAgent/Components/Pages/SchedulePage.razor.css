@@ -10,6 +10,9 @@ section.ops-profile-banner.schedule-state dl { flex-wrap: wrap; row-gap: .55rem;
 .schedule-pending-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 .schedule-muted { margin: 0; color: var(--muted); font-size: .6rem; line-height: 1.45; }
 
+/* Keep the absolutely positioned Actions labels inside their table scrollers on narrow screens. */
+.ops-table-wrap { position: relative; }
+
 /* Prototype .ops-sky-clock. */
 .schedule-clock { position: relative; height: 5.5rem; margin-top: .6rem; border: 1px solid var(--border); border-radius: .45rem; background: linear-gradient(180deg, #0b1422, #080d18); overflow: hidden; }
 .schedule-clock .schedule-segment { top: 0; bottom: 0; }

@@ -62,7 +62,7 @@
         <label><span>Image product</span>
             <select id="galleryProduct" value="@_draftProduct" @onchange="SetDraftProduct">
                 <option value="all">All products</option>
-                <option value="registered" disabled>Registered stack / design target</option>
+                <option value="registered" disabled>Registered stack / see capture cards</option>
                 <option value="Combined">Unregistered live mean</option>
                 <option value="Calibrated">Single frame</option>
                 <option value="Raw">Raw only</option>
@@ -113,15 +113,16 @@
         {
             <p class="large-state" role="status">This is a bounded page. Additional capture history remains unloaded.</p>
         }
-        <section id="galleryGrid" class="prototype-gallery-grid @(_compact ? "compact" : "")" aria-label="Capture results">
+        <section @ref="_grid" id="galleryGrid" class="prototype-gallery-grid @(_compact ? "compact" : "")" aria-label="Capture results">
             @foreach (var capture in VisibleItems)
             {
-                <ArchiveCard Capture="@capture"
+                <ArchiveCard @key="capture.CaptureId" Capture="@capture"
                              Presentation="@CardPresentation(capture)"
                              DetailUrl="@DetailUrl(capture.CaptureId)"
                              RunUrl="@RunUrl(capture.CaptureId)"
                              RunUnavailableReason="@(CardLinks(capture.CaptureId)?.RunUnavailableReason ?? "The pipeline run identity is unavailable.")"
-                             DisplayProduct="@CardProduct(capture.CaptureId)"
+                             CenteredUnavailable="@(CardLinks(capture.CaptureId)?.CenteredUnavailable == true)"
+                             Centered="@CardLinks(capture.CaptureId)?.Centered"
                              CandidateIds="@(CardLinks(capture.CaptureId)?.CandidateIds ?? [])" />
             }
         </section>

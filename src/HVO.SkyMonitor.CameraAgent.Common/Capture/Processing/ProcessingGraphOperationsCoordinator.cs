@@ -143,7 +143,8 @@ internal sealed class ProcessingGraphOperationsCoordinator :
                     ProcessingGraphRevisionLifecycle.Validated, compilation: compilation);
             }
             EnsureLiveEligible(revision);
-            var state = await _store.UpsertConfiguredBasicRevisionAsync(revision, cancellationToken).ConfigureAwait(false);
+            var state = await _store.UpsertConfiguredBasicRevisionAsync(revision, cancellationToken,
+                switchReferencePreset: !retainedCapture && configuration.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack).ConfigureAwait(false);
             if (!retainedCapture)
                 Volatile.Write(ref _configuredPresentationOmissions, revision.PresentationOmissions.ToArray());
             _configuredPipelineIdentity = pipelineIdentity;
@@ -206,6 +207,19 @@ internal sealed class ProcessingGraphOperationsCoordinator :
                 revision = await ResolveSceneContentRevisionAsync(configuration, revision, content, compilation, cancellationToken)
                     .ConfigureAwait(false);
         }
+
+        // Pin the solver field independently of the operator's presentation limits.
+        // The installer scene caps labels at 300, which omits useful plate constraints.
+        if (!retainedCapture && revisionId is null &&
+            configuration.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack)
+            revision = revision with
+            {
+                CenteredPredictionOptions = new()
+                {
+                    MaximumMagnitude = CenteredStackPreset.CatalogMagnitude,
+                    MaximumResults = AstrometricCatalogData.MaximumEntries
+                }
+            };
 
         // Binding runs before raw publication and during recovery. Preserve raw evidence and its immutable graph;
         // the standard lane checks current Storage policy before executing any nodes instead of refusing capture.
@@ -713,6 +727,10 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         Guid executionId,
         CancellationToken cancellationToken)
         => _store.ReadExecutionDetailAsync(executionId, cancellationToken);
+
+    public ValueTask<IReadOnlyDictionary<Guid, Guid>> ReadLiveExecutionIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken)
+        => _store.ReadLiveExecutionIdsAsync(captureIds, cancellationToken);
 
     public ValueTask<Guid?> ReadLiveExecutionIdAsync(Guid captureId, CancellationToken cancellationToken)
         => _store.ReadLiveExecutionIdAsync(captureId, cancellationToken);
