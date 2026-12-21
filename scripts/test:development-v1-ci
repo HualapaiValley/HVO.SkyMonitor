@@ -268,7 +268,7 @@ def job_graph_violations(workflow):
         condition = conditions.get(job_id, "")
         prefix = f"{job_id}: conditional ancestor requires"
         if job_id == "preflight":
-            # Its mandatory first step reads and validates every dependency
+            # Its mandatory companion step reads and validates every dependency
             # result, including cancellation, even when the job must run.
             if condition != "always()" or direct != {"validation-plan", *companion_jobs}:
                 errors.append(f"{prefix} always() with all plan and companion results")
@@ -309,6 +309,79 @@ def checkout_depth_violations(workflow):
     return errors
 
 
+same_repo = "(!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository)"
+
+
+def fork_guard_violations(sources):
+    """Follow PR calls with their original event, independent of classifier and matrix outputs."""
+    pending = set()
+    for path, workflow in sources.items():
+        events = parsed_document(workflow)["on"][1]
+        if isinstance(events, yaml.MappingNode):
+            triggers = unique_mapping(events, "events")
+        elif isinstance(events, yaml.SequenceNode):
+            triggers = {scalar(event, "event") for event in events.value}
+        else:
+            triggers = {scalar(events, "event")}
+        if {"pull_request", "pull_request_target"}.intersection(triggers):
+            pending.add(path)
+
+    visited = set()
+    errors = []
+    while pending:
+        path = pending.pop()
+        visited.add(path)
+        workflow = sources[path]
+        for job_id, job in parsed_jobs(workflow)[2].items():
+            if job["uses"] is not None:
+                callee = job["uses"].removeprefix("./.github/workflows/")
+                if job["uses"] != f"./.github/workflows/{callee}" or callee not in sources:
+                    errors.append(f"{path}/{job_id}: cannot audit reusable workflow {job['uses']}")
+                elif callee not in visited:
+                    pending.add(callee)
+                continue
+
+            # Only the literal hosted image is exempt. Groups, label arrays and
+            # dynamic selectors (including needs outputs) must all be guarded.
+            fields = job_fields(workflow, job_id)
+            runner = fields["runs-on"][1]
+            if isinstance(runner, yaml.ScalarNode) and runner.value == "ubuntu-24.04":
+                continue
+            condition = scalar(fields["if"][1], "job condition") if "if" in fields else ""
+            # A partially interpolated if can evaluate to a nonempty string.
+            expression = condition.strip().removeprefix("${{").removesuffix("}}")
+            if "${{" in expression or "}}" in expression or same_repo not in top_level_conjuncts(condition):
+                errors.append(f"{path}/{job_id}: missing top-level same-repository PR guard")
+    return sorted(errors)
+
+
+def check_fork_guards():
+    if errors := fork_guard_violations(workflows):
+        raise SystemExit("\n".join(errors))
+
+    # Skipped jobs alone must never give a fork a successful required check.
+    for workflow, job_id in ((short, "preflight"), (full, "required"), (full, "advisory-summary")):
+        fields = job_fields(workflow, job_id)
+        first = step_settings(unique_mapping(fields["steps"][1].value[0], "refusal step"))
+        if "continue-on-error" in fields or first != {
+            "name": "Refuse pull requests from outside this repository",
+            "if": "startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository",
+            "run": "echo '::error::CI requires a pull request from this repository. Self-hosted jobs are disabled.'\nexit 1\n",
+        }:
+            raise SystemExit(f"{job_id}: must explicitly fail external PRs before checkout")
+
+    # A callee with no direct PR trigger must also reject missing or bypassable guards.
+    sources = {
+        "caller.yml": "on: [push, pull_request_target]\njobs:\n  call:\n    uses: ./.github/workflows/build.yml\n",
+        "build.yml": "on: workflow_call\njobs:\n  build:\n    runs-on: ${{ matrix.runner }}\n",
+    }
+    for condition in ("", f"    if: {same_repo} || true\n", "    if: ${{ true }} && " + same_repo + "\n"):
+        candidate = {**sources, "build.yml": sources["build.yml"] + condition}
+        if fork_guard_violations(candidate) != ["build.yml/build: missing top-level same-repository PR guard"]:
+            raise SystemExit("Unguarded reusable PR matrix job accepted")
+    print("Same-repository PR guards, hosted refusals and reusable workflow negative controls passed.")
+
+
 jobs_only = len(sys.argv) == 4 and sys.argv[2] == "--job-contracts-only"
 if len(sys.argv) != 2 and not jobs_only:
     raise SystemExit("Usage: test:development-v1-ci [--job-contracts-only WORKFLOW]")
@@ -318,6 +391,8 @@ if errors := job_graph_violations(job_source) + checkout_depth_violations(job_so
 print("Development v1 job graph and checkout contracts passed.")
 if jobs_only:
     sys.exit(0)
+
+check_fork_guards()
 
 subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
 
@@ -672,7 +747,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
         build_fields = job_fields(short, "build-unit")
         require(scalar(build_fields["needs"][1], "Build and Unit dependency") == "preflight" and
                 scalar(build_fields["if"][1], "Build and Unit condition") ==
-                "${{ !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'push' || "
+                "${{ " + same_repo + " && !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'push' || "
                 "github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}",
                 "Build and Unit requires successful Preflight on ready PRs, merge groups and pushes")
         preflight_fields = job_fields(short, "preflight")
@@ -683,7 +758,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
                 scalar(preflight_fields["if"][1], "Preflight condition") == "always()",
                 "Preflight always reports after all companion results, even on cancellation")
         preflight_steps = [step_settings(unique_mapping(node, "Preflight step"))
-                           for node in preflight_fields["steps"][1].value[:2]]
+                           for node in preflight_fields["steps"][1].value[1:3]]
         gate, checkout = preflight_steps
         require(gate.get("name") == aggregate_step and gate.get("id") == "companions" and gate.get("shell") == "bash" and
                 "if" not in gate and gate.get("env") == {
@@ -947,7 +1022,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
         " --configuration Release" in qualification_build,
         "full Build retains exhaustive category discovery",
     )
-    require("if: needs.changes.outputs.mode == 'full'" in qualification_build,
+    require(f"if: {same_repo} && (needs.changes.outputs.mode == 'full')" in qualification_build,
             "category audit belongs to full qualification")
     require("run: ./scripts/test:test-category-audit" in qualification_build,
             "full Build tests category discovery contracts")

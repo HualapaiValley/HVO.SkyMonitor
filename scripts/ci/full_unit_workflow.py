@@ -33,6 +33,7 @@ def validate(workflow, shards):
     architecture = jobs["architecture"]
     coverage = jobs["coverage"]
     required = jobs["required"]
+    same_repo = "(!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository)"
     complete = "needs.changes.outputs.complete == 'true'"
     advisory_shards = "needs.changes.outputs.advisory_shards == 'true'"
     shard_selection = f"{complete} || {advisory_shards}"
@@ -119,7 +120,7 @@ def validate(workflow, shards):
 
     require(architecture.keys() == common and architecture["name"] == "Architecture & Publish"
             and architecture["needs"] == "changes" and architecture["runs-on"] == qualification_runner
-            and architecture["if"] == f"needs.changes.outputs.mode == 'full' || {advisory_shards}",
+            and architecture["if"] == f"{same_repo} && (needs.changes.outputs.mode == 'full' || {advisory_shards})",
             "Architecture & Publish must provide Unit evidence for full qualification")
     (get_checkout, setup, build, run, _, _, _, bind, unit_upload, coverage_upload, publish_upload) = steps(architecture, [
         "Checkout", "Setup .NET from global.json", "Restore and build Release", "Validate architecture unit contracts",
@@ -155,7 +156,8 @@ def validate(workflow, shards):
     integration_artifact = "integration-test-evidence"
     integration_env = {"INTEGRATION_SHARD": "${{ matrix.shard }}"}
     require(integration_matrix.keys() == (common - {"name"}) | {"strategy", "env"}
-            and integration_matrix["needs"] == "changes" and integration_matrix["if"] == shard_selection
+            and integration_matrix["needs"] == "changes"
+            and integration_matrix["if"] == f"{same_repo} && ({shard_selection})"
             and integration_matrix["timeout-minutes"] == 35
             and integration_matrix["runs-on"] == qualification_runner
             and integration_matrix["env"] == integration_env, "unexpected Integration shard execution context")
@@ -221,7 +223,8 @@ def validate(workflow, shards):
             require(re.search(r" --blame-hang --blame-hang-timeout (?:[1-9]|10)m --blame-hang-dump-type mini(?: |$)", line),
                     f"{job}: Integration invocation must retain mini-dump hang protection")
 
-    require({"changes", "unit", "integration", "architecture"} == set(coverage["needs"]) and coverage["if"] == complete,
+    require({"changes", "unit", "integration", "architecture"} == set(coverage["needs"])
+            and coverage["if"] == f"{same_repo} && ({complete})",
             "Coverage must depend on Unit Tests, Integration Tests and Architecture & Publish")
     coverage_steps = {step["name"]: step for step in coverage["steps"]}
     action(coverage_steps["Download Unit evidence"], download, {"name": artifact, "path": "TestResults/unit"})
