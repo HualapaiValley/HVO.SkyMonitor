@@ -129,7 +129,7 @@ internal static class CameraConfiguration
             "enabled");
     }
 
-    internal const string StackLabel = "io.hvo.skymonitor.stack-preset";
+    internal const string StackLabel = CameraAgentImageLabels.StackPresetLabel;
 
     internal static void ValidateStackPreset(string? value)
     {
