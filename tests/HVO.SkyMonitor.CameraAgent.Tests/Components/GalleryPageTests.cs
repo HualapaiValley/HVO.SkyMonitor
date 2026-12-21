@@ -3,6 +3,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.Presentation;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
@@ -14,6 +15,56 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 [TestProperty("Area", "Ui")]
 public sealed class GalleryPageTests
 {
+    internal static CameraAgentGalleryCapture[] MixedPage()
+    {
+        var captures = Enumerable.Range(1, 50).Select(sequence =>
+            OperatorUiTestData.Capture(Guid.NewGuid()) with { CaptureSequence = sequence }).ToArray();
+        var capture = captures[24];
+        captures[24] = capture with
+        {
+            ProcessingNodes = [.. capture.ProcessingNodes, capture.ProcessingNodes[0] with { NodeId = Processing.ExposureMeasurementProducts.StepAlias }]
+        };
+        return captures;
+    }
+
+    [TestMethod]
+    public void CenteredReadFailurePreservesTheOtherCardsAndBothBatches()
+    {
+        using var context = new BunitContext();
+        var service = Configure(context, configureGrid: false);
+        var probe = context.JSInterop.SetupModule("./Components/Pages/GalleryPage.razor.js")
+            .SetupVoid("reportFailedPreviews", _ => true);
+        probe.SetVoidResult();
+        var captures = MixedPage();
+        var ids = captures.Select(static capture => capture.CaptureId).ToArray();
+        var fixture = new CameraAgentArchiveCardUiServiceTests.Fixture();
+        fixture.SetupBatches(ids);
+        fixture.Centered.Setup(service => service.ReadArchiveAsync(ids[24], It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("archive unavailable"));
+        context.Services.AddSingleton(fixture.Service);
+        service.GalleryHandler = (_, _) => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentGalleryPage>.Success(new(captures, null)));
+
+        var cut = context.Render<GalleryPage>();
+        cut.WaitForAssertion(() => Assert.HasCount(1, probe.Invocations));
+        var cards = cut.FindAll(".capture-card");
+        Assert.HasCount(50, cards);
+        Assert.HasCount(49, cut.FindAll(".capture-image img"));
+        Assert.HasCount(50, cut.FindAll("a.run-link"));
+        Assert.HasCount(50, cut.FindAll(".capture-card-event a"));
+        var failed = cards[24];
+        StringAssert.Contains(failed.TextContent, "Centered view unavailable", StringComparison.Ordinal);
+        Assert.IsNull(failed.QuerySelector("img"));
+        StringAssert.StartsWith(failed.QuerySelector(".capture-image")!.GetAttribute("href")!, $"/gallery/{ids[24]:D}?returnUrl=", StringComparison.Ordinal);
+        Assert.IsFalse(failed.TextContent.Contains("Processed single frame", StringComparison.Ordinal));
+        Assert.IsFalse(cut.Markup.Contains("archive unavailable", StringComparison.Ordinal));
+        Assert.AreEqual(3, fixture.AuthorizationReads);
+        fixture.Processing.Verify(service => service.ReadLiveExecutionIdsAsync(ids, It.IsAny<CancellationToken>()), Times.Once);
+        fixture.Transients.Verify(service => service.ReadCaptureCandidateIdsAsync(ids, It.IsAny<CancellationToken>()), Times.Once);
+        fixture.Centered.Verify(service => service.ReadArchiveAsync(ids[24], It.IsAny<CancellationToken>()), Times.Once);
+        fixture.Centered.VerifyNoOtherCalls();
+    }
+
     [TestMethod]
     public void EmptyAndError_RenderExplicitStates()
     {
@@ -532,7 +583,7 @@ public sealed class GalleryPageTests
         service.GalleryHandler = (_, _) => ValueTask.FromResult(
             OperatorUiResult<CameraAgentGalleryPage>.Success(new([capture], null)));
         var cards = new Mock<ICameraAgentArchiveCardUiService>(MockBehavior.Strict);
-        cards.Setup(card => card.GetLinksAsync(It.Is<IReadOnlyList<Guid>>(ids => ids.Count == 1 && ids[0] == capture.CaptureId), It.IsAny<CancellationToken>()))
+        cards.Setup(card => card.GetLinksAsync(It.Is<IReadOnlyList<Guid>>(ids => ids.Count == 1 && ids[0] == capture.CaptureId), It.IsAny<IReadOnlySet<Guid>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<IReadOnlyDictionary<Guid, CameraAgentArchiveCardLinks>>.Success(
                 new Dictionary<Guid, CameraAgentArchiveCardLinks> { [capture.CaptureId] = new(executionId, string.Empty, [candidateId], true) }));
         context.Services.AddSingleton(cards.Object);
@@ -712,8 +763,8 @@ public sealed class GalleryPageTests
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
         context.Services.AddSingleton<ICameraAgentCapturePresentationProjector>(service);
         var cards = new Moq.Mock<ICameraAgentArchiveCardUiService>();
-        cards.Setup(card => card.GetLinksAsync(It.IsAny<IReadOnlyList<Guid>>(), Moq.It.IsAny<CancellationToken>()))
-            .ReturnsAsync((IReadOnlyList<Guid> ids, CancellationToken _) =>
+        cards.Setup(card => card.GetLinksAsync(It.IsAny<IReadOnlyList<Guid>>(), It.IsAny<IReadOnlySet<Guid>>(), Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyList<Guid> ids, IReadOnlySet<Guid> _, CancellationToken _) =>
                 OperatorUiResult<IReadOnlyDictionary<Guid, CameraAgentArchiveCardLinks>>.Success(ids.ToDictionary(
                     static id => id, static _ => new CameraAgentArchiveCardLinks(null, "The pipeline run identity is not resolved for this card.", [], false))));
         context.Services.AddSingleton(cards.Object);

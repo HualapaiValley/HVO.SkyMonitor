@@ -362,6 +362,7 @@ internal sealed class InstallWizard : IDisposable
         Add("Address", $"{a.BindAddress}:{a.Port}", "--port");
         Add("Location", $"{a.Latitude}, {a.Longitude}, {a.Elevation} m", "--latitude");
         Add("Time zone", a.TimeZone, "--time-zone");
+        if (a.StackPreset is { } preset) Add("Stack preset", preset, "--stack-preset");
         if (a.IlluminationMode is { } illuminationMode)
         {
             Add("Lighting", illuminationMode, "--illumination-mode");

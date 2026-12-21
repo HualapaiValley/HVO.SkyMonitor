@@ -262,9 +262,9 @@ internal sealed partial class CameraAgentLifecycleManager
             return false;
         }
         var configuration = await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false,
-            cancellationToken, signedImage?.ConfigurationDefaultsLabel).ConfigureAwait(false);
+            cancellationToken, signedImage?.Capabilities, request.StackPreset, beforeImport: true).ConfigureAwait(false);
         var candidateAlreadyActive = candidate.ImageId == manifest.Image.ImageId;
-        if (candidateAlreadyActive && configuration is null) throw InstallerException.Refused(AlreadyActive);
+        if (candidateAlreadyActive && configuration is null && request.StackPreset is null) throw InstallerException.Refused(AlreadyActive);
         RequireLifecycleImageContract(manifest, candidate);
         // The state preflight the upgrade makes before it changes anything, read-only: a bind source the command would
         // create or normalize is evaluated as the command leaves it.

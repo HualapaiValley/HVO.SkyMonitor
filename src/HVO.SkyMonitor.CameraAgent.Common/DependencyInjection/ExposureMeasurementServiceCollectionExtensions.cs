@@ -22,7 +22,7 @@ internal static class ExposureMeasurementServiceCollectionExtensions
         services.AddSingleton(new CaptureProcessingStepRegistration(ExposureAssociationProducts.StepAlias,
             typeof(ExposureStellarAssociationCaptureProcessingStep), typeof(MeasuredStellarAssociationProcessingStepOptions), 16, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(ExposureAstrometryCaptureProcessingStep.CenteredAlias,
-            typeof(ExposureAstrometryCaptureProcessingStep), typeof(MeasuredAstrometryCaptureOptions), 19, AutoInclude: false));
+            typeof(ExposureAstrometryCaptureProcessingStep), typeof(ExposureAstrometryCaptureOptions), 19, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(RegionalStellarVisibilityProducts.StepAlias,
             typeof(RegionalStellarVisibilityCaptureProcessingStep), typeof(RegionalStellarVisibilityProcessingStepOptions), 30, AutoInclude: false));
     }

@@ -1200,6 +1200,43 @@ public sealed class SqliteNamedRigProfileStore(
 
     private static bool ValidName(string? value) => !string.IsNullOrWhiteSpace(value) && value.Trim().Length <= 128;
 
+    // A physical stack switch changes only the explicit ADC declaration. Record the
+    // corresponding camera revision in the same transaction as the schedule activation.
+    internal static async Task RecordStackReadoutAsync(SqliteConnection connection, SqliteTransaction transaction,
+        LocalCaptureProfileDefinition previous, CaptureScheduleRevisionSnapshot target, long now, CancellationToken token)
+    {
+        var selection = await ReadSelectionAsync(connection, transaction, token).ConfigureAwait(false);
+        if (selection.ActiveRevisionId is not { } current) return;
+        var active = await ReadRevisionAsync(connection, transaction, current, token).ConfigureAwait(false);
+        if (active is null || selection.PendingRevisionId is not null ||
+            !SqliteCaptureScheduleStore.SameEquipment(previous, active.Module, active.Rig))
+            throw new CaptureScheduleStoreConflictException("The active named rig does not match the physical camera.");
+
+        var rig = active.Rig with { Readout = target.Profile.Rig.Readout };
+        var camera = Guid.NewGuid().ToString("N");
+        var equipment = JsonSerializer.SerializeToUtf8Bytes(new NamedCameraEquipment(active.Module, rig.Sensor, rig.Readout));
+        await ExecuteAsync(connection, transaction, """
+            INSERT INTO named_equipment_revisions
+            SELECT $camera, definition_id, MAX(revision_number) + 1, $json, $hash, $now
+            FROM named_equipment_revisions
+            WHERE definition_id = (SELECT definition_id FROM named_equipment_revisions WHERE revision_id = $previous)
+            GROUP BY definition_id;
+            """, token, ("$camera", camera), ("$previous", active.CameraRevisionId), ("$json", equipment),
+            ("$hash", Convert.ToHexString(SHA256.HashData(equipment))), ("$now", now)).ConfigureAwait(false);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new InstalledRig(active.Module, rig, active.OpticalAlignment));
+        var id = Guid.NewGuid().ToString("N");
+        await ExecuteAsync(connection, transaction, """
+            INSERT INTO named_rig_revisions
+            SELECT $id, $profile, MAX(revision_number) + 1, $camera, $optics, $mount, $json, $hash, $source, $now
+            FROM named_rig_revisions WHERE profile_id = $profile;
+            UPDATE named_rig_selection SET active_revision_id = $id, version = version + 1, updated_unix_ms = $now
+            WHERE state_key = 1;
+            """, token, ("$id", id), ("$profile", active.ProfileId), ("$camera", camera),
+            ("$optics", active.OpticsRevisionId), ("$mount", active.MountRevisionId),
+            ("$json", bytes), ("$hash", Convert.ToHexString(SHA256.HashData(bytes))),
+            ("$source", target.RevisionId), ("$now", now)).ConfigureAwait(false);
+    }
+
     private static async Task<string> InsertEquipmentAsync<T>(SqliteConnection connection, SqliteTransaction transaction,
         string kind, string name, T value, long now, CancellationToken token)
     {

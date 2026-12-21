@@ -191,19 +191,38 @@ internal sealed partial class CameraAgentInstaller
         // A release's image is proved to be the release's, and an image this instance can run, and a new installation
         // imports it, before anything is claimed for it: no product root, state, application identity, catalog or staged
         // archive exists yet when it is refused or when Docker cannot import it. A plan imports nothing.
-        var releaseImported = false;
+        var imageImported = false;
         if (acquiredImage is not null)
         {
-            (acquiredImage, releaseImported) = await EnsureReleaseImageAsync(
+            (acquiredImage, imageImported) = await EnsureReleaseImageAsync(
                     request, acquiredImage, docker, catalogId, import: retained is null && !request.DryRun, cancellationToken)
                 .ConfigureAwait(false);
         }
-        if (silo && retained is not { Completed: true })
+        else if (request.StackPreset is not null && retained is not { Completed: true })
+        {
+            // An operator-supplied image has no verified release metadata. Check a local
+            // reference read-only, or resolve it before recording any immutable inputs.
+            var (present, preset) = await docker.TryReadImageLabelAsync(
+                request.ImageReference, CameraConfiguration.StackLabel, cancellationToken).ConfigureAwait(false);
+            if (present)
+            {
+                CameraConfiguration.RequireStackSupport(preset);
+            }
+            else
+            {
+                if (request.DryRun)
+                    throw InstallerException.Refused("Cannot verify centered-registered-stack support. Load the image locally or supply a verified release before planning.");
+                await docker.PrepareDirectStackImageAsync(request, cancellationToken).ConfigureAwait(false);
+                imageImported = true;
+            }
+        }
+        // An uncached direct stack image was checked inside the import's cleanup scope.
+        if (silo && retained is not { Completed: true } && (!imageImported || acquiredImage is not null))
         {
             // The CameraAgent image must honor the installer's first-boot pause. A release's image is checked here, once
             // imported and before anything is claimed; an image Docker does not hold yet is checked by the image phase.
             await SiloInstallation.EnsureFirstBootCapableAsync(
-                    docker, [request.ImageReference, .. acquiredImage?.Image.ImageIds ?? []], required: releaseImported, cancellationToken)
+                    docker, [request.ImageReference, .. acquiredImage?.Image.ImageIds ?? []], required: imageImported, cancellationToken)
                 .ConfigureAwait(false);
         }
         if (silo && retained is { Completed: true, Manifest: { } completedManifest, Result: { } completedResult })
@@ -360,16 +379,18 @@ internal sealed partial class CameraAgentInstaller
                 paths,
                 allowMutation: true,
                 cancellationToken).ConfigureAwait(false);
-            // A release image imported before anything was claimed is found and checked again here, not imported twice.
+            // An image imported before anything was claimed is found and checked again here, not imported twice.
             var (daemon, image) = await docker.PrepareImageAsync(
                 effectiveRequest,
-                allowMutation: !releaseImported,
+                allowMutation: !imageImported,
                 acquiredImage?.Image,
                 cancellationToken)
                 .ConfigureAwait(false);
             CameraAgentStateContract.RequireCurrent(image.StateContract);
             if (!IsValid(image, request.ReplayProfile))
                 throw new InstallerException("The CameraAgent image does not declare the required current configuration and catalog contracts.");
+            if (request.StackPreset is not null)
+                await CameraConfiguration.RequireStackSupportAsync(docker, image.ImageId, cancellationToken).ConfigureAwait(false);
             EnsureImageSupportsCatalog(image, catalog.CatalogId);
             var deepSkyCatalog = ValidateRetainedDeepSkyCatalog(paths, image, existingManifest);
             if (daemon != preflightDaemon)
@@ -780,11 +801,13 @@ internal sealed partial class CameraAgentInstaller
         }
         else
         {
-            var (registryImage, selection, configurationDefaultsLabel) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
+            var (registryImage, selection, capabilities) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
                 .ConfigureAwait(false);
             Validate(registryImage);
-            release = release with { Image = selection, RegistryImage = registryImage, ConfigurationDefaultsLabel = configurationDefaultsLabel };
+            release = release with { Image = selection, RegistryImage = registryImage, Capabilities = capabilities };
         }
+        if (request.StackPreset is not null)
+            CameraConfiguration.RequireStackSupport(release.Capabilities?.StackPreset);
         if (!import)
         {
             return (release, false);
@@ -1418,6 +1441,8 @@ internal sealed partial class CameraAgentInstaller
                 request.ScriptCompanionSha256
             })));
         }
+        if (request.StackPreset is not null)
+            sha256 = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { request = sha256, request.StackPreset })));
         if (request.IlluminationMode is not null)
         {
             // Only explicit lighting joins the identity: omitted lighting must still resume older installations.

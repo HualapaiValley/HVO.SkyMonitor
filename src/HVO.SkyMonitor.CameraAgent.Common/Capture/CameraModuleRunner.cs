@@ -288,7 +288,8 @@ internal sealed class CameraModuleRunner
                     }
                     var dispatchSchedule = new CenteredDispatchSchedule(effectiveSchedule.RequestedStartUtc, targetInterval,
                         cadenceMode, previousDispatchedInterval is { } priorInterval && priorInterval != targetInterval,
-                        overrunTarget, previousStartUtc.HasValue ? previousAcquisitionDuration : TimeSpan.Zero);
+                        overrunTarget, previousStartUtc.HasValue ? previousAcquisitionDuration : TimeSpan.Zero,
+                        config.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack);
                     await centered.DispatchCenteredAsync(reservation.Pending.Key, nextSetpoint,
                         centeredSetpoint.Metering, centeredSetpoint.Reason, dispatchSchedule, cancellationToken)
                         .ConfigureAwait(false);

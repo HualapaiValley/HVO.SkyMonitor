@@ -137,7 +137,9 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
         }
         return _page.Items.Where(capture =>
             FormattableString.Invariant($"#{capture.CaptureSequence}").Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            ArchiveCardFacts.ProductLabel(capture, CardPresentation(capture)).Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            (ArchiveCardFacts.CenteredLabel(CardLinks(capture.CaptureId)?.Centered,
+                 CardLinks(capture.CaptureId)?.CenteredUnavailable == true) ??
+             ArchiveCardFacts.ProductLabel(capture, CardPresentation(capture))).Contains(query, StringComparison.OrdinalIgnoreCase) ||
             capture.RawState.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
     }
 
@@ -196,7 +198,10 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
             else if (result.IsSuccess && result.Value is not null)
             {
                 var links = await ArchiveCards.GetLinksAsync(
-                    result.Value.Items.Select(static capture => capture.CaptureId).ToArray(), token);
+                    result.Value.Items.Select(static capture => capture.CaptureId).ToArray(),
+                    result.Value.Items.Where(static capture => capture.ProcessingNodes.Any(
+                        static node => node.NodeId == Processing.ExposureMeasurementProducts.StepAlias))
+                        .Select(static capture => capture.CaptureId).ToHashSet(), token);
                 token.ThrowIfCancellationRequested();
                 if (generation != Volatile.Read(ref _generation))
                 {
@@ -439,7 +444,9 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
             returnUrl = "/gallery";
         }
         return new Uri(QueryHelpers.AddQueryString(
-            FormattableString.Invariant($"/gallery/{captureId:D}"),
+            CardLinks(captureId)?.Centered is { } view
+                ? CenteredViewLinks.Archive(captureId, view.Base.BaseId, view.DefaultRevisionId)
+                : FormattableString.Invariant($"/gallery/{captureId:D}"),
             "returnUrl",
             returnUrl), UriKind.Relative);
     }

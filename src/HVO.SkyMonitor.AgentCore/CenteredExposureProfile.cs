@@ -9,7 +9,12 @@ public sealed record CenteredExposureProfile(
 {
     public const string CurrentExecutionVersion = "cameraagent-centered-exposure-v1";
 
-    public bool IsValid() => ExecutionVersion == CurrentExecutionVersion && IsCameraId(CameraId);
+    public const string RegisteredStack = "centered-registered-stack";
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StackPreset { get; init; }
+
+    public bool IsValid() => StackPreset is null or RegisteredStack && ExecutionVersion == CurrentExecutionVersion && IsCameraId(CameraId);
 
     internal static bool IsCameraId(string? value) =>
         value is { Length: > 0 and <= 128 } &&

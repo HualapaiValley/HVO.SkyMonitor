@@ -410,6 +410,55 @@
         "PathPrograms_MismatchedReleaseProgram_IsRefusedBeforeDockerOrWrites (\"hvo-sky\")",
         "PathPrograms_MismatchedReleaseProgram_IsRefusedBeforeDockerOrWrites (\"hvo-sky-install\")"
       ],
+      "RegisteredStackDirectArchivePreservesUntaggedParent": [
+        "RegisteredStackDirectArchivePreservesUntaggedParent (False,False)",
+        "RegisteredStackDirectArchivePreservesUntaggedParent (True,False)",
+        "RegisteredStackDirectArchivePreservesUntaggedParent (True,True)"
+      ],
+      "RegisteredStackDirectArchiveProtectsPreexistingSibling": [
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (False,False,\"exact\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (False,False,\"post-load\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (False,True,\"exact\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (False,True,\"post-load\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (True,False,\"collision\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (True,False,\"exact\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (True,False,\"post-load\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (True,False,\"tagged\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (True,True,\"exact\")",
+        "RegisteredStackDirectArchiveProtectsPreexistingSibling (True,True,\"post-load\")"
+      ],
+      "RegisteredStackDirectArchiveRefusesExactUnsupportedConfigWithoutLoading": [
+        "RegisteredStackDirectArchiveRefusesExactUnsupportedConfigWithoutLoading"
+      ],
+      "RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders": [
+        "RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders (Gnu,0)",
+        "RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders (Gnu,1)",
+        "RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders (Pax,0)",
+        "RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders (Pax,1)",
+        "RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders (Ustar,0)",
+        "RegisteredStackDirectGzipProbeCountsPaddingAndExtendedHeaders (Ustar,1)"
+      ],
+      "RegisteredStackDirectImportRestoresDockerBeforeRefusal": [
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (False,False,\"absent\",3)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (False,False,\"present\",3)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (False,False,\"remove-fails\",1)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (False,True,\"absent\",3)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (False,True,\"cancel\",130)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (False,True,\"dangling\",1)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (False,True,\"still-held\",1)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (True,False,\"absent\",3)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (True,False,\"cancel\",130)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (True,False,\"listing-fails\",1)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (True,True,\"absent\",3)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (True,True,\"present\",3)",
+        "RegisteredStackDirectImportRestoresDockerBeforeRefusal (True,True,\"remove-fails\",1)"
+      ],
+      "RegisteredStackSiloInstallRefusesMissingCapabilityBeforeClaimAndAllowsCorrectedRetry": [
+        "RegisteredStackSiloInstallRefusesMissingCapabilityBeforeClaimAndAllowsCorrectedRetry (False,False)",
+        "RegisteredStackSiloInstallRefusesMissingCapabilityBeforeClaimAndAllowsCorrectedRetry (False,True)",
+        "RegisteredStackSiloInstallRefusesMissingCapabilityBeforeClaimAndAllowsCorrectedRetry (True,False)",
+        "RegisteredStackSiloInstallRefusesMissingCapabilityBeforeClaimAndAllowsCorrectedRetry (True,True)"
+      ],
       "SiloInstall_NeverBootstrapsWhileAnotherContainerReachesItsDataRoot": [
         "SiloInstall_NeverBootstrapsWhileAnotherContainerReachesItsDataRoot (\"bind-volume-of-the-data-root\",\"a bind of\")",
         "SiloInstall_NeverBootstrapsWhileAnotherContainerReachesItsDataRoot (\"link-to-the-data-root\",\"which is the data root, lies inside it or holds it\")",

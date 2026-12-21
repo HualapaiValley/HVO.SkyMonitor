@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Logging;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
@@ -24,7 +25,8 @@ public sealed class FileCameraAgentConfigurationLoader(
     ICaptureAgentIdentityProvider? captureAgentIdentityProvider = null,
     IHostApplicationLifetime? hostLifetime = null,
     TimeProvider? timeProvider = null,
-    ICameraModuleConfigurationValidator? moduleConfigurationValidator = null) : ICameraAgentConfigurationLoader
+    ICameraModuleConfigurationValidator? moduleConfigurationValidator = null,
+    IAstrometricCatalogSource? astrometricCatalog = null) : ICameraAgentConfigurationLoader
 {
     // Opt-in attribution only: no listener means no activities or measurement state.
     internal const string ActivitySourceName = "HVO.SkyMonitor.CameraAgent.Configuration";
@@ -240,6 +242,8 @@ public sealed class FileCameraAgentConfigurationLoader(
 
         ValidateCurrentFileContract(config);
         var validatedSchedule = ValidateConfigCore(config);
+        if (config.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack)
+            config = await CenteredStackPreset.BindAsync(config, astrometricCatalog, cancellationToken).ConfigureAwait(false);
         if (config.CenteredExposure is not null)
             moduleConfigurationValidator?.Validate(config);
         if (_deploymentLocationStore is not null)

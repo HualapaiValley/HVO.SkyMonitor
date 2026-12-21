@@ -8,7 +8,8 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 
 internal readonly record struct CenteredDispatchSchedule(
     DateTimeOffset RequestedStartUtc, TimeSpan Interval, CaptureCadenceMode? Mode = null,
-    bool IntervalChanged = false, DateTimeOffset? OverrunFromUtc = null, TimeSpan PreviousAcquisitionDuration = default);
+    bool IntervalChanged = false, DateTimeOffset? OverrunFromUtc = null, TimeSpan PreviousAcquisitionDuration = default,
+    bool PerExposureAstrometry = false);
 
 internal static class CenteredWindowRuntimeSchedule
 {
@@ -55,7 +56,7 @@ internal static class CenteredWindowRuntimeSchedule
             : interval.Ticks;
         var forecastInterval = TimeSpan.FromTicks(forecastTicks);
         var requested = dispatch.RequestedStartUtc.ToUniversalTime();
-        var tolerance = SlotTolerance(interval);
+        var tolerance = SlotTolerance(interval, dispatch.PerExposureAstrometry);
         var previous = await ReadPriorAsync(transaction, attempt.RunId, requested, interval, cancellationToken).ConfigureAwait(false);
         var prior = previous.Count == 0 ? null : previous[0];
         var cadenceChanged = prior is not null && (prior.Start is null || interval != prior.Interval ||
@@ -163,7 +164,7 @@ internal static class CenteredWindowRuntimeSchedule
         var projected = ImmutableArray.Create(priorTwo[1], priorTwo[0], center,
             center with { ExpectedStartUtc = start + forecastInterval, PlannedSlot = null },
             center with { ExpectedStartUtc = start + forecastInterval + forecastInterval, PlannedSlot = null });
-        var schedule = CreateSchedule(attempt, start, interval, integration, forecastInterval, continuous);
+        var schedule = CreateSchedule(attempt, start, interval, integration, forecastInterval, continuous, dispatch.PerExposureAstrometry);
         if (isolate)
             schedule = schedule with { GenerationId = cadence };
         if (!broken && !isolate && steps > 1 && prior is { Start: { } priorScheduled })
@@ -221,17 +222,19 @@ internal static class CenteredWindowRuntimeSchedule
     }
 
     private static CenteredWindowSchedule CreateSchedule(ExposureAttemptKey attempt, DateTimeOffset start,
-        TimeSpan interval, TimeSpan integration, TimeSpan forecastInterval, bool continuous = false)
+        TimeSpan interval, TimeSpan integration, TimeSpan forecastInterval, bool continuous = false, bool perExposureAstrometry = false)
     {
-        // Two forecast cycles, the final integration and the existing processing allowance.
+        // Freeze the allowance at dispatch. Per-exposure plate solving gets a bounded
+        // additional ten seconds without changing cadence or extending an open window.
+        var grace = perExposureAstrometry ? ProcessingGrace + TimeSpan.FromSeconds(10) : ProcessingGrace;
         var lookahead = checked(2 * forecastInterval.Ticks + (continuous ? ContinuousHandoffAllowance.Ticks : 0));
-        var deadline = start.AddTicks(checked(lookahead + Math.Max(integration.Ticks, 0) + ProcessingGrace.Ticks));
-        return new(attempt.Camera, attempt.RunId, attempt.RunId.ToString("N"), start, SlotTolerance(interval), deadline,
+        var deadline = start.AddTicks(checked(lookahead + Math.Max(integration.Ticks, 0) + grace.Ticks));
+        return new(attempt.Camera, attempt.RunId, attempt.RunId.ToString("N"), start, SlotTolerance(interval, perExposureAstrometry), deadline,
             CenteredRegisteredStackRecipe.FixedIdentity.IdentitySha256, deadline + RegistrationGrace);
     }
 
-    internal static TimeSpan SlotTolerance(TimeSpan interval) =>
-        TimeSpan.FromTicks(Math.Min(interval.Ticks / 5, TimeSpan.FromMilliseconds(50).Ticks));
+    internal static TimeSpan SlotTolerance(TimeSpan interval, bool perExposureAstrometry = false) =>
+        TimeSpan.FromTicks(Math.Min(interval.Ticks / 5, perExposureAstrometry ? TimeSpan.TicksPerSecond : TimeSpan.FromMilliseconds(50).Ticks));
 
     internal static CenteredWindowSlotTime? ReadProjectedPredecessor(string? json) =>
         json is not null && JsonSerializer.Deserialize<CenteredWindowSlotTime>(json, SlotJson) is

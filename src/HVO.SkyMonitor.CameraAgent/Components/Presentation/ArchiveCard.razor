@@ -7,10 +7,10 @@
    value, neighbouring image, or latest-frame substitution is rendered. *@
 <article class="capture-card">
     <a class="capture-image product-@ProductClass" href="@DetailUrl" aria-label="@ImageLinkLabel">
-        @if (SelectedSlot?.PreviewUrl is { } previewUrl && !PreviewFailed)
+        @if (PreviewSource is { } previewUrl && !PreviewFailed)
         {
-            <img @key="previewUrl" src="@previewUrl.OriginalString" alt="@ImageAlt" loading="lazy" decoding="async"
-                 @onerror="() => MarkPreviewFailed(previewUrl.OriginalString)" />
+            <img @key="previewUrl" src="@previewUrl" alt="@ImageAlt" loading="lazy" decoding="async"
+                 @onerror="() => MarkPreviewFailed(previewUrl)" />
         }
         else
         {

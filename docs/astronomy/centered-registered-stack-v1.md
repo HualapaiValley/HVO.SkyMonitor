@@ -7,6 +7,32 @@ reference capture and qualified linear artifact at offset zero. The recipe
 does not choose a cadence, extend a deadline, find a current calibration, or
 replace the reference. Registration does not publish a live view.
 
+## CameraAgent preset
+
+Use the [installer switch](../runbooks/deployment-installer.md#centered-registered-stacking)
+or the [physical-camera configuration](../runbooks/zwo-asi-sdk.md#registered-stack-preset).
+The opt-in value is `centeredExposure.stackPreset = "centered-registered-stack"`
+with execution version `cameraagent-centered-exposure-v1` and a stable local
+camera ID. The installer uses `primary`. A centered exposure profile without
+the preset retains its existing pipeline.
+
+The preset uses durable, optional raw calibration, fixed exposure measurement,
+independent prediction and measured astrometry on every exposure. The installed
+catalog selection is pinned through magnitude 5. The prediction uses the same
+depth and a 2,500-object bound independent of the presentation label limit.
+Missing or incomplete catalogs prevent activation. A rejected solution can still
+allow relative registration. The normal measurement and geometric verification
+criteria below apply to both paths.
+
+For the preset the dispatch calendar allows shutter jitter of at most one
+fifth of the interval, capped at one second. Each slot still needs its own
+attempt and measured timing. The calendar reserves 15 seconds after forecast
+acquisition for the last neighbor's measurements and plate. The registration
+worker has the existing 30-second bound after that cutoff. No worker can move
+the cutoff after dispatch. Capture continues on its own schedule. A window
+can use fewer than five exposures and Current Sky can retain a single reference.
+Gallery cards reopen the original retained centered product by base and revision.
+
 ## Closure and readback
 
 At close, construct artifact pins with `CenteredStackArtifactPin.FromHeader`
@@ -136,3 +162,37 @@ physical-camera accuracy are outside the measured envelope. Aperture-code
 ratios characterize the selected VirtualSky cells. Integrated flux and
 automatic mixing across acquisition settings require a defined product
 policy and a separately validated recipe.
+
+The installer keeps the site's existing raw signal model. A dim simulated sky
+can yield only single exposures, even when many faint candidates were detected.
+To reproduce a high-signal verification on a disposable VirtualSky site, use
+the native 1936×1216 ASI174 Mono16 profile, 20 s integrations, gain 150, 25 s
+minimum start interval, HYG v4.4 and the following simulation options in the
+test module document. Keep the existing ASI174 response enabled. These settings
+change the simulated sky and are separate from the installer switch.
+
+```json
+{
+  "seed": 2025,
+  "illuminationMode": "ControlledNight",
+  "maximumMagnitude": 5,
+  "maximumResults": 2000,
+  "magnitudeZeroElectronsPerSecond": 60000,
+  "backgroundElectronsPerSecond": 2,
+  "psfSigmaPixels": 1,
+  "psfRadiusPixels": 4,
+  "vignettingStrength": 0.25,
+  "shotNoiseEnabled": true,
+  "constellationIds": [],
+  "includeConstellationEndpointStars": false,
+  "solarSystemBodies": []
+}
+```
+
+In the #2547 disposable run all four neighbors passed the plate-pair check.
+Across 223 isolated unsaturated stars with full support and 2.5–5 px of
+endpoint motion, median major-to-minor axis ratio was 1.48 in the ordinary
+five-image mean, 1.03 after registration and 1.02 in the reference. The
+registered centroid offset from the reference was below 0.03 px at the 95th
+percentile. This is a simulated-night comparison. Actual signal, geometry,
+host load and sky conditions determine which neighbors pass at a site.

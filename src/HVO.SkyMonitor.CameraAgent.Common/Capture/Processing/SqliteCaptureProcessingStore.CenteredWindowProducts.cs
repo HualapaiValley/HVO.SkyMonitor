@@ -141,6 +141,12 @@ internal sealed partial class SqliteCaptureProcessingStore
             }
         }
 
+        // Give the per-exposure solver a chance to settle before the final neighbor is frozen.
+        // At the original cutoff the measurement alone can still support a relative fit.
+        if (platePins is null && cutoff < schedule.DeadlineUtc &&
+            raw.Run.Configuration.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack)
+            return null;
+
         var admittedExposure = CenteredExposureProductReader.CreateExposure(key, raw);
         var settlement = new LinearExposureLookup(admittedExposure, provenance.Disposition, linear.Lookup.Revision,
             product, provenance, linear.Lookup.Reason);

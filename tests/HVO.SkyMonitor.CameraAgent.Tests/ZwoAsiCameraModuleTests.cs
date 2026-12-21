@@ -1307,6 +1307,43 @@ public sealed class ZwoAsiCameraModuleTests
 
     internal static CameraModuleConfig CreateCenteredTransportTestConfig() => CreateConfig();
 
+    [TestMethod]
+    [TestCategory("Unit")]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RegisteredStackZwoChecksEveryNativeSampleBeforeAdmittingIt(bool aligned)
+    {
+        var native = new FakeAsiNativeApi(Asi178Mc) { LeftAligned14 = aligned };
+        await using var module = Module(native);
+        var initial = CreateConfig(OptionsJson(expectedModel: Asi178Mc.Model, offset: Asi178Mc.Offset), profile: Asi178Mc);
+        var readout = initial.Rig.Readout! with
+        {
+            StoredCodeTransform = FrameStoredCodeTransform.LeftShiftedV1,
+            LevelCodeSpace = FrameLevelCodeSpace.NativeSample,
+            WhiteLevel = 16383
+        };
+        var settings = initial with
+        {
+            Rig = initial.Rig with { Readout = readout },
+            CenteredExposure = new("physical", CenteredExposureProfile.CurrentExecutionVersion)
+            {
+                StackPreset = CenteredExposureProfile.RegisteredStack
+            }
+        };
+        await module.InitializeAsync(settings, CancellationToken.None);
+        native.ExposureStatuses = new([AsiExposureStatus.Idle, AsiExposureStatus.Success]);
+        var attempt = new ExposureAttemptKey(new(settings.AgentId!, "physical"), Guid.NewGuid(), 1, Guid.NewGuid());
+        var request = new CaptureRequest(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(1), CaptureMode.Still,
+            new(TimeSpan.FromMilliseconds(20), 9, null, null));
+        if (!aligned)
+        {
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => module.CaptureBoundAsync(attempt, request, CancellationToken.None));
+            return;
+        }
+        var capture = await module.CaptureBoundAsync(attempt, request, CancellationToken.None);
+        Assert.IsTrue(FrameWhiteThreshold.TryResolveStored(capture.Frame!.Layout, out _, out _));
+    }
+
     private static CameraModuleConfig CreateConfig(CameraModuleDocument document)
         => new(
             new ObservatoryLocation(0, 0, 0, "UTC"),
@@ -1641,6 +1678,8 @@ public sealed class ZwoAsiCameraModuleTests
                 throw new AsiException("ASIStopExposure", AsiErrorCode.CameraRemoved);
             }
         }
+        public bool LeftAligned14 { get; init; }
+
         public void GetDataAfterExposure(int cameraId, IntPtr buffer, long bufferSize)
         {
             Calls.Add("GetData");
@@ -1657,6 +1696,7 @@ public sealed class ZwoAsiCameraModuleTests
                 for (var index = 0; index < length; index++)
                 {
                     bytes[index] = (byte)((offset + index) % 251);
+                    if (LeftAligned14 && index % 2 == 0) bytes[index] &= 0xfc;
                 }
                 Marshal.Copy(bytes, 0, IntPtr.Add(buffer, offset), length);
             }
