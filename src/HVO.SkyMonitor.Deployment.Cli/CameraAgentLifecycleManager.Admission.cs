@@ -262,7 +262,7 @@ internal sealed partial class CameraAgentLifecycleManager
             return false;
         }
         var configuration = await PlanConfigurationTransitionAsync(paths, manifest, candidate, docker, rollback: false,
-            cancellationToken, signedImage?.ConfigurationDefaultsLabel, request.StackPreset).ConfigureAwait(false);
+            cancellationToken, signedImage?.Capabilities, request.StackPreset, beforeImport: true).ConfigureAwait(false);
         var candidateAlreadyActive = candidate.ImageId == manifest.Image.ImageId;
         if (candidateAlreadyActive && configuration is null && request.StackPreset is null) throw InstallerException.Refused(AlreadyActive);
         RequireLifecycleImageContract(manifest, candidate);

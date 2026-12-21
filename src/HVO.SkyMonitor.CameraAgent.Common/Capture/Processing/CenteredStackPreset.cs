@@ -18,15 +18,17 @@ internal static class CenteredStackPreset
         ValidateReadout(configuration);
 
         var steps = configuration.Pipeline.Steps.ToList();
-        if (steps.Any(step => step.Type is "RollingCombination" or "CombinedPreview"))
+        bool HasStep(string alias) => steps.Any(step => string.Equals(step.Type, alias, StringComparison.OrdinalIgnoreCase));
+
+        if (HasStep("RollingCombination") || HasStep("CombinedPreview"))
             throw new InvalidOperationException("Remove the trailing combination and preview before enabling registered stacking.");
-        if (!steps.Any(step => step.Type == "Calibration"))
+        if (!HasStep("Calibration"))
             steps.Add(new("Calibration", "Calibration", DependsOn: ["$raw"], Required: false, Publication: Durable,
                 Options: JsonSerializer.SerializeToElement(new { strategy = "None", outputVariant = "qualified-linear" })));
 
         // A standalone module document can have no pipeline at all (the physical samples).
         // Retain any configured storage policy, otherwise use the local Silo path.
-        if (!steps.Any(step => step.Type == "Storage"))
+        if (!HasStep("Storage"))
             steps.Add(new("Storage", "LocalStorage", 100, JsonSerializer.SerializeToElement(new { updateLatestFrame = true }), ["$raw"]));
 
         var data = await (catalog ?? throw new InvalidOperationException("Registered stacking requires an installed star catalog."))

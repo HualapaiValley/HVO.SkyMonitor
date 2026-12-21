@@ -254,7 +254,7 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
     /// anything (<see cref="ReleaseRegistryImage"/>). Returns the image's configuration identity, which the caller holds to
     /// its own requirements before anything is pulled, and the selection extended by every identity the registry gave.
     /// </summary>
-    public Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, string? ConfigurationDefaultsLabel)> ReadRegistryReleaseImageAsync(
+    public Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, ReleaseImageCapabilities Capabilities)> ReadRegistryReleaseImageAsync(
         ReleaseImageSelection release,
         CancellationToken cancellationToken)
         => ReleaseRegistryImage.ReadAsync(release, RunDockerRawAsync, cancellationToken);
@@ -423,6 +423,8 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
                      imageConfig.TryGetProperty("Labels", out var imageLabels)
             ? imageLabels
             : default;
+        if (request.StackPreset is not null)
+            CameraConfiguration.RequireStackSupport(CameraAgentImageLabels.Label(labels, CameraConfiguration.StackLabel));
         var installationIdentity = CameraAgentImageLabels.Identity(
             request.ImageArchive is null ? "registry" : "archive",
             reference,

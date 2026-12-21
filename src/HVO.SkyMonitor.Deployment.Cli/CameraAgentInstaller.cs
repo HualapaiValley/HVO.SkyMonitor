@@ -191,19 +191,38 @@ internal sealed partial class CameraAgentInstaller
         // A release's image is proved to be the release's, and an image this instance can run, and a new installation
         // imports it, before anything is claimed for it: no product root, state, application identity, catalog or staged
         // archive exists yet when it is refused or when Docker cannot import it. A plan imports nothing.
-        var releaseImported = false;
+        var imageImported = false;
         if (acquiredImage is not null)
         {
-            (acquiredImage, releaseImported) = await EnsureReleaseImageAsync(
+            (acquiredImage, imageImported) = await EnsureReleaseImageAsync(
                     request, acquiredImage, docker, catalogId, import: retained is null && !request.DryRun, cancellationToken)
                 .ConfigureAwait(false);
+        }
+        else if (request.StackPreset is not null && retained is not { Completed: true })
+        {
+            // An operator-supplied image has no verified release metadata. Check a local
+            // reference read-only, or resolve it before recording any immutable inputs.
+            var (present, preset) = await docker.TryReadImageLabelAsync(
+                request.ImageReference, CameraConfiguration.StackLabel, cancellationToken).ConfigureAwait(false);
+            if (present)
+            {
+                CameraConfiguration.RequireStackSupport(preset);
+            }
+            else
+            {
+                if (request.DryRun)
+                    throw InstallerException.Refused("Cannot verify centered-registered-stack support. Load the image locally or supply a verified release before planning.");
+                _ = await docker.PrepareImageAsync(request, allowMutation: true, release: null, cancellationToken)
+                    .ConfigureAwait(false);
+                imageImported = true;
+            }
         }
         if (silo && retained is not { Completed: true })
         {
             // The CameraAgent image must honor the installer's first-boot pause. A release's image is checked here, once
             // imported and before anything is claimed; an image Docker does not hold yet is checked by the image phase.
             await SiloInstallation.EnsureFirstBootCapableAsync(
-                    docker, [request.ImageReference, .. acquiredImage?.Image.ImageIds ?? []], required: releaseImported, cancellationToken)
+                    docker, [request.ImageReference, .. acquiredImage?.Image.ImageIds ?? []], required: imageImported, cancellationToken)
                 .ConfigureAwait(false);
         }
         if (silo && retained is { Completed: true, Manifest: { } completedManifest, Result: { } completedResult })
@@ -360,10 +379,10 @@ internal sealed partial class CameraAgentInstaller
                 paths,
                 allowMutation: true,
                 cancellationToken).ConfigureAwait(false);
-            // A release image imported before anything was claimed is found and checked again here, not imported twice.
+            // An image imported before anything was claimed is found and checked again here, not imported twice.
             var (daemon, image) = await docker.PrepareImageAsync(
                 effectiveRequest,
-                allowMutation: !releaseImported,
+                allowMutation: !imageImported,
                 acquiredImage?.Image,
                 cancellationToken)
                 .ConfigureAwait(false);
@@ -782,11 +801,13 @@ internal sealed partial class CameraAgentInstaller
         }
         else
         {
-            var (registryImage, selection, configurationDefaultsLabel) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
+            var (registryImage, selection, capabilities) = await docker.ReadRegistryReleaseImageAsync(release.Image, cancellationToken)
                 .ConfigureAwait(false);
             Validate(registryImage);
-            release = release with { Image = selection, RegistryImage = registryImage, ConfigurationDefaultsLabel = configurationDefaultsLabel };
+            release = release with { Image = selection, RegistryImage = registryImage, Capabilities = capabilities };
         }
+        if (request.StackPreset is not null)
+            CameraConfiguration.RequireStackSupport(release.Capabilities?.StackPreset);
         if (!import)
         {
             return (release, false);

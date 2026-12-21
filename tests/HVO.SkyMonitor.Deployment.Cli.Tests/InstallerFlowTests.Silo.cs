@@ -19,6 +19,50 @@ public sealed partial class InstallerFlowTests
 {
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(true, false)]
+    [DataRow(false, false)]
+    [DataRow(true, true)]
+    [DataRow(false, true)]
+    public async Task RegisteredStackSiloInstallRefusesMissingCapabilityBeforeClaimAndAllowsCorrectedRetry(bool dryRun, bool needsPull)
+    {
+        var bundle = RequireCatalogBundle();
+        var workspace = Directory.CreateTempSubdirectory("hvo-stack-");
+        var root = Path.Combine(workspace.FullName, "product");
+        var instanceId = Guid.NewGuid();
+        var request = SiloRequest(root, bundle, instanceId);
+        var digest = needsPull ? $"example.test/cameraagent@sha256:{new string('e', 64)}" : null;
+        if (digest is not null) request = request with { ImageReference = digest };
+        using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId, uncachedDigest: digest);
+        var originalClient = SiloCommands.ClientFactory;
+        SiloCommands.ClientFactory = uri => new SiloFirstBootClient(uri, runner.CameraAgent);
+        try
+        {
+            Task<InstallationResult> Install(InstallRequest install) => CameraAgentInstaller.InstallAsync(
+                install, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, CancellationToken.None,
+                portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment());
+
+            const string preset = "centered-registered-stack";
+            var error = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+                Install(request with { StackPreset = preset, DryRun = dryRun }));
+            StringAssert.Contains(error.Message, preset, StringComparison.Ordinal);
+            Assert.IsFalse(File.Exists(runner.Paths.StatePath), "The incompatible preset claimed the instance UUID.");
+            Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
+            Assert.IsTrue(error.IsRefusal);
+            if (needsPull && !dryRun)
+                Assert.AreEqual($"image pull {digest}", runner.Mutations.Single());
+            else
+                Assert.IsEmpty(runner.Mutations);
+            Assert.AreEqual(InstallationOutcome.Installed, (await Install(request)).Outcome);
+        }
+        finally
+        {
+            SiloCommands.ClientFactory = originalClient;
+            DeleteRoot(workspace.FullName);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public void SiloRootCredentials_KeepCertificateParentsOwnerOnly()
     {
         var root = Directory.CreateTempSubdirectory("hvo-silo-credentials-");
@@ -499,7 +543,8 @@ public sealed partial class InstallerFlowTests
 
         /// <param name="firstBootContract">The CameraAgent image's first-boot contract label, or none.</param>
         public SiloInstallerRunner(string imageId, string root, Guid instanceId,
-            string? firstBootContract = SiloInstallation.FirstBootContract, string daemonArchitecture = "amd64")
+            string? firstBootContract = SiloInstallation.FirstBootContract, string daemonArchitecture = "amd64",
+            string? uncachedDigest = null)
         {
             Paths = InstallationPaths.Create(root, instanceId, ProductionCatalog.DefaultCatalogId);
             var labels = new Dictionary<string, string>(ReleaseFixture.ContractLabels)
@@ -510,6 +555,8 @@ public sealed partial class InstallerFlowTests
             inner = new InstallerProcessRunner(imageId, root, instanceId)
             {
                 Labels = labels,
+                Held = uncachedDigest is null ? null : [],
+                RepoDigests = uncachedDigest is null ? [] : [uncachedDigest],
                 DockerInfo = SupportedDockerInfo.Replace("\"amd64\"", $"\"{daemonArchitecture}\"", StringComparison.Ordinal)
             };
             silo = new SiloHarness(Paths, instanceId, seed: false, architecture: daemonArchitecture).Defaults();

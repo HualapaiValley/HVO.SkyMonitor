@@ -15,6 +15,32 @@ public sealed partial class ProcessingGraphOperationsTests
     };
 
     [TestMethod]
+    [DataRow("rollingcombination", true)]
+    [DataRow("cOmBiNeDpReViEw", true)]
+    [DataRow("cALibration", false)]
+    [DataRow("storage", false)]
+    public async Task RegisteredStackUsesCaseInsensitivePipelineAliases(string alias, bool rejected)
+    {
+        var legacy = await LoadAstrometryProfileAsync("Fixtures/installer-controlled-night.json").ConfigureAwait(false);
+        var existing = legacy.Pipeline.Steps.First(step => string.Equals(step.Type, alias, StringComparison.OrdinalIgnoreCase)) with { Type = alias };
+        var configured = legacy with
+        {
+            CenteredExposure = RegisteredProfile,
+            Pipeline = legacy.Pipeline with { Steps = [existing] }
+        };
+        var catalog = CreateReferenceCatalog();
+        if (rejected)
+        {
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+                await CenteredStackPreset.BindAsync(configured, catalog, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+            return;
+        }
+
+        var bound = await CenteredStackPreset.BindAsync(configured, catalog, CancellationToken.None).ConfigureAwait(false);
+        Assert.AreSame(existing, bound.Pipeline.Steps.Single(step => string.Equals(step.Type, alias, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    [TestMethod]
     public void RegisteredStackDispatchAllowanceIsBoundedAndLeavesOrdinaryWindowsAlone()
     {
         var cadence = TimeSpan.FromSeconds(25);

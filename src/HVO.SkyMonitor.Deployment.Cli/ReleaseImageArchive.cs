@@ -57,7 +57,7 @@ internal static partial class ReleaseImageArchive
     /// image (its configuration digest), read from <paramref name="stream"/>. Throws <see cref="InstallerException"/>
     /// naming what disagrees with release.json.
     /// </summary>
-    public static async Task<(ImageInstallationIdentity Image, string? ConfigurationDefaultsLabel)> ReadAsync(
+    public static async Task<(ImageInstallationIdentity Image, ReleaseImageCapabilities Capabilities)> ReadAsync(
         Stream stream,
         ReleaseManifest release,
         ReleaseImage image,
@@ -270,7 +270,7 @@ internal static partial class ReleaseImageArchive
         }
         var identity = CameraAgentImageLabels.Identity(
             "archive", archive.ConfigDigest, archive.ConfigDigest, archive.Platform["linux/".Length..], archive.Sha256, labels);
-        return (identity, CameraAgentImageLabels.Label(labels, CameraAgentImageLabels.ConfigurationDefaultsLabel));
+        return (identity, ReleaseImageCapabilities.Read(labels));
     }
 
     /// <summary>

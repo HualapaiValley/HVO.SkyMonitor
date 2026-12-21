@@ -129,7 +129,8 @@ internal sealed partial class CameraAgentLifecycleManager
 
     private static async Task<ConfigurationTransition?> PlanConfigurationTransitionAsync(
         InstallationPaths paths, InstanceManifest manifest, ImageInstallationIdentity candidate, DockerClient docker,
-        bool rollback, CancellationToken cancellationToken, string? releaseConfigurationDefaults = null, string? stackPreset = null)
+        bool rollback, CancellationToken cancellationToken, ReleaseImageCapabilities? release = null,
+        string? stackPreset = null, bool beforeImport = false)
     {
         if (!rollback)
         {
@@ -142,19 +143,21 @@ internal sealed partial class CameraAgentLifecycleManager
                 // runtime first so the retained rollback target understands both profile forms.
                 if (manifest.Image.ImageId != candidate.ImageId)
                     throw InstallerException.Refused("Upgrade the image first, then repeat the upgrade on the active image with --stack-preset.");
-                await CameraConfiguration.RequireStackSupportAsync(docker, candidate.ImmutableReference, cancellationToken).ConfigureAwait(false);
+                await CameraConfiguration.RequireStackSupportAsync(docker, candidate.ImmutableReference, cancellationToken,
+                    beforeImport ? release : null).ConfigureAwait(false);
                 return Registered(current) ? null : new(current, RegisteredConfiguration(current));
             }
             if (current is not null && Registered(current))
             {
-                await CameraConfiguration.RequireStackSupportAsync(docker, candidate.ImmutableReference, cancellationToken).ConfigureAwait(false);
+                await CameraConfiguration.RequireStackSupportAsync(docker, candidate.ImmutableReference, cancellationToken,
+                    beforeImport ? release : null).ConfigureAwait(false);
                 return null;
             }
             if (current?.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
 
             // Earlier releases keep their existing re-run contract. The beta.4 target declares the
             // current presentation generation, including dynamic Frame Facts preview geometry.
-            var label = releaseConfigurationDefaults;
+            var label = release?.ConfigurationDefaults;
             if (label is null)
             {
                 (_, label) = await docker.TryReadImageLabelAsync(candidate.ImmutableReference, CameraConfigurationDefaults.ImageLabel,

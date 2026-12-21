@@ -137,9 +137,18 @@ internal static class CameraConfiguration
             throw new InstallUsageException("--stack-preset must be centered-registered-stack.");
     }
 
-    internal static async Task RequireStackSupportAsync(DockerClient docker, string image, CancellationToken token)
+    internal static async Task RequireStackSupportAsync(
+        DockerClient docker, string image, CancellationToken token, ReleaseImageCapabilities? beforeImport = null)
     {
-        var (_, preset) = await docker.TryReadImageLabelAsync(image, StackLabel, token).ConfigureAwait(false);
+        // Only a verified release can establish support while the daemon has no image.
+        // A present image must independently declare support, even during a plan.
+        if (beforeImport is not null) RequireStackSupport(beforeImport.StackPreset);
+        var (present, preset) = await docker.TryReadImageLabelAsync(image, StackLabel, token).ConfigureAwait(false);
+        if (present || beforeImport is null) RequireStackSupport(preset);
+    }
+
+    internal static void RequireStackSupport(string? preset)
+    {
         if (preset != CenteredExposureProfile.RegisteredStack)
             throw InstallerException.Refused("Upgrade to a CameraAgent image supporting centered-registered-stack before selecting this preset.");
     }

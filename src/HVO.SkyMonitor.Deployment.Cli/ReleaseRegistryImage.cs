@@ -35,7 +35,7 @@ internal static class ReleaseRegistryImage
     /// <see cref="InstallerException"/> when the registry cannot be read or does not serve the release's image. Reading
     /// pulls nothing, so either way that is a refusal (exit 3, #1315).
     /// </summary>
-    public static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, string? ConfigurationDefaultsLabel)> ReadAsync(
+    public static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, ReleaseImageCapabilities Capabilities)> ReadAsync(
         ReleaseImageSelection release,
         Func<IReadOnlyList<string>, CancellationToken, Task<ProcessResult>> runDocker,
         CancellationToken cancellationToken)
@@ -50,7 +50,7 @@ internal static class ReleaseRegistryImage
         }
     }
 
-    private static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, string? ConfigurationDefaultsLabel)> ReadReleaseImageAsync(
+    private static async Task<(ImageInstallationIdentity Image, ReleaseImageSelection Release, ReleaseImageCapabilities Capabilities)> ReadReleaseImageAsync(
         ReleaseImageSelection release,
         Func<IReadOnlyList<string>, CancellationToken, Task<ProcessResult>> runDocker,
         CancellationToken cancellationToken)
@@ -185,7 +185,7 @@ internal static class ReleaseRegistryImage
             ImageIds = [.. new[] { digest, manifestDigest, configDigest }.Distinct(StringComparer.Ordinal)],
             NativeManifestDigest = manifestDigest
         },
-            CameraAgentImageLabels.Label(labels, CameraAgentImageLabels.ConfigurationDefaultsLabel));
+            ReleaseImageCapabilities.Read(labels));
     }
 
     private static bool Names(string digest, ReadOnlySpan<byte> bytes)
