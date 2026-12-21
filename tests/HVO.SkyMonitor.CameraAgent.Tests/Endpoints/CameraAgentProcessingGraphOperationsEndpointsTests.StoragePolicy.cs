@@ -38,7 +38,7 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
                 ? new { name = "storage-rejected", revision = "1", pipeline = changed, reason = "test" }
                 : new { expectedVersion = before.StateVersion, reason = "test" };
             var (status, body) = await InvokeForBodyAsync(app, endpoint, HttpMethods.Post, request,
-                new RouteValueDictionary { ["revisionId"] = revisionId }).ConfigureAwait(false);
+                new RouteValueDictionary { ["revisionId"] = revisionId }, antiforgeryValidated: true).ConfigureAwait(false);
             Assert.AreEqual(StatusCodes.Status409Conflict, status, body);
             using var problem = JsonDocument.Parse(body);
             Assert.AreEqual(StatusCodes.Status409Conflict, problem.RootElement.GetProperty("status").GetInt32());
@@ -64,7 +64,8 @@ public sealed partial class CameraAgentProcessingGraphOperationsEndpointsTests
             .ThrowsAsync(new ValidationException("private-validation-sentinel"));
         await using var app = CreateApp(operations.Object, Mock.Of<ICameraAgentArtifactService>());
         var (status, body) = await InvokeForBodyAsync(app, "CreateCameraAgentProcessingGraphRevision", HttpMethods.Post,
-            new { name = "test", revision = "1", pipeline = CapturePipelineConfig.Empty }).ConfigureAwait(false);
+            new { name = "test", revision = "1", pipeline = CapturePipelineConfig.Empty },
+            antiforgeryValidated: true).ConfigureAwait(false);
         Assert.AreEqual(StatusCodes.Status422UnprocessableEntity, status);
         Assert.IsFalse(body.Contains("private-validation-sentinel", StringComparison.Ordinal));
     }

@@ -381,6 +381,8 @@ internal static partial class CameraAgentProcessingGraphOperationsEndpoints
         var actor = CameraAgentCredentialAccess.GetOwnerId(context.User);
         if (string.IsNullOrWhiteSpace(actor))
             return Problem(StatusCodes.Status403Forbidden, "The processing graph command is not authorized.");
+        if (!CameraAgentCredentialAccess.IsForgeryProtected(context))
+            return Problem(StatusCodes.Status400BadRequest, "The processing graph command is invalid.");
         var idempotencyKey = context.Request.Headers["Idempotency-Key"].ToString();
         try
         {
