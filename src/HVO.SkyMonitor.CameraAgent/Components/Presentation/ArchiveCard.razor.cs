@@ -13,12 +13,14 @@ namespace HVO.SkyMonitor.CameraAgent.Components.Presentation;
 /// </summary>
 public static class ArchiveCardFacts
 {
-    public static string? CenteredLabel(CenteredViewArchiveBase? view) => view?.Base.Definition.Kind switch
-    {
-        CenteredViewKind.Stack => "Centered registered stack",
-        CenteredViewKind.Single => "Centered single exposure",
-        _ => null
-    };
+    public static string? CenteredLabel(CenteredViewArchiveBase? view, bool unavailable = false) => unavailable
+        ? "Centered view unavailable"
+        : view?.Base.Definition.Kind switch
+        {
+            CenteredViewKind.Stack => "Centered registered stack",
+            CenteredViewKind.Single => "Centered single exposure",
+            _ => null
+        };
 
     public static CameraAgentPresentationSlot? SelectedSlot(CameraAgentCapturePresentation presentation)
     {
@@ -120,7 +122,9 @@ public sealed partial class ArchiveCard : SiteTimeComponent
 
     [Parameter] public CenteredViewArchiveBase? Centered { get; set; }
 
-    private string? PreviewSource => Centered is { } view
+    [Parameter] public bool CenteredUnavailable { get; set; }
+
+    private string? PreviewSource => CenteredUnavailable ? null : Centered is { } view
         ? CenteredViewLinks.Preview(view.Base.BaseId, view.DefaultRevisionId)
         : SelectedSlot?.PreviewUrl?.OriginalString;
 
@@ -139,11 +143,11 @@ public sealed partial class ArchiveCard : SiteTimeComponent
 
     private string CaptureTime => SiteTime.Format(Capture.ExposureStartedUtc, "HH:mm:ss");
 
-    private string ProductClass => Centered is { } view
+    private string ProductClass => CenteredUnavailable ? "unavailable" : Centered is { } view
         ? view.Base.Definition.Kind == CenteredViewKind.Stack ? "registered" : "single"
         : ArchiveCardFacts.ProductClass(Capture, Presentation);
 
-    private string ProductLabel => ArchiveCardFacts.CenteredLabel(Centered) ?? ArchiveCardFacts.ProductLabel(Capture, Presentation);
+    private string ProductLabel => ArchiveCardFacts.CenteredLabel(Centered, CenteredUnavailable) ?? ArchiveCardFacts.ProductLabel(Capture, Presentation);
 
     private int ProvenSourceCount => ArchiveCardFacts.ProvenSourceCount(Capture, Presentation);
 
@@ -161,7 +165,7 @@ public sealed partial class ArchiveCard : SiteTimeComponent
             {
                 return "The preview bytes are unavailable; the capture facts below remain valid.";
             }
-            if (Centered is not null) return null;
+            if (CenteredUnavailable || Centered is not null) return null;
             if (SelectedSlot?.Stage == CameraAgentPresentationStage.Raw)
             {
                 return "Raw evidence only; no displayable calibrated or combined derivative was retained.";
@@ -182,7 +186,7 @@ public sealed partial class ArchiveCard : SiteTimeComponent
         }
     }
 
-    private string SourceLabel => Centered?.Base.Definition is { Kind: CenteredViewKind.Stack } stack
+    private string SourceLabel => CenteredUnavailable ? "Unavailable" : Centered?.Base.Definition is { Kind: CenteredViewKind.Stack } stack
         ? $"{stack.Contributors.Count} frames / reference #{Capture.CaptureSequence}"
         : Centered is null && IsCausal
         ? ProvenSourceCount > 0
@@ -194,6 +198,7 @@ public sealed partial class ArchiveCard : SiteTimeComponent
     {
         get
         {
+            if (CenteredUnavailable) return "Unavailable";
             if (Centered?.Base.Definition is { } definition)
             {
                 var seconds = definition.Contributors.Sum(static contributor =>
@@ -275,6 +280,7 @@ public sealed partial class ArchiveCard : SiteTimeComponent
     {
         get
         {
+            if (CenteredUnavailable) return "Centered view unavailable";
             var reasons = Presentation.Stages.Select(static slot => slot.Reason).ToArray();
             if (reasons.Contains("ProcessingFailed", StringComparer.Ordinal))
             {

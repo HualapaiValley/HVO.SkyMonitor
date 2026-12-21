@@ -13,7 +13,8 @@ internal sealed record CameraAgentArchiveCardLinks(
     string RunUnavailableReason,
     IReadOnlyList<Guid> CandidateIds,
     bool CandidateLinksAvailable,
-    CenteredViewArchiveBase? Centered = null);
+    CenteredViewArchiveBase? Centered = null,
+    bool CenteredUnavailable = false);
 
 internal interface ICameraAgentArchiveCardUiService
 {
@@ -41,16 +42,9 @@ internal sealed class CameraAgentArchiveCardUiService(
         var links = new Dictionary<Guid, CameraAgentArchiveCardLinks>();
         foreach (var captureId in captureIds)
         {
-            CenteredViewArchiveBase? view = null;
-            if (centered is not null && centeredCaptureIds.Contains(captureId))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var retained = await centered.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false);
-                view = retained.Where(entry => entry.Base.Definition.Reference.Capture.CaptureId == captureId &&
-                        entry.Base.Definition.RecomputedFromBaseId is null)
-                    .OrderByDescending(static entry => entry.Base.Definition.Kind == CenteredViewKind.Stack)
-                    .FirstOrDefault();
-            }
+            var (view, unavailable) = centered is not null && centeredCaptureIds.Contains(captureId)
+                ? await ReadCenteredAsync(centered, captureId, cancellationToken).ConfigureAwait(false)
+                : (null, false);
             var run = runs?.GetValueOrDefault(captureId);
             links[captureId] = new(
                 run == Guid.Empty ? null : run,
@@ -58,12 +52,39 @@ internal sealed class CameraAgentArchiveCardUiService(
                     ? "No live pipeline run was recorded for this capture."
                     : "The pipeline run identity is unavailable.",
                 candidates?[captureId].Where(static id => id != Guid.Empty).Distinct().Order().ToArray() ?? [],
-                candidates is not null, view);
+                candidates is not null, view, unavailable);
         }
+        cancellationToken.ThrowIfCancellationRequested();
         // Revocation during the last read must withhold the entire page, including the original capture facts.
         if (!await IsAuthorizedAsync().ConfigureAwait(false)) return Denied();
 
         return OperatorUiResult<IReadOnlyDictionary<Guid, CameraAgentArchiveCardLinks>>.Success(links);
+    }
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "A failed archive lookup withholds only this capture's product. The page still checks authorization.")]
+    private async ValueTask<(CenteredViewArchiveBase? View, bool Unavailable)> ReadCenteredAsync(
+        ICenteredViewLookup lookup, Guid captureId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            var retained = await lookup.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false);
+            var view = retained.Where(entry => entry.Base.Definition.Reference.Capture.CaptureId == captureId &&
+                    entry.Base.Definition.RecomputedFromBaseId is null)
+                .OrderByDescending(static entry => entry.Base.Definition.Kind == CenteredViewKind.Stack)
+                .FirstOrDefault();
+            return (view, false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Could not read the centered archive for capture {CaptureId}. Its Gallery preview is unavailable.", captureId);
+            return (null, true);
+        }
     }
 
     private async Task<bool> IsAuthorizedAsync()

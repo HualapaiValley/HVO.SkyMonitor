@@ -137,7 +137,8 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
         }
         return _page.Items.Where(capture =>
             FormattableString.Invariant($"#{capture.CaptureSequence}").Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            (ArchiveCardFacts.CenteredLabel(CardLinks(capture.CaptureId)?.Centered) ??
+            (ArchiveCardFacts.CenteredLabel(CardLinks(capture.CaptureId)?.Centered,
+                 CardLinks(capture.CaptureId)?.CenteredUnavailable == true) ??
              ArchiveCardFacts.ProductLabel(capture, CardPresentation(capture))).Contains(query, StringComparison.OrdinalIgnoreCase) ||
             capture.RawState.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
     }

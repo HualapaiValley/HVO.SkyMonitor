@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -88,11 +89,38 @@ public sealed class CameraAgentArchiveCardUiServiceTests
         fixture.Transients.VerifyNoOtherCalls();
     }
 
+    [TestMethod]
+    public async Task CancellationDuringCenteredLookupStopsThePageAsync()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var fixture = new Fixture();
+        var ids = new[] { Guid.NewGuid() };
+        fixture.SetupBatches(ids);
+        fixture.Centered.Setup(service => service.ReadArchiveAsync(ids[0], cancellation.Token))
+            .Callback(cancellation.Cancel).ThrowsAsync(new OperationCanceledException(cancellation.Token));
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+            await fixture.Service.GetLinksAsync(ids, ids.ToHashSet(), cancellation.Token).ConfigureAwait(false)).ConfigureAwait(false);
+        Assert.AreEqual(cancellation.Token, error.CancellationToken);
+    }
+
     internal sealed class Fixture
     {
         internal Mock<IProcessingGraphOperations> Processing { get; } = new(MockBehavior.Strict);
         internal Mock<ITransientRuntimeManagement> Transients { get; } = new(MockBehavior.Strict);
         internal ICameraAgentArchiveCardUiService Service { get; }
+
+        internal Mock<ICenteredViewLookup> Centered { get; } = new(MockBehavior.Strict);
+        internal int AuthorizationReads { get; private set; }
+        internal bool Revoked { get; set; }
+
+        internal void SetupBatches(Guid[] ids)
+        {
+            Processing.Setup(service => service.ReadLiveExecutionIdsAsync(ids, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(ids.ToDictionary(static id => id, static _ => Guid.NewGuid()));
+            Transients.Setup(service => service.ReadCaptureCandidateIdsAsync(ids, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(ids.ToLookup(static id => id, static _ => Guid.NewGuid()));
+        }
 
         internal Fixture(int denyOnRead = 0)
         {
@@ -100,11 +128,10 @@ public sealed class CameraAgentArchiveCardUiServiceTests
             var authentication = new Mock<AuthenticationStateProvider>();
             authentication.Setup(service => service.GetAuthenticationStateAsync()).ReturnsAsync(new AuthenticationState(principal));
             var authorization = new Mock<IAuthorizationService>(MockBehavior.Strict);
-            var reads = 0;
             authorization.Setup(service => service.AuthorizeAsync(principal, null, CameraAgentAuthorizationPolicyNames.OperationsReadV1))
-                .ReturnsAsync(() => ++reads == denyOnRead ? AuthorizationResult.Failed() : AuthorizationResult.Success());
+                .ReturnsAsync(() => ++AuthorizationReads == denyOnRead || Revoked ? AuthorizationResult.Failed() : AuthorizationResult.Success());
             Service = new CameraAgentArchiveCardUiService(Processing.Object, Transients.Object,
-                authentication.Object, authorization.Object, NullLogger<CameraAgentArchiveCardUiService>.Instance);
+                authentication.Object, authorization.Object, NullLogger<CameraAgentArchiveCardUiService>.Instance, Centered.Object);
         }
     }
 }

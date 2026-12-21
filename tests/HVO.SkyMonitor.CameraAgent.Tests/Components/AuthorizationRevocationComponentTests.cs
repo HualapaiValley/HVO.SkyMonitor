@@ -2,6 +2,7 @@ using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
@@ -14,6 +15,30 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "bUnit InvokeAsync must retain its renderer synchronization context.")]
 public sealed class AuthorizationRevocationComponentTests
 {
+    [TestMethod]
+    public void RevocationDuringFailedCenteredReadWithholdsTheWholeGallery()
+    {
+        using var context = new BunitContext();
+        var service = Configure(context);
+        var captures = GalleryPageTests.MixedPage();
+        var fixture = new CameraAgentArchiveCardUiServiceTests.Fixture();
+        fixture.SetupBatches(captures.Select(static capture => capture.CaptureId).ToArray());
+        fixture.Centered.Setup(service => service.ReadArchiveAsync(captures[24].CaptureId, It.IsAny<CancellationToken>()))
+            .Callback(() => fixture.Revoked = true).ThrowsAsync(new IOException("archive unavailable"));
+        context.Services.AddSingleton(fixture.Service);
+        service.GalleryHandler = (_, _) => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentGalleryPage>.Success(new(captures, null)));
+
+        var cut = context.Render<GalleryPage>();
+        cut.WaitForAssertion(() =>
+        {
+            AssertAccessDenied(context);
+            Assert.AreEqual(3, fixture.AuthorizationReads);
+            Assert.IsEmpty(cut.FindAll(".capture-card"));
+            Assert.IsFalse(cut.Markup.Contains("Capture #", StringComparison.Ordinal));
+        });
+    }
+
     [TestMethod]
     public async Task LiveRefreshClearsOperationsGallerySystemAndQuarantineData()
     {

@@ -212,12 +212,12 @@ internal sealed partial class CameraAgentInstaller
             {
                 if (request.DryRun)
                     throw InstallerException.Refused("Cannot verify centered-registered-stack support. Load the image locally or supply a verified release before planning.");
-                _ = await docker.PrepareImageAsync(request, allowMutation: true, release: null, cancellationToken)
-                    .ConfigureAwait(false);
+                await docker.PrepareDirectStackImageAsync(request, cancellationToken).ConfigureAwait(false);
                 imageImported = true;
             }
         }
-        if (silo && retained is not { Completed: true })
+        // An uncached direct stack image was checked inside the import's cleanup scope.
+        if (silo && retained is not { Completed: true } && (!imageImported || acquiredImage is not null))
         {
             // The CameraAgent image must honor the installer's first-boot pause. A release's image is checked here, once
             // imported and before anything is claimed; an image Docker does not hold yet is checked by the image phase.

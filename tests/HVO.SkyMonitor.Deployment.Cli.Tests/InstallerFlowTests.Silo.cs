@@ -19,6 +19,125 @@ public sealed partial class InstallerFlowTests
 {
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task RegisteredStackDirectArchiveRefusesExactUnsupportedConfigWithoutLoading()
+    {
+        var bundle = RequireCatalogBundle();
+        using var release = ReleaseFixture.Create();
+        var platform = $"linux/{ReleaseAcquirer.HostImageArchitecture()}";
+        var imageId = release.ConfigDigest(platform);
+        var archive = release.ArchivePath(platform);
+        var instanceId = Guid.NewGuid();
+        var root = Path.Combine(release.Folder, "product");
+        var request = SiloRequest(root, bundle, instanceId) with
+        {
+            ImageReference = imageId,
+            ImageArchive = archive,
+            ImageArchiveSha256 = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(archive))),
+            StackPreset = "centered-registered-stack"
+        };
+        using var runner = new SiloInstallerRunner(imageId, root, instanceId, uncachedDigest: imageId);
+
+        var error = await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentInstaller.InstallAsync(
+            request, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, CancellationToken.None,
+            portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment()));
+
+        Assert.IsTrue(error.IsRefusal, error.Message);
+        StringAssert.Contains(error.Message, "centered-registered-stack", StringComparison.Ordinal);
+        Assert.IsEmpty(runner.Mutations);
+        Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false, false, "absent", 3)]
+    [DataRow(false, true, "absent", 3)]
+    [DataRow(true, false, "absent", 3)]
+    [DataRow(true, true, "absent", 3)]
+    [DataRow(false, false, "present", 3)]
+    [DataRow(true, true, "present", 3)]
+    [DataRow(false, true, "dangling", 1)]
+    [DataRow(false, false, "remove-fails", 1)]
+    [DataRow(true, true, "remove-fails", 1)]
+    [DataRow(false, true, "still-held", 1)]
+    [DataRow(true, false, "listing-fails", 1)]
+    [DataRow(false, true, "cancel", 130)]
+    [DataRow(true, false, "cancel", 130)]
+    public async Task RegisteredStackDirectImportRestoresDockerBeforeRefusal(bool archive, bool json, string scenario, int expectedExit)
+    {
+        var bundle = RequireCatalogBundle();
+        var workspace = Directory.CreateTempSubdirectory("hvo-stack-");
+        var root = Path.Combine(workspace.FullName, "product");
+        var instanceId = Guid.NewGuid();
+        var digest = $"example.test/cameraagent@sha256:{new string('e', 64)}";
+        var reference = archive ? SiloCameraAgentImage : digest;
+        var path = Path.Combine(workspace.FullName, "camera.tar");
+        using var cancellation = new CancellationTokenSource();
+        using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId, uncachedDigest: digest,
+            cancelDuringImport: scenario == "cancel" ? cancellation : null)
+        { CleanupScenario = scenario };
+        var originalError = Console.Error;
+        using var error = new StringWriter();
+        try
+        {
+            if (scenario == "present") runner.Held.UnionWith([SiloCameraAgentImage, reference]);
+            if (scenario == "dangling") runner.Held.Add(SiloCameraAgentImage);
+            var before = runner.Held.ToArray();
+            byte[] bytes = [1, 2, 3];
+            if (archive) await File.WriteAllBytesAsync(path, bytes);
+            var request = SiloRequest(root, bundle, instanceId) with
+            {
+                ImageReference = reference,
+                ImageArchive = archive ? path : null,
+                ImageArchiveSha256 = archive ? Convert.ToHexStringLower(SHA256.HashData(bytes)) : null,
+                StackPreset = "centered-registered-stack",
+                Json = json
+            };
+            var services = ProgramServices.Production with
+            {
+                Parse = _ => new InstallDeploymentCommand(request),
+                Install = (install, token) => CameraAgentInstaller.InstallAsync(
+                    install, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, token,
+                    portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment()),
+                Wizard = null
+            };
+            Console.SetError(error);
+            var exit = await Program.RunAsync(["cameraagent", "install"], services, cancellation.Token);
+            var diagnostic = error.ToString();
+            Assert.AreEqual(expectedExit, exit, diagnostic);
+            Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
+            Assert.IsFalse(File.Exists(runner.Paths.StatePath));
+            if (json)
+            {
+                using var report = JsonDocument.Parse(diagnostic);
+                Assert.AreEqual(exit switch { 3 => "refused", 130 => "canceled", _ => "installation-failed" },
+                    report.RootElement.GetProperty("errorCode").GetString());
+            }
+            Assert.AreEqual(!json && exit == 3, diagnostic.Contains("Nothing was changed.", StringComparison.Ordinal));
+            if (exit == 1)
+                StringAssert.Contains(diagnostic, "remov", StringComparison.OrdinalIgnoreCase);
+            else
+                CollectionAssert.AreEquivalent(before, runner.Held.ToArray());
+            if (scenario == "dangling")
+            {
+                CollectionAssert.Contains(runner.Held.ToArray(), SiloCameraAgentImage);
+                Assert.AreEqual($"image pull {digest}", runner.Mutations.Single());
+            }
+            else if (scenario == "present") Assert.IsEmpty(runner.Mutations);
+            else
+            {
+                StringAssert.StartsWith(runner.Mutations[0], archive ? "image load " : "image pull ", StringComparison.Ordinal);
+                Assert.AreEqual($"image rm {reference}", runner.Mutations[1]);
+            }
+        }
+        finally
+        {
+            Console.SetError(originalError);
+            DeleteRoot(workspace.FullName);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow(true, false)]
     [DataRow(false, false)]
     [DataRow(true, true)]
@@ -49,7 +168,7 @@ public sealed partial class InstallerFlowTests
             Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot));
             Assert.IsTrue(error.IsRefusal);
             if (needsPull && !dryRun)
-                Assert.AreEqual($"image pull {digest}", runner.Mutations.Single());
+                CollectionAssert.AreEqual(new[] { $"image pull {digest}", $"image rm {digest}" }, runner.Mutations);
             else
                 Assert.IsEmpty(runner.Mutations);
             Assert.AreEqual(InstallationOutcome.Installed, (await Install(request)).Outcome);
@@ -544,7 +663,7 @@ public sealed partial class InstallerFlowTests
         /// <param name="firstBootContract">The CameraAgent image's first-boot contract label, or none.</param>
         public SiloInstallerRunner(string imageId, string root, Guid instanceId,
             string? firstBootContract = SiloInstallation.FirstBootContract, string daemonArchitecture = "amd64",
-            string? uncachedDigest = null)
+            string? uncachedDigest = null, CancellationTokenSource? cancelDuringImport = null)
         {
             Paths = InstallationPaths.Create(root, instanceId, ProductionCatalog.DefaultCatalogId);
             var labels = new Dictionary<string, string>(ReleaseFixture.ContractLabels)
@@ -555,6 +674,7 @@ public sealed partial class InstallerFlowTests
             inner = new InstallerProcessRunner(imageId, root, instanceId)
             {
                 Labels = labels,
+                CancelDuringImport = cancelDuringImport,
                 Held = uncachedDigest is null ? null : [],
                 RepoDigests = uncachedDigest is null ? [] : [uncachedDigest],
                 DockerInfo = SupportedDockerInfo.Replace("\"amd64\"", $"\"{daemonArchitecture}\"", StringComparison.Ordinal)
@@ -573,6 +693,8 @@ public sealed partial class InstallerFlowTests
         /// <summary>The Docker state the Silo checks see, which a test may add other containers and volumes to.</summary>
         public SiloHarness Silo => silo;
 
+        public HashSet<string> Held => inner.Held!;
+        public string? CleanupScenario { get; init; }
         public List<string[]> Calls { get; } = [];
         public List<string> Mutations { get; } = [];
         public List<string> Events { get; } = [];
@@ -609,6 +731,15 @@ public sealed partial class InstallerFlowTests
                 return CachedSiloImage is { } cached && cached.Id == image
                     ? ScriptedDocker.Ok(new JsonArray(SiloImage(cached.Id, cached.Platform)))
                     : ScriptedDocker.NoSuch("image", image);
+            if (inner.Held is not null && args is ["image", "pull" or "load" or "rm" or "ls", ..])
+            {
+                if (args[1] != "ls") Mutations.Add(string.Join(' ', args));
+                if (args[1] == "rm" && CleanupScenario is "remove-fails" or "still-held")
+                    return new ProcessResult(CleanupScenario == "remove-fails" ? 1 : 0, string.Empty, "busy");
+                if (args[1] == "ls" && CleanupScenario == "listing-fails" && inner.Removed.Count > 0)
+                    return new ProcessResult(1, string.Empty, "unavailable");
+                return await inner.RunAsync(fileName, args, cancellationToken);
+            }
             if (args is ["image", "load", "--input", var archivePath])
             {
                 Mutations.Add(string.Join(' ', args));

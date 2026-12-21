@@ -1,3 +1,4 @@
+using System.Formats.Tar;
 using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.Deployment.Contracts;
@@ -123,6 +124,67 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
     }
 
     /// <summary>
+    /// Checks an uncached, operator-supplied stack image before claiming the instance. A failed inspect alone
+    /// cannot prove absence. Snapshot Docker's names and IDs before import and only undo names attributable
+    /// to this pull or load. A refusal requires a successful removal and the original listing back.
+    /// </summary>
+    public async Task PrepareDirectStackImageAsync(InstallRequest request, CancellationToken cancellationToken)
+    {
+        var before = await ListImagesAsync(cancellationToken).ConfigureAwait(false);
+        if (before.Any(image => image.Shows(request.ImageReference)))
+            throw new InstallerException("Docker lists the requested CameraAgent image but could not inspect it. Check the local image before retrying.");
+
+        var imports = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            await PrepareImageCoreAsync(request, allowMutation: true, release: null, cancellationToken, imports)
+                .ConfigureAwait(false);
+            if (request.StorageLayout == CameraAgentStorageLayout.Silo)
+                await SiloInstallation.EnsureFirstBootCapableAsync(this, request.ImageReference, required: true, cancellationToken)
+                    .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch (Exception cause) when (imports.Count != 0)
+        {
+            await UndoDirectImportAsync(before, imports, cause).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task UndoDirectImportAsync(
+        IReadOnlyList<ListedImage> before, HashSet<string> imports, Exception cause)
+    {
+        try
+        {
+            // An interrupted import may have completed without returning its output. Never infer ownership of
+            // unrelated images from the difference between listings, or remove a preexisting name or ID.
+            var held = await ListImagesAsync(CancellationToken.None).ConfigureAwait(false);
+            var failed = false;
+            foreach (var name in imports)
+            {
+                if (before.Any(image => image.Shows(name)) || !held.Any(image => image.Shows(name))) continue;
+                // Removing the last reference can delete a previously dangling image. Leave it for the
+                // operator if we cannot untag safely. The final comparison will report the changed state.
+                if (held.Any(image => image.Shows(name) && before.Any(original =>
+                    original.Id == image.Id && original.Repository == "<none>"))) continue;
+                var result = await RunDockerRawAsync(["image", "rm", name], CancellationToken.None).ConfigureAwait(false);
+                failed |= result.ExitCode != 0;
+            }
+            var after = await ListImagesAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!failed && before.ToHashSet().SetEquals(after)) return;
+        }
+        catch (Exception cleanup) when (cleanup is not OutOfMemoryException)
+        {
+            throw new InstallerException(
+                $"Could not verify removal of the direct CameraAgent image after import ({Redaction.SafeDiagnostic(cleanup.Message)}). Check 'docker image ls --all --digests' before retrying.",
+                cause);
+        }
+        throw new InstallerException(
+            "Docker could not cleanly remove the direct CameraAgent image and restore the original image listing. Check 'docker image ls --all --digests' before retrying.",
+            cause);
+    }
+
+    /// <summary>
     /// Imports a release's image, loading its offline archive or pulling it by the digest release.json names, and checks
     /// what Docker then holds with <paramref name="validate"/> as well as against the release, before anything else is
     /// changed for it. Whatever this import added is removed again when the image is refused, when Docker fails, or when
@@ -197,15 +259,20 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
     /// </summary>
     private async Task<IReadOnlyList<string>> HeldAsync(IReadOnlyList<string> names)
     {
+        var images = await ListImagesAsync(CancellationToken.None).ConfigureAwait(false);
+        return [.. names.Where(name => images.Any(image => image.Shows(name)))];
+    }
+
+    private async Task<IReadOnlyList<ListedImage>> ListImagesAsync(CancellationToken cancellationToken)
+    {
         var listing = await RunDockerRawAsync(
-                ["image", "ls", "--all", "--digests", "--no-trunc", "--format", "{{json .}}"], CancellationToken.None)
+                ["image", "ls", "--all", "--digests", "--no-trunc", "--format", "{{json .}}"], cancellationToken)
             .ConfigureAwait(false);
         if (listing.ExitCode != 0)
         {
             throw new InstallerException("Docker could not list its images.");
         }
-        var images = ParseImageListing(listing.StandardOutput);
-        return [.. names.Where(name => images.Any(image => image.Shows(name)))];
+        return ParseImageListing(listing.StandardOutput);
     }
 
     private static readonly System.Buffers.SearchValues<char> LowerHexDigits = System.Buffers.SearchValues.Create("0123456789abcdef");
@@ -334,7 +401,8 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         InstallRequest request,
         bool allowMutation,
         ReleaseImageSelection? release,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        HashSet<string>? directImports = null)
     {
         var identity = await ReadDaemonIdentityAsync(cancellationToken).ConfigureAwait(false);
         var architecture = identity.Architecture;
@@ -353,14 +421,18 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
             }
             if (allowMutation)
             {
+                if (directImports is not null && request.ImageReference.StartsWith("sha256:", StringComparison.Ordinal))
+                    await CheckDirectArchiveConfigAsync(archive, request.ImageReference[7..], cancellationToken).ConfigureAwait(false);
                 var descriptorPath = $"/proc/{Environment.ProcessId}/fd/{archive.SafeFileHandle.DangerousGetHandle().ToInt64()}";
+                directImports?.Add(request.ImageReference);
                 var load = await RunDockerAsync(["image", "load", "--input", descriptorPath], cancellationToken)
                     .ConfigureAwait(false);
-                loadedImageIds = await ReadLoadedImageIdsAsync(load.StandardOutput, cancellationToken).ConfigureAwait(false);
+                loadedImageIds = await ReadLoadedImageIdsAsync(load.StandardOutput, directImports, cancellationToken).ConfigureAwait(false);
             }
         }
         else if (allowMutation && !request.NoDownload && request.ImageReference.Contains('@', StringComparison.Ordinal))
         {
+            directImports?.Add(request.ImageReference);
             await RunDockerAsync(["image", "pull", request.ImageReference], cancellationToken).ConfigureAwait(false);
         }
 
@@ -543,7 +615,39 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         return result.ExitCode == 0 ? result : null;
     }
 
-    private async Task<HashSet<string>> ReadLoadedImageIdsAsync(string output, CancellationToken cancellationToken)
+    // An uncompressed docker save archive can name the exact requested config by its SHA-256. Only that
+    // content can justify an early refusal. Other formats and manifest IDs still require Docker inspection.
+    private static async Task CheckDirectArchiveConfigAsync(Stream archive, string hex, CancellationToken cancellationToken)
+    {
+        archive.Position = 0;
+        try
+        {
+            await using var reader = new TarReader(archive, leaveOpen: true);
+            while (await reader.GetNextEntryAsync(copyData: false, cancellationToken).ConfigureAwait(false) is { } entry)
+            {
+                if ((entry.Name != $"blobs/sha256/{hex}" && entry.Name != $"{hex}.json") ||
+                    entry.Length > 4 * 1024 * 1024 || entry.DataStream is not { } data) continue;
+                var bytes = new byte[entry.Length];
+                await data.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+                if (Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)) != hex) return;
+                using var document = JsonDocument.Parse(bytes);
+                var root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("architecture", out _) &&
+                    root.TryGetProperty("config", out var config) && config.ValueKind == JsonValueKind.Object)
+                {
+                    config.TryGetProperty("Labels", out var labels);
+                    CameraConfiguration.RequireStackSupport(CameraAgentImageLabels.Label(labels, CameraConfiguration.StackLabel));
+                }
+                return;
+            }
+        }
+        catch (Exception exception) when (exception is InvalidDataException or FormatException or EndOfStreamException or JsonException)
+        {
+            // Docker also accepts compressed archives. It still checks the immutable ID and labels after load.
+        }
+    }
+
+    private async Task<HashSet<string>> ReadLoadedImageIdsAsync(string output, HashSet<string>? directImports, CancellationToken cancellationToken)
     {
         var references = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(static line => line.StartsWith("Loaded image: ", StringComparison.Ordinal)
@@ -559,6 +663,12 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
             throw new InstallerException("Docker did not report an image loaded from the archive.");
         }
 
+        // Once Docker reports the names it loaded, remove by those names, not by an ID that may have aliases.
+        if (directImports is not null)
+        {
+            directImports.Clear();
+            foreach (var reference in references) directImports.Add(reference!);
+        }
         var imageIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var reference in references)
         {

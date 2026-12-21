@@ -121,6 +121,7 @@
                              DetailUrl="@DetailUrl(capture.CaptureId)"
                              RunUrl="@RunUrl(capture.CaptureId)"
                              RunUnavailableReason="@(CardLinks(capture.CaptureId)?.RunUnavailableReason ?? "The pipeline run identity is unavailable.")"
+                             CenteredUnavailable="@(CardLinks(capture.CaptureId)?.CenteredUnavailable == true)"
                              Centered="@CardLinks(capture.CaptureId)?.Centered"
                              CandidateIds="@(CardLinks(capture.CaptureId)?.CandidateIds ?? [])" />
             }
