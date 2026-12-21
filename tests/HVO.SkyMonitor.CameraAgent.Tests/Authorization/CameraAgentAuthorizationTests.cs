@@ -22,7 +22,11 @@ public sealed class CameraAgentAuthorizationTests
 
     [TestMethod]
     [DataRow("before", false, false)]
+    [DataRow("scope", false, false)]
     [DataRow("scope", true, false)]
+    [DataRow("release", true, false)]
+    [DataRow("release", true, true)]
+    [DataRow("revoked", false, false)]
     [DataRow("lookup", true, false)]
     [DataRow("stamp", true, false)]
     [DataRow("lookup", false, false)]
@@ -48,7 +52,8 @@ public sealed class CameraAgentAuthorizationTests
         var user = new ApplicationUser { IsSiteOwner = true, NormalizedEmail = ConfiguredEmail.ToUpperInvariant() };
         var manager = CreateUserManager();
         manager.Setup(value => value.FindByIdAsync("owner")).Callback(() => Reach("lookup")).ReturnsAsync(user);
-        manager.Setup(value => value.GetSecurityStampAsync(user)).Callback(() => Reach("stamp")).ReturnsAsync("durable-stamp");
+        manager.Setup(value => value.GetSecurityStampAsync(user)).Callback(() => Reach("stamp"))
+            .ReturnsAsync(stage == "revoked" ? "changed" : "durable-stamp");
         using var provider = new ServiceCollection()
             .AddSingleton(lifetime.Object)
             .AddSingleton(manager.Object)
@@ -65,6 +70,7 @@ public sealed class CameraAgentAuthorizationTests
         var context = new AuthorizationHandlerContext([SiteOwnerRequirement.ReadyOwner],
             new ClaimsPrincipal(CanonicalIdentity("owner")), null);
         Reach("before");
+        Reach("revoked");
         if (live && dispose)
         {
             Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
@@ -74,10 +80,10 @@ public sealed class CameraAgentAuthorizationTests
         {
             await handler.HandleAsync(context).ConfigureAwait(false);
         }
-        Assert.AreEqual(stage == "healthy", context.HasSucceeded);
-        factory.Verify(value => value.CreateScope(), stage == "before" ? Times.Never : Times.Once);
+        Assert.AreEqual(!dispose && stage != "revoked", context.HasSucceeded);
+        factory.Verify(value => value.CreateScope(), Times.Once);
         manager.Verify(value => value.GetSecurityStampAsync(user),
-            stage is "before" or "scope" or "lookup" ? Times.Never : Times.Once);
+            dispose && stage is ("scope" or "lookup") ? Times.Never : Times.Once);
     }
 
     [TestMethod]
