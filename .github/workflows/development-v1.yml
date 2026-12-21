@@ -192,6 +192,12 @@ jobs:
       merge_group_run_id: ${{ steps.companions.outputs.run_id }}
       distribution_unit_only: ${{ steps.companions.outputs.distribution_unit_only }}
     steps:
+      - name: Refuse pull requests from outside this repository
+        if: startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo '::error::CI requires a pull request from this repository. Self-hosted jobs are disabled.'
+          exit 1
+
       - name: Require companion validation
         id: companions
         env:
@@ -327,7 +333,7 @@ jobs:
     name: Development v1 / Build and Unit
     needs: preflight
     # Preflight validates authorized skips. Implicit success() can still skip this job when an ancestor is skipped.
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}
+    if: ${{ (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}
     runs-on: ${{ fromJSON(github.event_name == 'push' && needs.preflight.outputs.merge_group_run_id != '' && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64", "hvo-skymonitor-build"]') }}
     timeout-minutes: 22
     env:
