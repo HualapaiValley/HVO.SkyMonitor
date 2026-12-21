@@ -714,6 +714,10 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         CancellationToken cancellationToken)
         => _store.ReadExecutionDetailAsync(executionId, cancellationToken);
 
+    public ValueTask<IReadOnlyDictionary<Guid, Guid>> ReadLiveExecutionIdsAsync(
+        IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken)
+        => _store.ReadLiveExecutionIdsAsync(captureIds, cancellationToken);
+
     public ValueTask<Guid?> ReadLiveExecutionIdAsync(Guid captureId, CancellationToken cancellationToken)
         => _store.ReadLiveExecutionIdAsync(captureId, cancellationToken);
 

@@ -123,12 +123,15 @@ public sealed class AuthorizationRevocationComponentTests
 
     private static TestOperatorUiService Configure(BunitContext context)
     {
+        context.JSInterop.SetupModule("./Components/Pages/GalleryPage.razor.js")
+            .SetupVoid("reportFailedPreviews", _ => true).SetVoidResult();
         RetainedPreviewImageTestSupport.Configure(context);
         var service = new TestOperatorUiService();
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
         var cards = new Mock<ICameraAgentArchiveCardUiService>();
-        cards.Setup(card => card.GetLinksAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CameraAgentArchiveCardLinks(null, "Run not recorded", [], false));
+        cards.Setup(card => card.GetLinksAsync(It.IsAny<IReadOnlyList<Guid>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(OperatorUiResult<IReadOnlyDictionary<Guid, CameraAgentArchiveCardLinks>>.Success(
+                new Dictionary<Guid, CameraAgentArchiveCardLinks>()));
         context.Services.AddSingleton(cards.Object);
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService());
         context.Services.AddSingleton<ICameraAgentCapturePresentationProjector>(service);

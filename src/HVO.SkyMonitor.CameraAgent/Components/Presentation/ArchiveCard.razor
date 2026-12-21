@@ -9,7 +9,8 @@
     <a class="capture-image product-@ProductClass" href="@DetailUrl" aria-label="@ImageLinkLabel">
         @if (SelectedSlot?.PreviewUrl is { } previewUrl && !PreviewFailed)
         {
-            <RetainedPreviewImage Source="@previewUrl.OriginalString" Alt="@ImageAlt" OnFailure="MarkPreviewFailed" />
+            <img @key="previewUrl" src="@previewUrl.OriginalString" alt="@ImageAlt" loading="lazy" decoding="async"
+                 @onerror="() => MarkPreviewFailed(previewUrl.OriginalString)" />
         }
         else
         {

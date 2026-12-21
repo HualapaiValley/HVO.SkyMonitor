@@ -1956,6 +1956,13 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual(lease.Context.Execution.ExecutionId,
                 await operations.ReadLiveExecutionIdAsync(receipt.Manifest.Descriptor.Capture.CaptureId, CancellationToken.None).ConfigureAwait(false));
             Assert.IsNull(await operations.ReadLiveExecutionIdAsync(Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false));
+            var captureId = receipt.Manifest.Descriptor.Capture.CaptureId;
+            var liveRuns = await operations.ReadLiveExecutionIdsAsync(
+                [captureId, Guid.NewGuid(), captureId], CancellationToken.None).ConfigureAwait(false);
+            Assert.HasCount(1, liveRuns);
+            Assert.AreEqual(lease.Context.Execution.ExecutionId, liveRuns[captureId]);
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+                await operations.ReadLiveExecutionIdsAsync(new Guid[101], CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
             var artifactId = staged.Nodes.Single().Outputs.Single().ArtifactId;
 
             await Assert.ThrowsExactlyAsync<CaptureLaneLeaseLostException>(async () =>

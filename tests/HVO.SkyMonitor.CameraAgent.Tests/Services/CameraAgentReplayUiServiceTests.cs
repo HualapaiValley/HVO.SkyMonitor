@@ -353,6 +353,10 @@ public sealed class CameraAgentReplayUiServiceTests
             => ValueTask.FromResult<ProcessingGraphExecutionState?>(
                 Execution(ProcessingGraphExecutionStatus.Running));
 
+        public ValueTask<IReadOnlyDictionary<Guid, Guid>> ReadLiveExecutionIdsAsync(
+            IReadOnlyList<Guid> captureIds, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
         public ValueTask<Guid?> ReadLiveExecutionIdAsync(Guid captureId, CancellationToken cancellationToken)
             => ValueTask.FromResult<Guid?>(null);
 
