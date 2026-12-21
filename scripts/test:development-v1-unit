@@ -141,8 +141,8 @@ class UnitContractTests(unittest.TestCase):
                 for reason, methods in reasons.items():
                     for method, displays in methods.items():
                         rows[owner.rpartition(".")[0]].extend((f"{owner}.{method}", d, reason) for d in displays)
-            self.assertEqual(len(rows[cli]), 258)
-            self.assertEqual(sum(map(len, rows.values())), 262)
+            self.assertEqual(len(rows[cli]), 295)
+            self.assertEqual(sum(map(len, rows.values())), 299)
             verify_rows()
             with patch.dict(os.environ, HVO_PRODUCTION_CATALOG_BUNDLE="/bundle"), \
                     self.assertRaisesRegex(ValueError, "unapproved unit NotExecuted"):
