@@ -46,6 +46,63 @@ public sealed class CameraAgentKestrelFixtureRootTests
         Assert.AreEqual(evidence, Path.GetDirectoryName(CameraAgentKestrelFixture.ChooseRoot(evidence, "/short", "/short")));
     }
 
+    /// <summary>A generated scratch directory reserves its own name, the fixture root and the socket.</summary>
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [DataRow("warm-", 't', 38, true)]
+    [DataRow("join-", 't', 38, true)]
+    [DataRow("warm-", 't', 39, false)]
+    [DataRow("join-", 't', 40, false)]
+    [DataRow("warm-", 't', 136, false)]
+    [DataRow("warm-", '\u00e9', 19, true)]
+    [DataRow("warm-", '\u00e9', 20, false)]
+    public void AGeneratedScratchDirectoryFitsOnlyWithRoomForItsNestedSocket(string prefix, char fill, int count, bool fits)
+    {
+        var temporary = "/" + new string(fill, count);
+        var nested = CameraAgentKestrelFixture.ChooseRoot($"{temporary}/{prefix}XXXXXX", temporary, temporary);
+
+        Assert.AreEqual(fits, CameraAgentKestrelFixture.ScratchDirectoryFits(prefix, temporary));
+        Assert.AreEqual(fits, CameraAgentKestrelFixture.ScratchDirectoryFits(prefix, temporary + "/"));
+        Assert.AreEqual(fits, Encoding.UTF8.GetByteCount(nested + "/identity/owner.sock") <= CameraAgentKestrelFixture.MaximumSocketPathBytes);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public void ScratchDirectoriesArePrivateKeepTheFixtureInsideAndCanBeRemoved()
+    {
+        var fallback = CameraAgentKestrelFixture.CreateFallbackScratchDirectory("warm-");
+        try
+        {
+            Assert.AreEqual("/tmp", fallback.Parent!.FullName);
+            AssertScratch(fallback);
+        }
+        finally
+        {
+            fallback.Delete(recursive: true);
+        }
+        Assert.IsFalse(Directory.Exists(fallback.FullName));
+
+        var scratch = CameraAgentKestrelFixture.CreateScratchDirectory("join-");
+        try
+        {
+            AssertScratch(scratch);
+        }
+        finally
+        {
+            scratch.Delete(recursive: true);
+        }
+        Assert.IsFalse(Directory.Exists(scratch.FullName));
+
+        static void AssertScratch(DirectoryInfo directory)
+        {
+            Assert.IsTrue(directory.Exists);
+            Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, directory.UnixFileMode);
+            Assert.IsEmpty(directory.EnumerateFileSystemInfos().ToArray());
+            var temporary = Path.GetTempPath();
+            AssertRoot(CameraAgentKestrelFixture.ChooseRoot(directory.FullName, temporary, temporary), directory.FullName, "iv-");
+        }
+    }
+
     private static void AssertRoot(string root, string parent, string prefix)
     {
         Assert.AreEqual(parent, Path.GetDirectoryName(root));

@@ -98,22 +98,41 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
             scratchRoot is null ? $"hvo-cameraagent-browser-{id}" : $"iv-{id}");
         if (OperatingSystem.IsWindows() || Fits(root)) return root;
         root = Path.Combine(scratchRoot ?? defaultRoot, $"iv-{id}");
-        var callerChosen = scratchRoot is not null && !string.Equals(
-            Path.TrimEndingDirectorySeparator(scratchRoot), Path.TrimEndingDirectorySeparator(temporaryPath),
-            StringComparison.Ordinal);
-        return callerChosen || Fits(root) ? root : Path.Combine("/tmp", $"iv-{id}");
-
-        static bool Fits(string candidate) => Encoding.UTF8.GetByteCount(SocketPath(candidate)) <= MaximumSocketPathBytes;
+        var callerChosen = scratchRoot is not null && !IsTemporaryPath(scratchRoot, temporaryPath);
+        return callerChosen || Fits(root) ? root : Path.Combine(ShortTemporaryRoot, $"iv-{id}");
     }
+
+    /// <summary>
+    /// Creates a private scratch directory for a test that passes it as the scratch root, so that the fixture stays
+    /// inside the directory the test observes. It moves to /tmp when a fixture root and its socket would not fit in it.
+    /// The caller deletes it.
+    /// </summary>
+    internal static DirectoryInfo CreateScratchDirectory(string prefix)
+        => ScratchDirectoryFits(prefix, Path.GetTempPath())
+            ? Directory.CreateTempSubdirectory(prefix)
+            : CreateFallbackScratchDirectory(prefix);
+
+    /// <summary>Whether a generated subdirectory of the temporary path leaves room for a fixture root and its socket.</summary>
+    internal static bool ScratchDirectoryFits(string prefix, string temporaryPath)
+        // CreateTempSubdirectory appends six characters.
+        => OperatingSystem.IsWindows() || Fits(Path.Combine(temporaryPath, prefix + "XXXXXX", $"iv-{Guid.Empty:N}"));
+
+    internal static DirectoryInfo CreateFallbackScratchDirectory(string prefix)
+        => CreatePrivateDirectory(Path.Combine(ShortTemporaryRoot, $"{prefix}{Guid.NewGuid():N}"));
+
+    internal static bool IsTemporaryPath(string path, string temporaryPath)
+        => string.Equals(Path.TrimEndingDirectorySeparator(path), Path.TrimEndingDirectorySeparator(temporaryPath),
+            StringComparison.Ordinal);
+
+    private const string ShortTemporaryRoot = "/tmp";
+
+    private static bool Fits(string root) => Encoding.UTF8.GetByteCount(SocketPath(root)) <= MaximumSocketPathBytes;
 
     // The fallback parent is shared, so only this user may enter the root.
-    private static void CreatePrivateDirectory(string root)
-    {
-        if (OperatingSystem.IsWindows())
-            Directory.CreateDirectory(root);
-        else
-            Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-    }
+    private static DirectoryInfo CreatePrivateDirectory(string root)
+        => OperatingSystem.IsWindows()
+            ? Directory.CreateDirectory(root)
+            : Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
     internal IServiceProvider Services => (_factory
         ?? throw new InvalidOperationException("The Kestrel fixture is not running.")).Services;

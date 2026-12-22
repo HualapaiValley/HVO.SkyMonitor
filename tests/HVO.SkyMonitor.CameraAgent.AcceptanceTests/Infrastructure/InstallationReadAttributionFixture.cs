@@ -58,7 +58,9 @@ internal sealed partial class InstallationReadAttributionFixture(CameraAgentKest
     internal static async Task<InstallationReadAttributionFixture> CreateAsync(string? scratchRoot, bool solar, bool completeOwner = false,
         bool startupServices = false, TimeProvider? clock = null)
     {
-        if (scratchRoot is not null) ValidateEvidenceRoot(scratchRoot);
+        // The shared fixture moves out of a temporary directory that is too long. Only a chosen evidence root must fit.
+        if (scratchRoot is not null && !CameraAgentKestrelFixture.IsTemporaryPath(scratchRoot, Path.GetTempPath()))
+            ValidateEvidenceRoot(scratchRoot);
         string? ingressRoot = null;
         StartupProtectionCounter? counter = null;
         IHostApplicationLifetime? startupLifetime = null;

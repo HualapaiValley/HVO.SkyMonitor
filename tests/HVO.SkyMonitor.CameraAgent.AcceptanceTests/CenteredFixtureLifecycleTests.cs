@@ -27,7 +27,7 @@ public sealed class CenteredFixtureLifecycleTests
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
-        var scratch = Directory.CreateTempSubdirectory("warm-");
+        var scratch = CameraAgentKestrelFixture.CreateScratchDirectory("warm-");
         var started = new TaskCompletionSource<WarmUpExpiry>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var timer = Stopwatch.StartNew();
@@ -111,7 +111,7 @@ public sealed class CenteredFixtureLifecycleTests
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(2));
-        var scratch = Directory.CreateTempSubdirectory("join-");
+        var scratch = CameraAgentKestrelFixture.CreateScratchDirectory("join-");
         var hostFailure = new InvalidOperationException(duringStartup ? "startup failed" : "stop failed");
         var workerFailure = new TimeoutException("capture timed out");
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
