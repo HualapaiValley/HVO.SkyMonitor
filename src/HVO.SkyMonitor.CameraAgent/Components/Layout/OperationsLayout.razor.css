@@ -347,7 +347,8 @@
 .operations-layout ::deep .ops-capability { display: flex; align-items: center; gap: .45rem; padding: .5rem; border: 1px solid var(--border); border-radius: .35rem; color: var(--muted-strong); font-size: .57rem; }
 .operations-layout ::deep .ops-capability i { width: .45rem; height: .45rem; flex: 0 0 auto; border-radius: 50%; background: var(--green); }
 
-.operations-layout ::deep .ops-table-wrap { overflow-x: auto; }
+/* Positioned so absolutely positioned visually-hidden labels scroll with the table instead of widening the page. */
+.operations-layout ::deep .ops-table-wrap { position: relative; overflow-x: auto; }
 .operations-layout ::deep .ops-table { width: 100%; border-collapse: collapse; font-size: .65rem; }
 .operations-layout ::deep .ops-table th { padding: .5rem; border-bottom: 1px solid var(--border-strong); color: var(--muted); font-size: .6rem; letter-spacing: .05em; text-align: left; text-transform: uppercase; }
 .operations-layout ::deep .ops-table td { padding: .58rem .5rem; border-bottom: 1px solid var(--border); color: var(--muted-strong); }

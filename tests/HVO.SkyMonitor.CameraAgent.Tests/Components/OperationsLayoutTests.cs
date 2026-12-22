@@ -49,6 +49,29 @@ public sealed class OperationsLayoutTests
         Assert.IsNull(OperationsSectionCatalog.Resolve("/operations/unavailable/focus"));
     }
 
+    /// <summary>
+    /// #2581: a visually-hidden header label is absolutely positioned. Unless its table scroller is its containing
+    /// block, it is laid out against the page and widens a narrow screen.
+    /// </summary>
+    [TestMethod]
+    [DataRow("Layout/OperationsLayout.razor.css", ".operations-layout ::deep .ops-table-wrap")]
+    [DataRow("Account/Pages/Manage/ApiKeys.razor.css", ".api-keys .ops-table-wrap")]
+    public void TableScrollersContainTheirHiddenLabels(string file, string selector)
+    {
+        var css = File.ReadAllText(Path.Combine(RepositoryRoot(), "src/HVO.SkyMonitor.CameraAgent/Components", file));
+        var rule = Assert.ContainsSingle(css.Split('\n').Where(line => line.StartsWith(selector + " {", StringComparison.Ordinal)));
+        StringAssert.Contains(rule, "overflow-x: auto;", StringComparison.Ordinal);
+        StringAssert.Contains(rule, "position: relative;", StringComparison.Ordinal);
+    }
+
+    private static string RepositoryRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "HVO.SkyMonitor.v9.slnx")))
+            directory = directory.Parent;
+        return directory?.FullName ?? throw new InvalidOperationException("The repository root holds HVO.SkyMonitor.v9.slnx.");
+    }
+
     [TestMethod]
     public void Render_GroupsSectionsAndMarksTheCurrentOne()
     {

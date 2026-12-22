@@ -135,8 +135,7 @@ public sealed class ObservingDayTimelineBrowserTests
         // Replace only the day read model. App/base, routing, authentication, layouts, CSS and Blazor are real.
         // The fixture owns/removes its unique iv-* root: Unix socket paths must be short and symlink-free.
         await using var host = await CameraAgentKestrelFixture.CreateAsync(services =>
-            services.Replace(ServiceDescriptor.Singleton<ICameraAgentObservingDayUiService>(new CandidateDayService())),
-            scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+            services.Replace(ServiceDescriptor.Singleton<ICameraAgentObservingDayUiService>(new CandidateDayService()))).ConfigureAwait(false);
         var initialQuery = javaScriptEnabled ? calendarQuery : string.Empty;
         var expectedQuery = javaScriptEnabled ? calendarQuery
             : "?calendar=" + Uri.EscapeDataString(NightlyProductFixture.Calendar.CalendarVersion);

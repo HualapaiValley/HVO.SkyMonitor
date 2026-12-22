@@ -26,7 +26,7 @@ public sealed partial class InstallationVerificationStartupTests
             services.AddSingleton<ICaptureProcessingPipelineFactory>(provider => pipeline = new FailOnceStartupPipeline(
                 ActivatorUtilities.CreateInstance<CaptureProcessingPipelineFactory>(provider), allowRetry));
             services.AddLogging(builder => builder.AddProvider(new InitializationFailureLogs(failure)));
-        }, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        }).ConfigureAwait(false);
         using var client = new HttpClient { BaseAddress = host.BaseAddress };
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         try

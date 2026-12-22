@@ -91,7 +91,7 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
             await File.WriteAllTextAsync(Path.Combine(root, "cameraagent.browser.json"), config.ToJsonString()).ConfigureAwait(false);
             await File.WriteAllTextAsync(Path.Combine(evidenceRoot, "config.json"), config.ToJsonString()).ConfigureAwait(false);
             await File.WriteAllTextAsync(Path.Combine(evidenceRoot, "root.txt"), root).ConfigureAwait(false);
-        }, scratchRoot: Path.GetTempPath(), preserveRoot: true, productionCatalogRoot: catalogRoot,
+        }, preserveRoot: true, productionCatalogRoot: catalogRoot,
             settingsOverrides: new Dictionary<string, string?>
             {
                 ["CameraAgent:Observatory:LatitudeDegrees"] = "35.13",

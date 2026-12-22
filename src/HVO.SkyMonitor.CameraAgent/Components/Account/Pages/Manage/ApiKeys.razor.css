@@ -15,7 +15,7 @@
     font-size: .72rem;
 }
 
-.api-keys .ops-table-wrap { overflow-x: auto; }
+.api-keys .ops-table-wrap { position: relative; overflow-x: auto; }
 .api-keys .ops-table { width: 100%; border-collapse: collapse; font-size: .65rem; }
 .api-keys .ops-table th { padding: .5rem; border-bottom: 1px solid var(--border-strong); color: var(--muted); font-size: .6rem; letter-spacing: .05em; text-align: left; text-transform: uppercase; }
 .api-keys .ops-table td { padding: .58rem .5rem; border-bottom: 1px solid var(--border); color: var(--muted-strong); }

@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Concurrency;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Logging;
@@ -36,7 +37,9 @@ internal sealed class StandardCaptureLaneHandler(
     private readonly ICaptureProcessingFaultInjector _faultInjector =
         faultInjector ?? NullCaptureProcessingFaultInjector.Instance;
     private readonly object _pipelineGate = new();
-    private readonly SemaphoreSlim _executionGate = new(1, 1);
+    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
+        Justification = "Dispose closes the gate, and the last admitted capture disposes it.")]
+    private readonly DrainingGate _executionGate = new(nameof(StandardCaptureLaneHandler));
     private CaptureProcessingGraph? _graph;
     private string? _pipelineKey;
     private bool _ownsProcessingTelemetry;
@@ -175,13 +178,16 @@ internal sealed class StandardCaptureLaneHandler(
             JsonSerializer.SerializeToUtf8Bytes(configuration.Pipeline)));
     }
 
-    public void Dispose()
+    // A lane worker can outlive its shutdown deadline. The graph steps and any owned telemetry stay usable until
+    // the last admitted capture leaves.
+    public void Dispose() => _executionGate.Close(DisposeDrained);
+
+    private void DisposeDrained()
     {
         _graph?.DisposeSteps();
         if (_ownsProcessingTelemetry)
         {
             _processingTelemetry.Dispose();
         }
-        _executionGate.Dispose();
     }
 }

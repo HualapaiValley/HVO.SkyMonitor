@@ -22,7 +22,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var location = settings.Observatory;
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
-        await using var host = await CameraAgentKestrelFixture.CreateAsync(input.Register, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        await using var host = await CameraAgentKestrelFixture.CreateAsync(input.Register).ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new()
         {
@@ -139,7 +139,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
-            prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+            prepareRoot: CenteredOperationsFixture.PrepareAsync).ConfigureAwait(false);
         await using var diagnostics = new PlaywrightDiagnostics(browser, TestContext);
         await using var context = await diagnostics.NewContextAsync(new()
         {

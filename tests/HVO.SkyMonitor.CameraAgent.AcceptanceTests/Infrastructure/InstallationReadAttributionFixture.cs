@@ -58,6 +58,7 @@ internal sealed partial class InstallationReadAttributionFixture(CameraAgentKest
     internal static async Task<InstallationReadAttributionFixture> CreateAsync(string? scratchRoot, bool solar, bool completeOwner = false,
         bool startupServices = false, TimeProvider? clock = null)
     {
+        // A chosen evidence root must fit, even when it is the temporary directory. Null lets the shared fixture choose.
         if (scratchRoot is not null) ValidateEvidenceRoot(scratchRoot);
         string? ingressRoot = null;
         StartupProtectionCounter? counter = null;

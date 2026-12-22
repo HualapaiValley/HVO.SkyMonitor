@@ -179,6 +179,57 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
         Assert.IsFalse(Directory.EnumerateFiles(stageRoot).Any());
     }
 
+    /// <summary>
+    /// #2581: a pass that outlives the shutdown deadline still holds the store gate and the lifecycle lease when the
+    /// container disposes both. A disposal fault here stops the host through BackgroundServiceExceptionBehavior.
+    /// </summary>
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public async Task ExecuteAsync_DisposalDuringAPassEndsWithoutAFault()
+    {
+        using var hold = new Capture.MaintenanceHoldRoot();
+        var stageRoot = Path.Combine(hold.Path, "staging", "projected-scenes");
+        Directory.CreateDirectory(stageRoot);
+        await File.WriteAllTextAsync(Path.Combine(stageRoot, ".1.tmp"), "temporary").ConfigureAwait(false);
+        var timeout = TimeSpan.FromSeconds(10);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var lifecycle = new ProjectedSceneStageLifecycleCoordinator();
+        var store = new ProjectedSceneStagingStore(Microsoft.Extensions.Options.Options.Create(
+            new HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions { RawIngressRoot = hold.Path }), lifecycle);
+        store.BeforeUnlinkForTest = _ =>
+        {
+            entered.Set();
+            Assert.IsTrue(release.Wait(timeout));
+        };
+        var state = new RawIngressState(TimeProvider.System);
+        using var telemetry = new RawIngressTelemetry(state);
+        using var service = new ProjectedSceneStageReconciliationService(
+            new StubIngress(), new RecordingOwnerProvider(), store, state, telemetry, TimeProvider.System, lifecycle,
+            NullLogger<ProjectedSceneStageReconciliationService>.Instance);
+        await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+        var execution = service.ExecuteTask!;
+        try
+        {
+            Assert.IsTrue(entered.Wait(timeout));
+            using var deadline = new CancellationTokenSource();
+            await deadline.CancelAsync().ConfigureAwait(false);
+            await service.StopAsync(deadline.Token).ConfigureAwait(false);
+            Assert.IsFalse(execution.IsCompleted);
+            store.Dispose();
+            lifecycle.Dispose();
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await Task.WhenAny(execution, Task.Delay(timeout)).ConfigureAwait(false);
+        Assert.IsTrue(execution.IsCompleted);
+        Assert.IsNull(execution.Exception, execution.Exception?.ToString());
+        Assert.IsFalse(File.Exists(Path.Combine(stageRoot, ".1.tmp")));
+    }
+
     [TestMethod]
     public async Task ReconcileLease_BlocksConcurrentStageRegistrationDuringDeletion()
     {

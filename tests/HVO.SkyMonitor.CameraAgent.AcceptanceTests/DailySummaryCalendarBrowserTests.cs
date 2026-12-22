@@ -111,7 +111,7 @@ internal static class DailySummaryCalendarScenario
                 new FixedObservingDayCalendarProvider(NightlyProductFixture.Calendar)));
             services.AddSingleton<ILoggerProvider>(serverLog);
             configureServices?.Invoke(services);
-        }, scratchRoot: Path.GetTempPath(), reloadConfigurationOnChange: reloadConfigurationOnChange);
+        }, reloadConfigurationOnChange: reloadConfigurationOnChange);
 
     internal static async Task<(NightlyProductSummary Product, DailySummaryV1 Facts)> PublishAsync(
         CameraAgentKestrelFixture host, bool complete)
