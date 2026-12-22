@@ -21,6 +21,9 @@ internal sealed class CaptureExposureMeasurementReader(
     SqliteCaptureProcessingStore store)
     : IExposureMeasurementRunReader
 {
+    private readonly IExposureProductReader _retainedProducts = products is CenteredExposureProductReader centered
+        ? centered.ForRetainedReads() : products;
+
     internal async ValueTask<(ProcessingArtifact Artifact, ExposureMeasurementV1 Measurement)> ReadDependencyAsync(
         CaptureProcessingContext context, Guid artifactId, CancellationToken cancellationToken)
     {
@@ -28,7 +31,8 @@ internal sealed class CaptureExposureMeasurementReader(
         var execution = context.ProcessingExecution ?? throw new InvalidDataException("The durable execution is unavailable.");
         var key = Key(manifest);
         var artifact = await persistence.RestoreMeasurementAsync(artifactId, cancellationToken).ConfigureAwait(false);
-        var (measurement, _) = await ReadExactAsync(key, execution.GraphRevisionId, execution.ExecutionClass, execution.ExecutionId,
+        await ingress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        var (measurement, _) = await ReadExactAsync(products, key, execution.GraphRevisionId, execution.ExecutionClass, execution.ExecutionId,
             artifact, cancellationToken).ConfigureAwait(false);
         return (artifact, measurement);
     }
@@ -46,6 +50,7 @@ internal sealed class CaptureExposureMeasurementReader(
 
         try
         {
+            await ingress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             if (item is null || item.AvailabilityState != "Available")
             {
                 var slot = await store.ReadLiveMeasurementSlotAsync(run, cancellationToken).ConfigureAwait(false);
@@ -72,7 +77,7 @@ internal sealed class CaptureExposureMeasurementReader(
             var key = ExposureMeasurementProducts.ReadExposureKey(artifact);
             if (key.CaptureId != run.CaptureId)
                 return new(null, "measurement-binding-mismatch");
-            var (measurement, expiry) = await ReadExactAsync(key, run.GraphRevisionId, run.ExecutionClass, run.ExecutionId,
+            var (measurement, expiry) = await ReadExactAsync(_retainedProducts, key, run.GraphRevisionId, run.ExecutionClass, run.ExecutionId,
                 artifact, cancellationToken).ConfigureAwait(false);
             return measurement.Input.Raw.ArtifactId == run.PrimaryArtifactId
                 ? new(measurement, null, expiry) : new(null, "measurement-binding-mismatch");
@@ -111,17 +116,16 @@ internal sealed class CaptureExposureMeasurementReader(
         _ => new(null, "measurement-unreadable")
     };
 
-    private async ValueTask<(ExposureMeasurementV1 Measurement, string? LinearExpiryReason)> ReadExactAsync(ExposureKey key, string revisionId,
+    private async ValueTask<(ExposureMeasurementV1 Measurement, string? LinearExpiryReason)> ReadExactAsync(IExposureProductReader reader, ExposureKey key, string revisionId,
         ProcessingGraphExecutionClass executionClass, Guid executionId, ProcessingArtifact artifact, CancellationToken cancellationToken)
     {
-        await ingress.InitializeAsync(cancellationToken).ConfigureAwait(false);
         var evidence = await ingress.ReadCenteredRawAsync(key, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidDataException("The admitted exposure containing this measurement is unavailable.");
         var live = LiveExecution(key, evidence);
         if (revisionId != evidence.Run.GraphRevisionId || executionClass == ProcessingGraphExecutionClass.Live && executionId != live)
             throw new InvalidDataException("The measurement execution differs from the admitted graph.");
         var (aperture, pitch) = Geometry(evidence, evidence.Manifest.Descriptor.Layout);
-        return await ExposureMeasurementBindings.ReadCommittedWithSourceAsync(products, key, live, artifact, cancellationToken,
+        return await ExposureMeasurementBindings.ReadCommittedWithSourceAsync(reader, key, live, artifact, cancellationToken,
             aperture, pitch).ConfigureAwait(false);
     }
 

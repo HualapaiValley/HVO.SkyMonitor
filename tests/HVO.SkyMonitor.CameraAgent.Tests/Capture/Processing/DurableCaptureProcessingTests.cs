@@ -963,9 +963,15 @@ public sealed partial class DurableCaptureProcessingTests
 
     [TestMethod]
     [TestCategory("Integration")]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task RetryingInterruptedMaterializationCannotResurrectAnExpiredResult(bool expireSidecar)
+    [DataRow("expired", false)]
+    [DataRow("expired", true)]
+    [DataRow("absent", false)]
+    [DataRow("absent", true)]
+    [DataRow("damaged", false)]
+    [DataRow("damaged", true)]
+    [DataRow("unavailable", false)]
+    [DataRow("unavailable", true)]
+    public async Task RetryingInterruptedMaterializationRequiresReadableResultMembers(string failure, bool sidecar)
     {
         var root = CreateTestRoot();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -998,7 +1004,7 @@ public sealed partial class DurableCaptureProcessingTests
             var resultPublication = after.Single(publication => before.All(previous => previous.GroupId != publication.GroupId));
             var group = await storage.State.ReadGroupAsync(resultPublication.GroupId, resultPublication.RevisionId, token).ConfigureAwait(false);
             var payload = group!.Draft.Members.Single(member => member.ArtifactRevision != SiloArtifactStorage.ProductEvidenceRevision);
-            var member = expireSidecar
+            var member = sidecar
                 ? group.Draft.Members.Single(part => part.ArtifactRevision == SiloArtifactStorage.ProductEvidenceRevision)
                 : payload;
             var resultId = Guid.Parse(payload.ArtifactId);
@@ -1007,23 +1013,68 @@ public sealed partial class DurableCaptureProcessingTests
             Assert.IsNull(await store.ReadOutputByArtifactIdAsync(resultId, token).ConfigureAwait(false));
             var target = await SiloInfrastructureFixture.ReadLocalLocatorAsync(services, resultId, member.ArtifactRevision, token)
                 .ConfigureAwait(false);
-            var retention = SiloRetentionTests.OpenForFixture(storage, services.GetRequiredService<SiloTestStore>(),
-                services.GetRequiredService<TimeProvider>());
-            await retention.SetPolicyAsync(new(false, [new(member.Role, TimeSpan.Zero, false, true)]), token).ConfigureAwait(false);
-            var swept = await retention.SweepAsync(true, static _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]),
-                null, token, select: locator => locator == target, storageLifecycle: StorageLifecycleLock.ForRoot(root)).ConfigureAwait(false);
-            Assert.AreEqual("deleted", swept);
-            Assert.IsFalse(await storage.Index.HasVisibleMemberAsync(member.ArtifactId, member.ArtifactRevision, token).ConfigureAwait(false));
+            var objects = services.GetRequiredService<SiloTestStore>();
+            switch (failure)
+            {
+                case "expired":
+                    var retention = SiloRetentionTests.OpenForFixture(storage, objects, services.GetRequiredService<TimeProvider>());
+                    await retention.SetPolicyAsync(new(false, [new(member.Role, TimeSpan.Zero, false, true)]), token).ConfigureAwait(false);
+                    var swept = await retention.SweepAsync(true, static _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]),
+                        null, token, select: locator => locator == target, storageLifecycle: StorageLifecycleLock.ForRoot(root)).ConfigureAwait(false);
+                    Assert.AreEqual("deleted", swept);
+                    break;
+                case "absent":
+                    objects.Delete(target);
+                    break;
+                case "damaged":
+                    objects.Damage(target);
+                    break;
+                case "unavailable":
+                    objects.SetVersionUnavailable(target, unavailable: true);
+                    break;
+                default:
+                    Assert.Fail($"Unknown result fault {failure}.");
+                    break;
+            }
+
+            if (sidecar && failure is "absent" or "damaged")
+            {
+                await storage.Catalog.VerifyRolesAsync(1024, token, includeAvailable: true).ConfigureAwait(false);
+                var role = await storage.Index.ReadRoleAsync(new(SiloIdentityKind.Member, member.ArtifactId, member.ArtifactRevision),
+                    token).ConfigureAwait(false);
+                Assert.AreEqual(SiloDisposition.Missing, role!.Disposition);
+                var active = role.Locators.Single(copy => copy.Locator == target);
+                Assert.IsTrue(active.Eligible);
+                Assert.AreEqual("active", active.CopyState);
+                Assert.AreEqual(failure, active.ProbeStatus);
+            }
+            var visible = failure != "expired";
+            Assert.AreEqual(visible, await storage.Index.HasVisibleMemberAsync(member.ArtifactId, member.ArtifactRevision, token)
+                .ConfigureAwait(false));
             Assert.AreEqual("visible", (await storage.Index.ReadPublicationAsync(resultPublication.GroupId,
                 resultPublication.RevisionId, token).ConfigureAwait(false))!.State);
 
             using var restartedStore = new SqliteCaptureProcessingStore(fixture.Options);
             var restarted = CreatePersistence(fixture.Options, restartedStore, telemetry);
-            await Assert.ThrowsExactlyAsync<FileNotFoundException>(() =>
-                restarted.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token).AsTask()).ConfigureAwait(false);
+            Task RetryAsync() => restarted.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token).AsTask();
+            if (failure == "damaged")
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(RetryAsync).ConfigureAwait(false);
+            else if (failure == "unavailable")
+                await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(RetryAsync).ConfigureAwait(false);
+            else
+                await Assert.ThrowsExactlyAsync<FileNotFoundException>(RetryAsync).ConfigureAwait(false);
             Assert.IsNull(await restartedStore.ReadNodeAsync(captureId, nodeId, token).ConfigureAwait(false));
             Assert.IsNull(await restartedStore.ReadOutputByArtifactIdAsync(resultId, token).ConfigureAwait(false));
-            Assert.IsFalse(await storage.Index.HasVisibleMemberAsync(member.ArtifactId, member.ArtifactRevision, token).ConfigureAwait(false));
+            Assert.AreEqual(visible, await storage.Index.HasVisibleMemberAsync(member.ArtifactId, member.ArtifactRevision, token)
+                .ConfigureAwait(false));
+            if (failure == "unavailable")
+            {
+                objects.SetVersionUnavailable(target, unavailable: false);
+                var recovered = await restarted.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token)
+                    .ConfigureAwait(false);
+                Assert.AreEqual(resultId, recovered.ArtifactId);
+                Assert.IsFalse(recovered.Replayed);
+            }
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -1163,6 +1214,16 @@ public sealed partial class DurableCaptureProcessingTests
             }
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    internal static async Task PublishLayeredGalleryFixtureAsync(IOptions<CameraAgentHostOptions> options,
+        RawCaptureReceipt capture, CameraModuleConfig configuration, CaptureLoopSubmission submission,
+        SqliteCaptureProcessingStore store, CaptureProcessingPersistence persistence, CaptureProcessingTelemetry telemetry,
+        CancellationToken cancellationToken)
+    {
+        var fixture = new Fixture(capture.Manifest, options, new FrameProcessingItem(configuration, submission, capture));
+        await PrepareOperatorMaterializationFixtureAsync(fixture, options.Value.RawIngressRoot, store, persistence,
+            telemetry, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<(Guid ManifestId, string[] Selected)> PrepareOperatorMaterializationFixtureAsync(

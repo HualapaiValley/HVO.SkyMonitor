@@ -230,8 +230,8 @@ internal sealed partial class CaptureProcessingPersistence(
                 "cameraagent-operator-v1", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(actor))), false));
             var completed = _timeProvider.GetUtcNow();
             var duration = prepared.CompositionDuration + _timeProvider.GetElapsedTime(publicationStarted);
-            await PersistSiloOutputsAsync(prepared.BaseDescriptor, [durableOutput], [product], nodeId, null, cancellationToken)
-                .ConfigureAwait(false);
+            await PersistSiloOutputsAsync(prepared.BaseDescriptor, [durableOutput], [product], nodeId, null, cancellationToken,
+                verifySettledReuse: true).ConfigureAwait(false);
             // Idempotent Silo publication can return a visible group whose members have since expired.
             await RequireReadablePresentationMembersAsync(durableOutput, cancellationToken).ConfigureAwait(false);
             _faultInjector.Inject(CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit, nodeId);
@@ -860,7 +860,7 @@ internal sealed partial class CaptureProcessingPersistence(
 
     private async ValueTask PersistSiloOutputsAsync(ReconstructionDescriptor raw, List<DurableProcessingOutput> outputs,
         IReadOnlyList<ProcessingProduct> products, string nodeId, Guid? executionId, CancellationToken cancellationToken,
-        HashSet<Guid>? generatedInputs = null, SiloManifestDependency[]? sourceBindings = null)
+        HashSet<Guid>? generatedInputs = null, SiloManifestDependency[]? sourceBindings = null, bool verifySettledReuse = false)
     {
         if (outputs.Count == 0) return;
         var identity = SiloOutputGroupId(raw, nodeId, executionId, outputs.Select(static output => output.ArtifactId));
@@ -870,7 +870,7 @@ internal sealed partial class CaptureProcessingPersistence(
             output.Artifact.Variant,
             generatedInputs is null ? products[index].SourceArtifactIds :
                 products[index].SourceArtifactIds.Where(id => !generatedInputs.Contains(id)).ToArray())).ToArray();
-        await Silo.PublishProcessingAsync(identity, raw, inputs, cancellationToken, sourceBindings).ConfigureAwait(false);
+        await Silo.PublishProcessingAsync(identity, raw, inputs, cancellationToken, sourceBindings, verifySettledReuse).ConfigureAwait(false);
     }
 
     private static string SiloOutputGroupId(ReconstructionDescriptor raw, string nodeId, Guid? executionId,

@@ -42,7 +42,6 @@ public sealed partial class ProcessingGraphOperationsTests
             try
             {
                 await schedule.OperationsEntered.Task.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-                // Equivalent to GetCaptureTrailsAsync's initial strict InitializeAsync: its SQL read is unreachable on failure.
                 strictRead = Task.Run(async () =>
                 {
                     try { await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false); return (Exception?)null; }

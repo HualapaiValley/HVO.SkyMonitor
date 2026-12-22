@@ -21,12 +21,13 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     internal static string RawReference(Guid id, string extension) => $"silo/raw/{id:N}{extension}";
 
     public ValueTask PublishProcessingAsync(string groupId, ReconstructionDescriptor raw, IReadOnlyList<SiloArtifactInput> outputs,
-        CancellationToken cancellationToken, SiloManifestDependency[]? sourceBindings = null)
+        CancellationToken cancellationToken, SiloManifestDependency[]? sourceBindings = null, bool verifySettledReuse = false)
         => outputs.Count == 0 ? ValueTask.CompletedTask : WithPublicationConnectionsAsync(
-            () => PublishProcessingCoreAsync(groupId, raw, outputs, sourceBindings, cancellationToken), cancellationToken);
+            () => PublishProcessingCoreAsync(groupId, raw, outputs, sourceBindings, verifySettledReuse, cancellationToken), cancellationToken);
 
     private async ValueTask PublishProcessingCoreAsync(string groupId, ReconstructionDescriptor raw,
-        IReadOnlyList<SiloArtifactInput> outputs, SiloManifestDependency[]? sourceBindings, CancellationToken cancellationToken)
+        IReadOnlyList<SiloArtifactInput> outputs, SiloManifestDependency[]? sourceBindings, bool verifySettledReuse,
+        CancellationToken cancellationToken)
     {
         var members = new List<SiloDraftMember>(outputs.Count * 2);
         var content = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
@@ -58,8 +59,8 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         var draft = new SiloGroupDraft("processing-products", groupId, "1", raw.Timing.DurableIngressUtc.ToUniversalTime(),
             raw.Timing.ExposureStartedUtc.ToUniversalTime(), raw.Timing.ExposureEndedUtc.ToUniversalTime(), members, dependencies,
             new([], RetentionCaptureId: raw.Capture.CaptureId.ToString("N"), ComputeInputs: mappings), CameraId: raw.Capture.RigId);
-        await PublishCoreAsync(draft, (member, token) => OpenMemoryAsync(content[member.SourceToken], token), cancellationToken)
-            .ConfigureAwait(false);
+        await PublishCoreAsync(draft, (member, token) => OpenMemoryAsync(content[member.SourceToken], token), cancellationToken,
+            verifySettledReuse).ConfigureAwait(false);
 
         async ValueTask<IReadOnlyList<SiloManifestDependency>> BindComputeSourcesAsync()
         {
@@ -101,7 +102,7 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     }
 
     private async ValueTask PublishCoreAsync(SiloGroupDraft draft, Func<SiloDraftMember, CancellationToken, ValueTask<Stream>>? open,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool verifySettledReuse = false)
     {
         await storage.Publisher.StageAsync(draft, open, cancellationToken).ConfigureAwait(false);
         var outcome = await storage.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, cancellationToken).ConfigureAwait(false);
@@ -109,6 +110,13 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
             throw new SiloConflictException(conflict, "The staged Silo artifact publication was refused.");
         if (outcome.State != SiloStagedState.Visible || outcome.CatalogState != "visible")
             throw new SiloStoreUnavailableException(storage.Binding.StoreId, "settle artifact publication", writeMayHaveLanded: true);
+
+        // The first P4 already verifies the exact stored bytes. Reusing a visible group skips that work.
+        if (verifySettledReuse && outcome.ReusedVisiblePublication)
+        {
+            foreach (var member in draft.Members)
+                await RequireFreshMemberAsync(member, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public static ValueTask<Stream> OpenMemoryAsync(ReadOnlyMemory<byte> bytes, CancellationToken token)
@@ -402,6 +410,39 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         var role = await ResolveMemberAsync(artifactId, revision, length, sha256, cancellationToken).ConfigureAwait(false);
         return role is not null && role.Journaled != SiloDisposition.PolicyExpired &&
             role.Locators.Any(copy => copy.Eligible && copy.CopyState == "active" && copy.Locator != fenced);
+    }
+
+    // The on-demand writer holds the exclusive storage lifecycle lease through SQLite commit.
+    private async ValueTask RequireFreshMemberAsync(SiloDraftMember member, CancellationToken cancellationToken)
+    {
+        var fenced = storage.Retention.ReadUnsettledTarget();
+        var role = await ResolveMemberAsync(Guid.Parse(member.ArtifactId), member.ArtifactRevision, member.Length,
+            member.Sha256, cancellationToken).ConfigureAwait(false);
+        if (role is null || role.Journaled == SiloDisposition.PolicyExpired)
+            throw new FileNotFoundException("The settled Silo member is no longer visible.");
+
+        SiloExactLocator? unavailable = null;
+        var damaged = false;
+        foreach (var copy in role.Locators.Where(static copy => copy.Eligible && copy.CopyState == "active"))
+        {
+            if (copy.Locator == fenced)
+            {
+                unavailable ??= copy.Locator;
+                continue;
+            }
+
+            var probe = await SiloVerifier.ProbeAsync(storage.Catalog.Stores, copy.Locator, role.Length, role.Sha256,
+                clock, captureBytes: false, cancellationToken).ConfigureAwait(false);
+            if (probe.Status == SiloProbeStatus.Verified) return;
+            if (probe.Status == SiloProbeStatus.Unavailable) unavailable ??= copy.Locator;
+            damaged |= probe.Status == SiloProbeStatus.Damaged;
+        }
+
+        if (unavailable is not null)
+            throw new SiloStoreUnavailableException(unavailable.StoreId, "verify settled member", writeMayHaveLanded: false);
+        if (damaged)
+            throw new InvalidDataException("The settled Silo member failed length or SHA-256 verification.");
+        throw new FileNotFoundException("The settled Silo member version is missing.");
     }
 
     private async ValueTask<SiloRoleStatus?> ResolveMemberAsync(Guid artifactId, string revision, long length, string sha256,

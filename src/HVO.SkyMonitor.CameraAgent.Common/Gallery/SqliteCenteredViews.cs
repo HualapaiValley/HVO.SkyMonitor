@@ -23,7 +23,11 @@ internal sealed partial class SqliteCenteredViews(
     };
     public event Action<CenteredViewStream>? Changed;
 
-    private ValueTask<SqliteConnection> OpenAsync(CancellationToken token) => store.OpenCenteredViewsAsync(token);
+    private async ValueTask<SqliteConnection> OpenAsync(CancellationToken token)
+    {
+        await ingress.JoinReadStartupAsync(token).ConfigureAwait(false);
+        return await store.OpenCenteredViewsAsync(token).ConfigureAwait(false);
+    }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "A subscriber cannot undo a committed publication or prevent other subscribers from waking.")]
     private void Notify(CenteredViewStream stream)

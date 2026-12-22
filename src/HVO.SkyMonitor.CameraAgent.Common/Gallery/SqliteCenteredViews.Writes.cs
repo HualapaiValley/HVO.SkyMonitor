@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
@@ -277,13 +278,15 @@ internal sealed partial class SqliteCenteredViews
         ArgumentNullException.ThrowIfNull(enabledLayerIds);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(enabledLayerIds.Count, LayeredPresentationJson.MaximumLayerCount);
 
+        // Join startup before taking the raw lifecycle lock used to serialize retention pins.
+        await ingress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
         var lifecycle = silo?.RawLifecycle;
         if (lifecycle is not null) await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (silo is not null && !await silo.Index.CanPinViewAsync(baseId, revisionId,
                 silo.Retention.ReadUnsettledTarget(), cancellationToken).ConfigureAwait(false)) return null;
-            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            using var connection = await store.OpenCenteredViewsAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = BeginWrite(connection);
             var view = await ReadExactAsync(connection, transaction, baseId, revisionId, cancellationToken).ConfigureAwait(false);
             if (view is null || !await IsSiloViewVisibleAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false))

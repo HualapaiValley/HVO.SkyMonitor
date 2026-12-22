@@ -207,24 +207,11 @@ public sealed partial class CenteredPipelineQualificationTests
         var token = CancellationToken.None;
         try
         {
-            var clock = new QualificationClock { UtcNow = BaseUtc };
-            using var provider = CreateProvider(root, clock);
-            var layout = CreateLayout(CameraPixelFormat.Mono16, 0, 0);
-            var active = await StoragePolicyRawIngressIntegrationTests.InitializeAsync(provider, CreateProfile(root, "day-usable", layout))
-                .ConfigureAwait(false);
-            var schedule = await ReadScheduleAsync(provider, token).ConfigureAwait(false);
-            var receipt = await AdmitSyntheticExposureAsync(provider.GetRequiredService<RawCaptureIngress>(), clock, active,
-                schedule, BaseUtc, layout, RenderSyntheticFrame(CameraPixelFormat.Mono16, 0, 0, 0, 0, FieldStars, includeClippedPatch: false),
-                "day-usable", token).ConfigureAwait(false);
-            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+            var (provider, receipt, _) = await CreateMeasuredGalleryFixtureAsync(root, token).ConfigureAwait(false);
+            using var lifetime = provider;
             var archive = provider.GetRequiredService<ICameraAgentArchive>();
             var exposure = receipt.Manifest.Descriptor.Timing.ExposureStartedUtc;
             var day = archive.ObservingDays.SelectVersion(ObservingDayCalendar.LegacyNoonVersion).Resolve(exposure);
-            var before = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, token).ConfigureAwait(false);
-            Assert.IsNotNull(before);
-            Assert.IsEmpty(before.QualitySamples);
-
-            await ProcessStandardLaneAsync(provider, active, token).ConfigureAwait(false);
             var measured = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, token).ConfigureAwait(false);
             Assert.IsNotNull(measured);
             var sample = measured.QualitySamples.Single(value => value.Usable.HasValue);
@@ -235,6 +222,44 @@ public sealed partial class CenteredPipelineQualificationTests
         finally
         {
             Directory.Delete(root, recursive: true);
+        }
+    }
+
+    internal static async Task<(ServiceProvider Provider, RawCaptureReceipt Capture, Func<CancellationToken, Task<RawCaptureReceipt>> AdmitNext)>
+        CreateMeasuredGalleryFixtureAsync(string root, CancellationToken token, IStorageCapacityProvider? capacity = null)
+    {
+        var clock = new QualificationClock { UtcNow = BaseUtc };
+        var provider = CreateProvider(root, clock, services =>
+        {
+            if (capacity is not null) services.AddSingleton(capacity);
+        });
+        try
+        {
+            var layout = CreateLayout(CameraPixelFormat.Mono16, 0, 0);
+            var active = await StoragePolicyRawIngressIntegrationTests.InitializeAsync(provider, CreateProfile(root, "day-usable", layout))
+                .ConfigureAwait(false);
+            var schedule = await ReadScheduleAsync(provider, token).ConfigureAwait(false);
+            var ingress = provider.GetRequiredService<RawCaptureIngress>();
+            var pixels = RenderSyntheticFrame(CameraPixelFormat.Mono16, 0, 0, 0, 0, FieldStars, includeClippedPatch: false);
+            var receipt = await AdmitSyntheticExposureAsync(ingress, clock, active, schedule, BaseUtc, layout, pixels,
+                "day-usable", token).ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+
+            var archive = provider.GetRequiredService<ICameraAgentArchive>();
+            var exposure = receipt.Manifest.Descriptor.Timing.ExposureStartedUtc;
+            var day = archive.ObservingDays.SelectVersion(ObservingDayCalendar.LegacyNoonVersion).Resolve(exposure);
+            var before = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, token).ConfigureAwait(false);
+            Assert.IsNotNull(before);
+            Assert.IsEmpty(before.QualitySamples);
+            await ProcessStandardLaneAsync(provider, active, token).ConfigureAwait(false);
+
+            return (provider, receipt, nextToken => AdmitSyntheticExposureAsync(
+                ingress, clock, active, schedule, BaseUtc.Add(Cadence), layout, pixels, "day-usable-next", nextToken));
+        }
+        catch
+        {
+            await provider.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
     }
 

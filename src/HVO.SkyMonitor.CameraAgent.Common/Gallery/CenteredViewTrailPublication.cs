@@ -126,6 +126,7 @@ internal sealed partial class CenteredViewTrailPublication(
             return null;
 
         var descriptor = raw.Manifest.Descriptor;
+        await ingress.InitializeAsync(token).ConfigureAwait(false);
         var evidence = await trails.GetCaptureTrailsAsync(work.Exposure.CaptureId, token).ConfigureAwait(false);
         if (await views.ReadLatestTrailWorkAsync(work.Exposure, token).ConfigureAwait(false) != work)
             return null; // A later durable event will project its own snapshot.
