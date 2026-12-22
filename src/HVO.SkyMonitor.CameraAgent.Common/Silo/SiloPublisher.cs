@@ -7,7 +7,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 internal sealed record SiloPublicationOutcome(
     string GroupId, string RevisionId, SiloStagedState State, string? BlockedCode, string? CatalogState, string? CatalogOutcome)
 {
-    internal bool ReusedVisiblePublication { get; init; }
+    internal bool CompletedFirstP4 { get; init; }
 }
 
 /// <summary>
@@ -403,12 +403,11 @@ internal sealed class SiloPublisher(
                             visible = await IndexAsync(group, new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
                         if (visible)
                             await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
-                        return await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
+                        var publication = await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
+                        return publication with { CompletedFirstP4 = visible };
                     case SiloStagedState.Visible:
                         await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
-                        return (await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false))
-                            with
-                        { ReusedVisiblePublication = true };
+                        return await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
                     default:
                         return await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
                 }

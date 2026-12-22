@@ -111,8 +111,8 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         if (outcome.State != SiloStagedState.Visible || outcome.CatalogState != "visible")
             throw new SiloStoreUnavailableException(storage.Binding.StoreId, "settle artifact publication", writeMayHaveLanded: true);
 
-        // The first P4 already verifies the exact stored bytes. Reusing a visible group skips that work.
-        if (verifySettledReuse && outcome.ReusedVisiblePublication)
+        // Only first P4 in this call proves that the exact stored bytes were just verified.
+        if (verifySettledReuse && !outcome.CompletedFirstP4)
         {
             foreach (var member in draft.Members)
                 await RequireFreshMemberAsync(member, cancellationToken).ConfigureAwait(false);
