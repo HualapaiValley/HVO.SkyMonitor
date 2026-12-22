@@ -5,7 +5,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Concurrency;
 /// <summary>#2581: closing a gate never strands a waiter or makes an admitted holder's release throw.</summary>
 [TestClass]
 [TestCategory("Unit")]
-[TestProperty("Area", "Concurrency")]
+[TestProperty("Area", "Capture.Distribution")]
 public sealed class DrainingGateTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
