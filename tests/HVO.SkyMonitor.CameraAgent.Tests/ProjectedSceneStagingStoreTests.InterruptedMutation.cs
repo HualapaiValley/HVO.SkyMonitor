@@ -1,6 +1,7 @@
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.LocalFiles;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests;
 
@@ -279,9 +280,7 @@ public sealed partial class ProjectedSceneStagingStoreTests
             {
                 if (mutation == "tree")
                 {
-                    using var integrity = RetainedIntegrityLedger.BeginTrees(Path.GetDirectoryName(active)!);
-                    File.Delete(active);
-                    RetainedIntegrityLedger.AbandonCurrentMutation();
+                    AbandonTreeMutation(active);
                 }
                 else if (mutation == "denied")
                 {
@@ -308,6 +307,141 @@ public sealed partial class ProjectedSceneStagingStoreTests
             }
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // The link appears after the scan, which skips links. Only the discovery of the pending tree can reach it.
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task PendingTreeDiscoveryRefusesALinkedDirectory(bool child)
+    {
+        var root = CreateRoot();
+        var outside = root + "-outside";
+        var aside = root + "-aside";
+        var token = CancellationToken.None;
+        var timeout = TimeSpan.FromSeconds(30);
+        var visited = new List<string>();
+        try
+        {
+            using var stages = CreateStore(root);
+            var active = await StageUnownedAsync(stages, root, new string('C', 64)).ConfigureAwait(false);
+            await StageUnownedAsync(stages, root, new string('D', 64)).ConfigureAwait(false);
+            var tree = Path.GetDirectoryName(active)!;
+            var link = child ? Path.Combine(tree, "linked") : tree;
+            Directory.CreateDirectory(Path.Combine(outside, "nested"));
+            await File.WriteAllTextAsync(Path.Combine(outside, "nested", "foreign.json"), "{}", token).ConfigureAwait(false);
+            DeploymentLocationSnapshot identity;
+            using (var locations = OpenLocations(root))
+            {
+                identity = await locations.InitializeAsync(LocationSeed, token).ConfigureAwait(false);
+                await RequireVerifiedAsync(locations, identity, root).ConfigureAwait(false);
+                locations.BeforeRetainedIntegrityFinishForTest = () =>
+                {
+                    locations.BeforeRetainedIntegrityFinishForTest = null;
+                    AbandonTreeMutation(active);
+                    if (!child) Directory.Move(tree, aside);
+                    Directory.CreateSymbolicLink(link, outside);
+                    RetainedIntegrityLedger.PendingPathDiscoveredForTest = visited.Add;
+                    return Task.CompletedTask;
+                };
+
+                await Assert.ThrowsExactlyAsync<FileSystemFaultException>(async () =>
+                    await locations.FullVerifyAsync(LocationSeed, token).ConfigureAwait(false)).ConfigureAwait(false);
+                RequireLinkNotFollowed();
+                Assert.AreEqual(1L, await CountPendingAsync(root).ConfigureAwait(false));
+                if (!child)
+                {
+                    RemoveLink();
+                    await RequireVerifiedAsync(locations, identity, root).WaitAsync(timeout).ConfigureAwait(false);
+                }
+            }
+
+            using var reopened = OpenLocations(root);
+            Assert.AreEqual(identity, await reopened.InitializeAsync(LocationSeed, token).AsTask().WaitAsync(timeout).ConfigureAwait(false));
+            if (child)
+            {
+                // Startup stays available, but it does not qualify the root or clear the intent.
+                RequireLinkNotFollowed();
+                Assert.AreEqual(1L, await CountPendingAsync(root).ConfigureAwait(false));
+                await Assert.ThrowsExactlyAsync<InstallationVerificationPendingException>(async () =>
+                    await reopened.VerifyInstallationAsync(LocationSeed, token).ConfigureAwait(false)).ConfigureAwait(false);
+                RemoveLink();
+            }
+            await RequireVerifiedAsync(reopened, identity, root).WaitAsync(timeout).ConfigureAwait(false);
+            await stages.DeleteAsync(new string('D', 64), token).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+            await RequireVerifiedAsync(reopened, identity, root).ConfigureAwait(false);
+            Assert.IsTrue(File.Exists(Path.Combine(outside, "nested", "foreign.json")));
+
+            void RequireLinkNotFollowed() => Assert.IsFalse(
+                visited.Exists(path => path == link || path.StartsWith(link + Path.DirectorySeparatorChar, StringComparison.Ordinal)),
+                string.Join(Environment.NewLine, visited));
+
+            void RemoveLink()
+            {
+                File.Delete(link);
+                if (!child) Directory.Move(aside, tree);
+            }
+        }
+        finally
+        {
+            RetainedIntegrityLedger.PendingPathDiscoveredForTest = null;
+            foreach (var directory in new[] { root, outside, aside })
+                if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    // The first discovered path is the tree itself. The second is its first entry.
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [DataRow(1)]
+    [DataRow(2)]
+    public async Task PendingTreeDiscoveryStopsWhenCanceled(int discovered)
+    {
+        var root = CreateRoot();
+        var timeout = TimeSpan.FromSeconds(30);
+        try
+        {
+            using var stages = CreateStore(root);
+            using var locations = OpenLocations(root);
+            using var cancellation = new CancellationTokenSource();
+            var active = await StageUnownedAsync(stages, root, new string('C', 64)).ConfigureAwait(false);
+            foreach (var name in "DEF") await StageUnownedAsync(stages, root, new string(name, 64)).ConfigureAwait(false);
+            var identity = await locations.InitializeAsync(LocationSeed, CancellationToken.None).ConfigureAwait(false);
+            await RequireVerifiedAsync(locations, identity, root).ConfigureAwait(false);
+            var visited = 0;
+            locations.BeforeRetainedIntegrityFinishForTest = () =>
+            {
+                locations.BeforeRetainedIntegrityFinishForTest = null;
+                AbandonTreeMutation(active);
+                RetainedIntegrityLedger.PendingPathDiscoveredForTest = _ =>
+                {
+                    if (++visited == discovered) cancellation.Cancel();
+                };
+                return Task.CompletedTask;
+            };
+
+            await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+                await locations.FullVerifyAsync(LocationSeed, cancellation.Token).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.AreEqual(discovered, visited, "Discovery must stop at the next path.");
+            Assert.AreEqual(1L, await CountPendingAsync(root).ConfigureAwait(false));
+            RetainedIntegrityLedger.PendingPathDiscoveredForTest = null;
+
+            await stages.DeleteAsync(new string('D', 64), CancellationToken.None).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+            await RequireVerifiedAsync(locations, identity, root).WaitAsync(timeout).ConfigureAwait(false);
+        }
+        finally
+        {
+            RetainedIntegrityLedger.PendingPathDiscoveredForTest = null;
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static void AbandonTreeMutation(string active)
+    {
+        using var integrity = RetainedIntegrityLedger.BeginTrees(Path.GetDirectoryName(active)!);
+        File.Delete(active);
+        RetainedIntegrityLedger.AbandonCurrentMutation();
     }
 
     private static async Task RequireVerifiedAsync(

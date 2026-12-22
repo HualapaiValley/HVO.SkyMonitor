@@ -25,6 +25,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     private static readonly AsyncLocal<Mutation?> Current = new();
     internal static Action? BeforeNestedMutationForTest { get; set; }
     internal static Action? RegistrationBlockedForTest { get; set; }
+    internal static Action<string>? PendingPathDiscoveredForTest { get; set; }
     internal static Action<string>? BeforePendingDirectorySyncForTest { get; set; }
     internal static Action<string>? BeforePendingFileSyncForTest { get; set; }
     internal static Action<string>? BeforeAuthorityScanEntryForTest { get; set; }
@@ -313,7 +314,18 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             }
             // An unfinished write updates no entry, and it can follow the scan of its name. Publication clears its
             // intent, so read what it left on disk instead of trusting the scan.
-            foreach (var intent in owner._pending) changed.AddRange(owner.PendingKeys(intent));
+            foreach (var intent in owner._pending)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try { changed.AddRange(owner.PendingKeys(intent, cancellationToken)); }
+                catch (FileSystemFaultException)
+                {
+                    // A linked tree cannot be reconciled. Keep its intent, and keep nonstrict startup available.
+                    owner.Invalidate();
+                    if (strict) throw;
+                    Drift();
+                }
+            }
             foreach (var key in changed.Distinct(StringComparer.Ordinal))
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -832,7 +844,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         return false;
     }
 
-    private List<string> PendingKeys(Intent intent)
+    private List<string> PendingKeys(Intent intent, CancellationToken cancellationToken)
     {
         if (!intent.Tree) return [intent.Key];
         var keys = new List<string>();
@@ -845,14 +857,48 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             query.Parameters.AddWithValue("$prefix", intent.Key);
             query.Parameters.AddWithValue("$end", PrefixEnd(intent.Key));
             using var rows = query.ExecuteReader();
-            while (rows.Read()) keys.Add(rows.GetString(0));
+            while (rows.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                keys.Add(rows.GetString(0));
+            }
         }
         if (!intent.Key.StartsWith("F|", StringComparison.Ordinal)) return keys;
         var directory = Path.Combine(_root, intent.Key[2..].TrimEnd(Path.DirectorySeparatorChar));
-        if (Directory.Exists(directory))
-            keys.AddRange(Directory.EnumerateFiles(directory, "*.json", SearchOption.AllDirectories)
-                .Select(path => FileKey(_root, path)));
+        foreach (var (path, isDirectory) in WalkPendingTree(directory, cancellationToken))
+        {
+            PendingPathDiscoveredForTest?.Invoke(path);
+            if (!isDirectory && Tracked(path)) keys.Add(FileKey(_root, path));
+        }
         return keys;
+    }
+
+    // Yields one directory at a time and checks each path before it reads below it. A link is refused, not followed.
+    private IEnumerable<(string Path, bool IsDirectory)> WalkPendingTree(
+        string treeDirectory, CancellationToken cancellationToken)
+    {
+        var fullTree = Path.TrimEndingDirectorySeparator(Path.GetFullPath(treeDirectory));
+        if (!IsRootOrDescendant(fullTree))
+            throw new InvalidDataException("Pending integrity tree path escaped the retained root.");
+        RawIngressFileStore.EnsureNoSymbolicLinks(_root, fullTree);
+        if (!Directory.Exists(fullTree)) yield break;
+        var stack = new Stack<string>();
+        stack.Push(fullTree);
+        while (stack.TryPop(out var current))
+        {
+            yield return (current, true);
+            cancellationToken.ThrowIfCancellationRequested();
+            RawIngressFileStore.EnsureNoSymbolicLinks(_root, current);
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RawIngressFileStore.EnsureNoSymbolicLinks(_root, entry);
+                if (Directory.Exists(entry))
+                    stack.Push(Path.TrimEndingDirectorySeparator(Path.GetFullPath(entry)));
+                else
+                    yield return (entry, false);
+            }
+        }
     }
 
     // An unfinished mutation can leave the only authenticated explanation of a file in its pending row.
@@ -957,35 +1003,16 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         HashSet<string> seenDirectories)
     {
         var fullTree = Path.TrimEndingDirectorySeparator(Path.GetFullPath(treeDirectory));
-        if (!IsRootOrDescendant(fullTree))
-            throw new InvalidDataException("Pending integrity tree path escaped the retained root.");
-        RawIngressFileStore.EnsureNoSymbolicLinks(_root, fullTree);
-        if (Directory.Exists(fullTree))
+        var subdirectories = new List<string>();
+        foreach (var (path, isDirectory) in WalkPendingTree(fullTree, CancellationToken.None))
         {
-            var subdirectories = new List<string>();
-            var stack = new Stack<string>();
-            stack.Push(fullTree);
-            while (stack.TryPop(out var current))
-            {
-                subdirectories.Add(current);
-                foreach (var entry in Directory.EnumerateFileSystemEntries(current))
-                {
-                    RawIngressFileStore.EnsureNoSymbolicLinks(_root, entry);
-                    if (Directory.Exists(entry))
-                    {
-                        stack.Push(Path.TrimEndingDirectorySeparator(Path.GetFullPath(entry)));
-                    }
-                    else if (Tracked(entry))
-                    {
-                        SyncPendingFileIfPresent(entry, syncedFiles);
-                    }
-                }
-            }
-            for (var index = subdirectories.Count - 1; index >= 0; index--)
-            {
-                if (seenDirectories.Add(subdirectories[index]))
-                    directories.Add(subdirectories[index]);
-            }
+            if (isDirectory) subdirectories.Add(path);
+            else if (Tracked(path)) SyncPendingFileIfPresent(path, syncedFiles);
+        }
+        for (var index = subdirectories.Count - 1; index >= 0; index--)
+        {
+            if (seenDirectories.Add(subdirectories[index]))
+                directories.Add(subdirectories[index]);
         }
         if (!IsRootDirectory(fullTree))
             AddPendingDirectoryHierarchy(Path.GetDirectoryName(fullTree), directories, seenDirectories);
