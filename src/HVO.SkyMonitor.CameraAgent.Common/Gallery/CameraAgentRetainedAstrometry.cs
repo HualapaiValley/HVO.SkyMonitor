@@ -5,6 +5,7 @@ using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.OpticalCalibration;
 using HVO.SkyMonitor.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Gallery;
 
@@ -119,7 +120,8 @@ public interface ICameraAgentRetainedAstrometryService
 
 internal sealed class CameraAgentRetainedAstrometryService(SqliteCaptureProcessingStore store,
     ICameraAgentArtifactService artifacts, Func<IRetainedHistoryArtifactRead> beginHistoryRead,
-    int maximumReadBytes = CameraAgentRetainedAstrometryService.MaximumReadBytes) : ICameraAgentRetainedAstrometryService, IDisposable
+    int maximumReadBytes = CameraAgentRetainedAstrometryService.MaximumReadBytes,
+    IRawCaptureIngress? rawIngress = null) : ICameraAgentRetainedAstrometryService, IDisposable
 {
     internal CameraAgentRetainedAstrometryService(SqliteCaptureProcessingStore store, CameraAgentArtifactService artifacts)
         : this(store, artifacts, artifacts.BeginRetainedHistoryRead)
@@ -266,6 +268,7 @@ internal sealed class CameraAgentRetainedAstrometryService(SqliteCaptureProcessi
     {
         try
         {
+            await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             return await store.ReadAstrometryLineageAsync(previous, selected, result, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Data.Common.DbException)
@@ -280,6 +283,7 @@ internal sealed class CameraAgentRetainedAstrometryService(SqliteCaptureProcessi
         if (!await latestGate.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return new(false);
         try
         {
+            await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             var captures = await store.ReadAstrometryCandidatesAsync(cancellationToken).ConfigureAwait(false);
             if (!ReferenceEquals(latestSnapshot, captures)) RefreshLatestCandidates(captures, cancellationToken);
             await RecheckSkipsAsync(captures, cancellationToken).ConfigureAwait(false);
@@ -421,6 +425,7 @@ internal sealed class CameraAgentRetainedAstrometryService(SqliteCaptureProcessi
         AstrometryAssessmentSelection assessment = default;
         try
         {
+            await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             assessment = exact is null
                 ? await store.ReadAstrometryAssessmentAsync(captureId, cancellationToken).ConfigureAwait(false)
                 : await ReadPinnedAssessmentAsync(captureId, exact, cancellationToken).ConfigureAwait(false);

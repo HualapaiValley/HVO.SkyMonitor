@@ -1,5 +1,6 @@
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Gallery;
 
@@ -46,7 +47,8 @@ public interface ICameraAgentPresentationMaterializer
 internal sealed class CameraAgentPresentationMaterializer(
     SqliteCaptureProcessingStore processingStore,
     CaptureProcessingPersistence persistence,
-    ICameraAgentLayeredPresentationService? presentations = null) : ICameraAgentPresentationMaterializer
+    ICameraAgentLayeredPresentationService? presentations = null,
+    IRawCaptureIngress? rawIngress = null) : ICameraAgentPresentationMaterializer
 {
     public async ValueTask<CameraAgentPresentationMaterializationResult> SaveFrozenAsync(
         Guid captureId,
@@ -87,6 +89,7 @@ internal sealed class CameraAgentPresentationMaterializer(
         }
         try
         {
+            await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             var saved = await persistence.MaterializePresentationAsync(captureId, presentation.ManifestArtifactId,
                 enabledLayerIdentitySha256, actor, cancellationToken).ConfigureAwait(false);
             return new(CameraAgentPresentationMaterializationStatus.Saved, new(captureId, saved.ArtifactId,
@@ -128,6 +131,7 @@ internal sealed class CameraAgentPresentationMaterializer(
 
         try
         {
+            await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             var manifests = await processingStore.ReadCaptureProductsAsync(
                 captureId, OverlayManifestV1.CurrentSchemaVersion, 2, cancellationToken).ConfigureAwait(false);
             if (manifests.Count == 0)

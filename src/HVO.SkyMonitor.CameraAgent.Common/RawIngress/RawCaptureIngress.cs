@@ -53,6 +53,8 @@ internal sealed partial class RawCaptureIngress :
     private long _reconciledRequests;
     private readonly ConcurrentQueue<(ProjectedSceneStageLifecycleCoordinator Lifecycle, string Key)> _deferredStages = new();
     private bool _journalValidated;
+    // Read startup is monotonic. Capture recovery can invalidate operational readiness later.
+    private bool _readStartupValidated;
     private bool _evidenceUnavailable;
     private bool _capacityRevalidationRequired;
     private long _minimumRecoveryCapacityBytes;
@@ -152,16 +154,20 @@ internal sealed partial class RawCaptureIngress :
     }
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
-        => _ = await InitializeCoreAsync(allowEvidenceUnavailable: false, cancellationToken).ConfigureAwait(false);
+        => _ = await InitializeCoreAsync(allowEvidenceUnavailable: false, readStartupOnly: false, cancellationToken).ConfigureAwait(false);
+
+    async ValueTask IRawCaptureIngress.InitializeForReadAsync(CancellationToken cancellationToken)
+        => _ = await InitializeCoreAsync(allowEvidenceUnavailable: true, readStartupOnly: true, cancellationToken).ConfigureAwait(false);
 
     // A maintenance caller must keep the pause signal separate from cancellation of a durable operation.
     internal async ValueTask InitializeForMaintenanceAsync(CancellationToken cancellationToken, CancellationToken interruptionToken)
-        => _ = await InitializeCoreAsync(false, cancellationToken, interruptionToken).ConfigureAwait(false);
+        => _ = await InitializeCoreAsync(allowEvidenceUnavailable: false, readStartupOnly: false, cancellationToken, interruptionToken).ConfigureAwait(false);
 
     private async ValueTask<bool> InitializeCoreAsync(
-        bool allowEvidenceUnavailable, CancellationToken cancellationToken, CancellationToken interruptionToken = default)
+        bool allowEvidenceUnavailable, bool readStartupOnly,
+        CancellationToken cancellationToken, CancellationToken interruptionToken = default)
     {
-        if (Volatile.Read(ref _initialized))
+        if ((readStartupOnly && Volatile.Read(ref _readStartupValidated)) || Volatile.Read(ref _initialized))
         {
             return true;
         }
@@ -172,7 +178,7 @@ internal sealed partial class RawCaptureIngress :
         var lifecycleAcquired = false;
         try
         {
-            if (_initialized)
+            if ((readStartupOnly && _readStartupValidated) || _initialized)
             {
                 return true;
             }
@@ -202,6 +208,7 @@ internal sealed partial class RawCaptureIngress :
                 if (_processingStore is not null)
                     await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
                 Volatile.Write(ref _journalValidated, true);
+                Volatile.Write(ref _readStartupValidated, true);
                 initializationActivity?.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
                 using var reconciliationActivity = RawIngressTelemetry.ActivitySource.StartActivity("raw-ingress.reconcile");
                 // Capture opening after a held start reruns only what that start deferred: the raw pass that already ran

@@ -416,7 +416,8 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton<ICameraAgentRetainedAstrometryService>(provider => new CameraAgentRetainedAstrometryService(
             provider.GetRequiredService<SqliteCaptureProcessingStore>(),
             provider.GetRequiredService<ICameraAgentArtifactService>(),
-            provider.GetRequiredService<CameraAgentArtifactService>().BeginRetainedHistoryRead));
+            provider.GetRequiredService<CameraAgentArtifactService>().BeginRetainedHistoryRead,
+            rawIngress: provider.GetRequiredService<IRawCaptureIngress>()));
         services.AddSingleton<CaptureProcessingPersistence>();
         services.AddExposureMeasurement();
         services.AddSingleton<NightlyProductSourceCatalogue>();

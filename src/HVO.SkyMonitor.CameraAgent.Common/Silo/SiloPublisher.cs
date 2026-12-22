@@ -5,7 +5,10 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 /// <summary>Where one group revision stands: its staged state, any reason the writer stopped, and its catalog state.</summary>
 internal sealed record SiloPublicationOutcome(
-    string GroupId, string RevisionId, SiloStagedState State, string? BlockedCode, string? CatalogState, string? CatalogOutcome);
+    string GroupId, string RevisionId, SiloStagedState State, string? BlockedCode, string? CatalogState, string? CatalogOutcome)
+{
+    internal bool CompletedFirstP4 { get; init; }
+}
 
 /// <summary>
 /// Group publication (#1965 5.3). Payloads are qualified first (P1), then the manifest that names only qualified
@@ -400,7 +403,8 @@ internal sealed class SiloPublisher(
                             visible = await IndexAsync(group, new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
                         if (visible)
                             await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
-                        return await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
+                        var publication = await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
+                        return publication with { CompletedFirstP4 = visible };
                     case SiloStagedState.Visible:
                         await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
                         return await OutcomeAsync(groupId, revisionId, null, cancellationToken).ConfigureAwait(false);
