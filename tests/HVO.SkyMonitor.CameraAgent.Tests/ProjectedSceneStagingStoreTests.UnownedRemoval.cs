@@ -25,13 +25,8 @@ public sealed partial class ProjectedSceneStagingStoreTests
         var token = CancellationToken.None;
         try
         {
-            var options = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root });
-            var protector = new DataProtectionDeploymentLocationProtector(
-                DataProtectionProvider.Create(Directory.CreateDirectory(Path.Combine(root, "keys"))));
-            var seed = new DeploymentLocationSeed("stage-removal", "synthetic", null, null, null,
-                new ObservatoryLocation(35, -115, 1000, "America/Phoenix"));
-            using var locations = new ProtectedDeploymentLocationStore(options, protector, TimeProvider.System,
-                NullLogger<ProtectedDeploymentLocationStore>.Instance);
+            var seed = LocationSeed;
+            using var locations = OpenLocations(root);
             var identity = await locations.InitializeAsync(seed, token).ConfigureAwait(false);
             var clock = new ExposureTestTimeProvider(FixtureUtc);
             using var lifecycle = new ProjectedSceneStageLifecycleCoordinator(clock);
@@ -135,6 +130,15 @@ public sealed partial class ProjectedSceneStagingStoreTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    private static readonly DeploymentLocationSeed LocationSeed = new("stage-removal", "synthetic", null, null, null,
+        new ObservatoryLocation(35, -115, 1000, "America/Phoenix"));
+
+    private static ProtectedDeploymentLocationStore OpenLocations(string root)
+        => new(Options.Create(new CameraAgentHostOptions { RawIngressRoot = root }),
+            new DataProtectionDeploymentLocationProtector(
+                DataProtectionProvider.Create(Directory.CreateDirectory(Path.Combine(root, "keys")))),
+            TimeProvider.System, NullLogger<ProtectedDeploymentLocationStore>.Instance);
 
     private static async Task<string> StageUnownedAsync(ProjectedSceneStagingStore stages, string root, string key)
     {

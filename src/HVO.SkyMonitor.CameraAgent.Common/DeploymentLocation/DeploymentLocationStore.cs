@@ -1159,7 +1159,9 @@ public sealed partial class ProtectedDeploymentLocationStore(
             if (IsRetiredCaptureRoot(relative)) return null;
             RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, path);
             if (!File.Exists(path)) return null;
-            bytes = File.ReadAllBytes(path);
+            bytes = RetainedEvidenceFile.Read(path, out var regular);
+            if (!regular) return RetainedIntegrityLedger.Entry.ForNonRegular(key);
+            if (bytes is null) return null;
             frame = IsRawAdmissionSidecar(_options.RawIngressRoot, path);
         }
         else
@@ -1277,10 +1279,18 @@ public sealed partial class ProtectedDeploymentLocationStore(
                     var file = new FileInfo(path!);
                     var stamp = new RetainedIntegrityLedger.FileStamp(file.Length, file.LastWriteTimeUtc.Ticks);
                     if (scrub?.Reuse(key, stamp) is not null) continue;
-                    byte[] manifestJson;
+                    byte[]? manifestJson;
                     using (attribution?.Measure(ReadStage.Read))
                     {
-                        manifestJson = File.ReadAllBytes(path!);
+                        manifestJson = RetainedEvidenceFile.Read(path!, out var regular);
+                        if (!regular)
+                        {
+                            // Startup stays available without qualification. Strict verification refuses the entry.
+                            if (strict) throw new InvalidDataException("Retained evidence is not a regular file.");
+                            scrub?.Record(RetainedIntegrityLedger.Entry.ForNonRegular(key));
+                            continue;
+                        }
+                        if (manifestJson is null) throw new FileNotFoundException("Retained evidence disappeared while being verified.", path);
                         attribution?.AddBytes(ReadStage.Read, manifestJson.LongLength);
                     }
                     BeforeRetainedManifestValidationForTest?.Invoke();

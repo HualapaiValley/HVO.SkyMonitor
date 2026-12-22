@@ -47,6 +47,7 @@ internal sealed partial class RawCaptureIngress
                     _processingStore?.NotifyRawEvidenceRevalidated(target.CaptureId);
                 activity?.SetTag("duplicate", receipt.Duplicate);
                 RequireReconciliation();
+                if (!receipt.Duplicate) _projectedSceneLifecycle?.ResetOwnershipRetry();
                 var health = await _journal.ReadHealthTotalsAsync(CancellationToken.None).ConfigureAwait(false);
                 var held = await _journal.ReadHeldTotalsAsync(CancellationToken.None).ConfigureAwait(false);
                 Volatile.Write(ref _evidenceUnavailable, health.FailureCount > 0);

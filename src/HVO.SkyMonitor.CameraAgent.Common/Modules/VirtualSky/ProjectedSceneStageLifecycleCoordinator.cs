@@ -133,11 +133,11 @@ public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timePr
         catch (InvalidDataException)
         {
             // Retained evidence that cannot prove ownership blocks every deletion until it is resolved.
-            Interlocked.Increment(ref _ownershipFailures);
+            RecordOwnershipFailure();
             throw;
         }
         // Any successful reader ends the block, so the background service need not wait out its backoff.
-        if (Interlocked.Exchange(ref _ownershipFailures, 0) > 0) RequestReconciliation();
+        ResetOwnershipRetry();
         var protectedKeys = new HashSet<string>(owned, StringComparer.Ordinal);
         var lease = await AcquireReconciliationLeaseAsync(cancellationToken).ConfigureAwait(false);
         var handedOff = false;
@@ -163,7 +163,9 @@ public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timePr
 
     internal static readonly TimeSpan MinimumPassInterval = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan MaximumOwnershipRetryDelay = TimeSpan.FromMinutes(5);
+    private readonly object _ownership = new();
     private int _ownershipFailures;
+    private long _lastOwnershipFailure;
 
     /// <summary>Consecutive ownership reads refused because of retained evidence. Zero when ownership can be read.</summary>
     internal int OwnershipFailures => Volatile.Read(ref _ownershipFailures);
@@ -178,6 +180,46 @@ public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timePr
             var delay = MinimumPassInterval * (1 << Math.Clamp(OwnershipFailures - 1, 0, 6));
             return delay < MaximumOwnershipRetryDelay ? delay : MaximumOwnershipRetryDelay;
         }
+    }
+
+    /// <summary>
+    /// The time left until an automatic pass can read ownership again. Startup, periodic initialization and the
+    /// background service share it, so that none of them defeats the backoff of another.
+    /// </summary>
+    internal TimeSpan OwnershipRetryRemaining
+    {
+        get
+        {
+            lock (_ownership)
+            {
+                if (!OwnershipBlocked) return TimeSpan.Zero;
+                var remaining = OwnershipRetryDelay - _timeProvider.GetElapsedTime(_lastOwnershipFailure);
+                return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+            }
+        }
+    }
+
+    private void RecordOwnershipFailure()
+    {
+        lock (_ownership)
+        {
+            _ownershipFailures++;
+            _lastOwnershipFailure = _timeProvider.GetTimestamp();
+        }
+    }
+
+    /// <summary>
+    /// Ends the backoff after ownership was verified or retained evidence was repaired. The next pass runs at once.
+    /// If it is refused again, the backoff starts from the minimum.
+    /// </summary>
+    internal void ResetOwnershipRetry()
+    {
+        lock (_ownership)
+        {
+            if (_ownershipFailures == 0) return;
+            _ownershipFailures = 0;
+        }
+        RequestReconciliation();
     }
 
     private const int MaximumRemovedStages = 1024;

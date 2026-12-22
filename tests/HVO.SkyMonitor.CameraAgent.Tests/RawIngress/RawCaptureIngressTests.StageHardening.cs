@@ -1,6 +1,8 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
@@ -12,6 +14,7 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using SQLitePCL;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.RawIngress;
 
@@ -103,10 +106,15 @@ public sealed partial class RawCaptureIngressTests
             {
                 var timers = clock.TimersCreated;
                 lifecycle.RequestReconciliation();
-                while (clock.TimersCreated == timers || clock.ActiveTimers == 0) await Task.Yield();
+                while (clock.TimersCreated == timers || clock.ActiveTimers == 0) await YieldAsync();
                 clock.Advance(elapsed);
-                while (clock.ActiveTimers == 0) await Task.Yield();
+                while (clock.ActiveTimers == 0) await YieldAsync();
+            }
+
+            YieldAwaitable YieldAsync()
+            {
                 token.ThrowIfCancellationRequested();
+                return Task.Yield();
             }
         }
         finally
@@ -268,7 +276,7 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
-    public async Task StageExceptions_GrowthPastBoundReadsDurableRowsWithoutLosingOwners()
+    public async Task StageExceptions_GrowthPastBoundReadsOnlyItsRowsWithoutLosingOwners()
     {
         var root = CreateRoot();
         var token = CancellationToken.None;
@@ -276,7 +284,8 @@ public sealed partial class RawCaptureIngressTests
         {
             var seeded = await OpenStageJournalAsync(root).ConfigureAwait(false);
             for (var i = 1; i <= 3; i++) await AdmitUnresolvedStageAsync(seeded, i, token).ConfigureAwait(false);
-            var journal = new SqliteRawCaptureJournal(Path.Combine(root, "journal", "raw-ingress.db"), 1)
+            var logger = new RecordingLogger();
+            var journal = new SqliteRawCaptureJournal(Path.Combine(root, "journal", "raw-ingress.db"), 1, logger: logger)
             {
                 MaximumStageExceptionGrowth = 4
             };
@@ -286,13 +295,200 @@ public sealed partial class RawCaptureIngressTests
 
             for (var i = 8; i <= 20; i++) await AdmitUnresolvedStageAsync(journal, i, token).ConfigureAwait(false);
 
-            Assert.IsNull(journal.StageExceptionCount, "Entries must not accumulate past the bound.");
+            Assert.AreEqual(7, journal.StageExceptionCount, "Entries must not accumulate past the bound.");
+            Assert.AreEqual(1, journal.StageOverflowRangeCount);
+            Assert.AreEqual(1, logger.Snapshot.Count(static entry => entry is { Level: LogLevel.Warning, EventId: 2109 }));
             CollectionAssert.AreEquivalent(Enumerable.Range(1, 20).Select(StageKey).ToArray(),
                 (await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false)).ToArray());
             using var db = await OpenJournalAsync(root).ConfigureAwait(false);
             await ExecuteTestSqlAsync(db, "UPDATE raw_captures SET manifest_json = X'7B7D' WHERE capture_sequence = 20;").ConfigureAwait(false);
             await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
                 await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false)).ConfigureAwait(false);
+
+            // Settled rows leave the overflow, and the rows that remain fit in the bounded entries again.
+            await ExecuteTestSqlAsync(db, """
+                INSERT INTO raw_capture_stage_events(raw_capture_row_id, stage_key, state, source, event_unix_ms)
+                SELECT raw_capture_row_id, 'raw-evidence-written-off', 'test', 'test', 1 FROM raw_captures
+                WHERE capture_sequence NOT IN (2, 12, 15);
+                """).ConfigureAwait(false);
+            for (var read = 0; read < 2; read++)
+                CollectionAssert.AreEquivalent(new[] { StageKey(2), StageKey(12), StageKey(15) },
+                    (await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false)).ToArray());
+            Assert.AreEqual(3, journal.StageExceptionCount);
+            Assert.AreEqual(0, journal.StageOverflowRangeCount);
+            Assert.AreEqual(1, logger.Snapshot.Count(static entry => entry is { Level: LogLevel.Information, EventId: 2110 }));
+            await AdmitUnresolvedStageAsync(journal, 21, token).ConfigureAwait(false);
+            Assert.Contains(StageKey(21), await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task StageExceptions_OverflowReadWorkIsIndependentOfSettledHistory()
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            var (_, _, receipt) = await CommitSceneCaptureAsync(root, new string('A', 64)).ConfigureAwait(false);
+            await InitializeStageProcessingSchemaAsync(root).ConfigureAwait(false);
+            var journal = new SqliteRawCaptureJournal(Path.Combine(root, "journal", "raw-ingress.db"), 1)
+            {
+                MaximumStageExceptionGrowth = 2
+            };
+            await journal.InitializeStageExceptionsAsync(token).ConfigureAwait(false);
+            using var db = await OpenJournalAsync(root).ConfigureAwait(false);
+            await SetStageDispositionAsync(db, receipt.Manifest.Descriptor.Capture.CaptureId.ToString("N"), "Pending", "retry_wait")
+                .ConfigureAwait(false);
+            for (var i = 30_001; i <= 30_008; i++) await AdmitUnresolvedStageAsync(journal, i, token).ConfigureAwait(false);
+            StageRowRange[] rows = [new(await ScalarLongAsync(db, "SELECT MAX(raw_capture_row_id) - 5 FROM raw_captures;").ConfigureAwait(false),
+                await ScalarLongAsync(db, "SELECT MAX(raw_capture_row_id) FROM raw_captures;").ConfigureAwait(false))];
+            var before = await CountInstructionsAsync(rows).ConfigureAwait(false);
+
+            await PopulateStageHistoryAsync(db, receipt.Manifest, 25_000, expired: false).ConfigureAwait(false);
+            // Reading this settled row would refuse ownership, because its digest no longer matches.
+            await ExecuteTestSqlAsync(db, """
+                UPDATE raw_captures SET manifest_json = CAST(CAST(manifest_json AS TEXT) || ' ' AS BLOB)
+                WHERE agent_id = 'history' AND capture_sequence = 500;
+                ANALYZE;
+                """).ConfigureAwait(false);
+
+            // The query plan can change by a few instructions with table statistics, but not with the row count.
+            var after = await CountInstructionsAsync(rows).ConfigureAwait(false);
+            Assert.AreEqual(6, after.Rows);
+            Assert.IsLessThan(before.Instructions * 11 / 10, after.Instructions);
+            Assert.IsGreaterThan(1000 * before.Instructions, (await CountInstructionsAsync(null).ConfigureAwait(false)).Instructions);
+            for (var read = 0; read < 2; read++)
+            {
+                var owned = await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false);
+                Assert.IsTrue(Enumerable.Range(30_001, 8).All(i => owned.Contains(StageKey(i))));
+                Assert.AreEqual(1, journal.StageOverflowRangeCount);
+            }
+
+            async Task<(int Rows, int Instructions)> CountInstructionsAsync(StageRowRange[]? ranges)
+            {
+                var instructions = 0;
+                var count = 0;
+                using var command = SqliteRawCaptureJournal.CreateStageExceptionInventoryCommand(db, null, true, ranges);
+                using (var warmup = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
+                {
+                    while (await warmup.ReadAsync(token).ConfigureAwait(false)) { }
+                }
+                raw.sqlite3_progress_handler(db.Handle, 1, _ => { instructions++; return 0; }, null);
+                try
+                {
+                    using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+                    while (await reader.ReadAsync(token).ConfigureAwait(false)) count++;
+                }
+                finally
+                {
+                    raw.sqlite3_progress_handler(db.Handle, 0, null, null);
+                }
+                return (count, instructions);
+            }
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task StageExceptions_OverlappingReadKeepsAnEntryItsOlderSnapshotStillNeeds()
+    {
+        var root = CreateRoot();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        try
+        {
+            var journal = await OpenStageJournalAsync(root).ConfigureAwait(false);
+            var capture = await AdmitUnresolvedStageAsync(journal, 1, token,
+                schema: StagedProjectedSceneDocument.CurrentSchemaVersion).ConfigureAwait(false);
+            using var db = await OpenJournalAsync(root).ConfigureAwait(false);
+            var pinned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            journal.StageSnapshotPinnedForTest = () =>
+            {
+                journal.StageSnapshotPinnedForTest = null;
+                pinned.SetResult();
+                return resume.Task.WaitAsync(token);
+            };
+
+            var older = Task.Run(async () => await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false), token);
+            await pinned.Task.WaitAsync(token).ConfigureAwait(false);
+            // The older snapshot has no consumer row, so only the exception entry shows that the stage is owned.
+            await SetStageDispositionAsync(db, capture, "Pending", null).ConfigureAwait(false);
+            var newer = await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false);
+            resume.SetResult();
+
+            Assert.Contains(StageKey(1), newer);
+            Assert.Contains(StageKey(1), await older.ConfigureAwait(false));
+            Assert.Contains(StageKey(1), await journal.ReadOwnedStageKeysAsync(token).ConfigureAwait(false));
+            Assert.AreEqual(0, journal.StageExceptionCount, "A read without overlap retires the entry.");
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task ProjectedSceneReconciliation_PeriodicInitializationSharesTheOwnershipBackoff()
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            await CommitSceneCaptureAsync(root, new string('A', 64)).ConfigureAwait(false);
+            await InitializeStageProcessingSchemaAsync(root).ConfigureAwait(false);
+            using (var db = await OpenJournalAsync(root).ConfigureAwait(false))
+                await ExecuteTestSqlAsync(db, "UPDATE raw_captures SET manifest_json = CAST(CAST(manifest_json AS TEXT) || ' ' AS BLOB);")
+                    .ConfigureAwait(false);
+            var options = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root });
+            var clock = new ExposureTestTimeProvider(Timestamp(9));
+            using var lifecycle = new ProjectedSceneStageLifecycleCoordinator(clock);
+            using var staging = new ProjectedSceneStagingStore(options, lifecycle);
+            var orphan = Path.Combine(root, "staging", "projected-scenes", new string('B', 64) + ".json");
+            Directory.CreateDirectory(Path.GetDirectoryName(orphan)!);
+            await File.WriteAllTextAsync(orphan, "{}", token).ConfigureAwait(false);
+            var state = new RawIngressState(clock);
+            var logger = new RecordingLogger();
+            using var ingress = CreateIngress(root, state, timeProvider: clock, logger: logger, projectedSceneStaging: staging);
+            using var store = new SqliteCaptureProcessingStore(options);
+            using var refresh = new CaptureProcessingStateRefreshService(store, new CaptureProcessingState(), clock, ingress);
+            var attempts = new List<double>();
+
+            for (var seconds = 0; seconds <= 155; seconds += 5)
+            {
+                var reported = Refusals();
+                var failure = await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+                    await refresh.RunOnceAsync(token).ConfigureAwait(false)).ConfigureAwait(false);
+                StringAssert.Contains(failure.Message, "missing evidence", StringComparison.Ordinal);
+                if (Refusals() > reported) attempts.Add(seconds);
+                Assert.AreEqual(attempts.Count, Refusals(), "One attempt must write one report.");
+                Assert.AreEqual(RawIngressAvailability.Unhealthy, state.Snapshot.Availability);
+                Assert.IsTrue(File.Exists(orphan));
+                clock.Advance(TimeSpan.FromSeconds(5));
+            }
+            CollectionAssert.AreEqual(BlockedAttemptSeconds.TakeWhile(static second => second <= 155).ToArray(), attempts);
+
+            // A write-off repairs the evidence. Cleanup must not wait for the rest of the backoff.
+            var target = (await ingress.ReadEvidencePageAsync(10, null, token).ConfigureAwait(false)).Items.Single().Target;
+            await ingress.ReleaseEvidenceAsync(target, RawEvidenceReleaseAction.WriteOff, "stage-repair", "owner",
+                "operator-approved-loss", token).ConfigureAwait(false);
+            Assert.AreEqual(TimeSpan.Zero, lifecycle.OwnershipRetryRemaining);
+            await refresh.RunOnceAsync(token).ConfigureAwait(false);
+
+            Assert.IsFalse(File.Exists(orphan));
+            Assert.HasCount(Refusals(), attempts);
+            // The preserved evidence is still a finding, but the unhealthy one is gone.
+            Assert.AreEqual(RawIngressAvailability.Degraded, state.Snapshot.Availability);
+            Assert.AreEqual("reconciliation-findings", state.Snapshot.Reason);
+
+            int Refusals() => logger.Snapshot.Count(static entry => entry is { Level: LogLevel.Error, EventId: 2106 });
         }
         finally
         {

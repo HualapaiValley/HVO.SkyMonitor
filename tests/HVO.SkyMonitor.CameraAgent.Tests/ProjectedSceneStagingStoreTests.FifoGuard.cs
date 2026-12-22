@@ -1,6 +1,9 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
+using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests;
 
@@ -45,6 +48,68 @@ public sealed partial class ProjectedSceneStagingStoreTests
             await Assert.ThrowsExactlyAsync<InvalidDataException>(() => work).ConfigureAwait(false);
             Assert.IsTrue(File.Exists(fifo), "An entry that cannot be classified must be preserved.");
             await lifecycle.RegisterPendingAsync(key, CancellationToken.None).AsTask().WaitAsync(timeout).ConfigureAwait(false);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public async Task FifoMarkerIsRefusedWithoutBlockingTheIntegrityLedger()
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        var timeout = TimeSpan.FromSeconds(10);
+        try
+        {
+            var clock = new ExposureTestTimeProvider(FixtureUtc);
+            using var lifecycle = new ProjectedSceneStageLifecycleCoordinator(clock);
+            using var stages = CreateStore(root, lifecycle: lifecycle);
+            var key = new string('1', 64);
+            var active = await StageUnownedAsync(stages, root, key).ConfigureAwait(false);
+            var fifo = Path.ChangeExtension(active, ".completed.json");
+            DeploymentLocationSnapshot identity;
+            using (var locations = OpenLocations(root))
+            {
+                identity = await locations.InitializeAsync(LocationSeed, token).ConfigureAwait(false);
+                Assert.AreEqual(identity, await locations.FullVerifyAsync(LocationSeed, token).ConfigureAwait(false));
+                Assert.AreEqual(0, MakeFifo(fifo, 0x180), "The fixture requires mkfifo.");
+
+                await RefusePromptlyAsync(() => CompleteSceneAsync(stages, new FixedOwners(), key, clock)).ConfigureAwait(false);
+
+                Assert.IsTrue(File.Exists(active));
+                Assert.IsTrue(File.Exists(fifo));
+                await StageUnownedAsync(stages, root, new string('2', 64)).WaitAsync(timeout).ConfigureAwait(false);
+                Assert.AreEqual(identity, await locations.VerifyInstallationAsync(LocationSeed, token).AsTask()
+                    .WaitAsync(timeout).ConfigureAwait(false), "Refusing the marker must not disturb the qualified ledger.");
+                // The ledger's own reads refuse the entry too, for a managed write and for a complete scrub.
+                await RefusePromptlyAsync(() =>
+                {
+                    RetainedIntegrityLedger.BeginDelete(fifo).Dispose();
+                    return Task.CompletedTask;
+                }).ConfigureAwait(false);
+                await RefusePromptlyAsync(async () => await locations.FullVerifyAsync(LocationSeed, token).ConfigureAwait(false))
+                    .ConfigureAwait(false);
+            }
+
+            using var reopened = OpenLocations(root);
+            // Startup stays available without qualification, and removing the entry restores it.
+            var startup = Task.Run(async () => await reopened.InitializeAsync(LocationSeed, token).ConfigureAwait(false));
+            await RequireNonblockingAsync(startup, fifo, timeout).ConfigureAwait(false);
+            Assert.AreEqual(identity, await startup.ConfigureAwait(false));
+            Assert.IsTrue(File.Exists(fifo));
+            File.Delete(fifo);
+            Assert.AreEqual(identity, await reopened.FullVerifyAsync(LocationSeed, token).ConfigureAwait(false));
+            clock.Advance(TimeSpan.FromSeconds(5));
+            await CompleteSceneAsync(stages, new FixedOwners(), key, clock).ConfigureAwait(false);
+            Assert.IsFalse(File.Exists(active));
+            Assert.AreEqual(identity, await reopened.VerifyInstallationAsync(LocationSeed, token).ConfigureAwait(false));
+
+            async Task RefusePromptlyAsync(Func<Task> action)
+            {
+                var work = Task.Run(action);
+                await RequireNonblockingAsync(work, fifo, timeout).ConfigureAwait(false);
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(() => work).ConfigureAwait(false);
+            }
         }
         finally { Directory.Delete(root, recursive: true); }
     }

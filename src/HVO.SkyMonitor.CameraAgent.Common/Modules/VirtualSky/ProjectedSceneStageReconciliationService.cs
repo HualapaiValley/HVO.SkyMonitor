@@ -27,6 +27,12 @@ internal sealed class ProjectedSceneStageReconciliationService(
         var blockReported = false;
         while (!stoppingToken.IsCancellationRequested)
         {
+            if (lifecycle.OwnershipRetryRemaining > TimeSpan.Zero)
+            {
+                // Initialization already attempted and reported this read.
+                blockReported = true;
+                await WaitForOwnershipRetryAsync(stoppingToken).ConfigureAwait(false);
+            }
             lifecycle.ConsumeReconciliationRequest();
             var passStarted = timeProvider.GetTimestamp();
             ProjectedSceneStageReconciliationResult? result;
@@ -88,17 +94,11 @@ internal sealed class ProjectedSceneStageReconciliationService(
     }
 
     // Settlements and staging pressure cannot repair retained evidence, so their requests do not shorten the
-    // backoff. Another reader that verifies ownership ends the block and its request ends this wait.
+    // backoff. Verified ownership or an evidence repair ends the block, and its request ends this wait.
     private async ValueTask WaitForOwnershipRetryAsync(CancellationToken stoppingToken)
     {
-        var delay = lifecycle.OwnershipRetryDelay;
-        var started = timeProvider.GetTimestamp();
-        while (lifecycle.OwnershipBlocked)
-        {
-            var remaining = delay - timeProvider.GetElapsedTime(started);
-            if (remaining <= TimeSpan.Zero) return;
+        while (lifecycle.OwnershipRetryRemaining is var remaining && remaining > TimeSpan.Zero)
             await lifecycle.WaitForReconciliationRequestAsync(remaining, timeProvider, stoppingToken).ConfigureAwait(false);
-        }
     }
 
     internal async ValueTask<ProjectedSceneStageReconciliationResult> ReconcileOnceAsync(

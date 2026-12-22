@@ -444,6 +444,9 @@ internal sealed class ProjectedSceneStagingStore :
                 if (RandomAccess.GetLength(active) > ProjectedSceneJson.MaximumPayloadBytes) return;
                 var activeBytes = await ReadBoundedHandleAsync(active, cancellationToken).ConfigureAwait(false);
                 if (!ProjectedSceneStageSchemaReader.CanReclaim(activeBytes)) return;
+                // The integrity ledger reads both names, so refuse a marker without content before it opens one.
+                using (var marker = LinuxOpenAtFile(directory, completedName))
+                    if (marker is not null) EnsureLinuxRegularFile(marker);
                 using var integrity = RetainedIntegrityLedger.BeginPublication(
                     Path.Combine(_root, activeName), Path.Combine(_root, completedName), activeBytes);
                 if (!TryRenameNoReplace(directory, activeName, completedName, out var exists))
@@ -509,6 +512,8 @@ internal sealed class ProjectedSceneStagingStore :
                         if (!await ProjectedSceneStageSchemaReader.CanReclaimAsync(completed, cancellationToken).ConfigureAwait(false)) return;
                         using var integrity = RetainedIntegrityLedger.BeginDelete(Path.Combine(_root, name));
                         _ = LinuxUnlink(directory, name);
+                        SyncLinuxDirectory(directory);
+                        return;
                     }
                     SyncLinuxDirectory(directory);
                 }
@@ -551,7 +556,6 @@ internal sealed class ProjectedSceneStagingStore :
                         EnsureLinuxRegularFile(active);
                         if (!await ProjectedSceneStageSchemaReader.CanReclaimAsync(active, cancellationToken).ConfigureAwait(false))
                             return false;
-                        // Keep the integrity intent open until the unlink is durable.
                         using var integrity = RetainedIntegrityLedger.BeginDelete(Path.Combine(_root, name));
                         _ = LinuxUnlink(directory, name);
                         SyncLinuxDirectory(directory);
@@ -917,8 +921,19 @@ internal sealed class ProjectedSceneStagingStore :
 
     private void SyncLinuxDirectory(SafeFileHandle directory)
     {
-        BeforeDirectorySyncForTest?.Invoke(_root);
-        CameraAgentFileSystem.SyncDirectory(directory, _root);
+        var synced = false;
+        try
+        {
+            BeforeDirectorySyncForTest?.Invoke(_root);
+            CameraAgentFileSystem.SyncDirectory(directory, _root);
+            synced = true;
+        }
+        finally
+        {
+            // Power loss can still revert the change. Leave its integrity intent pending, so that recovery
+            // accepts either outcome instead of expecting the one seen here.
+            if (!synced) RetainedIntegrityLedger.AbandonCurrentMutation();
+        }
     }
 
     private static SafeFileHandle LinuxOpenAtDirectory(SafeFileHandle parent, string name)

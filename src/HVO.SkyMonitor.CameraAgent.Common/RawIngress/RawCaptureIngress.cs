@@ -250,6 +250,13 @@ internal sealed partial class RawCaptureIngress :
                     projectedSceneBacklog = 1;
                     reconciliation = reconciliation with { ProjectedSceneStageBacklog = projectedSceneBacklog };
                 }
+                else if (_projectedSceneStaging is not null && _projectedSceneLifecycle!.OwnershipRetryRemaining > TimeSpan.Zero)
+                {
+                    // Raw evidence is validated on every call. Only the refused ownership read waits for its backoff.
+                    projectedSceneBacklog = 1;
+                    projectedSceneOwnershipBlocked = true;
+                    reconciliation = reconciliation with { ProjectedSceneStageBacklog = projectedSceneBacklog };
+                }
                 else if (_projectedSceneStaging is not null)
                 {
                     // Stage cleanup deletes unowned stages, so it runs only under the maintenance barrier, as the

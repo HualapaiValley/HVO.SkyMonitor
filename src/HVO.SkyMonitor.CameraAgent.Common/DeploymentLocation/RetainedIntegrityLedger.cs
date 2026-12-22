@@ -62,6 +62,11 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     {
         internal FileStamp? Stamp { get; set; }
         internal bool Observed { get; set; }
+
+        /// <summary>Whether a FIFO, socket or device occupies the name. It has no content to verify.</summary>
+        internal bool NonRegular { get; init; }
+
+        internal static Entry ForNonRegular(string key) => new(key, [], 3) { NonRegular = true };
     }
     private sealed record Intent(string Key, bool Tree, long Generation, string? Planned = null, string? Source = null, bool Denied = false,
         string? ReclaimedStagingSha256 = null);
@@ -254,6 +259,12 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         internal void Record(Entry entry, bool replace = false, RetainedManifestValidationIndex? index = null)
         {
             if (expectedEntries.TryGetValue(entry.Key, out var original)) original.Observed = true;
+            if (entry.NonRegular)
+            {
+                // Never publish an entry without content as the expected evidence.
+                Drift();
+                return;
+            }
             var expected = _changed.Contains(entry.Key) ? owner.ReadEntry(entry.Key) : expectedEntries.GetValueOrDefault(entry.Key);
             if (owner._established && !owner.AllowedPending(entry.Key, entry.Digest) &&
                 (expected is null || expected.Kind == 0 || !expected.Digest.AsSpan().SequenceEqual(entry.Digest)))
@@ -356,7 +367,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     }
 
     internal static IDisposable BeginPublication(string source, string destination)
-        => BeginPublication(source, destination, Tracked(destination) ? File.ReadAllBytes(source) : []);
+        => BeginPublication(source, destination, Tracked(destination) ? ReadPublicationSource(source) : []);
 
     internal static IDisposable BeginPublication(string source, string destination, ReadOnlyMemory<byte> bytes)
     {
@@ -366,8 +377,13 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         return plans.Count == 0 ? Empty.Instance : Begin(plans);
     }
 
+    private static byte[] ReadPublicationSource(string source)
+        => RetainedEvidenceFile.Read(source, out var regular) ?? throw (regular
+            ? new FileNotFoundException("The managed publication source is missing.", source)
+            : new InvalidDataException("The managed publication source is not a regular file."));
+
     internal static IDisposable? TryBeginPublication(string source, string destination)
-        => TryBeginPublication(source, destination, Tracked(destination) ? File.ReadAllBytes(source) : []);
+        => TryBeginPublication(source, destination, Tracked(destination) ? ReadPublicationSource(source) : []);
 
     internal static IDisposable? TryBeginPublication(string source, string destination, ReadOnlyMemory<byte> bytes)
     {
@@ -931,6 +947,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             throw new InvalidDataException("Pending integrity path escaped the retained root.");
         RawIngressFileStore.EnsureNoSymbolicLinks(_root, fullPath);
         if (!File.Exists(fullPath) || !syncedFiles.Add(fullPath)) return;
+        DurableSync.RequireRegularFile(fullPath); // Opening a FIFO here would wait for a writer.
         DurableSync.File(fullPath);
     }
 
@@ -993,10 +1010,17 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
                 string.Equals(reclaimed, Convert.ToHexString(staging.Digest), StringComparison.Ordinal)))
             return false;
         var current = _readCurrent(intent.Key);
+        if (current is { NonRegular: true })
+        {
+            Invalidate();
+            return true;
+        }
         var expected = ReadEntry(intent.Key);
         // A nested prune may delete the file just published by its still-open
         // outer write. Its declared, authenticated intent is the expected state.
-        if (current is not null && AllowedPending(intent.Key, current.Digest)) return false;
+        // A managed deletion whose directory sync failed also stays declared, so
+        // its retry finds the file already absent.
+        if (AllowedPending(intent.Key, current?.Digest)) return false;
         var changed = current is null ? expected is { Kind: not 0 }
             : expected is null or { Kind: 0 } || !expected.Digest.AsSpan().SequenceEqual(current.Digest);
         if (changed && expected is not null && intent.Planned == Convert.ToHexString(expected.Digest)) return false;

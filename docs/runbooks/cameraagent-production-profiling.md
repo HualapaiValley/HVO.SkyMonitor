@@ -62,13 +62,38 @@ can still make the check Unhealthy.
 
 ### Projected-scene stage cleanup
 
-The `raw-ingress` health check reports `projected-scene-ownership-blocked` as
-Degraded when an invalid retained capture manifest prevents CameraAgent from
-proving which staged scenes are still needed. Capture continues and no stage is
-deleted. Log event 2106 names the capture. CameraAgent retries after 5 seconds
-and doubles the delay up to 5 minutes. Log event 2107 reports that cleanup
-resumed. Compare the named capture's raw evidence with a backup before you
-change it. Leave the staged files in place.
+The `raw-ingress` health check is Degraded with this description when an invalid
+retained capture manifest prevents CameraAgent from proving which staged scenes
+are still needed:
+
+> Raw ingress is accepting captures. An invalid retained capture manifest blocks projected-scene stage cleanup.
+
+The health data does not name the cause. Log event 2106 names the capture. No
+stage is deleted while cleanup is blocked. CameraAgent retries after 5 seconds
+and doubles the delay up to 5 minutes. Startup, periodic initialization and
+background cleanup share this delay. Log event 2107 reports that background
+cleanup resumed.
+
+Capture continues only when raw ingress has no other finding. If the same
+capture also has missing or mismatched evidence, the check reports that finding
+instead, as Unhealthy, and capture stays paused. Event 2106 still names the
+capture, and raw evidence is still checked on every attempt.
+
+Compare the named capture's raw evidence with a backup before you change it, and
+leave the staged files in place. What ends the block depends on when CameraAgent
+found the invalid manifest:
+
+| Found | Recovery |
+| --- | --- |
+| While running, in a capture that still has work | Cleanup resumes at the next attempt after the original manifest is restored. |
+| At startup | CameraAgent keeps the refusal it recorded at startup. Stop CameraAgent, restore the original manifest from the backup, and start it again. |
+| Either, when the evidence cannot be restored | Write off the capture under raw evidence on the Quarantine page, if it is listed there. The next attempt runs at once. |
+
+Log event 2109 warns that more captures than expected depend on their retained
+manifest for stage ownership. Ownership stays exact, but each cleanup pass reads
+those captures from the journal until they settle. Event 2110 reports the
+return to normal. If 2109 repeats, check that the `standard` lane is enabled and
+that no newer CameraAgent version wrote the captures.
 
 ### Collection policy
 
