@@ -393,6 +393,17 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         return await ReadMemberCoreAsync(role, null, cancellationToken).ConfigureAwait(false);
     }
 
+    // The caller holds the exclusive storage lifecycle lease after verifying the input bytes
+    // under a shared lease. Check the current exact binding without opening the payload again.
+    internal async ValueTask<bool> IsReadableMemberBindingAsync(Guid artifactId, string revision, long length, string sha256,
+        CancellationToken cancellationToken)
+    {
+        var fenced = storage.Retention.ReadUnsettledTarget();
+        var role = await ResolveMemberAsync(artifactId, revision, length, sha256, cancellationToken).ConfigureAwait(false);
+        return role is not null && role.Journaled != SiloDisposition.PolicyExpired &&
+            role.Locators.Any(copy => copy.Eligible && copy.CopyState == "active" && copy.Locator != fenced);
+    }
+
     private async ValueTask<SiloRoleStatus?> ResolveMemberAsync(Guid artifactId, string revision, long length, string sha256,
         CancellationToken cancellationToken)
     {

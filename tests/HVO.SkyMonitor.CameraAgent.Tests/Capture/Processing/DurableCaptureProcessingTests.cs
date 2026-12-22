@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
@@ -681,6 +682,8 @@ public sealed partial class DurableCaptureProcessingTests
     public async Task OperatorMaterializationPersistsSelectedStackOnceWithExactAuditAndLineage(bool centered)
     {
         var root = CreateTestRoot();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
         try
         {
             var fixture = await CreateFixtureAsync(root, includeCenteredAcquisition: centered).ConfigureAwait(false);
@@ -763,18 +766,67 @@ public sealed partial class DurableCaptureProcessingTests
             Assert.AreSame(refreshedEvidence, cachedPresentation.Presentation.Astrometry);
             astrometry.Verify(s => s.GetAsync(captureId, It.IsAny<CancellationToken>()), Times.Exactly(2));
 
-            var first = await persistence.MaterializePresentationAsync(
-                fixture.Manifest.Descriptor.Capture.CaptureId,
-                manifestOutput.ArtifactId,
-                selected,
-                "operator-test",
-                CancellationToken.None).ConfigureAwait(false);
-            var replay = await persistence.MaterializePresentationAsync(
-                fixture.Manifest.Descriptor.Capture.CaptureId,
-                manifestOutput.ArtifactId,
-                selected,
-                "operator-test",
-                CancellationToken.None).ConfigureAwait(false);
+            var fault = new MaterializationFaultInjector();
+            var onDemand = new CaptureProcessingPersistence(fixture.Options, store, telemetry,
+                NullLogger<CaptureProcessingPersistence>.Instance, persistence.Silo, fault);
+            var lifecycle = StorageLifecycleLock.ForRoot(root);
+            var compositionEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var resumeComposition = new ManualResetEventSlim();
+            fault.Target = CaptureProcessingFaultPoint.BeforePresentationComposition;
+            fault.Trigger = () =>
+            {
+                compositionEntered.TrySetResult();
+                resumeComposition.Wait(token);
+            };
+
+            // Keep a capture publication in flight so an exclusive waiter would close the
+            // turnstile to Gallery details and other capture-storage readers.
+            var following = await CreateFixtureAsync(root, 2, "following", [8, 0, 7, 0, 6, 0, 5, 0]).ConfigureAwait(false);
+            var captureStorageWriter = Stopwatch.StartNew();
+            await lifecycle.WaitSharedAsync("capture-storage", null, token).ConfigureAwait(false);
+            var firstSave = Task.Run(() => onDemand.MaterializePresentationAsync(
+                captureId, manifestOutput.ArtifactId, selected, "operator-test", token).AsTask(), token);
+            OnDemandMaterializationResult first;
+            Task<OnDemandMaterializationResult> replaySave;
+            try
+            {
+                await compositionEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+                var gallery = new SqliteCameraAgentGallery(fixture.Options, store, silo: persistence.Silo);
+                var read = Stopwatch.StartNew();
+                var detail = await gallery.GetCaptureAsync(captureId, token).ConfigureAwait(false);
+                Assert.AreEqual("Available", detail!.Detail!.CloudAssessment.Availability);
+                var evidence = await artifactService.OpenContentAsync(manifestOutput.ArtifactId, token).ConfigureAwait(false);
+                Assert.AreEqual(CameraAgentArtifactReadStatus.Found, evidence.Status);
+                await evidence.Content!.DisposeAsync().ConfigureAwait(false);
+                Assert.IsFalse(firstSave.IsCompleted);
+                var exclusive = await lifecycle.WaitAsync(0, token).ConfigureAwait(false);
+                if (exclusive) lifecycle.Release();
+                Assert.IsFalse(exclusive, "Retirement must remain fenced as long as an input read or capture publication owns a shared lease.");
+                Console.WriteLine($"Gallery detail and artifact read took {read.Elapsed.TotalMilliseconds:F1} ms with capture storage and composition held.");
+                var followingRun = await FrameProcessingWorker.ProcessGraphItemAsync(
+                    following.Item, new CaptureProcessingGraph([CreateNode(new ProducingStep())]),
+                    persistence, telemetry, 1, NullLogger.Instance, token).ConfigureAwait(false);
+                Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, followingRun.Outcome, followingRun.Reason);
+                Assert.IsFalse(firstSave.IsCompleted);
+                Console.WriteLine($"Following capture through durable processing completed while composition was paused ({captureStorageWriter.Elapsed.TotalMilliseconds:F1} ms since the first shared lease).");
+
+                using var canceled = new CancellationTokenSource();
+                var canceledSave = onDemand.MaterializePresentationAsync(
+                    captureId, manifestOutput.ArtifactId, selected, "operator-test", canceled.Token).AsTask();
+                Assert.IsFalse(canceledSave.IsCompleted);
+                await canceled.CancelAsync().ConfigureAwait(false);
+                await Assert.ThrowsAsync<OperationCanceledException>(() => canceledSave).ConfigureAwait(false);
+                replaySave = onDemand.MaterializePresentationAsync(
+                    captureId, manifestOutput.ArtifactId, selected, "operator-test", token).AsTask();
+                Assert.IsFalse(replaySave.IsCompleted);
+            }
+            finally
+            {
+                lifecycle.ReleaseShared();
+                resumeComposition.Set();
+                first = await firstSave.ConfigureAwait(false);
+            }
+            var replay = await replaySave.ConfigureAwait(false);
 
             Assert.IsFalse(first.Replayed);
             Assert.IsTrue(replay.Replayed);
@@ -808,6 +860,25 @@ public sealed partial class DurableCaptureProcessingTests
 
             if (centered)
                 Assert.IsNotNull(output.Descriptor!.CenteredAcquisition);
+            // Lose the writer after Silo settles and before SQLite makes the output visible.
+            fault.Target = CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit;
+            fault.Trigger = static () => throw new IOException("interrupted before node commit");
+            await Assert.ThrowsExactlyAsync<IOException>(() => onDemand.MaterializePresentationAsync(
+                captureId, manifestOutput.ArtifactId, [], "operator-test", token).AsTask()).ConfigureAwait(false);
+            Assert.AreEqual(1L, await CountMaterializationsAsync().ConfigureAwait(false));
+            using (var restartedStore = new SqliteCaptureProcessingStore(fixture.Options))
+            {
+                var restarted = CreatePersistence(fixture.Options, restartedStore, telemetry);
+                var recovered = await restarted.MaterializePresentationAsync(
+                    captureId, manifestOutput.ArtifactId, [], "operator-test", token).ConfigureAwait(false);
+                Assert.IsFalse(recovered.Replayed);
+                Assert.AreNotEqual(first.ArtifactId, recovered.ArtifactId);
+                Assert.AreEqual(2L, await CountMaterializationsAsync().ConfigureAwait(false));
+                var recoveredEvidence = await artifactService.OpenContentAsync(recovered.ArtifactId, token).ConfigureAwait(false);
+                Assert.AreEqual(CameraAgentArtifactReadStatus.Found, recoveredEvidence.Status);
+                await recoveredEvidence.Content!.DisposeAsync().ConfigureAwait(false);
+            }
+
             var corruptPayload = await ReadProductPartAsync(root, output).ConfigureAwait(false);
             corruptPayload[0] ^= 0xFF;
             await SubstituteProductPartAsync(root, output, corruptPayload).ConfigureAwait(false);
@@ -818,6 +889,45 @@ public sealed partial class DurableCaptureProcessingTests
                     selected,
                     "operator-test",
                     CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+
+            // Commit retention between verified input reads and publication. Processing still
+            // says Available. The second phase must reject the retired exact Silo member.
+            var services = SiloInfrastructureFixture.ProductStore(root);
+            var installed = services.GetRequiredService<SiloInstalledStorage>();
+            var retention = SiloRetentionTests.OpenForFixture(installed, services.GetRequiredService<SiloTestStore>(),
+                services.GetRequiredService<TimeProvider>());
+            var retiredSource = (await store.ReadOutputByArtifactIdAsync(manifest.Layers[1].SourceProduct.ArtifactId, token)
+                .ConfigureAwait(false))!;
+            var target = await SiloInfrastructureFixture.ReadLocalLocatorAsync(services, retiredSource.ArtifactId,
+                retiredSource.OutputIdentitySha256, token).ConfigureAwait(false);
+            await retention.SetPolicyAsync(new(false, [new(retiredSource.Artifact.Role.ToString(), TimeSpan.Zero, false, true)]), token)
+                .ConfigureAwait(false);
+            var publicationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var resumePublication = new ManualResetEventSlim();
+            fault.Target = CaptureProcessingFaultPoint.BeforePresentationPublicationLease;
+            fault.Trigger = () =>
+            {
+                publicationEntered.SetResult();
+                resumePublication.Wait(token);
+            };
+            var retiredSave = Task.Run(() => onDemand.MaterializePresentationAsync(
+                captureId, manifestOutput.ArtifactId, [manifest.Layers[1].LayerIdentitySha256], "operator-test", token).AsTask(), token);
+            try
+            {
+                await publicationEntered.Task.WaitAsync(token).ConfigureAwait(false);
+                var swept = await retention.SweepAsync(true,
+                    static _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]), null, token,
+                    select: locator => locator == target, storageLifecycle: lifecycle).ConfigureAwait(false);
+                Assert.AreEqual("deleted", swept);
+                Assert.AreEqual("Available", (await store.ReadOutputByArtifactIdAsync(retiredSource.ArtifactId, token)
+                    .ConfigureAwait(false))!.AvailabilityState);
+            }
+            finally
+            {
+                resumePublication.Set();
+                await Assert.ThrowsExactlyAsync<FileNotFoundException>(() => retiredSave).ConfigureAwait(false);
+            }
+            Assert.AreEqual(2L, await CountMaterializationsAsync().ConfigureAwait(false));
 
             var layerOutput = await store.ReadOutputByArtifactIdAsync(
                 manifest.Layers[0].SourceProduct.ArtifactId, CancellationToken.None).ConfigureAwait(false);
@@ -833,6 +943,26 @@ public sealed partial class DurableCaptureProcessingTests
         finally
         {
             Directory.Delete(root, recursive: true);
+        }
+
+        async Task<long> CountMaterializationsAsync()
+        {
+            using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")};Mode=ReadOnly;Pooling=False");
+            await connection.OpenAsync(token).ConfigureAwait(false);
+            using var count = connection.CreateCommand();
+            count.CommandText = "SELECT COUNT(*) FROM processing_nodes WHERE node_id GLOB 'gallery-materialization-*';";
+            return (long)(await count.ExecuteScalarAsync(token).ConfigureAwait(false))!;
+        }
+    }
+
+    private sealed class MaterializationFaultInjector : ICaptureProcessingFaultInjector
+    {
+        internal CaptureProcessingFaultPoint Target { get; set; }
+        internal Action? Trigger { get; set; }
+
+        public void Inject(CaptureProcessingFaultPoint point, string nodeId)
+        {
+            if (point == Target) Trigger?.Invoke();
         }
     }
 

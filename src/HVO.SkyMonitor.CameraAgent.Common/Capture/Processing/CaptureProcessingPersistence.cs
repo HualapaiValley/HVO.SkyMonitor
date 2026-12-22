@@ -12,6 +12,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
 using HVO.SkyMonitor.CameraAgent.Common.Logging;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -80,6 +81,9 @@ internal sealed partial class CaptureProcessingPersistence(
         Guid captureId, string nodeId, string planSha256, CancellationToken cancellationToken)
         => _store.ResolveUnavailableNodeAsync(captureId, nodeId, planSha256, cancellationToken);
 
+    // Keep the number of full-size operator compositions bounded independently of capture writers.
+    private static readonly ConditionalWeakTable<StorageLifecycleLock, SemaphoreSlim> PresentationMaterializationGates = new();
+
     internal async ValueTask<OnDemandMaterializationResult> MaterializePresentationAsync(
         Guid captureId,
         Guid manifestArtifactId,
@@ -96,7 +100,42 @@ internal sealed partial class CaptureProcessingPersistence(
             throw new ArgumentException("The on-demand materialization request is invalid.");
         }
 
+        var selected = enabledLayerIdentitySha256.ToArray();
         var lifecycleGate = StorageLifecycleLock.ForRoot(_storageRoot);
+        var materializationGate = PresentationMaterializationGates.GetValue(lifecycleGate, static _ => new SemaphoreSlim(1, 1));
+        CameraAgentWorkloadTelemetry.RecordMaterializationPending(1);
+        try
+        {
+            await materializationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            CameraAgentWorkloadTelemetry.RecordMaterializationPending(-1);
+        }
+        try
+        {
+            var started = _timeProvider.GetUtcNow();
+            var prepared = await PreparePresentationAsync(lifecycleGate, captureId, manifestArtifactId,
+                selected, cancellationToken).ConfigureAwait(false);
+            _faultInjector.Inject(CaptureProcessingFaultPoint.BeforePresentationPublicationLease, "gallery-materialization");
+            return await PublishPresentationAsync(lifecycleGate, captureId, prepared, selected, actor, started, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            materializationGate.Release();
+        }
+    }
+
+    private async ValueTask<OnDemandMaterializationResult> PublishPresentationAsync(
+        StorageLifecycleLock lifecycleGate,
+        Guid captureId,
+        PreparedPresentation prepared,
+        IReadOnlyList<string> selected,
+        string actor,
+        DateTimeOffset started,
+        CancellationToken cancellationToken)
+    {
         CameraAgentWorkloadTelemetry.RecordMaterializationPending(1);
         try
         {
@@ -108,40 +147,24 @@ internal sealed partial class CaptureProcessingPersistence(
         }
         try
         {
-            var manifestOutput = await RequireOutputAsync(manifestArtifactId, captureId, cancellationToken).ConfigureAwait(false);
-            var restoredManifest = await RestoreOutputAsync(manifestOutput, cancellationToken).ConfigureAwait(false);
-            var manifest = LayeredPresentationJson.ParseManifest(restoredManifest.Product.Payload).Document
-                ?? throw new InvalidDataException("The retained overlay manifest is invalid.");
-            if (!string.Equals(manifest.ManifestIdentitySha256, restoredManifest.Product.ContentIdentitySha256, StringComparison.Ordinal))
+            // Retention can run between leases. Recheck the immutable inputs and their exact
+            // Silo members before either replaying or publishing the result.
+            foreach (var source in prepared.Sources)
             {
-                throw new InvalidDataException("The retained overlay manifest identity is invalid.");
+                var current = await RequireOutputAsync(source.ArtifactId, captureId, cancellationToken).ConfigureAwait(false);
+                if (current.OutputIdentitySha256 != source.OutputIdentitySha256 ||
+                    !current.EvidenceJson.AsSpan().SequenceEqual(source.EvidenceJson))
+                    throw new InvalidDataException("A retained presentation source changed during materialization.");
+
+                var length = source.Descriptor?.Layout.ByteLength ?? source.ProductManifest!.ByteLength;
+                if (!await Silo.IsReadableMemberBindingAsync(source.ArtifactId, source.OutputIdentitySha256,
+                        length, source.Artifact.ChecksumSha256, cancellationToken).ConfigureAwait(false) ||
+                    !await Silo.IsReadableMemberBindingAsync(source.ArtifactId, SiloArtifactStorage.ProductEvidenceRevision,
+                        source.EvidenceJson.LongLength, SiloHash.Sha256(source.EvidenceJson), cancellationToken).ConfigureAwait(false))
+                    throw new FileNotFoundException("A retained presentation source is no longer readable.");
             }
 
-            var baseOutput = await RequireOutputAsync(manifest.BaseProduct.ArtifactId, captureId, cancellationToken).ConfigureAwait(false);
-            var restoredBase = await RestoreOutputAsync(baseOutput, cancellationToken).ConfigureAwait(false);
-            if (baseOutput.Descriptor is null || restoredBase.Artifact is null)
-            {
-                throw new InvalidDataException("The retained presentation base is not reconstructable.");
-            }
-            var baseArtifact = CreateProcessingArtifact(baseOutput, restoredBase);
-            var manifestArtifact = CreateProcessingArtifact(manifestOutput, restoredManifest);
-            var layerProducts = new List<PresentationLayerProductInput>(manifest.Layers.Count);
-            foreach (var layer in manifest.Layers)
-            {
-                var output = await RequireOutputAsync(layer.SourceProduct.ArtifactId, captureId, cancellationToken).ConfigureAwait(false);
-                var restored = await RestoreOutputAsync(output, cancellationToken).ConfigureAwait(false);
-                layerProducts.Add(new(layer, CreateProcessingArtifact(output, restored)));
-            }
-
-            var started = _timeProvider.GetUtcNow();
-            var product = CameraAgentWorkloadTelemetry.MaterializePacked(
-                baseArtifact,
-                manifestArtifact,
-                manifest,
-                layerProducts,
-                enabledLayerIdentitySha256,
-                "operator-stack-v1",
-                cancellationToken: cancellationToken);
+            var product = prepared.Product;
             var artifactId = ProcessingIdentity.CreateArtifactId(product.OutputIdentitySha256);
             if (await _store.ReadOutputByArtifactIdAsync(artifactId, cancellationToken).ConfigureAwait(false) is { } existing)
             {
@@ -162,19 +185,19 @@ internal sealed partial class CaptureProcessingPersistence(
                     restored.Product.Payload.Length, true);
             }
 
-            var frame = restoredBase.Artifact.Frame with
+            var frame = prepared.BaseFrame with
             {
                 PixelData = product.Payload,
                 PixelFormat = product.Layout!.PixelFormat,
                 StrideBytes = product.Layout.StrideBytes,
-                Metadata = restoredBase.Artifact.Frame.Metadata with { SourceId = "gallery-materialization" },
+                Metadata = prepared.BaseFrame.Metadata with { SourceId = "gallery-materialization" },
                 Layout = product.Layout
             };
             var artifact = new FrameArtifact(
                 artifactId, product.Role, frame, product.SourceArtifactIds,
                 product.Recipe.Descriptor.ImplementationVersion);
             var descriptor = DerivativeDescriptorFactory.Create(
-                baseOutput.Descriptor, artifactId, "gallery-materialization", product);
+                prepared.BaseDescriptor, artifactId, "gallery-materialization", product);
             var relativePayloadPath = GetRasterPublicationReference(artifact, descriptor);
             var evidenceJson = CaptureContractJson.Serialize(new ArtifactManifestV2(
                 ArtifactManifestV2.CurrentSchemaVersion,
@@ -194,7 +217,7 @@ internal sealed partial class CaptureProcessingPersistence(
                 product.Algorithms,
                 product.Compatibility,
                 product.TotalIntegration,
-                baseOutput.CaptureSequence,
+                prepared.CaptureSequence,
                 FrameArtifactRecipeVersion: artifact.RecipeVersion);
             var nodeId = $"gallery-materialization-{product.OutputIdentitySha256[..16]}";
             var planSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(JsonSerializer.SerializeToElement(new
@@ -211,23 +234,23 @@ internal sealed partial class CaptureProcessingPersistence(
                 FrameArtifactRole.AnnotatedPreview,
                 product.Variant,
                 planSha256);
-            var selected = enabledLayerIdentitySha256.ToHashSet(StringComparer.Ordinal);
             var inputs = new List<DurableProcessingNodeInput>
             {
-                Input(0, "base", baseArtifact, true),
-                Input(1, "manifest", manifestArtifact, true)
+                Input(0, "base", prepared.BaseArtifact, true),
+                Input(1, "manifest", prepared.ManifestArtifact, true)
             };
-            inputs.AddRange(layerProducts.Select((layer, index) => Input(
+            inputs.AddRange(prepared.Layers.Select((layer, index) => Input(
                 index + 2,
                 layer.Layer.LayerKind,
                 layer.Product,
-                selected.Contains(layer.Layer.LayerIdentitySha256))));
+                selected.Contains(layer.Layer.LayerIdentitySha256, StringComparer.Ordinal))));
             inputs.Add(new DurableProcessingNodeInput(
                 inputs.Count, "CanonicalContext", "operator", null, null, null, null,
                 "cameraagent-operator-v1", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(actor))), false));
             var completed = _timeProvider.GetUtcNow();
-            await PersistSiloOutputsAsync(baseOutput.Descriptor, [durableOutput], [product], nodeId, null, cancellationToken)
+            await PersistSiloOutputsAsync(prepared.BaseDescriptor, [durableOutput], [product], nodeId, null, cancellationToken)
                 .ConfigureAwait(false);
+            _faultInjector.Inject(CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit, nodeId);
             await _store.WriteNodeAsync(
                 captureId,
                 node,
@@ -265,6 +288,72 @@ internal sealed partial class CaptureProcessingPersistence(
                 ordinal, "Artifact", name, artifact.ArtifactId, artifact.Role, artifact.Variant,
                 artifact.RecipeIdentitySha256, artifact.SchemaVersion,
                 artifact.ContentIdentitySha256 ?? artifact.DescriptorIdentitySha256, selected);
+    }
+
+    private sealed record PreparedPresentation(
+        ProcessingProduct Product,
+        ReconstructionDescriptor BaseDescriptor,
+        CameraFrame BaseFrame,
+        long CaptureSequence,
+        ProcessingArtifact BaseArtifact,
+        ProcessingArtifact ManifestArtifact,
+        IReadOnlyList<PresentationLayerProductInput> Layers,
+        IReadOnlyList<DurableProcessingOutput> Sources);
+
+    private async ValueTask<PreparedPresentation> PreparePresentationAsync(
+        StorageLifecycleLock lifecycleGate,
+        Guid captureId,
+        Guid manifestArtifactId,
+        IReadOnlyList<string> enabledLayerIdentitySha256,
+        CancellationToken cancellationToken)
+    {
+        await lifecycleGate.WaitSharedAsync("capture-storage", _logger, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var manifestOutput = await RequireOutputAsync(manifestArtifactId, captureId, cancellationToken).ConfigureAwait(false);
+            var restoredManifest = await RestoreOutputAsync(manifestOutput, cancellationToken).ConfigureAwait(false);
+            var manifest = LayeredPresentationJson.ParseManifest(restoredManifest.Product.Payload).Document
+                ?? throw new InvalidDataException("The retained overlay manifest is invalid.");
+            if (!string.Equals(manifest.ManifestIdentitySha256, restoredManifest.Product.ContentIdentitySha256, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException("The retained overlay manifest identity is invalid.");
+            }
+
+            var baseOutput = await RequireOutputAsync(manifest.BaseProduct.ArtifactId, captureId, cancellationToken).ConfigureAwait(false);
+            var restoredBase = await RestoreOutputAsync(baseOutput, cancellationToken).ConfigureAwait(false);
+            if (baseOutput.Descriptor is not { } descriptor || restoredBase.Artifact is null)
+            {
+                throw new InvalidDataException("The retained presentation base is not reconstructable.");
+            }
+            var baseArtifact = CreateProcessingArtifact(baseOutput, restoredBase);
+            var manifestArtifact = CreateProcessingArtifact(manifestOutput, restoredManifest);
+            var sources = new List<DurableProcessingOutput>(manifest.Layers.Count + 2) { manifestOutput, baseOutput };
+            var layerProducts = new List<PresentationLayerProductInput>(manifest.Layers.Count);
+            foreach (var layer in manifest.Layers)
+            {
+                var output = await RequireOutputAsync(layer.SourceProduct.ArtifactId, captureId, cancellationToken).ConfigureAwait(false);
+                var restored = await RestoreOutputAsync(output, cancellationToken).ConfigureAwait(false);
+                sources.Add(output);
+                layerProducts.Add(new(layer, CreateProcessingArtifact(output, restored)));
+            }
+
+            _faultInjector.Inject(CaptureProcessingFaultPoint.BeforePresentationComposition, "gallery-materialization");
+            var product = CameraAgentWorkloadTelemetry.MaterializePacked(
+                baseArtifact,
+                manifestArtifact,
+                manifest,
+                layerProducts,
+                enabledLayerIdentitySha256,
+                "operator-stack-v1",
+                cancellationToken: cancellationToken);
+            return new(product, descriptor, restoredBase.Artifact.Frame, baseOutput.CaptureSequence,
+                baseArtifact, manifestArtifact, layerProducts, sources);
+
+        }
+        finally
+        {
+            lifecycleGate.ReleaseShared();
+        }
     }
 
     internal ValueTask DeleteOutputlessNodeAsync(

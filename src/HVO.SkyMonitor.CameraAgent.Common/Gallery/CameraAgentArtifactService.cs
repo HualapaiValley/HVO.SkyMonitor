@@ -113,6 +113,7 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
     private readonly int _busyTimeoutSeconds;
     private readonly ArtifactReadOptions _options;
     private readonly SqliteCaptureProcessingStore _processingStore;
+    private readonly IRawCaptureIngress? _rawIngress;
     private readonly ICameraAgentPreviewEncoder _previewEncoder;
     private readonly SemaphoreSlim _previewGate;
     private readonly object _cacheGate = new();
@@ -132,10 +133,12 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
         SqliteCaptureProcessingStore processingStore,
         ICameraAgentPreviewEncoder previewEncoder,
         Microsoft.Extensions.Logging.ILogger<CameraAgentArtifactService>? logger = null,
-        SiloArtifactStorage? silo = null)
+        SiloArtifactStorage? silo = null,
+        IRawCaptureIngress? rawIngress = null)
     {
         _logger = logger;
         _silo = silo;
+        _rawIngress = rawIngress;
         ArgumentNullException.ThrowIfNull(options);
         _processingStore = processingStore ?? throw new ArgumentNullException(nameof(processingStore));
         _previewEncoder = previewEncoder ?? throw new ArgumentNullException(nameof(previewEncoder));
@@ -177,6 +180,9 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
 
         try
         {
+            // Raw startup can take the raw-ingress lifecycle lock. Do this before the storage lease.
+            if (_rawIngress is not null)
+                await _rawIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
             ArtifactEvidenceLookup evidence;
             var lifecycle = StorageLifecycleLock.ForRoot(_root);
             await lifecycle.WaitSharedAsync("artifact-read", _logger, cancellationToken).ConfigureAwait(false);
