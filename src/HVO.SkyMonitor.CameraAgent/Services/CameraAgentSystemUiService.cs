@@ -61,7 +61,8 @@ internal sealed record SystemHealthCheck(
     string Scope,
     SystemCheckState State,
     TimeSpan Duration,
-    string? Href);
+    string? Href,
+    string? Detail = null);
 
 internal sealed record SystemHostFacts(
     DateTimeOffset StartedUtc,
@@ -188,6 +189,7 @@ internal sealed class CameraAgentSystemUiService(
             ["capture-lanes"] = ("Capture lanes", "Acquisition", "/operations/storage"),
             ["environmental-acquisition"] = ("Environmental acquisition", "Acquisition", "/operations/environment"),
             ["capture-processing"] = ("Capture processing", "Processing", "/operations/pipeline"),
+            ["registered-stack"] = ("Registered stack", "Processing", null),
             ["calibration-library"] = ("Calibration library", "Processing", "/operations/calibration"),
             ["transient-worker"] = ("Transient worker", "Processing", "/operations/transients"),
         };
@@ -476,7 +478,9 @@ internal sealed class CameraAgentSystemUiService(
                 HealthStatus.Degraded => SystemCheckState.Degraded,
                 _ => SystemCheckState.Unhealthy
             };
-        return new SystemHealthCheck(name, label, scope, state, entry.Duration, href);
+        var detail = name == "registered-stack" && state == SystemCheckState.Degraded && entry.Exception is null
+            ? entry.Description : null;
+        return new SystemHealthCheck(name, label, scope, state, entry.Duration, href, detail);
     }
 
     private SystemClockFact? ClockFact()

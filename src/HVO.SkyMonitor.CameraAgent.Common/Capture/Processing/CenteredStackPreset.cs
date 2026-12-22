@@ -50,6 +50,15 @@ internal static class CenteredStackPreset
         return configuration with { Pipeline = configuration.Pipeline with { Steps = steps.ToArray() } };
     }
 
+    internal static MeasuredAstrometryCatalogSelection? ReadCatalogPin(IReadOnlyList<CaptureProcessingStepConfig> steps)
+    {
+        var step = steps.FirstOrDefault(static step => step.Enabled != false &&
+            string.Equals(step.Id, "StackAstrometry", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(step.Type, MeasuredAstrometryCaptureProcessingStep.Alias, StringComparison.OrdinalIgnoreCase));
+        return step is null ? null : ((ExposureAstrometryCaptureOptions)CaptureProcessingPipelineFactory.CreateOptionsInstance(
+            step.Options, typeof(ExposureAstrometryCaptureOptions))).CatalogSelection;
+    }
+
     internal static void ValidateReadout(CameraModuleConfig configuration)
     {
         if (configuration.ModuleType is not ("VirtualSky" or "ZwoAsi") ||

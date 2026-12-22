@@ -39,12 +39,20 @@ internal sealed class CameraAgentArchiveCardUiService(
         var runs = await ReadAsync(processing.ReadLiveExecutionIdsAsync, captureIds, cancellationToken).ConfigureAwait(false);
         if (!await IsAuthorizedAsync().ConfigureAwait(false)) return Denied();
         var candidates = await ReadAsync(transients.ReadCaptureCandidateIdsAsync, captureIds, cancellationToken).ConfigureAwait(false);
+        var eligible = centered is null ? [] : captureIds.Where(centeredCaptureIds.Contains).Distinct().ToArray();
+        var archives = eligible.Length == 0 ? null :
+            await ReadAsync(centered!.ReadArchiveBatchAsync, eligible, cancellationToken).ConfigureAwait(false);
         var links = new Dictionary<Guid, CameraAgentArchiveCardLinks>();
         foreach (var captureId in captureIds)
         {
-            var (view, unavailable) = centered is not null && centeredCaptureIds.Contains(captureId)
-                ? await ReadCenteredAsync(centered, captureId, cancellationToken).ConfigureAwait(false)
-                : (null, false);
+            var (view, unavailable) = ((CenteredViewArchiveBase?)null, false);
+            if (centered is not null && centeredCaptureIds.Contains(captureId))
+            {
+                // A failed batch may contain one bad row. Preserve other cards via the isolated read path.
+                (view, unavailable) = archives is null
+                    ? await ReadCenteredAsync(centered, captureId, cancellationToken).ConfigureAwait(false)
+                    : (SelectCentered(archives[captureId], captureId), false);
+            }
             var run = runs?.GetValueOrDefault(captureId);
             links[captureId] = new(
                 run == Guid.Empty ? null : run,
@@ -70,11 +78,7 @@ internal sealed class CameraAgentArchiveCardUiService(
         try
         {
             var retained = await lookup.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false);
-            var view = retained.Where(entry => entry.Base.Definition.Reference.Capture.CaptureId == captureId &&
-                    entry.Base.Definition.RecomputedFromBaseId is null)
-                .OrderByDescending(static entry => entry.Base.Definition.Kind == CenteredViewKind.Stack)
-                .FirstOrDefault();
-            return (view, false);
+            return (SelectCentered(retained, captureId), false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -86,6 +90,12 @@ internal sealed class CameraAgentArchiveCardUiService(
             return (null, true);
         }
     }
+
+    private static CenteredViewArchiveBase? SelectCentered(IEnumerable<CenteredViewArchiveBase> retained, Guid captureId) =>
+        retained.Where(entry => entry.Base.Definition.Reference.Capture.CaptureId == captureId &&
+                entry.Base.Definition.RecomputedFromBaseId is null)
+            .OrderByDescending(static entry => entry.Base.Definition.Kind == CenteredViewKind.Stack)
+            .FirstOrDefault();
 
     private async Task<bool> IsAuthorizedAsync()
     {

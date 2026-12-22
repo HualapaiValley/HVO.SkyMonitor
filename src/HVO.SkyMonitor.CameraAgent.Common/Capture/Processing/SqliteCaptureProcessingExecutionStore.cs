@@ -598,6 +598,19 @@ internal sealed partial class SqliteCaptureProcessingStore
         return await ReadRevisionAsync(connection, null, state.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
     }
 
+    internal async ValueTask<ProcessingGraphRevisionSnapshot?> ReadActiveCustomRevisionAsync(CancellationToken cancellationToken)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        var state = await ReadRegistryRowAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        if (state is not { Mode: ProcessingGraphRegistryMode.Named } ||
+            await WasCreatedByReferenceAstrometryPresetAsync(connection, null, state.ActiveRevisionId, cancellationToken)
+                .ConfigureAwait(false))
+            return null;
+
+        return await ReadRevisionAsync(connection, null, state.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Returns the revision ID currently occupying the unique <c>(graph_name, revision_name)</c> pair, or
     /// <see langword="null"/> when the name is free. Used to detect a persisted revision whose immutable content was
@@ -1411,7 +1424,7 @@ internal sealed partial class SqliteCaptureProcessingStore
     }
 
     private static async ValueTask<bool> WasCreatedByReferenceAstrometryPresetAsync(
-        SqliteConnection connection, SqliteTransaction transaction, string revisionId, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction? transaction, string revisionId, CancellationToken cancellationToken)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;

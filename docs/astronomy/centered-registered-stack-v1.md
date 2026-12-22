@@ -24,6 +24,15 @@ Missing or incomplete catalogs prevent activation. A rejected solution can still
 allow relative registration. The normal measurement and geometric verification
 criteria below apply to both paths.
 
+On an installed site, a star catalog select or rollback changes the mounted
+catalog. If the new pin differs from the active capture profile, CameraAgent
+can stage a pending `file-draft` with the new pin. The active profile and
+retained captures keep their original pins. Check the `registered-stack`
+health entry, then review and apply the matching draft in **Operations →
+Schedule**. Until the active pin matches the installed catalog, per-exposure
+plates can fall back to relative registration or a single exposure. See the
+[catalog lifecycle runbook](../runbooks/deployment-installer.md#catalog-lifecycle).
+
 For the preset the dispatch calendar allows shutter jitter of at most one
 fifth of the interval, capped at one second. Each slot still needs its own
 attempt and measured timing. The calendar reserves 15 seconds after forecast

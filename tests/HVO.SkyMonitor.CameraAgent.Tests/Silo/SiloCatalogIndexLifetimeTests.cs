@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
@@ -227,6 +228,10 @@ public sealed class SiloCatalogIndexLifetimeTests
         Assert.AreEqual(published.Revision.RevisionId, live.Revision.RevisionId);
         Assert.IsNotEmpty(await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token).ConfigureAwait(false));
 
+        var referenceId = published.Base.Definition.Reference.Capture.CaptureId;
+        Assert.AreEqual(published.Revision.RevisionId,
+            (await views.ReadArchiveBatchAsync([referenceId], token).ConfigureAwait(false))[referenceId].Single().LatestRevisionId);
+
         // In-flight ReadRevisionAsync drains cleanly across concurrent storage.Dispose(), keeping the root locked until it returns.
         var hold = store.HoldNext();
         var inFlight = views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).AsTask();
@@ -242,6 +247,7 @@ public sealed class SiloCatalogIndexLifetimeTests
                 .ConfigureAwait(false));
             Assert.IsEmpty(await views.ReadArchiveAsync(published.Base.Definition.Reference.Capture.CaptureId, token)
                 .ConfigureAwait(false));
+            Assert.IsEmpty(await views.ReadArchiveBatchAsync([referenceId], token).ConfigureAwait(false));
             Assert.IsEmpty(await views.ReadRevisionsAsync(published.Base.BaseId, 0, 16, token).ConfigureAwait(false));
             Assert.IsEmpty(await views.ReadLiveHistoryAsync(published.Base.BaseId, 0, 16, token).ConfigureAwait(false));
             Assert.IsEmpty(await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token).ConfigureAwait(false));
@@ -337,6 +343,7 @@ public sealed class SiloCatalogIndexLifetimeTests
         Assert.IsNull(await views.ReadSavedAsync("owner-authority", selectionId, token).ConfigureAwait(false));
         Assert.IsNull(await views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).ConfigureAwait(false));
         Assert.IsEmpty(await views.ReadArchiveAsync(published.Base.Definition.Reference.Capture.CaptureId, token).ConfigureAwait(false));
+        Assert.IsEmpty(await views.ReadArchiveBatchAsync([published.Base.Definition.Reference.Capture.CaptureId], token).ConfigureAwait(false));
         Assert.IsEmpty(await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token).ConfigureAwait(false));
         Assert.IsNull(await views.ReadCurrentAsync(published.Base.Definition.Stream, token).ConfigureAwait(false));
         Assert.IsNull(await views.ReadLastLiveAsync(published.Base.Definition.Stream.Camera, token).ConfigureAwait(false));
@@ -491,6 +498,59 @@ public sealed class SiloCatalogIndexLifetimeTests
             await Task.WhenAll([.. readers, disputer]).WaitAsync(TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
             using var reopened = SiloStateRoot.Acquire(root);
         }
+    }
+
+    [TestMethod]
+    public async Task RegisteredArchiveBatchMatchesSingleReadsForFiftyReferences()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .Build().GetSection("CameraAgent:Silo"));
+        var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, "archive-batch") });
+        using var storage = new SiloInstalledStorage(settings, hostOptions, silo.Clock, faults: null, decorateReadStore: null,
+            new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+            silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+        using var processing = new SqliteCaptureProcessingStore(hostOptions);
+        var views = new SqliteCenteredViews(processing, silo.Clock, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+        var references = new List<Guid>();
+        for (var index = 0; index < 50; index++)
+        {
+            var view = await PublishCenteredViewAsync(storage, hostOptions.Value.RawIngressRoot, views,
+                silo.Payloads, silo.Clock.GetUtcNow(), $"page-{index}", token).ConfigureAwait(false);
+            references.Add(view.Base.Definition.Reference.Capture.CaptureId);
+            if (index == 0)
+            {
+                await views.SelectLiveAsync(view.Base.Definition.Stream, view.Base.BaseId, token).ConfigureAwait(false);
+                var (_, status) = await views.PublishSiloChangesAsync(8, token).ConfigureAwait(false);
+                Assert.IsNull(status);
+            }
+        }
+
+        var timer = Stopwatch.StartNew();
+        var batch = await views.ReadArchiveBatchAsync(references, token).ConfigureAwait(false);
+        var batchElapsed = timer.Elapsed;
+        Assert.AreEqual(50, batch.Count);
+        Assert.IsNotNull(batch[references[0]].Single().LastLiveRevisionId);
+        Assert.IsNull(batch[references[1]].Single().LastLiveRevisionId);
+        timer.Restart();
+        foreach (var id in references)
+        {
+            var single = (await views.ReadArchiveAsync(id, token).ConfigureAwait(false)).Single();
+            var entry = batch[id].Single();
+            Assert.AreEqual(single.Base.BaseId, entry.Base.BaseId);
+            Assert.AreEqual(single.InitialRevisionId, entry.InitialRevisionId);
+            Assert.AreEqual(single.LatestRevisionId, entry.LatestRevisionId);
+            Assert.AreEqual(single.LastLiveRevisionId, entry.LastLiveRevisionId);
+            Assert.AreEqual(single.DefaultRevisionId, entry.DefaultRevisionId);
+        }
+        TestContext.WriteLine($"50 registered archives: batch {batchElapsed.TotalMilliseconds:F1} ms; sequential {timer.Elapsed.TotalMilliseconds:F1} ms.");
+        var pending = await views.RegisterBaseAsync(SiloTypedViews.Stack("unpublished-page-card").Definition, [], token).ConfigureAwait(false);
+        Assert.IsEmpty(await views.ReadArchiveBatchAsync([pending.Base.Definition.Reference.Capture.CaptureId, Guid.NewGuid()], token)
+            .ConfigureAwait(false));
     }
 
     internal static async Task<CenteredView> PublishCenteredViewAsync(

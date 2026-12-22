@@ -42,6 +42,9 @@ public sealed class GalleryPageTests
         var ids = captures.Select(static capture => capture.CaptureId).ToArray();
         var fixture = new CameraAgentArchiveCardUiServiceTests.Fixture();
         fixture.SetupBatches(ids);
+        fixture.Centered.Setup(service => service.ReadArchiveBatchAsync(
+            It.Is<IReadOnlyList<Guid>>(requested => requested.Count == 1 && requested[0] == ids[24]), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("archive batch unavailable"));
         fixture.Centered.Setup(service => service.ReadArchiveAsync(ids[24], It.IsAny<CancellationToken>()))
             .ThrowsAsync(new IOException("archive unavailable"));
         context.Services.AddSingleton(fixture.Service);
@@ -64,6 +67,8 @@ public sealed class GalleryPageTests
         Assert.AreEqual(3, fixture.AuthorizationReads);
         fixture.Processing.Verify(service => service.ReadLiveExecutionIdsAsync(ids, It.IsAny<CancellationToken>()), Times.Once);
         fixture.Transients.Verify(service => service.ReadCaptureCandidateIdsAsync(ids, It.IsAny<CancellationToken>()), Times.Once);
+        fixture.Centered.Verify(service => service.ReadArchiveBatchAsync(
+            It.Is<IReadOnlyList<Guid>>(requested => requested.Count == 1 && requested[0] == ids[24]), It.IsAny<CancellationToken>()), Times.Once);
         fixture.Centered.Verify(service => service.ReadArchiveAsync(ids[24], It.IsAny<CancellationToken>()), Times.Once);
         fixture.Centered.VerifyNoOtherCalls();
     }

@@ -1,5 +1,11 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.Modules;
+using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.CameraAgent.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.TestSupport;
@@ -101,7 +107,9 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual(referencePreset ? 140d : 150d, switched.ActiveRevision.Definition.SetpointProfiles.Single().Gain);
             Assert.AreEqual(RegisteredProfile, switched.ActiveRevision.Profile.CenteredExposure);
             Assert.AreEqual(before.ActiveRevision.ProfileSha256, (await schedules.GetRevisionAsync(before.ActiveRevision.RevisionId, token).ConfigureAwait(false)).ProfileSha256);
-            var selected = await operations.SelectLiveRevisionAsync(switched.ActiveRevision.Profile.ApplyTo(centered), false, token).ConfigureAwait(false);
+            var effective = switched.ActiveRevision.Profile.ApplyTo(centered);
+            Assert.IsNull(await operations.FindRegisteredStackGraphConflictAsync(effective, token).ConfigureAwait(false));
+            var selected = await operations.SelectLiveRevisionAsync(effective, false, token).ConfigureAwait(false);
             ExposureMeasurementGraphPlan.EnsureMatchesProfile(selected.Pipeline, RegisteredProfile);
             Assert.AreEqual(5d, selected.CenteredPredictionOptions!.MaximumMagnitude);
             Assert.AreEqual(2500, selected.CenteredPredictionOptions.MaximumResults);
@@ -120,6 +128,142 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual(restored.Version, (await schedules.InitializeAsync(legacy, token).ConfigureAwait(false)).Version);
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    public async Task RegisteredStackHealthReportsCustomGraphUntilConfiguredBasicIsSelected()
+    {
+        var token = CancellationToken.None;
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("registered-graph-health");
+        try
+        {
+            var legacy = await LoadAstrometryProfileAsync("Fixtures/installer-controlled-night.json").ConfigureAwait(false);
+            var centered = await BindRegisteredStackAsync(legacy, "1", token).ConfigureAwait(false);
+            string customId;
+            using (var original = CreateRegisteredStackHealthProvider(root))
+            {
+                var graphs = original.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+                var schedules = original.GetRequiredService<SqliteCaptureScheduleStore>();
+                await schedules.InitializeAsync(legacy, token).ConfigureAwait(false);
+                var basic = await graphs.EnsureConfiguredBasicAsync(legacy, token).ConfigureAwait(false);
+                var custom = await graphs.CreateRevisionAsync("site-custom", "first", legacy.Pipeline,
+                    "create-custom", "owner", null, token).ConfigureAwait(false);
+                await graphs.ValidateRevisionAsync(custom.RevisionId, "validate-custom", "owner", null, token).ConfigureAwait(false);
+                await graphs.ActivateRevisionAsync(custom.RevisionId, basic.StateVersion, "activate-custom", "owner", null, token).ConfigureAwait(false);
+                customId = custom.RevisionId;
+            }
+
+            using var restarted = CreateRegisteredStackHealthProvider(root);
+            var (health, runtime, graphsAfterSwitch) = await StartRegisteredStackHealthAsync(restarted, centered, token).ConfigureAwait(false);
+            var result = await health.CheckHealthAsync(new(), token).ConfigureAwait(false);
+            Assert.AreEqual(HealthStatus.Degraded, result.Status);
+            Assert.AreEqual(customId, result.Data["IncompatibleGraphRevisionId"]);
+            StringAssert.Contains(result.Description!, "configured-basic", StringComparison.Ordinal);
+            var registry = await graphsAfterSwitch.GetRegistryAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(customId, registry.ActiveRevisionId, "The health read must preserve the named graph.");
+            await Assert.ThrowsExactlyAsync<ProcessingGraphStoreConflictException>(() => graphsAfterSwitch
+                .SelectLiveRevisionAsync(runtime.Snapshot!.Configuration, false, token).AsTask()).ConfigureAwait(false);
+
+            await graphsAfterSwitch.RollbackRevisionAsync(registry.ConfiguredBasicRevisionId, registry.StateVersion,
+                "restore-configured", "owner", null, token).ConfigureAwait(false);
+            Assert.AreEqual(HealthStatus.Healthy, (await health.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
+            var selected = await graphsAfterSwitch.SelectLiveRevisionAsync(runtime.Snapshot!.Configuration, false, token).ConfigureAwait(false);
+            Assert.AreEqual(registry.ConfiguredBasicRevisionId, selected.State.RevisionId);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RegisteredStackCatalogHealthClearsOnDraftActivationOrCatalogRollback(bool activateDraft)
+    {
+        var token = CancellationToken.None;
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("registered-catalog-health");
+        try
+        {
+            var legacy = await LoadAstrometryProfileAsync("Fixtures/installer-controlled-night.json").ConfigureAwait(false);
+            var initial = await BindRegisteredStackAsync(legacy, "1", token).ConfigureAwait(false);
+            var replacement = await BindRegisteredStackAsync(legacy, "replacement", token).ConfigureAwait(false);
+            var originalPin = CenteredStackPreset.ReadCatalogPin(initial.Pipeline.Steps);
+            var replacementPin = CenteredStackPreset.ReadCatalogPin(replacement.Pipeline.Steps);
+            Assert.IsNotNull(originalPin);
+            Assert.IsNotNull(replacementPin);
+            Assert.AreNotEqual(originalPin, replacementPin);
+            string retainedRevision;
+            using (var original = CreateRegisteredStackHealthProvider(root))
+            {
+                var (health, runtime, _) = await StartRegisteredStackHealthAsync(original, initial, token).ConfigureAwait(false);
+                Assert.AreEqual(HealthStatus.Healthy, (await health.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
+                retainedRevision = runtime.Snapshot!.Revision.RevisionId;
+            }
+
+            using (var restarted = CreateRegisteredStackHealthProvider(root))
+            {
+                var schedules = restarted.GetRequiredService<SqliteCaptureScheduleStore>();
+                var (health, runtime, _) = await StartRegisteredStackHealthAsync(restarted, replacement, token).ConfigureAwait(false);
+                var durable = await schedules.GetSnapshotAsync(token).ConfigureAwait(false);
+                var draft = durable.PendingRevision;
+                Assert.IsNotNull(draft);
+                Assert.AreEqual("file-draft", draft.Source);
+                Assert.AreEqual(retainedRevision, durable.ActiveRevision.RevisionId);
+                Assert.AreEqual(originalPin, CenteredStackPreset.ReadCatalogPin(runtime.Snapshot!.Configuration.Pipeline.Steps));
+                Assert.AreEqual(replacementPin, CenteredStackPreset.ReadCatalogPin(draft.Profile.ApplyTo(replacement).Pipeline.Steps));
+                var warning = await health.CheckHealthAsync(new(), token).ConfigureAwait(false);
+                Assert.AreEqual(HealthStatus.Degraded, warning.Status);
+                Assert.AreEqual(draft.RevisionId, warning.Data["CatalogFileDraftRevisionId"]);
+                StringAssert.Contains(warning.Description!, "review and apply", StringComparison.Ordinal);
+                Assert.AreEqual(durable.Version, (await schedules.GetSnapshotAsync(token).ConfigureAwait(false)).Version);
+
+                if (activateDraft)
+                {
+                    await runtime.ActivateAsync(draft.RevisionId, "apply-catalog", durable.Version, "owner", null, token).ConfigureAwait(false);
+                    Assert.AreEqual(replacementPin, CenteredStackPreset.ReadCatalogPin(runtime.Snapshot!.Configuration.Pipeline.Steps));
+                    Assert.AreEqual(HealthStatus.Healthy, (await health.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
+                }
+                var retained = await schedules.GetRevisionAsync(retainedRevision, token).ConfigureAwait(false);
+                Assert.AreEqual(originalPin, CenteredStackPreset.ReadCatalogPin(retained.Profile.ApplyTo(initial).Pipeline.Steps));
+            }
+
+            using var rolledBack = CreateRegisteredStackHealthProvider(root);
+            var (rollbackHealth, rollbackRuntime, _) = await StartRegisteredStackHealthAsync(rolledBack, initial, token).ConfigureAwait(false);
+            var rollback = await rollbackHealth.CheckHealthAsync(new(), token).ConfigureAwait(false);
+            Assert.AreEqual(activateDraft ? HealthStatus.Degraded : HealthStatus.Healthy, rollback.Status);
+            Assert.AreEqual(activateDraft ? replacementPin : originalPin,
+                CenteredStackPreset.ReadCatalogPin(rollbackRuntime.Snapshot!.Configuration.Pipeline.Steps));
+            if (activateDraft)
+                Assert.AreEqual(rollbackRuntime.Snapshot.PendingRevisionId, rollback.Data["CatalogFileDraftRevisionId"]);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static ServiceProvider CreateRegisteredStackHealthProvider(string root) =>
+        CreateProvider(root, configureServices: services =>
+        {
+            services.AddSingleton<ICelestialCatalog>(new QueryFixtureCatalog());
+            services.AddCameraModule<VirtualSkyCameraModule>("VirtualSky");
+        });
+
+    private static ValueTask<CameraModuleConfig> BindRegisteredStackAsync(CameraModuleConfig legacy, string catalog, CancellationToken token) =>
+        CenteredStackPreset.BindAsync(legacy with
+        {
+            CenteredExposure = RegisteredProfile,
+            Pipeline = legacy.Pipeline with { Steps = [.. legacy.Pipeline.Steps.Where(step => step.Type == "ProjectedScene")] }
+        }, CreateReferenceCatalog(catalog), token);
+
+    private static async Task<(RegisteredStackHealthCheck Health, CaptureScheduleRuntimeCoordinator Runtime,
+        ProcessingGraphOperationsCoordinator Graphs)> StartRegisteredStackHealthAsync(
+        ServiceProvider provider, CameraModuleConfig file, CancellationToken token)
+    {
+        var configuration = provider.GetRequiredService<ICameraAgentConfigurationAccessor>();
+        var schedules = provider.GetRequiredService<SqliteCaptureScheduleStore>();
+        var durable = await schedules.InitializeAsync(file, token).ConfigureAwait(false);
+        var effective = durable.ActiveRevision.Profile.ApplyTo(file);
+        configuration.SetConfiguration(effective);
+        var runtime = provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>();
+        await runtime.InitializeAsync(effective, token).ConfigureAwait(false);
+        var graphs = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+        return (new(provider.GetRequiredService<RegisteredStackStatusReader>()), runtime, graphs);
     }
 
     [TestMethod]

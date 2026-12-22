@@ -404,6 +404,10 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddHostedService(provider => provider.GetRequiredService<CenteredMeasuredDeepSkyScheduler>());
         services.AddSingleton<ICenteredViewLayerProducer, CenteredViewLayerProducer>();
         services.AddSingleton<ICenteredViewPresentationReader, CenteredViewPresentationReader>();
+        services.AddSingleton(provider => new RegisteredStackStatusReader(
+            provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>(),
+            provider.GetRequiredService<SqliteCaptureScheduleStore>(),
+            provider.GetRequiredService<ProcessingGraphOperationsCoordinator>()));
         services.AddSingleton<ICenteredViewLookup, CenteredViewLookup>();
         services.AddSingleton<ICenteredViewLayerProgressReader, CenteredViewLayerProgressReader>();
         services.AddSingleton<CenteredViewSourceLayers>();

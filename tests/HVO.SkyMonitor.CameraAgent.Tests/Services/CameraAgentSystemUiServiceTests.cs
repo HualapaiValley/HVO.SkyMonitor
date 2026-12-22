@@ -32,6 +32,24 @@ public sealed partial class CameraAgentSystemUiServiceTests
     private static readonly DateTimeOffset Start = new(2026, 9, 30, 12, 0, 0, TimeSpan.Zero);
 
     [TestMethod]
+    public async Task Health_ExposesTheRegisteredStackActionInProcessingChecks()
+    {
+        const string notice = "Review and apply the pending file draft to use the installed catalog.";
+        using var fixture = new Fixture();
+        fixture.Report(
+            ("registered-stack", new HealthReportEntry(HealthStatus.Degraded, notice, TimeSpan.Zero, null, null)),
+            ("capture-processing", new HealthReportEntry(HealthStatus.Unhealthy, "Unprojected details", TimeSpan.Zero, null, null)));
+
+        var view = (await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false)).Value!;
+        var check = Check(view, "registered-stack");
+        Assert.AreEqual(SystemCheckState.Degraded, check.State);
+        Assert.AreEqual("Processing", check.Scope);
+        Assert.AreEqual("Registered stack", check.Label);
+        Assert.AreEqual(notice, check.Detail);
+        Assert.IsNull(Check(view, "capture-processing").Detail);
+    }
+
+    [TestMethod]
     public async Task Health_ReportsTheClockCheckUnderAcquisitionAndTheDriftAsAgentMinusNetwork()
     {
         var monitor = new Mock<IClockSyncMonitor>();

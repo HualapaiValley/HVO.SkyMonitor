@@ -117,6 +117,9 @@ public sealed class SqliteCaptureScheduleStore(
     private readonly TimeProvider _timeProvider = timeProvider;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private string _fileConfigurationProfileSha256 = string.Empty;
+    private LocalCaptureProfileDefinition? _fileConfigurationProfile;
+
+    internal LocalCaptureProfileDefinition? FileConfigurationProfile => Volatile.Read(ref _fileConfigurationProfile);
 
     public Task<CaptureScheduleStoreSnapshot> InitializeAsync(
         CameraModuleConfig fileConfiguration,
@@ -255,6 +258,7 @@ public sealed class SqliteCaptureScheduleStore(
             await RetirePreviewsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             _fileConfigurationProfileSha256 = fileSha256;
+            Volatile.Write(ref _fileConfigurationProfile, fileProfile);
             return snapshot;
         }
         finally

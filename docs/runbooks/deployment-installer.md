@@ -503,7 +503,9 @@ For an installed Silo site such as `cameraagent01`, use the instance UUID
 from `hvo-sky-install status`. Keep the installed catalog available, finish or
 discard pending schedule and rig edits, and clear temporary overrides. Use
 configured-basic or the unmodified Reference astrometry preset. For a custom
-named graph, save the revision ID and select configured-basic first. Record the
+named graph, save the revision ID and select configured-basic first. After the
+switch, **Operations → Health & diagnostics** reports an incompatible selection
+under **Registered stack** and points to **Operations → Pipeline** for recovery. Record the
 active graph revision and take a [backup](#backup-and-restore) before starting.
 
 1. Upgrade the runtime normally to a release supporting this preset (beta.9
@@ -2706,6 +2708,18 @@ revision of that lineage and refuses if none exists. Both transitions refuse
 while capture-processing work is pending or awaiting retry. This is the
 catalog rollback baseline for later releases. The previous revision stays
 pinned for retained captures. See the [HYG 4.4 catalog snapshot](../catalog/hyg-v44.md) for package details.
+
+After a star catalog select or rollback, check **Registered stack** under
+**Operations → Health & diagnostics**. A differing catalog pin in the file
+configuration can be staged as a pending `file-draft` while the active schedule
+keeps its existing pin. In **Operations → Schedule**, use **Review apply** on
+the draft for the installed catalog, confirm that it preserves your intended
+capture settings, then activate it. If a different draft is pending, reconcile
+it first or restore the catalog pinned by the active profile. Per-exposure
+plates can fall back to relative registration or a single exposure until the
+pins agree. When rollback restores the catalog already pinned by the active
+profile, no catalog activation is required. Retained evidence keeps its stored
+pin throughout these operations.
 
 Standalone OpenNGC has an independent selection, previous selection and
 read-only mount. Install its bundle with `catalog install`, select a version

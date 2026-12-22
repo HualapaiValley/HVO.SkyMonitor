@@ -388,6 +388,23 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         return preview;
     }
 
+    internal async ValueTask<string?> FindRegisteredStackGraphConflictAsync(
+        CameraModuleConfig configuration, CancellationToken cancellationToken)
+    {
+        var revision = await _store.ReadActiveCustomRevisionAsync(cancellationToken).ConfigureAwait(false);
+        if (revision is null) return null;
+
+        try
+        {
+            EnsureMeasurementProfile(revision.Pipeline, configuration);
+            return null;
+        }
+        catch (ProcessingGraphStoreConflictException)
+        {
+            return revision.State.RevisionId;
+        }
+    }
+
     internal async ValueTask<string?> FindActiveStoragePolicyMismatchAsync(CancellationToken cancellationToken)
     {
         var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false);

@@ -836,6 +836,18 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             _views is not null && Stream is not null
                 ? _views.ReadArchiveAsync(Stream, referenceCaptureId, cancellationToken)
                 : ValueTask.FromResult<IReadOnlyList<CenteredViewArchiveBase>>([]);
+
+        public async ValueTask<ILookup<Guid, CenteredViewArchiveBase>> ReadArchiveBatchAsync(
+            IReadOnlyList<Guid> referenceCaptureIds, CancellationToken cancellationToken = default)
+        {
+            var entries = new List<(Guid Reference, CenteredViewArchiveBase Archive)>();
+            foreach (var captureId in referenceCaptureIds)
+            {
+                var archives = await ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false);
+                entries.AddRange(archives.Select(archive => (captureId, archive)));
+            }
+            return entries.ToLookup(static entry => entry.Reference, static entry => entry.Archive);
+        }
     }
 
     private static CelestialCatalogObject[] CreateOrdinaryCenteredWideStars(
