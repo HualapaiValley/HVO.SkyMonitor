@@ -21,6 +21,12 @@ CameraAgent uses a local SQLite ASP.NET Identity database and operates offline.
   configured password. It does not permit first-time seeding without one.
 - Local cookies are named `CameraAgent.Auth`, last 12 hours with sliding
   expiration, and revalidate the security stamp every 30 minutes.
+- When optional HVO Keycloak browser sign-in is enabled, OIDC cookies are named
+  `__Host-SkyMonitor.Oidc`, do not slide, expire strictly at the Keycloak ID
+  token's `exp` (`UseTokenLifetime = true`, zero clock skew), and are enforced
+  on live Blazor Server circuits. See
+  [Interactive OIDC session lifespan and Blazor circuits](operations-runbook.md#interactive-oidc-session-lifespan-and-blazor-circuits)
+  for recommended Keycloak browser-client token lifespan configuration.
 - The site owner can create scoped local API keys (`Read` or `ReadWrite`) at
   `/Account/Manage/ApiKeys` for the command line and automation. A key is
   accepted only as `Authorization: Bearer hvo_sky_...` under

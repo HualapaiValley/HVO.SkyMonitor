@@ -16,27 +16,26 @@ internal static class CameraAgentCalibrationOperationsEndpoints
         this IEndpointRouteBuilder endpoints)
     {
         var calibration = endpoints.MapGroup("/api/v1/operations/calibration")
-            .WithTags("CameraAgent Calibration")
+            .WithTags("CameraAgent Calibration");
+        var reads = calibration.MapGroup("")
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
-        calibration.MapGet("/status", GetStatusAsync).WithName("GetCameraAgentCalibrationStatus");
-        calibration.MapGet("/bundles", GetBundlesAsync).WithName("GetCameraAgentCalibrationBundles");
-        calibration.MapGet("/bundles/{bundleId}", GetBundleAsync).WithName("GetCameraAgentCalibrationBundle");
-        calibration.MapGet("/acquisitions/{jobId}", GetAcquisitionAsync)
+        var mutations = calibration.MapGroup("")
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
+        reads.MapGet("/status", GetStatusAsync).WithName("GetCameraAgentCalibrationStatus");
+        reads.MapGet("/bundles", GetBundlesAsync).WithName("GetCameraAgentCalibrationBundles");
+        reads.MapGet("/bundles/{bundleId}", GetBundleAsync).WithName("GetCameraAgentCalibrationBundle");
+        reads.MapGet("/acquisitions/{jobId}", GetAcquisitionAsync)
             .WithName("GetCameraAgentCalibrationAcquisition");
-        calibration.MapPost("/acquisitions", AcquireAsync)
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+        mutations.MapPost("/acquisitions", AcquireAsync)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
             .WithName("AcquireCameraAgentCalibration");
-        calibration.MapPost("/acquisitions/{jobId}/cancel", CancelAsync)
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+        mutations.MapPost("/acquisitions/{jobId}/cancel", CancelAsync)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
             .WithName("CancelCameraAgentCalibrationAcquisition");
-        calibration.MapPost("/bundles/{bundleId}/activate", ActivateAsync)
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+        mutations.MapPost("/bundles/{bundleId}/activate", ActivateAsync)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
             .WithName("ActivateCameraAgentCalibrationBundle");
-        calibration.MapPost("/bundles/{bundleId}/rollback", RollbackAsync)
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+        mutations.MapPost("/bundles/{bundleId}/rollback", RollbackAsync)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
             .WithName("RollbackCameraAgentCalibrationBundle");
         return endpoints;
