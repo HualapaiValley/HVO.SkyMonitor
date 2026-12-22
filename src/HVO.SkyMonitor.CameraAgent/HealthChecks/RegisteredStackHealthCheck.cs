@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
@@ -6,9 +7,24 @@ namespace HVO.SkyMonitor.CameraAgent.HealthChecks;
 /// <summary>Reports operator actions required by a registered-stack profile.</summary>
 internal sealed class RegisteredStackHealthCheck(RegisteredStackStatusReader statusReader) : IHealthCheck
 {
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "The anonymous health boundary never discloses persistence exceptions.")]
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
-        var status = await statusReader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        RegisteredStackStatus? status;
+        try
+        {
+            status = await statusReader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return HealthCheckResult.Degraded("Registered stack status is unavailable.");
+        }
+
         var notices = new List<string>();
         var data = new Dictionary<string, object>();
         if (status?.IncompatibleGraphRevisionId is { } revision)
@@ -17,18 +33,28 @@ internal sealed class RegisteredStackHealthCheck(RegisteredStackStatusReader sta
             data["IncompatibleGraphRevisionId"] = revision;
         }
 
-        if (status is { CatalogPinMismatch: true })
+        if (status is { ScheduleCatalogPinMismatch: true })
         {
-            var message = "The active registered stack still pins the previous star catalog. Per-exposure astrometry may fall back to relative registration or a single exposure.";
-            if (status.CatalogFileDraftRevisionId is { } draft)
+            notices.Add("The active capture schedule pins a different star catalog. Per-exposure astrometry may fall back to relative registration or a single exposure.");
+            if (status.CatalogDraftRevisionId is { } draft)
             {
-                notices.Add($"{message} In Operations → Schedule, review and apply the pending file draft to use the installed catalog.");
-                data["CatalogFileDraftRevisionId"] = draft;
+                notices.Add("In Operations → Schedule, review and apply the pending draft to use the installed catalog.");
+                data["CatalogDraftRevisionId"] = draft;
+            }
+            else if (status.HasPendingScheduleDraft)
+            {
+                notices.Add("In Operations → Schedule, reconcile the pending draft with the installed catalog before activating it, or restore the catalog pinned by the active schedule.");
             }
             else
             {
-                notices.Add($"{message} In Operations → Schedule, reconcile the pending profile with the installed catalog before activating it, or restore the previously pinned catalog.");
+                notices.Add("In Operations → Schedule → Revision history, choose Review apply (or Review rollback for an earlier revision) for the revision that pins the installed catalog, or restore the catalog pinned by the active schedule.");
             }
+        }
+
+        if (status?.CatalogGraphRevisionId is { } graphRevision)
+        {
+            notices.Add("The active named processing graph does not pin the installed star catalog. After the schedule uses the installed catalog, go to Operations → Pipeline and select the refreshed configured-basic revision or activate a matching named graph.");
+            data["CatalogGraphRevisionId"] = graphRevision;
         }
 
         return notices.Count > 0

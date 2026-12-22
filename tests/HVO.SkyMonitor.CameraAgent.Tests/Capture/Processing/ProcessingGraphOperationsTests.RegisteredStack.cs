@@ -108,7 +108,9 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual(RegisteredProfile, switched.ActiveRevision.Profile.CenteredExposure);
             Assert.AreEqual(before.ActiveRevision.ProfileSha256, (await schedules.GetRevisionAsync(before.ActiveRevision.RevisionId, token).ConfigureAwait(false)).ProfileSha256);
             var effective = switched.ActiveRevision.Profile.ApplyTo(centered);
-            Assert.IsNull(await operations.FindRegisteredStackGraphConflictAsync(effective, token).ConfigureAwait(false));
+            var status = await operations.ReadRegisteredStackGraphStatusAsync(effective,
+                CenteredStackPreset.ReadCatalogPin(effective.Pipeline.Steps), token).ConfigureAwait(false);
+            Assert.IsNull(status.IncompatibleRevisionId);
             var selected = await operations.SelectLiveRevisionAsync(effective, false, token).ConfigureAwait(false);
             ExposureMeasurementGraphPlan.EnsureMatchesProfile(selected.Pipeline, RegisteredProfile);
             Assert.AreEqual(5d, selected.CenteredPredictionOptions!.MaximumMagnitude);
@@ -211,7 +213,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Assert.AreEqual(replacementPin, CenteredStackPreset.ReadCatalogPin(draft.Profile.ApplyTo(replacement).Pipeline.Steps));
                 var warning = await health.CheckHealthAsync(new(), token).ConfigureAwait(false);
                 Assert.AreEqual(HealthStatus.Degraded, warning.Status);
-                Assert.AreEqual(draft.RevisionId, warning.Data["CatalogFileDraftRevisionId"]);
+                Assert.AreEqual(draft.RevisionId, warning.Data["CatalogDraftRevisionId"]);
                 StringAssert.Contains(warning.Description!, "review and apply", StringComparison.Ordinal);
                 Assert.AreEqual(durable.Version, (await schedules.GetSnapshotAsync(token).ConfigureAwait(false)).Version);
 
@@ -232,7 +234,7 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual(activateDraft ? replacementPin : originalPin,
                 CenteredStackPreset.ReadCatalogPin(rollbackRuntime.Snapshot!.Configuration.Pipeline.Steps));
             if (activateDraft)
-                Assert.AreEqual(rollbackRuntime.Snapshot.PendingRevisionId, rollback.Data["CatalogFileDraftRevisionId"]);
+                Assert.AreEqual(rollbackRuntime.Snapshot.PendingRevisionId, rollback.Data["CatalogDraftRevisionId"]);
         }
         finally { Directory.Delete(root, recursive: true); }
     }

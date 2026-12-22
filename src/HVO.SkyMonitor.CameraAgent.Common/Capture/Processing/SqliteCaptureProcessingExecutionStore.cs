@@ -600,15 +600,17 @@ internal sealed partial class SqliteCaptureProcessingStore
 
     internal async ValueTask<ProcessingGraphRevisionSnapshot?> ReadActiveCustomRevisionAsync(CancellationToken cancellationToken)
     {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        var state = await ReadRegistryRowAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenReadOnlyWithoutCheckpointAsync(cancellationToken).ConfigureAwait(false);
+#pragma warning disable CA1849 // SQLite exposes the deferred read transaction only through the synchronous overload.
+        using var transaction = connection.BeginTransaction(deferred: true);
+#pragma warning restore CA1849
+        var state = await ReadRegistryRowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (state is not { Mode: ProcessingGraphRegistryMode.Named } ||
-            await WasCreatedByReferenceAstrometryPresetAsync(connection, null, state.ActiveRevisionId, cancellationToken)
+            await WasCreatedByReferenceAstrometryPresetAsync(connection, transaction, state.ActiveRevisionId, cancellationToken)
                 .ConfigureAwait(false))
             return null;
 
-        return await ReadRevisionAsync(connection, null, state.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+        return await ReadRevisionAsync(connection, transaction, state.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

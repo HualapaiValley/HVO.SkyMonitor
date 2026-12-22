@@ -25,12 +25,20 @@ allow relative registration. The normal measurement and geometric verification
 criteria below apply to both paths.
 
 On an installed site, a star catalog select or rollback changes the mounted
-catalog. If the new pin differs from the active capture profile, CameraAgent
-can stage a pending `file-draft` with the new pin. The active profile and
-retained captures keep their original pins. Check the `registered-stack`
-health entry, then review and apply the matching draft in **Operations →
-Schedule**. Until the active pin matches the installed catalog, per-exposure
-plates can fall back to relative registration or a single exposure. See the
+catalog. CameraAgent can stage a schedule draft with the new pin while the
+active schedule and retained captures keep their original pins. In
+**Operations → Health & diagnostics**, check **Registered stack**. Review and
+apply a matching pending draft in **Operations → Schedule**, including a
+draft saved by an operator. If no draft is pending, open **Revision history**
+and choose **Review apply** on the revision that pins the installed catalog.
+For an earlier revision, use **Review rollback**.
+
+A named graph can retain its own immutable astrometry pin, including a
+`configured-basic` revision selected by rollback. After applying the schedule
+revision, check **Registered stack** again. If the graph warning persists,
+select the refreshed **configured-basic** revision in **Operations → Pipeline**
+or activate a matching named graph. Per-exposure astrometry can fall back to
+relative registration or a single exposure while a pin differs. See the
 [catalog lifecycle runbook](../runbooks/deployment-installer.md#catalog-lifecycle).
 
 For the preset the dispatch calendar allows shutter jitter of at most one

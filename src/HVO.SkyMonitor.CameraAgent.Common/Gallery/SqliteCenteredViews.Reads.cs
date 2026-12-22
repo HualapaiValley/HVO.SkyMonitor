@@ -135,7 +135,7 @@ internal sealed partial class SqliteCenteredViews
         var values = new List<CenteredViewArchiveBase>();
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            var viewBase = ReadBase(reader);
+            var viewBase = ReadArchiveBase(reader, referenceCaptureId);
             if (ReadNullableText(reader, 3) is not { } initial) continue;
             string? latest = reader.GetString(4);
             var live = ReadNullableText(reader, 5);
@@ -190,6 +190,8 @@ internal sealed partial class SqliteCenteredViews
     {
         ArgumentNullException.ThrowIfNull(referenceCaptureIds);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(referenceCaptureIds.Count, SqliteCameraAgentGallery.MaximumPageSize);
+        if (referenceCaptureIds.Contains(Guid.Empty))
+            throw new ArgumentOutOfRangeException(nameof(referenceCaptureIds), "Archive reference capture IDs must be nonempty.");
         cancellationToken.ThrowIfCancellationRequested();
         var values = new List<(Guid Reference, CenteredViewArchiveBase Archive)>();
         if (referenceCaptureIds.Count == 0) return values.ToLookup(static item => item.Reference, static item => item.Archive);
@@ -206,7 +208,8 @@ internal sealed partial class SqliteCenteredViews
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (ReadNullableText(reader, 3) is not { } initial) continue;
-                rows.Add((reader.GetGuid(7), ReadBase(reader), initial, reader.GetString(4), ReadNullableText(reader, 5),
+                var reference = reader.GetGuid(7);
+                rows.Add((reference, ReadArchiveBase(reader, reference), initial, reader.GetString(4), ReadNullableText(reader, 5),
                     silo is null ? null : Parse<string[]>(reader.GetString(6))));
             }
         }
@@ -488,6 +491,14 @@ internal sealed partial class SqliteCenteredViews
             ? new(selectionId, reader.GetString(0), reader.GetString(1), Array.AsReadOnly(Parse<string[]>(reader.GetString(3))),
                 ReadTime(reader, 2))
             : null;
+    }
+
+    private static CenteredViewBase ReadArchiveBase(SqliteDataReader reader, Guid reference)
+    {
+        var view = ReadBase(reader);
+        if (view.Definition.Reference?.Input?.Raw?.Capture?.CaptureId != reference)
+            throw new InvalidDataException("A centered archive base has an invalid reference capture identity.");
+        return view;
     }
 
     private static CenteredViewBase ReadBase(SqliteDataReader reader)

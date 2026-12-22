@@ -49,9 +49,8 @@ internal sealed class CameraAgentArchiveCardUiService(
             if (centered is not null && centeredCaptureIds.Contains(captureId))
             {
                 // A failed batch may contain one bad row. Preserve other cards via the isolated read path.
-                (view, unavailable) = archives is null
-                    ? await ReadCenteredAsync(centered, captureId, cancellationToken).ConfigureAwait(false)
-                    : (SelectCentered(archives[captureId], captureId), false);
+                (view, unavailable) = await ReadCenteredAsync(centered, archives, captureId, cancellationToken)
+                    .ConfigureAwait(false);
             }
             var run = runs?.GetValueOrDefault(captureId);
             links[captureId] = new(
@@ -72,12 +71,14 @@ internal sealed class CameraAgentArchiveCardUiService(
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "A failed archive lookup withholds only this capture's product. The page still checks authorization.")]
     private async ValueTask<(CenteredViewArchiveBase? View, bool Unavailable)> ReadCenteredAsync(
-        ICenteredViewLookup lookup, Guid captureId, CancellationToken cancellationToken)
+        ICenteredViewLookup lookup, ILookup<Guid, CenteredViewArchiveBase>? archives, Guid captureId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var retained = await lookup.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false);
+            var retained = archives is null
+                ? await lookup.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false)
+                : archives[captureId];
             return (SelectCentered(retained, captureId), false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

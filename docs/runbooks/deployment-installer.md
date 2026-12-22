@@ -2710,16 +2710,25 @@ catalog rollback baseline for later releases. The previous revision stays
 pinned for retained captures. See the [HYG 4.4 catalog snapshot](../catalog/hyg-v44.md) for package details.
 
 After a star catalog select or rollback, check **Registered stack** under
-**Operations → Health & diagnostics**. A differing catalog pin in the file
-configuration can be staged as a pending `file-draft` while the active schedule
-keeps its existing pin. In **Operations → Schedule**, use **Review apply** on
-the draft for the installed catalog, confirm that it preserves your intended
-capture settings, then activate it. If a different draft is pending, reconcile
-it first or restore the catalog pinned by the active profile. Per-exposure
-plates can fall back to relative registration or a single exposure until the
-pins agree. When rollback restores the catalog already pinned by the active
-profile, no catalog activation is required. Retained evidence keeps its stored
-pin throughout these operations.
+**Operations → Health & diagnostics**. The file configuration can stage a
+pending draft while the active schedule keeps its existing pin. In
+**Operations → Schedule**, use **Review apply** on a pending draft that pins
+the installed catalog, including a draft saved by an operator. Confirm that
+it preserves your intended capture settings, then activate it. Reconcile a
+pending draft that pins a different catalog before applying it. If no draft
+is pending, use **Revision history → Review apply** on the revision that pins
+the installed catalog. For an earlier revision, use **Review rollback**.
+Restoring the catalog already pinned by the active schedule requires no
+schedule activation.
+
+A named processing graph can retain a separate astrometry pin, including a
+`configured-basic` revision selected by rollback. After resolving the schedule
+warning, check **Registered stack** again. If it still reports a graph pin
+mismatch, open **Operations → Pipeline** and select the refreshed
+**configured-basic** revision or activate a matching named graph. Per-exposure
+astrometry can fall back to relative registration or a single exposure until
+the schedule and graph use the installed catalog. Retained evidence keeps its
+stored pins throughout.
 
 Standalone OpenNGC has an independent selection, previous selection and
 read-only mount. Install its bundle with `catalog install`, select a version

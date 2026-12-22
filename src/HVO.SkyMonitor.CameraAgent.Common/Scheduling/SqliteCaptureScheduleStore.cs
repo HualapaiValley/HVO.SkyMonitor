@@ -400,6 +400,22 @@ public sealed class SqliteCaptureScheduleStore(
     {
         _ = await _rawCaptureIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadInitializedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The owner initializes this journal before publishing the schedule runtime. A health probe must
+    // never join operational initialization, acquire a lifecycle lease, or checkpoint the journal.
+    internal async Task<CaptureScheduleStoreSnapshot> ReadInitializedSnapshotAsync(CancellationToken cancellationToken)
+    {
+        var settings = new SqliteConnectionStringBuilder(_connectionString) { Mode = SqliteOpenMode.ReadOnly };
+        using var connection = new SqliteConnection(settings.ToString());
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadInitializedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<CaptureScheduleStoreSnapshot> ReadInitializedSnapshotAsync(
+        SqliteConnection connection, CancellationToken cancellationToken)
+    {
         using var transaction = BeginRead(connection);
         var snapshot = await ReadSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Capture schedule state has not been initialized.");

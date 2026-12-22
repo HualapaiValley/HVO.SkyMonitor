@@ -4,7 +4,9 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.Presentation;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 using HVO.SkyMonitor.CameraAgent.Tests.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.HtmlRendering.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
@@ -71,6 +73,80 @@ public sealed class GalleryPageTests
             It.Is<IReadOnlyList<Guid>>(requested => requested.Count == 1 && requested[0] == ids[24]), It.IsAny<CancellationToken>()), Times.Once);
         fixture.Centered.Verify(service => service.ReadArchiveAsync(ids[24], It.IsAny<CancellationToken>()), Times.Once);
         fixture.Centered.VerifyNoOtherCalls();
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task GalleryWithMalformedCenteredEntryKeepsValidRegisteredSiblingCards(bool useJournal)
+    {
+        var token = CancellationToken.None;
+        using var context = new BunitContext();
+        using var artifacts = await CameraAgentArtifactServiceTests.ArtifactFixture.CreateAsync().ConfigureAwait(false);
+        var views = new SqliteCenteredViews(artifacts.ProcessingStore, TimeProvider.System, NullLogger<SqliteCenteredViews>.Instance);
+        var service = Configure(context);
+        var definitions = Enumerable.Range(0, 3).Select(index => SiloTypedViews.Stack($"malformed-page-{index}").Definition).ToArray();
+        var ids = definitions.Select(static definition => definition.Reference.Capture.CaptureId).ToArray();
+        var captures = ids.Select(id =>
+        {
+            var capture = OperatorUiTestData.Capture(id);
+            return capture with
+            {
+                ProcessingNodes = [.. capture.ProcessingNodes, capture.ProcessingNodes[0] with
+                    { NodeId = Processing.ExposureMeasurementProducts.StepAlias }]
+            };
+        }).ToArray();
+        var fixture = new CameraAgentArchiveCardUiServiceTests.Fixture();
+        fixture.SetupBatches(ids);
+        var request = fixture.Centered.Setup(lookup => lookup.ReadArchiveBatchAsync(
+            It.IsAny<IReadOnlyList<Guid>>(), It.IsAny<CancellationToken>()));
+        if (useJournal)
+        {
+            foreach (var definition in definitions)
+                await views.RegisterBaseAsync(definition, [], token).ConfigureAwait(false);
+            using var connection = await artifacts.ProcessingStore.OpenCenteredViewsAsync(token).ConfigureAwait(false);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE processing_centered_view_bases SET definition = json_set(definition, '$.reference', NULL)
+                WHERE reference_id = $reference;
+                """;
+            command.Parameters.AddWithValue("$reference", ids[1]);
+            Assert.AreEqual(1, await command.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => views.ReadArchiveBatchAsync(ids, token).AsTask())
+                .ConfigureAwait(false);
+            request.Returns((IReadOnlyList<Guid> requested, CancellationToken ct) => views.ReadArchiveBatchAsync(requested, ct));
+            fixture.Centered.Setup(lookup => lookup.ReadArchiveAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+                .Returns((Guid id, CancellationToken ct) => views.ReadArchiveAsync(id, ct));
+        }
+        else
+        {
+            // The service boundary also isolates malformed data supplied by another lookup implementation.
+            var archives = definitions.Select((definition, index) =>
+            {
+                var viewBase = new CenteredViewBase(SqliteCenteredViews.BaseIdentity(definition),
+                    index == 1 ? definition with { Reference = null! } : definition, SiloTypedViews.Registered);
+                return (Id: ids[index], Archive: new CenteredViewArchiveBase(viewBase, "first", "last", null));
+            }).ToLookup(static entry => entry.Id, static entry => entry.Archive);
+            request.ReturnsAsync(archives);
+        }
+        context.Services.AddSingleton(fixture.Service);
+        service.GalleryHandler = (_, _) => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentGalleryPage>.Success(new(captures, null)));
+
+        var cut = context.Render<GalleryPage>();
+        cut.WaitForAssertion(() =>
+        {
+            var cards = cut.FindAll(".capture-card");
+            Assert.HasCount(3, cards);
+            for (var index = 0; index < cards.Count; index += 2)
+            {
+                StringAssert.Contains(cards[index].TextContent, "Centered registered stack", StringComparison.Ordinal);
+                Assert.IsNotNull(cards[index].QuerySelector("img"));
+            }
+            StringAssert.Contains(cards[1].TextContent, "Centered view unavailable", StringComparison.Ordinal);
+            Assert.IsNull(cards[1].QuerySelector("img"));
+            Assert.AreEqual(3, fixture.AuthorizationReads);
+        });
     }
 
     [TestMethod]

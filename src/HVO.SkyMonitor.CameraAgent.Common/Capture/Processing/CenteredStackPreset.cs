@@ -52,12 +52,43 @@ internal static class CenteredStackPreset
 
     internal static MeasuredAstrometryCatalogSelection? ReadCatalogPin(IReadOnlyList<CaptureProcessingStepConfig> steps)
     {
-        var step = steps.FirstOrDefault(static step => step.Enabled != false &&
-            string.Equals(step.Id, "StackAstrometry", StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(step.Type, MeasuredAstrometryCaptureProcessingStep.Alias, StringComparison.OrdinalIgnoreCase));
-        return step is null ? null : ((ExposureAstrometryCaptureOptions)CaptureProcessingPipelineFactory.CreateOptionsInstance(
-            step.Options, typeof(ExposureAstrometryCaptureOptions))).CatalogSelection;
+        var step = steps.FirstOrDefault(static step => IsAstrometryStep(step) &&
+            string.Equals(step.Id, "StackAstrometry", StringComparison.OrdinalIgnoreCase));
+        return step is null ? null : ReadCatalogPin(step);
     }
+
+    // Custom graphs may rename the node or already store the expanded exposure alias.
+    internal static async ValueTask<bool> MatchesCatalogAsync(IReadOnlyList<CaptureProcessingStepConfig> steps,
+        MeasuredAstrometryCatalogSelection installedPin, IAstrometricCatalogSource? catalog, CancellationToken cancellationToken)
+    {
+        var solvers = steps.Where(IsAstrometryStep).ToArray();
+        if (solvers.Length == 0) return false;
+        foreach (var solver in solvers)
+        {
+            if (ReadCatalogPin(solver) is not { } pin || pin.CatalogIdentitySha256 != installedPin.CatalogIdentitySha256)
+                return false;
+            if (pin == installedPin) continue;
+            // A named graph may request a different subset of the same installed package.
+            try
+            {
+                _ = await pin.ResolveAsync(catalog, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidDataException)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsAstrometryStep(CaptureProcessingStepConfig step) =>
+        step.Enabled != false &&
+        (string.Equals(step.Type, MeasuredAstrometryCaptureProcessingStep.Alias, StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(step.Type, ExposureAstrometryCaptureProcessingStep.CenteredAlias, StringComparison.OrdinalIgnoreCase));
+
+    private static MeasuredAstrometryCatalogSelection? ReadCatalogPin(CaptureProcessingStepConfig step) =>
+        ((ExposureAstrometryCaptureOptions)CaptureProcessingPipelineFactory.CreateOptionsInstance(
+            step.Options, typeof(ExposureAstrometryCaptureOptions))).CatalogSelection;
 
     internal static void ValidateReadout(CameraModuleConfig configuration)
     {
