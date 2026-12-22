@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
@@ -15,12 +16,14 @@ using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
+using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Tests.Contracts;
 using HVO.SkyMonitor.Processing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 
@@ -1100,6 +1103,119 @@ public sealed partial class SqliteCameraAgentGalleryTests
     }
 
     [TestMethod]
+    public async Task CloudAssessmentReadAllowsPreviewAndPublicationButDefersRetentionDelete()
+    {
+        using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        var raw = await fixture.AddRawAsync(Utc(8), "Physical", null,
+            rawMediaType: "application/x-skymonitor-mono16").ConfigureAwait(false);
+        await fixture.PublishRawForPreviewAsync(raw, token).ConfigureAwait(false);
+        var assessment = CreateCloudAssessment(raw, CloudAssessmentStatus.Quantified, includeMask: true);
+        var cloudId = await fixture.AddCloudAssessmentAsync(raw, assessment).ConfigureAwait(false);
+        var cloud = await fixture.ReadStoredOutputAsync(cloudId).ConfigureAwait(false);
+        Assert.IsNotNull(cloud);
+        var services = fixture.SiloServices;
+        var cloudVersion = await SiloInfrastructureFixture.ReadLocalLocatorAsync(
+            services, cloudId, cloud.OutputIdentitySha256, token).ConfigureAwait(false);
+        var rawVersion = await SiloInfrastructureFixture.ReadLocalLocatorAsync(
+            services, raw.Descriptor.Artifact.ArtifactId, CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor), token)
+            .ConfigureAwait(false);
+        var objects = services.GetRequiredService<SiloTestStore>();
+        var cloudBytes = objects.Read(cloudVersion.Key, cloudVersion.VersionId);
+        var rawBytes = objects.Read(rawVersion.Key, rawVersion.VersionId);
+        var storage = services.GetRequiredService<SiloInstalledStorage>();
+        var retention = SiloRetentionTests.OpenForFixture(storage, objects, services.GetRequiredService<TimeProvider>());
+        await retention.SetPolicyAsync(new(false, [new("raw", TimeSpan.Zero, false, true)]), token).ConfigureAwait(false);
+
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        objects.ReadContentOverride = locator => locator == cloudVersion
+            ? new PausedCloudRead(cloudBytes, readStarted, releaseRead.Task)
+            : null;
+        var read = fixture.Gallery.GetCaptureAsync(raw.Descriptor.Capture.CaptureId, token).AsTask();
+        CameraAgentGalleryCapture? detail;
+        try
+        {
+            await readStarted.Task.WaitAsync(token).ConfigureAwait(false);
+
+            using var progress = CancellationTokenSource.CreateLinkedTokenSource(token);
+            progress.CancelAfter(TimeSpan.FromSeconds(5));
+            using var artifactService = fixture.OpenArtifactService();
+            var preview = await artifactService.GetPreviewAsync(raw.Descriptor.Artifact.ArtifactId, progress.Token).ConfigureAwait(false);
+            Assert.AreEqual(CameraAgentArtifactReadStatus.Found, preview.Status);
+
+            using var telemetry = new CaptureProcessingTelemetry();
+            var publisher = fixture.OpenPublisher(telemetry);
+            var recipe = ProcessingIdentity.CreateRecipeIdentity(RecipeIdentityDescriptor.Create(
+                "concurrent-publication", "1.0.0", "gallery-test", JsonSerializer.SerializeToElement(new { })));
+            var sourceIds = new[] { raw.Descriptor.Artifact.ArtifactId };
+            byte[] payload = "{}"u8.ToArray();
+            var identity = ProcessingIdentity.CreateOutputIdentity(FrameArtifactRole.Metadata, "proof", recipe.IdentitySha256, sourceIds);
+            var product = new ProcessingProduct(FrameArtifactRole.Metadata, "proof", identity, "application/json",
+                null, payload, PayloadChecksum.ComputeSha256(payload), recipe, [new("metadata", "v1")], sourceIds,
+                TimeSpan.FromSeconds(1), CameraAgentRecipeExecutionAdapter.CreateCompatibility(raw.Descriptor));
+            var node = new CaptureProcessingGraphNode("concurrent-publication", Mock.Of<ICaptureProcessingStep>(),
+                [], false, recipe.Descriptor.Name, product.Role, product.Variant, new string('C', 64));
+            var receipt = new RawCaptureReceipt(RawIngressOutcome.Existing, raw,
+                CaptureContractJson.ComputeManifestSha256(CaptureContractJson.Serialize(raw)));
+            var context = new CaptureProcessingContext(ProcessingGraphOperationsTests.CreateConfiguration(),
+                ProcessingGraphOperationsTests.CreateSubmission(), receipt);
+            await publisher.WriteNodeAsync(receipt, node, DurableProcessingNodeStatus.Completed, null, 1,
+                null, raw.Descriptor.Timing.DurableIngressUtc, null, null, 0, null, [product], context, progress.Token)
+                .ConfigureAwait(false);
+            var stored = await fixture.ReadStoredOutputAsync(ProcessingIdentity.CreateArtifactId(identity)).ConfigureAwait(false);
+            Assert.IsNotNull(stored);
+            var silo = services.GetRequiredService<SiloArtifactStorage>();
+            Assert.IsTrue(await silo.VerifyMemberAsync(stored.ArtifactId, identity, payload.Length, product.ChecksumSha256, token)
+                .ConfigureAwait(false));
+            Assert.IsTrue(await silo.VerifyMemberAsync(stored.ArtifactId, SiloArtifactStorage.ProductEvidenceRevision,
+                stored.EvidenceJson.LongLength, PayloadChecksum.ComputeSha256(stored.EvidenceJson), token).ConfigureAwait(false));
+
+            SiloRetentionSweepDiagnostics? evaluation = null;
+            await SweepAsync(report => evaluation = report).ConfigureAwait(false);
+            Assert.IsNotNull(evaluation);
+            Assert.AreEqual(1, evaluation.Skipped.GetValueOrDefault("fence:storage-lifecycle-busy"));
+            Assert.IsNull(retention.ReadUnsettledTarget());
+            CollectionAssert.AreEqual(rawBytes, objects.Read(rawVersion.Key, rawVersion.VersionId));
+            Assert.IsFalse(read.IsCompleted);
+        }
+        finally
+        {
+            releaseRead.TrySetResult();
+            try { detail = await read.ConfigureAwait(false); }
+            finally { objects.ReadContentOverride = null; }
+        }
+
+        var projection = detail?.Detail?.CloudAssessment;
+        Assert.IsNotNull(projection);
+        Assert.AreEqual("Available", projection.Availability);
+        Assert.AreEqual("Quantified", projection.Status);
+        Assert.AreEqual(assessment.ConfidenceMillionths, projection.ConfidenceMillionths);
+        Assert.AreEqual(PayloadChecksum.ComputeSha256(assessment.Mask!.Bits.Span), projection.MaskChecksumSha256);
+        Assert.AreEqual("deleted", await SweepAsync(null).ConfigureAwait(false));
+        Assert.DoesNotContain(rawVersion.VersionId, objects.VersionsOf(rawVersion.Key));
+        CollectionAssert.AreEqual(cloudBytes, objects.Read(cloudVersion.Key, cloudVersion.VersionId));
+
+        ValueTask<string> SweepAsync(Action<SiloRetentionSweepDiagnostics>? report) =>
+            retention.SweepAsync(true, static _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]),
+                null, token, select: target => target == rawVersion,
+                lifecycle: RawIngressLifecycleLock.ForRoot(fixture.Root),
+                storageLifecycle: StorageLifecycleLock.ForRoot(fixture.Root), reportEvaluation: report);
+    }
+
+    private sealed class PausedCloudRead(byte[] bytes, TaskCompletionSource started, Task release)
+        : MemoryStream(bytes, writable: false)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            started.TrySetResult();
+            await release.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
     [DataRow(1)]
     [DataRow(2)]
     [DataRow(3)]
@@ -1878,6 +1994,10 @@ public sealed partial class SqliteCameraAgentGalleryTests
             new(CreateOptions(Root), _processingStore, new CameraAgentPreviewEncoder(),
                 silo: SiloServices.GetRequiredService<SiloArtifactStorage>());
 
+        internal CaptureProcessingPersistence OpenPublisher(CaptureProcessingTelemetry telemetry) =>
+            new(CreateOptions(Root), _processingStore, telemetry, NullLogger<CaptureProcessingPersistence>.Instance,
+                SiloServices.GetRequiredService<SiloArtifactStorage>());
+
         internal ValueTask PublishRawForPreviewAsync(ArtifactManifestV2 raw, CancellationToken token) =>
             SiloInfrastructureFixture.PublishArtifactAsync(SiloServices.GetRequiredService<SiloArtifactStorage>(), raw.Descriptor,
                 CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor), new byte[] { 1, 0, 2, 0, 3, 0, 4, 0 },
@@ -2208,7 +2328,7 @@ public sealed partial class SqliteCameraAgentGalleryTests
             }
         }
 
-        internal async Task AddCloudAssessmentAsync(
+        internal async Task<Guid> AddCloudAssessmentAsync(
             ArtifactManifestV2 raw,
             CloudAssessmentV1 assessment,
             string? productSchemaVersion = null,
@@ -2324,6 +2444,7 @@ public sealed partial class SqliteCameraAgentGalleryTests
                 output.Parameters.AddWithValue("$content", productSchemaVersion is null ? DBNull.Value : new string('D', 64));
                 await output.ExecuteNonQueryAsync().ConfigureAwait(false);
             }
+            return artifact.ArtifactId;
         }
 
         internal async Task SetDeliveryStatusesAsync(Guid artifactId, IReadOnlyList<string> statuses)
