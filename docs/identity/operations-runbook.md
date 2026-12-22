@@ -87,15 +87,17 @@ CameraAgent sets `UseTokenLifetime = true`, `SlidingExpiration = false`,
 `__Host-SkyMonitor.Oidc` browser cookie. The cookie expires strictly at the
 Keycloak ID token's `exp` timestamp and does not slide or refresh tokens in the
 background. Active Blazor Server circuits enforce the same authenticated ticket
-expiry through `IdentityRevalidatingAuthenticationStateProvider`, checking the
-boundary at least every 5 seconds and waking at the exact expiry timestamp so an
-expired session transitions to unauthenticated without waiting for a page
-reload.
+expiry through `IdentityRevalidatingAuthenticationStateProvider`, which
+schedules a revalidation check for the remaining ticket lifetime (clamped to
+`1`–`5,000 ms`) via ASP.NET Core's revalidation timer loop (subject to normal
+timer scheduling delay). Validation rejects the session at or after expiry
+(`now >= exp`) and signs the circuit out on the first failed check without
+waiting for a page reload.
 
 Keycloak's default realm token lifespan is 5 minutes, which causes interactive
-HVO browser sessions and live Blazor circuits to expire every 5 minutes unless
-overridden on the browser client. To provide a practical operator window without
-weakening revocation semantics or lengthening machine-to-machine API tokens:
+HVO browser sessions and live Blazor circuits to expire after 5 minutes unless
+overridden on the browser client. To adjust the interactive session window
+without lengthening machine-to-machine API tokens:
 
 - Keep the realm default short (5 minutes) and keep service-account / M2M access
   tokens short-lived on their separate API clients (`Oidc:ApiAudience` must
@@ -103,21 +105,38 @@ weakening revocation semantics or lengthening machine-to-machine API tokens:
 - Override **Access Token Lifespan** only on the dedicated confidential browser
   client (`hvo-skymonitor`, in Keycloak Admin Console under *Clients →
   `hvo-skymonitor` → Advanced → Advanced settings → Access Token Lifespan*,
-  which governs the issued ID token's `exp`) to match the desired bounded
-  interactive session window — typically **1 to 4 hours** for shared or
-  unattended consoles, or up to **8 hours** for an observing shift, bounded by
-  the realm's SSO Session Idle/Max limits.
-- Understand the revocation trade-off: because CameraAgent disables remote
-  backchannel logout (`RemoteSignOutPath` is unset) and does not store tokens
-  for introspection, increasing the browser client's token lifespan increases
-  the maximum window before Keycloak-side revocation or `Admin` role removal
-  takes effect in an already-issued `__Host-SkyMonitor.Oidc` cookie. Operators
-  who need tighter revocation bounds should keep a shorter browser token
-  lifespan (for example, 15 to 60 minutes) and use explicit sign-out
-  (`/auth/logout`) when leaving a workstation.
-- When the cookie expires, starting `/auth/login` establishes a fresh cookie
-  seamlessly while the operator's Keycloak SSO session remains valid, or prompts
-  for re-authentication at Keycloak if the SSO session expired or was revoked.
+  which Keycloak copies from the access token to the issued ID token's `exp`).
+  At issuance, Keycloak caps `exp` at
+  `min(now + client lifespan, Client/SSO Session Max)` — **Session Max only,
+  not SSO Session Idle**. Choose the browser client's Access Token Lifespan
+  strictly by the acceptable stale-access and unattended-console window: keep it
+  shorter (for example, 15 to 60 minutes) on shared or unattended consoles, and
+  use longer windows only on attended workstations where that stale-access
+  window is acceptable.
+- Separate issuance caps from SSO idle timeouts: CameraAgent enforces the ticket
+  expiry locally and does not enforce an inactivity timeout, query Keycloak for
+  idle state or fresh roles, or refresh tokens after sign-in
+  (`SaveTokens = false`). An already-issued `__Host-SkyMonitor.Oidc` cookie and
+  live Blazor circuit will therefore outlive Keycloak **SSO Session Idle**
+  expiry and Keycloak-side revocation or `Admin` role removal until the ticket
+  `exp` is reached. For example, with a 30-minute SSO Session Idle timeout, a
+  10-hour Session Max, and a 4-hour browser-client lifespan, an unattended
+  console retains local `Admin` access for up to 4 hours.
+- Do not rely on remote logout: CameraAgent leaves `RemoteSignOutPath` empty (so
+  it does not accept front-channel remote sign-out requests), does not implement
+  OIDC back-channel logout (`logout_token`), and does not store tokens for
+  introspection. Keycloak cannot remotely invalidate an already-issued
+  CameraAgent cookie before `exp`. When leaving a workstation, use **Sign out**
+  in the CameraAgent UI, which submits an antiforgery-protected
+  `POST /auth/logout` (visiting `/auth/logout` via `GET` does not sign out).
+- Plan for renewal under SSO idle timeouts: when the cookie expires, starting
+  `/auth/login` challenges Keycloak again. If Keycloak's SSO Session Idle
+  timeout is shorter than the chosen browser-client lifespan (and no other
+  client kept the SSO session active), the Keycloak SSO session will normally
+  have expired by the time the CameraAgent cookie expires, requiring a full
+  Keycloak sign-in rather than a seamless SSO bounce. If the Keycloak SSO
+  session is still active and valid, `/auth/login` establishes a fresh cookie
+  without re-prompting.
 
 ## Onboarding
 
