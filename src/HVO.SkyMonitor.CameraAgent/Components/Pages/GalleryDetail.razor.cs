@@ -27,6 +27,10 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     private ElementReference _page;
     private IJSObjectReference? _module;
     private DotNetObjectReference<GalleryDetail>? _reference;
+    private int _menuOpens;
+    private int _watchAttempt = -1;
+    private int _failedImports;
+    private bool _watchPending;
     private bool _disposed;
     private Guid? _previousCaptureId;
     private Guid? _nextCaptureId;
@@ -94,25 +98,79 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     internal Task RefreshAuthorizationAsync() => LoadAsync();
 
-    // The browser reports a click only when it lands outside an open menu, so other clicks never reach the server.
+    private bool OutsideClicksWatched => _module is not null;
+
+    // Until the browser listener is in place, an open menu still closes on a click inside the page. With every menu
+    // closed the page has no click handler, so those clicks never reach the server.
+    private EventCallback<MouseEventArgs> PageClick => _openDownloadMenu is null || OutsideClicksWatched
+        ? default
+        : EventCallback.Factory.Create<MouseEventArgs>(this, CloseDownloadMenu);
+
+    // The listener is set up on the first render. If that fails, each later menu open tries once more.
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (!firstRender || _disposed) return;
+        if (_watchPending) return;
+        _watchPending = true;
         try
         {
-            _module = await JSRuntime.InvokeAsync<IJSObjectReference>(
-                "import", "./Components/Pages/GalleryDetail.razor.js");
-            if (_disposed)
+            while (!_disposed && !OutsideClicksWatched && _watchAttempt != _menuOpens)
             {
-                await _module.DisposeAsync();
-                return;
+                _watchAttempt = _menuOpens;
+                await WatchOutsideClicksAsync();
             }
-            _reference = DotNetObjectReference.Create(this);
-            await _module.InvokeVoidAsync("watchOutsideClicks", _page, _reference);
         }
-        // Without the listener the menu still closes from its toggle, Escape, a selection or a tab change.
-        catch (Exception exception) when (exception is JSException or JSDisconnectedException or TaskCanceledException) { }
+        finally { _watchPending = false; }
     }
+
+    private async Task WatchOutsideClicksAsync()
+    {
+        IJSObjectReference? module = null;
+        DotNetObjectReference<GalleryDetail>? reference = null;
+        try
+        {
+            // A browser can remember a failed import, so a retry asks for a new address.
+            var retry = _failedImports == 0 ? string.Empty : FormattableString.Invariant($"?retry={_failedImports}");
+            module = await JSRuntime.InvokeAsync<IJSObjectReference>("import", $"./Components/Pages/GalleryDetail.razor.js{retry}");
+            if (_disposed) return;
+            reference = DotNetObjectReference.Create(this);
+            await module.InvokeVoidAsync("watchOutsideClicks", _page, reference);
+            if (_disposed) return;
+
+            // The attempt owns these resources until it completes, so disposal cannot invalidate a pending call.
+            _module = module;
+            _reference = reference;
+            module = null;
+            reference = null;
+        }
+        catch (Exception exception) when (IsInteropUnavailable(exception))
+        {
+            if (module is null) _failedImports++;
+        }
+        finally
+        {
+            if (module is not null) await ReleaseWatchAsync(module, reference);
+        }
+    }
+
+    private async Task ReleaseWatchAsync(IJSObjectReference module, DotNetObjectReference<GalleryDetail>? reference)
+    {
+        try
+        {
+            try
+            {
+                if (reference is not null) await module.InvokeVoidAsync("unwatchOutsideClicks", _page);
+            }
+            finally
+            {
+                await module.DisposeAsync();
+            }
+        }
+        catch (Exception exception) when (IsInteropUnavailable(exception)) { }
+        finally { reference?.Dispose(); }
+    }
+
+    private static bool IsInteropUnavailable(Exception exception) =>
+        exception is JSException or JSDisconnectedException or OperationCanceledException or ObjectDisposedException;
 
     /// <summary>Closes the menu after a click outside it, unless another menu has opened since.</summary>
     [JSInvokable]
@@ -393,8 +451,11 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         _openDownloadMenu = null;
     }
 
-    private void ToggleDownloadMenu(Guid artifactId) =>
+    private void ToggleDownloadMenu(Guid artifactId)
+    {
         _openDownloadMenu = _openDownloadMenu == artifactId ? null : artifactId;
+        if (_openDownloadMenu is not null) _menuOpens++;
+    }
 
     // Choosing a format closes the menu; the browser still follows the download link.
     private void CloseDownloadMenu() => _openDownloadMenu = null;
@@ -555,11 +616,9 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             await cancellation.CancelAsync().ConfigureAwait(false);
             cancellation.Dispose();
         }
-        if (_module is not null)
-        {
-            try { await _module.DisposeAsync().ConfigureAwait(false); }
-            catch (Exception exception) when (exception is JSException or JSDisconnectedException or TaskCanceledException) { }
-        }
-        _reference?.Dispose();
+        var (module, reference) = (_module, _reference);
+        _module = null;
+        _reference = null;
+        if (module is not null) await ReleaseWatchAsync(module, reference).ConfigureAwait(false);
     }
 }

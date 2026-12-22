@@ -8,6 +8,7 @@ using HVO.SkyMonitor.Imaging;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -25,8 +26,12 @@ public sealed class GalleryDetailTests
         SetupMenuModule(context).SetVoidResult();
     }
 
-    internal static JSRuntimeInvocationHandler SetupMenuModule(BunitContext context) =>
-        context.JSInterop.SetupModule("./Components/Pages/GalleryDetail.razor.js").SetupVoid("watchOutsideClicks", _ => true);
+    internal static JSRuntimeInvocationHandler SetupMenuModule(BunitContext context)
+    {
+        var module = context.JSInterop.SetupModule("./Components/Pages/GalleryDetail.razor.js");
+        module.SetupVoid("unwatchOutsideClicks", _ => true).SetVoidResult();
+        return module.SetupVoid("watchOutsideClicks", _ => true);
+    }
 
     /// <summary>Delivers the call the browser makes for a click outside the open menu.</summary>
     private static void Dismiss(IRenderedComponent<GalleryDetail> cut, Guid artifactId) =>
@@ -637,6 +642,165 @@ public sealed class GalleryDetailTests
         Dismiss(cut, second);
         Assert.AreEqual(renders, cut.RenderCount);
         Assert.HasCount(1, watch.Invocations);
+    }
+
+    [TestMethod]
+    [DataRow("import", false)]
+    [DataRow("import", true)]
+    [DataRow("watchOutsideClicks", false)]
+    [DataRow("watchOutsideClicks", true)]
+    public async Task FailedOutsideClickSetupRecoversWhenAMenuOpens(string failingCall, bool timesOut)
+    {
+        using var context = new BunitContext();
+        var (js, capture) = ConfigureMenuJs(context);
+        js.Intercept = call => call != failingCall ? Task.CompletedTask : Task.FromException(
+            timesOut ? new TaskCanceledException("The JS call timed out.") : new JSException("The JS call failed."));
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        await cut.Find("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+        var artifactId = capture.Artifacts[0].ArtifactId;
+        Task ToggleAsync() => cut.FindAll(".download-menu__toggle")[0].ClickAsync();
+
+        // Nothing retries, and no click reaches the server, while every menu is closed.
+        Assert.HasCount(1, js.Imports);
+        await Assert.ThrowsAsync<MissingEventHandlerException>(() => cut.Find(".detail-page").ClickAsync()).ConfigureAwait(false);
+
+        // While setup keeps failing, a click inside the page still closes the menu.
+        await ToggleAsync().ConfigureAwait(false);
+        Assert.HasCount(2, js.Imports);
+        await cut.Find(".detail-page").ClickAsync().ConfigureAwait(false);
+        Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+        await Assert.ThrowsAsync<MissingEventHandlerException>(() => cut.Find(".detail-page").ClickAsync()).ConfigureAwait(false);
+
+        // The next open succeeds with one live receiver, which dismisses the menu.
+        js.Intercept = null;
+        await ToggleAsync().ConfigureAwait(false);
+        Assert.HasCount(3, js.Imports);
+        // A failed import is not asked for again at an address the browser may remember as failed.
+        Assert.HasCount(failingCall == "import" ? 3 : 1, js.Imports.Distinct(StringComparer.Ordinal));
+        var receiver = js.LiveReceivers.Single();
+        await cut.InvokeAsync(() => receiver.Value.DismissDownloadMenu(artifactId)).ConfigureAwait(false);
+        Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+
+        // The browser listener takes over from the page handler and is not installed again.
+        await ToggleAsync().ConfigureAwait(false);
+        await Assert.ThrowsAsync<MissingEventHandlerException>(() => cut.Find(".detail-page").ClickAsync()).ConfigureAwait(false);
+        Assert.HasCount(3, js.Imports);
+
+        await cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        Assert.IsEmpty(js.LiveReceivers);
+        Assert.AreEqual(js.Watches, js.Unwatches);
+        Assert.AreEqual(js.LoadedModules, js.ModuleDisposals);
+    }
+
+    [TestMethod]
+    public async Task MenuOpenedDuringAFailingSetupIsWatchedWithoutAnotherRender()
+    {
+        using var context = new BunitContext();
+        var (js, capture) = ConfigureMenuJs(context);
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        js.Intercept = _ => js.Imports.Count == 1 ? first.Task : Task.CompletedTask;
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        await cut.Find("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+        await cut.FindAll(".download-menu__toggle")[0].ClickAsync().ConfigureAwait(false);
+        Assert.HasCount(1, js.Imports);
+
+        first.SetException(new JSException("The first import failed."));
+
+        // No render follows the failure, so wait for the call itself rather than for markup.
+        await js.Watched.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        await cut.InvokeAsync(static () => { }).ConfigureAwait(false);
+        Assert.HasCount(1, js.LiveReceivers);
+        Assert.HasCount(2, js.Imports);
+        Assert.HasCount(1, cut.FindAll(".download-menu--open"));
+    }
+
+    [TestMethod]
+    [DataRow("import")]
+    [DataRow("watchOutsideClicks")]
+    public async Task DisposalDuringOutsideClickSetupReleasesItWhenItCompletes(string delayedCall)
+    {
+        using var context = new BunitContext();
+        var (js, capture) = ConfigureMenuJs(context);
+        var delay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        js.Intercept = call => call == delayedCall ? delay.Task : Task.CompletedTask;
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+
+        await cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(0, js.ModuleDisposals, "The pending setup owns its resources until it completes.");
+        var watches = delayedCall == "import" ? 0 : 1;
+        Assert.HasCount(watches, js.LiveReceivers, "A pending call must not receive a disposed callback reference.");
+        delay.SetResult();
+
+        await js.Released.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        await cut.InvokeAsync(static () => { }).ConfigureAwait(false);
+        Assert.AreEqual(1, js.ModuleDisposals);
+        Assert.IsEmpty(js.LiveReceivers);
+        Assert.HasCount(1, js.Imports);
+        Assert.AreEqual(watches, js.Watches, "Nothing registers after disposal.");
+        Assert.AreEqual(watches, js.Unwatches);
+    }
+
+    private static (MenuJs Js, CameraAgentGalleryCapture Capture) ConfigureMenuJs(BunitContext context)
+    {
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        var js = new MenuJs(context.JSInterop.JSRuntime);
+        context.Services.AddSingleton<IJSRuntime>(js);
+        var capture = OperatorUiTestData.Capture();
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
+        {
+            DetailHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(capture))
+        });
+        return (js, capture);
+    }
+
+    /// <summary>Serves the page's own module, with calls a test can fail or delay, and leaves the rest to bUnit.</summary>
+    private sealed class MenuJs(IJSRuntime inner) : IJSRuntime, IJSObjectReference
+    {
+        private readonly List<DotNetObjectReference<GalleryDetail>> _receivers = [];
+
+        internal Func<string, Task>? Intercept { get; set; }
+        internal TaskCompletionSource Watched { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal List<string> Imports { get; } = [];
+        internal int LoadedModules { get; private set; }
+        internal int Watches => _receivers.Count;
+        internal int Unwatches { get; private set; }
+        internal int ModuleDisposals { get; private set; }
+        internal IReadOnlyList<DotNetObjectReference<GalleryDetail>> LiveReceivers => _receivers.Where(static receiver =>
+        {
+            try { return receiver.Value is not null; }
+            catch (ObjectDisposedException) { return false; }
+        }).ToArray();
+
+        public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
+        {
+            if (identifier == "import" && args?[0] is string url && url.Contains("/GalleryDetail.razor.js", StringComparison.Ordinal))
+                Imports.Add(url);
+            else if (identifier == "watchOutsideClicks")
+            {
+                _receivers.Add((DotNetObjectReference<GalleryDetail>)args![1]!);
+                Watched.TrySetResult();
+            }
+            else if (identifier == "unwatchOutsideClicks")
+                Unwatches++;
+            else
+                return await inner.InvokeAsync<TValue>(identifier, args).ConfigureAwait(false);
+            if (Intercept is { } intercept) await intercept(identifier).ConfigureAwait(false);
+            if (identifier != "import") return default!;
+            LoadedModules++;
+            return (TValue)(object)this;
+        }
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+            => InvokeAsync<TValue>(identifier, args);
+
+        public ValueTask DisposeAsync()
+        {
+            ModuleDisposals++;
+            Released.TrySetResult();
+            return ValueTask.CompletedTask;
+        }
     }
 
     [TestMethod]
