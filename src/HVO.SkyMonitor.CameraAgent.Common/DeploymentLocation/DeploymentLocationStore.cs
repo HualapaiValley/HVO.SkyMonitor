@@ -121,6 +121,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private readonly ILogger<ProtectedDeploymentLocationStore> _logger = logger;
     internal Action<string>? BeforeStateDirectorySyncForTest { get; set; }
     internal Action? BeforeRetainedManifestValidationForTest { get; set; }
+    internal Func<Task>? BeforeRetainedIntegrityFinishForTest { get; set; }
     internal Action<string>? BeforeRetainedProofCommitForTest { get; set; }
     private DeploymentLocationHistory? _history;
     private DeploymentLocationHistory? _bootstrapHistory;
@@ -362,6 +363,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
             }
             if (fullScrub && !AuthorityStamp(path, markerPath, manualPath).AsSpan().SequenceEqual(initialAuthority))
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
+            if (BeforeRetainedIntegrityFinishForTest is { } beforeFinish) await beforeFinish().ConfigureAwait(false);
             integrityScrub?.Finish(cancellationToken);
             if (configurationStillCurrent is not null && !configurationStillCurrent())
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
@@ -1286,7 +1288,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
                         if (!regular)
                         {
                             // Startup stays available without qualification. Strict verification refuses the entry.
-                            if (strict) throw new InvalidDataException("Retained evidence is not a regular file.");
+                            if (strict) throw new InvalidDataException("Retained evidence is not a regular file with a supported name.");
                             scrub?.Record(RetainedIntegrityLedger.Entry.ForNonRegular(key));
                             continue;
                         }

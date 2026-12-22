@@ -213,6 +213,103 @@ public sealed partial class ProjectedSceneStagingStoreTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    // The scrub has read every name, but it has not taken the barrier that it holds until publication.
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [DataRow("complete-link")]
+    [DataRow("stage-link")]
+    [DataRow("delete-sync")]
+    [DataRow("tree")]
+    [DataRow("denied")]
+    public async Task ScrubReconcilesAMutationThatFailsAfterItsScan(string mutation)
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            var key = new string('C', 64);
+            using var stages = CreateStore(root);
+            var active = Path.Combine(root, "staging", "projected-scenes", key + ".json");
+            var marker = Path.ChangeExtension(active, ".completed.json");
+            var evidence = Array.Empty<byte>();
+            if (mutation != "stage-link")
+            {
+                await StageUnownedAsync(stages, root, key).ConfigureAwait(false);
+                evidence = await File.ReadAllBytesAsync(active, token).ConfigureAwait(false);
+            }
+            DeploymentLocationSnapshot identity;
+            using (var locations = OpenLocations(root))
+            {
+                identity = await locations.InitializeAsync(LocationSeed, token).ConfigureAwait(false);
+                await RequireVerifiedAsync(locations, identity, root).ConfigureAwait(false);
+                var pending = 0L;
+                locations.BeforeRetainedIntegrityFinishForTest = async () =>
+                {
+                    locations.BeforeRetainedIntegrityFinishForTest = null;
+                    await FailMutationAsync().ConfigureAwait(false);
+                    pending = await CountPendingAsync(root, denied: mutation == "denied").ConfigureAwait(false);
+                };
+
+                if (mutation == "denied")
+                {
+                    await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+                        await locations.FullVerifyAsync(LocationSeed, token).ConfigureAwait(false)).ConfigureAwait(false);
+                    Assert.AreEqual(1L, await CountPendingAsync(root, denied: true).ConfigureAwait(false));
+                    await File.WriteAllBytesAsync(active, evidence, token).ConfigureAwait(false);
+                }
+                else
+                {
+                    Assert.AreEqual(identity, await locations.FullVerifyAsync(LocationSeed, token).ConfigureAwait(false));
+                }
+                Assert.AreEqual(mutation == "complete-link" ? 2L : 1L, pending, "The fixture requires an unfinished mutation.");
+                await RequireVerifiedAsync(locations, identity, root).ConfigureAwait(false);
+            }
+
+            using var reopened = OpenLocations(root);
+            Assert.AreEqual(identity, await reopened.InitializeAsync(LocationSeed, token).ConfigureAwait(false));
+            await RequireVerifiedAsync(reopened, identity, root).ConfigureAwait(false);
+            Assert.AreEqual(mutation is not ("delete-sync" or "tree"), File.Exists(active));
+            Assert.AreEqual(mutation == "complete-link", File.Exists(marker));
+            await stages.MarkCompletedAsync(key, token).ConfigureAwait(false);
+            await stages.DeleteCompletedAsync(key, token).ConfigureAwait(false);
+            Assert.IsFalse(File.Exists(active) || File.Exists(marker));
+            await RequireVerifiedAsync(reopened, identity, root).ConfigureAwait(false);
+
+            async Task FailMutationAsync()
+            {
+                if (mutation == "tree")
+                {
+                    using var integrity = RetainedIntegrityLedger.BeginTrees(Path.GetDirectoryName(active)!);
+                    File.Delete(active);
+                    RetainedIntegrityLedger.AbandonCurrentMutation();
+                }
+                else if (mutation == "denied")
+                {
+                    await File.AppendAllTextAsync(active, " ", token).ConfigureAwait(false);
+                    await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+                        await stages.DeleteAsync(key, token).ConfigureAwait(false)).ConfigureAwait(false);
+                }
+                else
+                {
+                    stages.UseLinkFallbackForTest = () => true;
+                    if (mutation == "delete-sync")
+                        stages.BeforeDirectorySyncForTest = _ => throw new IOException("Injected staging directory fsync EIO.", 5);
+                    else stages.BeforeUnlinkForTest = _ => throw new IOException("Injected unlinkat EIO.", 5);
+                    await Assert.ThrowsExactlyAsync<IOException>(async () =>
+                    {
+                        if (mutation == "stage-link") await StageUnownedAsync(stages, root, key).ConfigureAwait(false);
+                        else if (mutation == "delete-sync") await stages.DeleteAsync(key, token).ConfigureAwait(false);
+                        else await stages.MarkCompletedAsync(key, token).ConfigureAwait(false);
+                    }).ConfigureAwait(false);
+                    stages.UseLinkFallbackForTest = null;
+                    stages.BeforeDirectorySyncForTest = null;
+                    stages.BeforeUnlinkForTest = null;
+                }
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     private static async Task RequireVerifiedAsync(
         ProtectedDeploymentLocationStore locations, DeploymentLocationSnapshot identity, string root)
     {

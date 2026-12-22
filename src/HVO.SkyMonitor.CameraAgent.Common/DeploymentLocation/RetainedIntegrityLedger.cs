@@ -64,7 +64,10 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         internal FileStamp? Stamp { get; set; }
         internal bool Observed { get; set; }
 
-        /// <summary>Whether a FIFO, socket or device occupies the name. It has no content to verify.</summary>
+        /// <summary>
+        /// Whether a FIFO, socket or device occupies the name, or the name cannot be opened safely. It has no
+        /// content to verify.
+        /// </summary>
         internal bool NonRegular { get; init; }
 
         internal static Entry ForNonRegular(string key) => new(key, [], 3) { NonRegular = true };
@@ -308,6 +311,9 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
                 using var reader = query.ExecuteReader();
                 while (reader.Read()) changed.Add(reader.GetString(0));
             }
+            // An unfinished write updates no entry, and it can follow the scan of its name. Publication clears its
+            // intent, so read what it left on disk instead of trusting the scan.
+            foreach (var intent in owner._pending) changed.AddRange(owner.PendingKeys(intent));
             foreach (var key in changed.Distinct(StringComparer.Ordinal))
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -381,7 +387,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     private static byte[] ReadPublicationSource(string source)
         => RetainedEvidenceFile.Read(source, out var regular) ?? throw (regular
             ? new FileNotFoundException("The managed publication source is missing.", source)
-            : new InvalidDataException("The managed publication source is not a regular file."));
+            : new InvalidDataException("The managed publication source is not a regular file with a supported name."));
 
     internal static IDisposable? TryBeginPublication(string source, string destination)
         => TryBeginPublication(source, destination, Tracked(destination) ? ReadPublicationSource(source) : []);
@@ -824,6 +830,29 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             }
         }
         return false;
+    }
+
+    private List<string> PendingKeys(Intent intent)
+    {
+        if (!intent.Tree) return [intent.Key];
+        var keys = new List<string>();
+        using (var query = _database.CreateCommand())
+        {
+            query.CommandText = """
+                SELECT key FROM entries WHERE kind<>0 AND key >= $prefix AND key < $end
+                UNION SELECT key FROM scan_entries WHERE key >= $prefix AND key < $end;
+                """;
+            query.Parameters.AddWithValue("$prefix", intent.Key);
+            query.Parameters.AddWithValue("$end", PrefixEnd(intent.Key));
+            using var rows = query.ExecuteReader();
+            while (rows.Read()) keys.Add(rows.GetString(0));
+        }
+        if (!intent.Key.StartsWith("F|", StringComparison.Ordinal)) return keys;
+        var directory = Path.Combine(_root, intent.Key[2..].TrimEnd(Path.DirectorySeparatorChar));
+        if (Directory.Exists(directory))
+            keys.AddRange(Directory.EnumerateFiles(directory, "*.json", SearchOption.AllDirectories)
+                .Select(path => FileKey(_root, path)));
+        return keys;
     }
 
     // An unfinished mutation can leave the only authenticated explanation of a file in its pending row.

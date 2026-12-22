@@ -68,17 +68,24 @@ are still needed:
 
 > Raw ingress is accepting captures. An invalid retained capture manifest blocks projected-scene stage cleanup.
 
-The health data does not name the cause. Log event 2106 names the capture. No
-stage is deleted while cleanup is blocked. CameraAgent retries after 5 seconds
-and doubles the delay up to 5 minutes. Startup, periodic initialization and
-background cleanup share this delay. Log event 2107 reports that background
+The health data does not name the cause. The exception in one of two log events
+names the capture:
+
+- Event 2106, from startup, periodic initialization and background cleanup.
+- Event 2087, from the frame processing worker, when the cleanup right after a
+  processing commit finds the invalid manifest. Event 2106 follows only if the
+  manifest is still invalid at the next attempt.
+
+No stage is deleted while cleanup is blocked. CameraAgent retries after 5
+seconds and doubles the delay up to 5 minutes. Startup, periodic initialization
+and background cleanup share this delay. Log event 2107 reports that background
 cleanup resumed.
 
 This description appears only when raw ingress has no other finding. Another
 Degraded finding, such as a preserved quarantine, replaces it, and capture
 continues. An Unhealthy finding, such as missing or mismatched evidence, also
-replaces it, and capture stays paused. Rely on event 2106, which names the
-capture in every case. Raw evidence is still checked on every attempt.
+replaces it, and capture stays paused. Events 2106 and 2087 do not depend on the
+health description. Raw evidence is still checked on every attempt.
 
 Compare the named capture's raw evidence with a backup before you change it, and
 leave the staged files in place. What ends the block depends on when CameraAgent

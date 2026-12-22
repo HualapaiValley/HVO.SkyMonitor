@@ -86,13 +86,14 @@ public sealed partial class ProjectedSceneStagingStoreTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    private static async Task<long> CountPendingAsync(string root)
+    private static async Task<long> CountPendingAsync(string root, bool denied = false)
     {
         using var ledger = new SqliteConnection(
             $"Data Source={Path.Combine(root, ".location", "retained-integrity.v1.db")};Pooling=False;Mode=ReadOnly");
         await ledger.OpenAsync().ConfigureAwait(false);
         using var command = ledger.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM pending WHERE denied = 0;";
+        command.CommandText = "SELECT COUNT(*) FROM pending WHERE denied = $denied;";
+        command.Parameters.AddWithValue("$denied", denied);
         return (long)(await command.ExecuteScalarAsync().ConfigureAwait(false))!;
     }
 }

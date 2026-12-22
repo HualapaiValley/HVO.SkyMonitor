@@ -9,8 +9,20 @@ namespace HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 /// </summary>
 internal static class RetainedEvidenceFile
 {
-    /// <summary>Returns null for an absent entry, and for one that is not a regular file.</summary>
+    /// <summary>Returns null for an absent entry, and for one that is not a regular file with a supported name.</summary>
     private static SafeFileHandle? Open(string path, long maxBytes, out bool regular)
+    {
+        try { return OpenSupportedName(path, maxBytes, out regular); }
+        catch (ArgumentException)
+        {
+            // Linux allows a backslash in a name, and the confined open refuses it. Callers handle such an entry
+            // like any other that they cannot read, instead of failing on an unexpected exception.
+            regular = false;
+            return null;
+        }
+    }
+
+    private static SafeFileHandle? OpenSupportedName(string path, long maxBytes, out bool regular)
     {
         using var opened = SecureFileSystem.OpenRegularFileReadOnlyNoFollow(
             Path.GetDirectoryName(path)!, Path.GetFileName(path), maxBytes);
@@ -56,7 +68,7 @@ internal static class RetainedEvidenceFile
         }
         using var file = Open(path, long.MaxValue, out var regular) ?? throw (regular
             ? new FileNotFoundException("Retained evidence disappeared before it was flushed.", path)
-            : new InvalidDataException("Retained evidence is not a regular file."));
+            : new InvalidDataException("Retained evidence is not a regular file with a supported name."));
         DurableSync.File(file, path);
     }
 }

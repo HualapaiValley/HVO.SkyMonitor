@@ -3,7 +3,10 @@ using System.Runtime.InteropServices;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests;
 
@@ -136,6 +139,66 @@ public sealed partial class ProjectedSceneStagingStoreTests
             Assert.AreEqual(new ProjectedSceneStageReconciliationResult(1, 1, 0), await pass.ConfigureAwait(false));
             Assert.IsFalse(File.Exists(orphan));
             StringAssert.Contains(await File.ReadAllTextAsync(cursor).ConfigureAwait(false), "remainingInspections", StringComparison.Ordinal);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public async Task BackslashDebrisIsRefusedWithoutEndingReconciliationOrStartup()
+    {
+        var root = CreateRoot();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        try
+        {
+            var clock = new ExposureTestTimeProvider(FixtureUtc);
+            using var lifecycle = new ProjectedSceneStageLifecycleCoordinator(clock);
+            using var stages = CreateStore(root, lifecycle: lifecycle);
+            var directory = Path.GetDirectoryName(await StageUnownedAsync(stages, root, new string('1', 64)).ConfigureAwait(false))!;
+            var debris = Path.Combine(directory, "old\\scene.json");
+            var orphan = Path.Combine(directory, "z.json");
+            DeploymentLocationSnapshot identity;
+            using (var locations = OpenLocations(root))
+            {
+                identity = await locations.InitializeAsync(LocationSeed, token).ConfigureAwait(false);
+                await RetainedFileMutations.WriteAllTextAsync(orphan, "{}", token).ConfigureAwait(false);
+                await RequireVerifiedAsync(locations, identity, root).ConfigureAwait(false);
+                await File.WriteAllTextAsync(debris, "{}", token).ConfigureAwait(false);
+
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+                    await locations.FullVerifyAsync(LocationSeed, token).ConfigureAwait(false)).ConfigureAwait(false);
+                var state = new RawIngressState(clock);
+                state.Set(RawIngressAvailability.Accepting, "accepting");
+                using var telemetry = new RawIngressTelemetry(state);
+                using var service = new ProjectedSceneStageReconciliationService(new InitializedIngress(), new FixedOwners(new string('1', 64)),
+                    stages, state, telemetry, clock, lifecycle, NullLogger<ProjectedSceneStageReconciliationService>.Instance);
+                await service.StartAsync(token).ConfigureAwait(false);
+                try
+                {
+                    while (state.Snapshot.Reason != "projected-scene-backlog" && !service.ExecuteTask!.IsCompleted)
+                        await Task.Delay(10, token).ConfigureAwait(false);
+                    Assert.IsFalse(service.ExecuteTask!.IsCompleted, "A refused name must not end the service.");
+                    Assert.IsTrue(File.Exists(debris) && File.Exists(orphan));
+
+                    File.Delete(debris);
+                    while (File.Exists(orphan) || state.Snapshot.Availability != RawIngressAvailability.Accepting)
+                    {
+                        clock.Advance(TimeSpan.FromSeconds(5));
+                        await Task.Delay(10, token).ConfigureAwait(false);
+                    }
+                }
+                finally { await service.StopAsync(token).ConfigureAwait(false); }
+                await RequireVerifiedAsync(locations, identity, root).ConfigureAwait(false);
+                await File.WriteAllTextAsync(debris, "{}", token).ConfigureAwait(false);
+            }
+
+            // Startup stays available without qualification, and removing the entry restores it.
+            using var reopened = OpenLocations(root);
+            Assert.AreEqual(identity, await reopened.InitializeAsync(LocationSeed, token).ConfigureAwait(false));
+            Assert.IsTrue(reopened.RequiresRetainedIntegrityScrub && File.Exists(debris));
+            File.Delete(debris);
+            await RequireVerifiedAsync(reopened, identity, root).ConfigureAwait(false);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
