@@ -10,10 +10,10 @@ namespace HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 internal static class RetainedEvidenceFile
 {
     /// <summary>Returns null for an absent entry, and for one that is not a regular file.</summary>
-    private static SafeFileHandle? Open(string path, out bool regular)
+    private static SafeFileHandle? Open(string path, long maxBytes, out bool regular)
     {
         using var opened = SecureFileSystem.OpenRegularFileReadOnlyNoFollow(
-            Path.GetDirectoryName(path)!, Path.GetFileName(path), Array.MaxLength);
+            Path.GetDirectoryName(path)!, Path.GetFileName(path), maxBytes);
         regular = opened.Status is not (RegularFileOpenStatus.FileNonRegular or RegularFileOpenStatus.FileIsDirectory);
         return opened.Status switch
         {
@@ -28,7 +28,7 @@ internal static class RetainedEvidenceFile
 
     internal static byte[]? Read(string path, out bool regular)
     {
-        using var file = Open(path, out regular);
+        using var file = Open(path, Array.MaxLength, out regular);
         if (file is null) return null;
         var bytes = GC.AllocateUninitializedArray<byte>(checked((int)RandomAccess.GetLength(file)));
         var offset = 0;
@@ -39,5 +39,24 @@ internal static class RetainedEvidenceFile
             offset += read;
         }
         return bytes;
+    }
+
+    /// <summary>
+    /// Flushes a file through the descriptor whose type was checked, so that a FIFO substituted for the name
+    /// cannot block. The journal database can exceed the size that <see cref="Read"/> accepts.
+    /// </summary>
+    internal static void Sync(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // A flush needs a writable handle there, and no FIFO can occupy the name.
+            DurableSync.RequireRegularFile(path);
+            DurableSync.File(path);
+            return;
+        }
+        using var file = Open(path, long.MaxValue, out var regular) ?? throw (regular
+            ? new FileNotFoundException("Retained evidence disappeared before it was flushed.", path)
+            : new InvalidDataException("Retained evidence is not a regular file."));
+        DurableSync.File(file, path);
     }
 }

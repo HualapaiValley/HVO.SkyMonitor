@@ -135,6 +135,10 @@ internal sealed class ProjectedSceneStagingStore :
         new Guid("22222222-2222-2222-2222-222222222222"),
         new string('A', 64));
     internal Action<string>? BeforeDirectorySyncForTest { get; set; }
+    internal Action<string>? BeforeUnlinkForTest { get; set; }
+
+    /// <summary>Runs before a no-replace rename. True takes the path for a filesystem without that operation.</summary>
+    internal Func<bool>? UseLinkFallbackForTest { get; set; }
     private readonly string _root;
     private readonly string _durableRoot;
     private readonly string _cursorPath;
@@ -1063,15 +1067,16 @@ internal sealed class ProjectedSceneStagingStore :
     private static bool IsLinuxRegularFile(SafeFileHandle handle)
         => StatX(handle, string.Empty, 0x1000, 0x1, out var stat) == 0 && (stat.Mode & 0xF000) == 0x8000;
 
-    private static bool LinuxUnlink(SafeFileHandle directory, string name)
+    private bool LinuxUnlink(SafeFileHandle directory, string name)
     {
+        BeforeUnlinkForTest?.Invoke(name);
         if (UnlinkAt(directory, name, 0) == 0) return true;
         var error = Marshal.GetLastPInvokeError();
         if (error == 2) return false;
         throw new IOException("Projected-scene stage could not be removed safely.", new Win32Exception(error));
     }
 
-    private static bool TryRenameNoReplace(
+    private bool TryRenameNoReplace(
         SafeFileHandle directory,
         string temporaryName,
         string finalName,
@@ -1081,6 +1086,7 @@ internal sealed class ProjectedSceneStagingStore :
         int result;
         try
         {
+            if (UseLinkFallbackForTest?.Invoke() == true) throw new EntryPointNotFoundException();
             result = RenameAt2(directory, temporaryName, directory, finalName, renameNoReplace);
         }
         catch (EntryPointNotFoundException)
@@ -1103,7 +1109,17 @@ internal sealed class ProjectedSceneStagingStore :
             throw new IOException("Projected-scene no-replace publication failed.", new Win32Exception(error));
         if (LinkAt(directory, temporaryName, directory, finalName, 0) == 0)
         {
-            _ = LinuxUnlink(directory, temporaryName);
+            var unlinked = false;
+            try
+            {
+                _ = LinuxUnlink(directory, temporaryName);
+                unlinked = true;
+            }
+            finally
+            {
+                // The new name is visible but not durable, and the caller never reaches its directory sync.
+                if (!unlinked) RetainedIntegrityLedger.AbandonCurrentMutation();
+            }
             exists = false;
             return true;
         }

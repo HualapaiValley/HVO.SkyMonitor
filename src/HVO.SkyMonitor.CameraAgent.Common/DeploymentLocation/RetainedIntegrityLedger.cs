@@ -26,6 +26,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     internal static Action? BeforeNestedMutationForTest { get; set; }
     internal static Action? RegistrationBlockedForTest { get; set; }
     internal static Action<string>? BeforePendingDirectorySyncForTest { get; set; }
+    internal static Action<string>? BeforePendingFileSyncForTest { get; set; }
     internal static Action<string>? BeforeAuthorityScanEntryForTest { get; set; }
     private readonly string _root;
     private readonly string _directory;
@@ -334,7 +335,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         {
             if (!_locked) throw new InvalidOperationException("A scrub must finish before publication.");
             if (_drift) return; // Startup/recovery stays available, but unexplained changes never replace expected evidence.
-            owner.SyncPendingIntents();
+            owner.SyncIntents(owner._pending);
             using var transaction = owner._database.BeginTransaction();
             var verified = owner.ComputeEntriesRoot("scan_entries", transaction);
             if (!verified.AsSpan().SequenceEqual(_scanChain))
@@ -690,10 +691,12 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
                 foreach (var intent in plans)
                 {
                     if (_intents.TryGetValue(intent.Key, out var previous) && previous == intent) continue;
+                    var denied = owner.UnexpectedBefore(intent);
+                    var confirmed = denied ? null : owner.ConfirmPredecessor(intent);
                     _intents[intent.Key] = intent;
                     owner._generation++;
-                    var pending = intent with { Generation = owner._generation, Denied = owner.UnexpectedBefore(intent) };
-                    owner.SaveIntent(pending);
+                    var pending = intent with { Generation = owner._generation, Denied = denied };
+                    owner.SaveIntent(pending, confirmed);
                     owner._pending.RemoveAll(existing => existing.Key == pending.Key);
                     owner._pending.Add(pending);
                     if (pending.Denied && !preservesQuarantine)
@@ -749,9 +752,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         {
             var actual = _readCurrent(intent.Key);
             var previous = ReadEntry(intent.Key, transaction);
-            var unchanged = actual is null ? previous is null or { Kind: 0 }
-                : previous is { Kind: not 0 } && previous.Digest.AsSpan().SequenceEqual(actual.Digest);
-            if (!unchanged && !AllowedPending(intent.Key, actual?.Digest, transaction))
+            if (!MatchesExpected(actual, previous) && !AllowedPending(intent.Key, actual?.Digest, transaction))
                 throw new InvalidDataException("A managed update did not publish its declared integrity result.");
             SaveChanged(actual ?? new Entry(intent.Key, [], 0), transaction);
             return;
@@ -825,16 +826,37 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         return false;
     }
 
+    // An unfinished mutation can leave the only authenticated explanation of a file in its pending row.
+    // Before a new intent replaces that row, make the visible state durable. Return it when the entries
+    // do not expect it yet, so that the caller records it in the transaction that replaces the row.
+    private Entry? ConfirmPredecessor(Intent intent)
+    {
+        // Journal rows are durable through their own SQLite transaction, and trees need a complete scrub.
+        if (intent.Tree || !intent.Key.StartsWith("F|", StringComparison.Ordinal) ||
+            _pending.Find(pending => pending.Key == intent.Key && !pending.Denied) is not { } predecessor)
+            return null;
+        var current = _readCurrent(intent.Key);
+        var expected = ReadEntry(intent.Key);
+        var unchanged = MatchesExpected(current, expected);
+        if (!unchanged && predecessor.Planned != (current is null ? null : Convert.ToHexString(current.Digest))) return null;
+        SyncIntents([predecessor]);
+        return unchanged ? null : current ?? new Entry(intent.Key, [], 0);
+    }
+
+    private static bool MatchesExpected(Entry? actual, Entry? expected)
+        => actual is null ? expected is null or { Kind: 0 }
+            : expected is { Kind: not 0 } && expected.Digest.AsSpan().SequenceEqual(actual.Digest);
+
     // Reconciling an interrupted managed mutation commits the observed filesystem outcome and clears
     // its pending intent. Durably sync any present target file and every existing parent/ancestor
     // directory first so power loss after clearing the pending row cannot revert directory entries.
-    private void SyncPendingIntents()
+    private void SyncIntents(List<Intent> intents)
     {
-        if (_pending.Count == 0) return;
+        if (intents.Count == 0) return;
         var directories = new List<string>();
         var seenDirectories = new HashSet<string>(StringComparer.Ordinal);
         var syncedFiles = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var intent in _pending)
+        foreach (var intent in intents)
         {
             CollectPendingSyncTargets(intent, syncedFiles, directories, seenDirectories);
         }
@@ -947,8 +969,8 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             throw new InvalidDataException("Pending integrity path escaped the retained root.");
         RawIngressFileStore.EnsureNoSymbolicLinks(_root, fullPath);
         if (!File.Exists(fullPath) || !syncedFiles.Add(fullPath)) return;
-        DurableSync.RequireRegularFile(fullPath); // Opening a FIFO here would wait for a writer.
-        DurableSync.File(fullPath);
+        BeforePendingFileSyncForTest?.Invoke(fullPath);
+        RetainedEvidenceFile.Sync(fullPath);
     }
 
     private void AddPendingDirectoryHierarchy(

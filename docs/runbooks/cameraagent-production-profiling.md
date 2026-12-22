@@ -74,10 +74,11 @@ and doubles the delay up to 5 minutes. Startup, periodic initialization and
 background cleanup share this delay. Log event 2107 reports that background
 cleanup resumed.
 
-Capture continues only when raw ingress has no other finding. If the same
-capture also has missing or mismatched evidence, the check reports that finding
-instead, as Unhealthy, and capture stays paused. Event 2106 still names the
-capture, and raw evidence is still checked on every attempt.
+This description appears only when raw ingress has no other finding. Another
+Degraded finding, such as a preserved quarantine, replaces it, and capture
+continues. An Unhealthy finding, such as missing or mismatched evidence, also
+replaces it, and capture stays paused. Rely on event 2106, which names the
+capture in every case. Raw evidence is still checked on every attempt.
 
 Compare the named capture's raw evidence with a backup before you change it, and
 leave the staged files in place. What ends the block depends on when CameraAgent
