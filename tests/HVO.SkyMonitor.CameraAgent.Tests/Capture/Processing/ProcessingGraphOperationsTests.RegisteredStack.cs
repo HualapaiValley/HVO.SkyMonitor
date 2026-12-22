@@ -214,7 +214,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 var warning = await health.CheckHealthAsync(new(), token).ConfigureAwait(false);
                 Assert.AreEqual(HealthStatus.Degraded, warning.Status);
                 Assert.AreEqual(draft.RevisionId, warning.Data["CatalogDraftRevisionId"]);
-                StringAssert.Contains(warning.Description!, "review and apply", StringComparison.Ordinal);
+                StringAssert.Contains(warning.Description!, "Review apply", StringComparison.Ordinal);
                 Assert.AreEqual(durable.Version, (await schedules.GetSnapshotAsync(token).ConfigureAwait(false)).Version);
 
                 if (activateDraft)

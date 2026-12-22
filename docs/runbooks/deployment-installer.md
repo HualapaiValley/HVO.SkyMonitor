@@ -2712,18 +2712,21 @@ pinned for retained captures. See the [HYG 4.4 catalog snapshot](../catalog/hyg-
 After a star catalog select or rollback, check **Registered stack** under
 **Operations → Health & diagnostics**. The file configuration can stage a
 pending draft while the active schedule keeps its existing pin. In
-**Operations → Schedule**, use **Review apply** on a pending draft that pins
-the installed catalog, including a draft saved by an operator. Confirm that
-it preserves your intended capture settings, then activate it. Reconcile a
-pending draft that pins a different catalog before applying it. If no draft
-is pending, the signed-in **Registered stack** check identifies the matching
-revision if it is among the newest 20 shown in **Revision history**. Use
-**Review apply** for that row or **Review rollback** if it predates the active
-revision. If the history has no matching row, restore the catalog pinned by the
-active schedule. Use `hvo-sky-install catalog rollback --instance-id <uuid>`
-if that catalog is the previous selection, or `catalog select` to restore its
-version. Restoring the active schedule's catalog takes effect without a schedule
-activation.
+**Operations → Schedule**, review a pending draft that pins the installed
+catalog and preserves the selected rig equipment. Use **Review apply**, or
+**Review rollback** if the draft predates the active revision. Confirm the
+capture settings before activating it. If no draft is pending, the signed-in
+**Registered stack** check identifies a compatible revision among the newest
+20 shown in **Revision history** and gives the corresponding action.
+
+If a matching file draft falls outside those 20 rows and `hvo-sky-install`
+skips re-staging the unchanged profile, save an edited schedule profile that
+preserves the active rig equipment and carries the installed catalog pin, or
+restore the catalog pinned by the active schedule. Use these same options if
+the draft or visible history conflicts with the selected rig. Use
+`hvo-sky-install catalog rollback --instance-id <uuid>` if that catalog is the
+previous selection, or `catalog select` to restore its version. Restoring the
+active schedule's catalog takes effect without a schedule activation.
 
 A named processing graph can retain a separate astrometry pin, including a
 `configured-basic` revision selected by rollback. After resolving the schedule

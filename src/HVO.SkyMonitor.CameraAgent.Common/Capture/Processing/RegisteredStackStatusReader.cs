@@ -9,10 +9,10 @@ public sealed record RegisteredStackStatus(
     string? IncompatibleGraphRevisionId,
     string? CatalogGraphRevisionId,
     bool ScheduleCatalogPinMismatch,
-    bool HasPendingScheduleDraft,
+    bool HasEquipmentCompatibleScheduleDraft,
     string? CatalogDraftRevisionId,
     long? CatalogHistoryRevisionNumber,
-    bool CatalogHistoryIsRollback);
+    bool CatalogRecoveryIsRollback);
 
 /// <summary>Reads the active runtime and durable selections without activating graphs or schedule revisions.</summary>
 public sealed class RegisteredStackStatusReader
@@ -45,14 +45,18 @@ public sealed class RegisteredStackStatusReader
                 : null;
         var graph = await _graphs.ReadRegisteredStackGraphStatusAsync(runtime.Configuration, filePin, cancellationToken)
             .ConfigureAwait(false);
-        if (filePin is null || await MatchesScheduleAsync(runtime.Configuration.Pipeline.Steps, filePin, cancellationToken).ConfigureAwait(false))
+        if (filePin is null ||
+            await CenteredStackPreset.MatchesCatalogAsync(CenteredStackPreset.ReadCatalogPins(runtime.Configuration.Pipeline.Steps),
+                filePin, _catalog(), cancellationToken).ConfigureAwait(false))
             return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, false, false, null, null, false);
 
-        var (durable, history) = await _schedules.ReadCatalogRecoveryStateAsync(cancellationToken).ConfigureAwait(false);
-        var pending = durable.PendingRevision;
-        var matchingDraft = pending is not null &&
-            await MatchesRegisteredRevisionAsync(pending, filePin, cancellationToken).ConfigureAwait(false)
-            ? pending.RevisionId : null;
+        var (durable, pendingEquipmentCompatible, history) =
+            await _schedules.ReadCatalogRecoveryStateAsync(cancellationToken).ConfigureAwait(false);
+        if (pendingEquipmentCompatible && durable.PendingRevision is { } pending &&
+            await MatchesRegisteredRevisionAsync(pending, filePin, cancellationToken).ConfigureAwait(false))
+            return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, true, pending.RevisionId,
+                null, pending.RevisionNumber < durable.ActiveRevision.RevisionNumber);
+
         foreach (var revision in history)
         {
             if (revision.RevisionId != durable.ActiveRevision.RevisionId &&
@@ -60,7 +64,7 @@ public sealed class RegisteredStackStatusReader
                 return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, false, null,
                     revision.RevisionNumber, revision.RevisionNumber < durable.ActiveRevision.RevisionNumber);
         }
-        return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, pending is not null, matchingDraft, null, false);
+        return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, pendingEquipmentCompatible, null, null, false);
     }
 
     private async ValueTask<bool> MatchesRegisteredRevisionAsync(CaptureScheduleRevisionSnapshot revision,

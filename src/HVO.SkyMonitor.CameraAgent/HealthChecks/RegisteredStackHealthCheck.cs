@@ -38,31 +38,32 @@ internal sealed class RegisteredStackHealthCheck(RegisteredStackStatusReader sta
         if (status is { ScheduleCatalogPinMismatch: true })
         {
             notices.Add("The active capture schedule pins a different star catalog. Per-exposure astrometry may fall back to relative registration or a single exposure.");
+            var action = status.CatalogRecoveryIsRollback ? "Review rollback" : "Review apply";
             if (status.CatalogDraftRevisionId is { } draft)
             {
-                notices.Add("In Operations → Schedule, review and apply the pending draft to use the installed catalog.");
+                notices.Add($"In Operations → Schedule, choose {action} for the pending draft that pins the installed catalog.");
                 data["CatalogDraftRevisionId"] = draft;
             }
-            else if (status.HasPendingScheduleDraft)
+            else if (status.HasEquipmentCompatibleScheduleDraft)
             {
                 notices.Add("In Operations → Schedule, reconcile the pending draft with the installed catalog before activating it, or restore the catalog pinned by the active schedule.");
             }
             else if (status.CatalogHistoryRevisionNumber is { } historyRevisionNumber)
             {
-                var action = status.CatalogHistoryIsRollback ? "Review rollback" : "Review apply";
                 notices.Add($"In Operations → Schedule → Revision history, choose {action} for the revision that pins the installed catalog.");
                 // The detailed anonymous health response omits this check's data.
                 data[HistoryRevisionNumberKey] = historyRevisionNumber;
             }
             else
             {
-                notices.Add("Restore the catalog pinned by the active schedule. Run hvo-sky-install catalog rollback if that catalog is the previous selection, or use catalog select to restore its version.");
+                notices.Add("In Operations → Schedule, save an edited profile that pins the installed catalog and preserves the active rig equipment. To keep the active schedule, run hvo-sky-install catalog rollback if its catalog is the previous selection, or use catalog select to restore its version.");
             }
         }
 
         if (status?.CatalogGraphRevisionId is { } graphRevision)
         {
-            notices.Add("The active named processing graph does not pin the installed star catalog. After the schedule uses the installed catalog, go to Operations → Pipeline and select the refreshed configured-basic revision or activate a matching named graph.");
+            var timing = status.ScheduleCatalogPinMismatch ? "After the schedule uses the installed catalog, in" : "In";
+            notices.Add($"The active named processing graph does not pin the installed star catalog. {timing} Operations → Pipeline, select the refreshed configured-basic revision or activate a matching named graph.");
             data["CatalogGraphRevisionId"] = graphRevision;
         }
 

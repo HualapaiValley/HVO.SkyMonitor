@@ -64,7 +64,7 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual("operator-draft", pending.Source);
             var before = await health.CheckHealthAsync(new(), token).ConfigureAwait(false);
             Assert.AreEqual(HealthStatus.Degraded, before.Status);
-            StringAssert.Contains(before.Description!, "review and apply the pending draft", StringComparison.Ordinal);
+            StringAssert.Contains(before.Description!, "choose Review apply for the pending draft", StringComparison.Ordinal);
             Assert.AreEqual(pending.RevisionId, before.Data["CatalogDraftRevisionId"]);
 
             await runtime.ActivateAsync(pending.RevisionId, "apply-solver", staged.Version, "owner", null, token).ConfigureAwait(false);
@@ -401,7 +401,7 @@ public sealed partial class ProcessingGraphOperationsTests
             var schedule = await restarted.GetRequiredService<SqliteCaptureScheduleStore>().GetSnapshotAsync(token).ConfigureAwait(false);
             var before = await healthAfterSwitch.CheckHealthAsync(new(), token).ConfigureAwait(false);
             Assert.AreEqual(HealthStatus.Degraded, before.Status);
-            StringAssert.Contains(before.Description!, "review and apply", StringComparison.Ordinal);
+            StringAssert.Contains(before.Description!, "Review apply", StringComparison.Ordinal);
             await runtimeAfterSwitch.ActivateAsync(schedule.PendingRevision!.RevisionId, "apply-b", schedule.Version, "owner", null, token)
                 .ConfigureAwait(false);
 
@@ -462,7 +462,7 @@ public sealed partial class ProcessingGraphOperationsTests
             if (saveMatchingDraft)
             {
                 Assert.AreEqual("operator-draft", saved.PendingRevision!.Source);
-                StringAssert.Contains(warning.Description!, "review and apply the pending draft", StringComparison.Ordinal);
+                StringAssert.Contains(warning.Description!, "choose Review apply for the pending draft", StringComparison.Ordinal);
                 Assert.AreEqual(saved.PendingRevision.RevisionId, warning.Data["CatalogDraftRevisionId"]);
             }
             else
@@ -503,7 +503,7 @@ public sealed partial class ProcessingGraphOperationsTests
 
             using var before = await client.GetAsync(new Uri("/health", UriKind.Relative), token).ConfigureAwait(false);
             var original = await before.Content.ReadAsStringAsync(token).ConfigureAwait(false);
-            StringAssert.Contains(original, "review and apply", StringComparison.Ordinal);
+            StringAssert.Contains(original, "Review apply", StringComparison.Ordinal);
 
             if (missingTable)
             {
@@ -533,7 +533,7 @@ public sealed partial class ProcessingGraphOperationsTests
             if (missingTable)
                 Assert.AreEqual("Registered stack status is unavailable.", description);
             else
-                StringAssert.Contains(description!, "review and apply", StringComparison.Ordinal);
+                StringAssert.Contains(description!, "Review apply", StringComparison.Ordinal);
 
             using var canceled = new CancellationTokenSource();
             await canceled.CancelAsync().ConfigureAwait(false);

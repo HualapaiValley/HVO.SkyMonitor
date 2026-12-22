@@ -27,15 +27,20 @@ criteria below apply to both paths.
 On an installed site, a star catalog select or rollback changes the mounted
 catalog. CameraAgent can stage a schedule draft with the new pin while the
 active schedule and retained captures keep their original pins. In
-**Operations → Health & diagnostics**, check **Registered stack**. Review and
-apply a matching pending draft in **Operations → Schedule**, including a
-draft saved by an operator. With no pending draft, **Registered stack** in the
-signed-in health view identifies a matching revision if it is among the newest
-20 shown in **Revision history**. Choose **Review apply** for that row or
-**Review rollback** if it predates the active revision. If the history has no
-matching row, restore the catalog pinned by the active schedule with
-`hvo-sky-install catalog rollback` when it is the previous selection, or use
-`catalog select` to restore its version.
+**Operations → Health & diagnostics**, check **Registered stack**. In
+**Operations → Schedule**, choose **Review apply** for a pending draft that pins
+the installed catalog and preserves the selected rig equipment, or
+**Review rollback** if it predates the active revision. With no pending draft,
+the signed-in health view identifies a compatible revision among the newest 20
+shown in **Revision history** and gives the corresponding action.
+
+If a matching file draft falls outside those 20 rows and `hvo-sky-install`
+skips re-staging the unchanged profile, save an edited schedule profile that
+preserves the active rig equipment and carries the installed catalog pin, or
+restore the catalog pinned by the active schedule. Use these same options if
+the draft or visible history conflicts with the selected rig. Run
+`hvo-sky-install catalog rollback` if the active schedule pins the previous
+selection, or `catalog select` to restore its version.
 
 A named graph can retain its own immutable astrometry pin, including a
 `configured-basic` revision selected by rollback. After applying the schedule
