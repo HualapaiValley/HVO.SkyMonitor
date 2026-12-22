@@ -100,6 +100,67 @@ public sealed partial class ProjectedSceneStagingStoreTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task StageAsync_LayoutAndDeepSkyMatchPreviousCanonicalBytes(bool includeDeepSky)
+    {
+        var root = CreateRoot();
+        try
+        {
+            var scene = await CreateSceneAsync(FixtureUtc, 10).ConfigureAwait(false);
+            if (includeDeepSky)
+            {
+                var observer = scene.Request.Observer;
+                var ra = AstronomyTime.LocalMeanSiderealDegrees(FixtureUtc, observer.LongitudeDegrees) / 15;
+                var galaxy = new DeepSkyObject("NGC0224", "NGC 224", "M31", "G", ra, observer.LatitudeDegrees,
+                    "And", 60, 30, 35, 4.29, 3.44, null, null, 31, null, null, "Andromeda Galaxy");
+                var semantics = new DeepSkySemantics("OpenNGC", "fixture", new string('a', 40), new Uri("https://example.invalid/deep-sky"),
+                    "CC BY-SA 4.0", "equatorial-j2000-icrs-aligned", "J2000.0", "arcminute",
+                    "degrees-north-through-east-0-inclusive-to-180-exclusive", "1-widest-2-standard-3-narrowest",
+                    "b-mag-per-square-arcsecond-within-25-mag-isophote");
+                var catalog = new DeepSkyCatalog(semantics, [galaxy],
+                    [new("M31", galaxy.Id, DeepSkyAliasKinds.Messier), new(galaxy.Designation, galaxy.Id, DeepSkyAliasKinds.Designation)], [], []);
+                scene = scene.WithCuratedDeepSky(catalog, new ProjectedSceneDeepSkySelection(128, 32, 0, 1, 0.1));
+            }
+
+            var layout = new FrameLayoutDescriptor(64, 64, 128, CameraPixelFormat.BayerRggb16,
+                FrameByteOrder.LittleEndian, 16, 16, FrameSamplePacking.ByteAligned, ColorFilterArrayPattern.Rggb,
+                0, ushort.MaxValue, 8192)
+            {
+                Readout = new(68, 68, 2, 2, 64, 64, 1, 1, FrameBinningAlgorithm.IdentityV1, 0, 0)
+            };
+            var source = new ProjectedSceneSource(Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                Guid.Parse("22222222-2222-2222-2222-222222222222"), new string('A', 64));
+            var projected = ProjectedSceneJson.Create(ProjectedSceneKind.Predicted, scene,
+                ProjectedSceneImageTransformV1.Identity(layout.Width, layout.Height), source,
+                scene.Request.ProjectionVersion, scene.Request.ProjectionVersion);
+            var facts = new CaptureProjectedSceneStageFacts(new string('C', 64), layout, ProjectedSceneKind.Predicted,
+                projected.SceneIdentitySha256);
+            var stageKey = new string('3', 64);
+            using var store = CreateStore(root);
+            await store.StageAsync(stageKey, new string('A', 64), scene, facts, CancellationToken.None).ConfigureAwait(false);
+            var staged = await store.ReadAsync(stageKey, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsNotNull(staged);
+            Assert.AreEqual(layout, staged.Layout);
+            Assert.AreEqual(projected.SceneIdentitySha256, staged.StageSceneIdentitySha256);
+            if (includeDeepSky)
+            {
+                Assert.HasCount(1, staged.DeepSky!.Objects);
+                Assert.AreEqual(ProjectedSceneV1.DeepSkySchemaVersion, staged.Bind(source, facts.IntendedKind).SchemaVersion);
+            }
+            else
+            {
+                Assert.IsNull(staged.DeepSky);
+            }
+            await AssertPreviousCanonicalStageAsync(root, staged).ConfigureAwait(false);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task StageAsync_ExactDuplicateIsIdempotentAndConflictIsRejected()
     {
         var root = CreateRoot();

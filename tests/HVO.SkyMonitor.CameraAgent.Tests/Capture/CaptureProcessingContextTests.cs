@@ -1,3 +1,4 @@
+using System.Buffers;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -20,25 +21,127 @@ public sealed class CaptureProcessingContextTests
     [TestMethod]
     public async Task PresentationSceneReusesValidatedBytesAndRejectsMutation()
     {
-        var visible = await ProjectedSceneStagingStoreTests.CreateSceneAsync(
-            new DateTimeOffset(2026, 1, 15, 8, 0, 0, TimeSpan.Zero), 10).ConfigureAwait(false);
-        var source = new ProjectedSceneSource(Guid.NewGuid(), Guid.NewGuid(), new string('A', 64));
-        var scene = ProjectedSceneJson.Create(ProjectedSceneKind.Predicted, visible,
-            ProjectedSceneImageTransformV1.Identity(64, 64), source,
-            visible.Request.ProjectionVersion, visible.Request.ProjectionVersion);
+        var scene = await CreatePresentationSceneAsync().ConfigureAwait(false);
         var payload = ProjectedSceneJson.Serialize(scene);
-        var product = new ProcessingProduct(FrameArtifactRole.Metadata, "projected-scene", scene.SceneIdentitySha256,
-            "application/vnd.hvo.projected-scene+json", null, payload, ProcessingIdentity.ComputePayloadSha256(payload),
-            BuiltInProcessingRecipes.CreateExecutionIdentity(BuiltInProcessingRecipes.ProjectedScene,
-                JsonSerializer.SerializeToElement(new Dictionary<string, string>()), ProcessingInputSelector.Raw()),
-            [], [source.ArtifactId], TimeSpan.Zero, new("rig", "orientation", "calibration", "mask", "sensor", "setpoint", "profile"));
-        var context = new CaptureProcessingContext(CreateConfig(), CreateSubmission(CreateFrame([1, 2, 3, 4])));
+        var product = CreateSceneProduct(scene, payload, ProcessingIdentity.ComputePayloadSha256(payload));
+        var context = CreatePresentationContext();
         var parsed = context.ReadPresentationScene(product);
         Assert.AreEqual(scene.SceneIdentitySha256, parsed.SceneIdentitySha256);
         Assert.AreSame(parsed, context.ReadPresentationScene(product));
 
+        var distinct = product with { };
+        var distinctParsed = context.ReadPresentationScene(distinct);
+        Assert.AreNotSame(parsed, distinctParsed);
+        Assert.AreEqual(parsed.SceneIdentitySha256, distinctParsed.SceneIdentitySha256);
+        Assert.AreSame(distinctParsed, context.ReadPresentationScene(distinct));
+
         payload[0] = (byte)'[';
+        Assert.ThrowsExactly<InvalidDataException>(() => context.ReadPresentationScene(distinct));
+    }
+
+    [TestMethod]
+    public async Task PresentationSceneMissPreservesIdentityWhenOriginalBytesReturn()
+    {
+        var original = await CreatePresentationSceneAsync().ConfigureAwait(false);
+        var alternate = ProjectedSceneJson.WithComputedIdentity(original with
+        {
+            Catalog = original.Catalog with { Name = $"Q{original.Catalog.Name[1..]}" }
+        });
+        var originalBytes = ProjectedSceneJson.Serialize(original);
+        var alternateBytes = ProjectedSceneJson.Serialize(alternate);
+        Assert.HasCount(originalBytes.Length, alternateBytes);
+        Assert.AreNotEqual(original.SceneIdentitySha256, alternate.SceneIdentitySha256);
+
+        var borrowed = originalBytes.ToArray();
+        using var memory = new InterleavedSceneMemory(borrowed, () => alternateBytes.CopyTo(borrowed, 0));
+        var product = CreateSceneProduct(original, memory.Buffer, ProcessingIdentity.ComputePayloadSha256(originalBytes));
+        var context = CreatePresentationContext();
+
+        var first = context.ReadPresentationScene(product);
+        memory.EndInterleaving();
+        originalBytes.CopyTo(borrowed, 0);
+        var restored = context.ReadPresentationScene(product);
+
+        Assert.AreEqual(original.SceneIdentitySha256, restored.SceneIdentitySha256);
+        Assert.AreSame(first, restored);
+    }
+
+    [TestMethod]
+    public async Task PresentationSceneMissDoesNotCacheSceneUnderRestoredMalformedBytes()
+    {
+        var scene = await CreatePresentationSceneAsync().ConfigureAwait(false);
+        var valid = ProjectedSceneJson.Serialize(scene);
+        var borrowed = valid.ToArray();
+        borrowed[0] = (byte)'[';
+        using var memory = new InterleavedSceneMemory(borrowed, () => borrowed[0] = valid[0]);
+        var product = CreateSceneProduct(scene, memory.Buffer, ProcessingIdentity.ComputePayloadSha256(borrowed));
+        var context = CreatePresentationContext();
+
+        var firstRejected = false;
+        try
+        {
+            context.ReadPresentationScene(product);
+        }
+        catch (InvalidDataException)
+        {
+            firstRejected = true;
+        }
+        memory.EndInterleaving();
+        borrowed[0] = (byte)'[';
+
         Assert.ThrowsExactly<InvalidDataException>(() => context.ReadPresentationScene(product));
+        Assert.IsTrue(firstRejected);
+    }
+
+    [TestMethod]
+    public async Task PresentationSceneRejectsOversizeBeforeAccessingBorrowedBytes()
+    {
+        var scene = await CreatePresentationSceneAsync().ConfigureAwait(false);
+        using var memory = new InterleavedSceneMemory(new byte[ProjectedSceneJson.MaximumPayloadBytes + 1]);
+        var product = CreateSceneProduct(scene, memory.Buffer, new string('A', 64));
+
+        Assert.ThrowsExactly<InvalidDataException>(() => CreatePresentationContext().ReadPresentationScene(product));
+        Assert.AreEqual(0, memory.Reads);
+    }
+
+    private static async Task<ProjectedSceneV1> CreatePresentationSceneAsync()
+    {
+        var visible = await ProjectedSceneStagingStoreTests.CreateSceneAsync(
+            new DateTimeOffset(2026, 1, 15, 8, 0, 0, TimeSpan.Zero), 10).ConfigureAwait(false);
+        return ProjectedSceneJson.Create(ProjectedSceneKind.Predicted, visible,
+            ProjectedSceneImageTransformV1.Identity(64, 64),
+            new ProjectedSceneSource(Guid.NewGuid(), Guid.NewGuid(), new string('A', 64)),
+            visible.Request.ProjectionVersion, visible.Request.ProjectionVersion);
+    }
+
+    private static ProcessingProduct CreateSceneProduct(ProjectedSceneV1 scene, ReadOnlyMemory<byte> payload, string checksum) =>
+        new(FrameArtifactRole.Metadata, "projected-scene", scene.SceneIdentitySha256,
+            "application/vnd.hvo.projected-scene+json", null, payload, checksum,
+            BuiltInProcessingRecipes.CreateExecutionIdentity(BuiltInProcessingRecipes.ProjectedScene,
+                JsonSerializer.SerializeToElement(new Dictionary<string, string>()), ProcessingInputSelector.Raw()),
+            [], [scene.Source.ArtifactId], TimeSpan.Zero, new("rig", "orientation", "calibration", "mask", "sensor", "setpoint", "profile"));
+
+    private static CaptureProcessingContext CreatePresentationContext() =>
+        new(CreateConfig(), CreateSubmission(CreateFrame([1, 2, 3, 4])));
+
+    private sealed class InterleavedSceneMemory(byte[] bytes, Action? onSecondRead = null) : MemoryManager<byte>
+    {
+        private Action? _onSecondRead = onSecondRead;
+
+        internal ReadOnlyMemory<byte> Buffer => CreateMemory(bytes.Length);
+        internal int Reads { get; private set; }
+        internal void EndInterleaving() => _onSecondRead = null;
+
+        public override Span<byte> GetSpan()
+        {
+            // A second borrowed read in the same call can observe a different document.
+            if (++Reads == 2) _onSecondRead?.Invoke();
+            return bytes;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { }
     }
 
     [TestMethod]

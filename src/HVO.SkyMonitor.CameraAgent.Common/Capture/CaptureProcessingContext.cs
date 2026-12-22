@@ -1,6 +1,7 @@
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using HVO.SkyMonitor.AgentCore;
@@ -32,7 +33,7 @@ public sealed class CaptureProcessingContext
     private readonly List<DurableProcessingNodeInput> _currentInputs = [];
     private readonly Func<CancellationToken, ValueTask<CaptureResult>>? _rawFrameLoader;
     private bool _rawFrameLoaded;
-    private (ProcessingProduct Product, string PayloadSha256, ProjectedSceneV1 Scene)? _presentationScene;
+    private (ProcessingProduct Product, byte[] PayloadSha256, ProjectedSceneV1 Scene)? _presentationScene;
 
     public CaptureProcessingContext(
         CameraModuleConfig config,
@@ -81,16 +82,24 @@ public sealed class CaptureProcessingContext
 
     internal ProjectedSceneV1 ReadPresentationScene(ProcessingProduct product)
     {
-        // Presentation consumers share this context for one capture. Check the current bytes
-        // before reuse because the backing memory need not be immutable.
-        var payloadSha256 = ProcessingIdentity.ComputePayloadSha256(product.Payload);
-        if (_presentationScene is { } cached && ReferenceEquals(cached.Product, product) &&
-            string.Equals(cached.PayloadSha256, payloadSha256, StringComparison.Ordinal))
-            return cached.Scene;
+        const string invalidDependency = "The projected-scene dependency is invalid.";
+        var payload = product.Payload;
+        if (payload.Length > ProjectedSceneJson.MaximumPayloadBytes)
+            throw new InvalidDataException(invalidDependency);
 
-        var scene = ProjectedSceneJson.Parse(product.Payload).Scene
-            ?? throw new InvalidDataException("The projected-scene dependency is invalid.");
-        _presentationScene = (product, payloadSha256, scene);
+        var bytes = payload.Span;
+        if (_presentationScene is { } cached && ReferenceEquals(cached.Product, product))
+        {
+            Span<byte> currentSha256 = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(bytes, currentSha256);
+            if (currentSha256.SequenceEqual(cached.PayloadSha256))
+                return cached.Scene;
+        }
+
+        // Bind both the parsed scene and its cache key to the same owned bytes.
+        var snapshot = bytes.ToArray();
+        var scene = ProjectedSceneJson.Parse(snapshot).Scene ?? throw new InvalidDataException(invalidDependency);
+        _presentationScene = (product, SHA256.HashData(snapshot), scene);
         return scene;
     }
 
