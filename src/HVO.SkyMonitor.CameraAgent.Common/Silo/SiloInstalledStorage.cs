@@ -74,6 +74,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         }
         catch
         {
+            Index?.Dispose();
             _installed?.Dispose();
             _archiveReads?.Dispose();
             _root.Dispose();
@@ -127,7 +128,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     internal PhysicalRoot PhysicalState => _root.Root;
 
-    public bool BindingVerified => Volatile.Read(ref _bindingVerified);
+    public bool BindingVerified => Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _bindingVerified);
 
     internal ValueTask CleanExpiredRestoreCacheAsync(Func<IDisposable?> enterMaintenance, CancellationToken cancellationToken)
     {
@@ -191,6 +192,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     /// <summary>Verify the installed binding and at most one committed journal version. Tail recovery is separate.</summary>
     public async ValueTask VerifyReadinessAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new SiloCatalogIndex.Operation(Index);
         await _initialization.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -395,6 +397,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Volatile.Write(ref _bindingVerified, false);
         if (Index.Close(DisposeResources)) DisposeResources();
     }
 

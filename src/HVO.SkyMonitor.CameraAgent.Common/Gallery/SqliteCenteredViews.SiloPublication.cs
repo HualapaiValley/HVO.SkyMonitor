@@ -181,17 +181,44 @@ internal sealed partial class SqliteCenteredViews
     private static string DeferredSiloViewPath(long order) =>
         Path.Combine(DeferredSiloViewsDirectory, order.ToString(CultureInfo.InvariantCulture) + ".pending");
 
-    private async ValueTask<bool> IsSiloViewVisibleAsync(string baseId, string revisionId, CancellationToken cancellationToken) =>
-        silo is null || silo.BindingVerified &&
-        await silo.Index.HasVisibleViewManifestAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false);
+    private SiloCatalogIndex.Operation? TryEnterSiloRead(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (silo is null) return null;
+        SiloCatalogIndex.Operation? operation = null;
+        try
+        {
+            operation = SiloCatalogIndex.Operation.TryEnter(silo.Index);
+            if (operation is not null && silo.BindingVerified)
+            {
+                var verified = operation;
+                operation = null;
+                return verified;
+            }
+            return null;
+        }
+        finally
+        {
+            operation?.Dispose();
+        }
+    }
+
+    private async ValueTask<bool> IsSiloViewVisibleAsync(string baseId, string revisionId, CancellationToken cancellationToken)
+    {
+        if (silo is null) return true;
+        using var operation = TryEnterSiloRead(cancellationToken);
+        return operation is not null &&
+            await silo.Index.HasVisibleViewManifestAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false);
+    }
 
     private async ValueTask<CenteredViewCurrent?> ReadSiloCurrentAsync(SqliteConnection connection, string cameraId,
         string? streamId, CancellationToken cancellationToken)
     {
-        if (!silo!.BindingVerified ||
-            await silo.Index.ReadCurrentLiveAsync(cameraId, cancellationToken).ConfigureAwait(false) is not { } live ||
+        using var operation = TryEnterSiloRead(cancellationToken);
+        if (operation is null ||
+            await silo!.Index.ReadCurrentLiveAsync(cameraId, cancellationToken).ConfigureAwait(false) is not { } live ||
             streamId is not null && live.StreamId != streamId ||
-            !await IsSiloViewVisibleAsync(live.GroupId, live.RevisionId, cancellationToken).ConfigureAwait(false))
+            !await silo.Index.HasVisibleViewManifestAsync(live.GroupId, live.RevisionId, cancellationToken).ConfigureAwait(false))
             return null;
 
         var view = await ReadExactAsync(connection, null, live.GroupId, live.RevisionId, cancellationToken).ConfigureAwait(false);

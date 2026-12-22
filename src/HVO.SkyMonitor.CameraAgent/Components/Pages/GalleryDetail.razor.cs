@@ -15,6 +15,7 @@ namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 {
     private CancellationTokenSource? _loadCancellation;
+    private CancellationToken _stopping;
     private CameraAgentGalleryCapture? _capture;
     private CameraAgentCapturePresentation? _capturePresentation;
     private CameraAgentCaptureDetailView? _view;
@@ -94,6 +95,10 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     /// <summary>Archive-to-replay entry point; the submit page resolves and freezes the exact inputs.</summary>
     private string ReplayUrl => $"/operations/pipeline/replays/new?captureId={CaptureId:D}";
+
+    protected override void OnInitialized() =>
+        _stopping = SiteServices.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? CancellationToken.None;
+
     protected override Task OnParametersSetAsync() => LoadAsync();
 
     internal Task RefreshAuthorizationAsync() => LoadAsync();
@@ -184,7 +189,9 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     private async Task LoadAsync()
     {
         var generation = Interlocked.Increment(ref _generation);
-        var cancellation = new CancellationTokenSource();
+        var cancellation = _stopping.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(_stopping)
+            : new CancellationTokenSource();
         var token = cancellation.Token;
         var prior = Interlocked.Exchange(ref _loadCancellation, cancellation);
         if (prior is not null)
@@ -192,7 +199,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             await prior.CancelAsync();
             prior.Dispose();
         }
-        if (token.IsCancellationRequested || generation != Volatile.Read(ref _generation)) return;
+        if (_disposed || token.IsCancellationRequested || generation != Volatile.Read(ref _generation)) return;
         _isLoading = true;
         _errorMessage = null;
         _view = null;
@@ -210,7 +217,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             var result = centeredRequest is null
                 ? await OperatorService.GetCaptureDetailViewAsync(captureId, token)
                 : await OperatorService.GetCaptureDetailViewAsync(captureId, centeredRequest, token);
-            if (generation != Volatile.Read(ref _generation))
+            if (_disposed || token.IsCancellationRequested || generation != Volatile.Read(ref _generation))
             {
                 return;
             }
@@ -237,7 +244,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         }
         finally
         {
-            if (generation == Volatile.Read(ref _generation))
+            if (!_disposed && !token.IsCancellationRequested && generation == Volatile.Read(ref _generation))
             {
                 _isLoading = false;
             }
@@ -271,7 +278,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         // keyset reads rather than re-scanning a loaded page.
         var result = await OperatorService.GetGalleryNeighboursAsync(
             captureId, query with { Cursor = null, PageSize = null }, cancellationToken);
-        if (generation != Volatile.Read(ref _generation) || CaptureId != captureId) return;
+        if (_disposed || cancellationToken.IsCancellationRequested || generation != Volatile.Read(ref _generation) || CaptureId != captureId) return;
         if (result.Kind == OperatorUiResultKind.Unauthorized)
         {
             _capture = null;

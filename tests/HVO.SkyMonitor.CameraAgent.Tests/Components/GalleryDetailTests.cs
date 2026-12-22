@@ -8,7 +8,9 @@ using HVO.SkyMonitor.Imaging;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.JSInterop;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -1250,6 +1252,59 @@ public sealed class GalleryDetailTests
             StringAssert.Contains(cut.Find(".centered-selection-error").TextContent, "saved personal selection is invalid", StringComparison.Ordinal);
             Assert.IsEmpty(cut.FindAll(".sky-layer-workspace"));
         });
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task GalleryDetailSkipsAndCancelsArchiveLoadWhenHostApplicationIsStopping(bool alreadyStopping)
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        if (alreadyStopping) await stopping.CancelAsync().ConfigureAwait(false);
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var capture = OperatorUiTestData.Capture();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var service = new TestOperatorUiService
+        {
+            CenteredDetailViewHandler = async (_, _, token) =>
+            {
+                Interlocked.Increment(ref calls);
+                started.TrySetResult();
+                using var _ = token.Register(() => canceled.TrySetResult());
+                await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
+                return OperatorUiResult<CameraAgentCaptureDetailView>.Failure(OperatorUiResultKind.Unauthorized, "Denied");
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{capture.CaptureId:D}?base={new string('a', 64)}&revision={new string('b', 64)}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, capture.CaptureId));
+
+        if (alreadyStopping)
+        {
+            Assert.AreEqual(0, Volatile.Read(ref calls));
+        }
+        else
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await stopping.CancelAsync().ConfigureAwait(false);
+            await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.AreEqual(1, Volatile.Read(ref calls));
+        }
+
+        Assert.AreEqual(navigation.ToAbsoluteUri(initialUri).ToString(), navigation.Uri);
+        Assert.IsEmpty(cut.FindAll(".centered-selection-error"));
     }
 
     private sealed class NoPollingTimeProvider : TimeProvider
