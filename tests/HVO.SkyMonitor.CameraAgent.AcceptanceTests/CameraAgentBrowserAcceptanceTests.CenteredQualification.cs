@@ -165,8 +165,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
                 doc["pipeline"]!["steps"]!.AsArray().Add(storage);
                 await File.WriteAllTextAsync(configPath, doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true }))
                     .ConfigureAwait(false);
-            },
-            scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+            }).ConfigureAwait(false);
 
         // This fixture removes the hosted scrub worker and owns its post-start initialization.
         // Join the retained evidence check before the initializer tests location readiness.

@@ -22,12 +22,11 @@ public sealed class CameraAgentKestrelFixtureRootTests
     {
         var temporary = "/" + new string('t', length - 1);
 
-        var root = CameraAgentKestrelFixture.ChooseRoot(null, temporary, temporary);
-        var requested = CameraAgentKestrelFixture.ChooseRoot(temporary + "/", temporary, temporary);
+        var root = CameraAgentKestrelFixture.ChooseRoot(null, temporary);
 
         AssertRoot(root, expectedParent ?? temporary, prefix);
-        AssertRoot(requested, expectedParent ?? temporary, "iv-");
-        Assert.AreNotEqual(root, CameraAgentKestrelFixture.ChooseRoot(null, temporary, temporary), "Every fixture owns its root.");
+        Assert.IsTrue(CameraAgentKestrelFixture.IsGeneratedRoot(root));
+        Assert.AreNotEqual(root, CameraAgentKestrelFixture.ChooseRoot(null, temporary), "Every fixture owns its root.");
     }
 
     [TestMethod]
@@ -35,7 +34,7 @@ public sealed class CameraAgentKestrelFixtureRootTests
     public void TheLimitCountsEncodedBytes()
     {
         var temporary = "/" + new string('\u00e9', 40);
-        AssertRoot(CameraAgentKestrelFixture.ChooseRoot(null, temporary, temporary), "/tmp", "iv-");
+        AssertRoot(CameraAgentKestrelFixture.ChooseRoot(null, temporary), "/tmp", "iv-");
     }
 
     [TestMethod]
@@ -43,7 +42,9 @@ public sealed class CameraAgentKestrelFixtureRootTests
     public void ADirectoryTheCallerChoseIsNeverReplaced()
     {
         var evidence = "/" + new string('e', 90);
-        Assert.AreEqual(evidence, Path.GetDirectoryName(CameraAgentKestrelFixture.ChooseRoot(evidence, "/short", "/short")));
+        Assert.AreEqual(evidence, Path.GetDirectoryName(CameraAgentKestrelFixture.ChooseRoot(evidence, "/short")));
+        Assert.AreEqual(evidence, Path.GetDirectoryName(CameraAgentKestrelFixture.ChooseRoot(evidence, evidence)),
+            "A chosen directory stays chosen when it is also the temporary directory.");
     }
 
     /// <summary>A generated scratch directory reserves its own name, the fixture root and the socket.</summary>
@@ -59,7 +60,7 @@ public sealed class CameraAgentKestrelFixtureRootTests
     public void AGeneratedScratchDirectoryFitsOnlyWithRoomForItsNestedSocket(string prefix, char fill, int count, bool fits)
     {
         var temporary = "/" + new string(fill, count);
-        var nested = CameraAgentKestrelFixture.ChooseRoot($"{temporary}/{prefix}XXXXXX", temporary, temporary);
+        var nested = CameraAgentKestrelFixture.ChooseRoot($"{temporary}/{prefix}XXXXXX", temporary);
 
         Assert.AreEqual(fits, CameraAgentKestrelFixture.ScratchDirectoryFits(prefix, temporary));
         Assert.AreEqual(fits, CameraAgentKestrelFixture.ScratchDirectoryFits(prefix, temporary + "/"));
@@ -98,8 +99,7 @@ public sealed class CameraAgentKestrelFixtureRootTests
             Assert.IsTrue(directory.Exists);
             Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, directory.UnixFileMode);
             Assert.IsEmpty(directory.EnumerateFileSystemInfos().ToArray());
-            var temporary = Path.GetTempPath();
-            AssertRoot(CameraAgentKestrelFixture.ChooseRoot(directory.FullName, temporary, temporary), directory.FullName, "iv-");
+            AssertRoot(CameraAgentKestrelFixture.ChooseRoot(directory.FullName, Path.GetTempPath()), directory.FullName, "iv-");
         }
     }
 

@@ -46,7 +46,7 @@ public sealed class ProjectedSceneCleanupRestartTests
                     new CancelFirstCleanup(provider.GetRequiredService<ProjectedSceneStagingStore>()));
                 services.AddSingleton<ILoggerProvider>(warning);
             }
-        }, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        }).ConfigureAwait(false);
         await using var fixtureScope = host.ConfigureAwait(false);
 
         var failure = await warning.Observed.Task.WaitAsync(token).ConfigureAwait(false);

@@ -89,18 +89,23 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
 
     /// <summary>
     /// Chooses a unique root whose recovery socket fits the platform limit. A long default temporary directory first
-    /// gets a shorter root name, and then a root under /tmp. A directory the caller chose is never replaced.
+    /// gets a shorter root name, and then a root under /tmp. A scratch root is always the caller's choice and is never
+    /// replaced, even when it is the temporary directory. Pass null for the default.
     /// </summary>
-    internal static string ChooseRoot(string? scratchRoot, string defaultRoot, string temporaryPath)
+    internal static string ChooseRoot(string? scratchRoot, string defaultRoot)
     {
         var id = Guid.NewGuid().ToString("N");
-        var root = Path.Combine(scratchRoot ?? defaultRoot,
-            scratchRoot is null ? $"hvo-cameraagent-browser-{id}" : $"iv-{id}");
+        if (scratchRoot is not null) return Path.Combine(scratchRoot, ShortRootPrefix + id);
+        var root = Path.Combine(defaultRoot, DefaultRootPrefix + id);
         if (OperatingSystem.IsWindows() || Fits(root)) return root;
-        root = Path.Combine(scratchRoot ?? defaultRoot, $"iv-{id}");
-        var callerChosen = scratchRoot is not null && !IsTemporaryPath(scratchRoot, temporaryPath);
-        return callerChosen || Fits(root) ? root : Path.Combine(ShortTemporaryRoot, $"iv-{id}");
+        root = Path.Combine(defaultRoot, ShortRootPrefix + id);
+        return Fits(root) ? root : Path.Combine(ShortTemporaryRoot, ShortRootPrefix + id);
     }
+
+    /// <summary>Whether the root carries a name that <see cref="ChooseRoot"/> generates.</summary>
+    internal static bool IsGeneratedRoot(string root)
+        => Path.GetFileName(root) is var name && (name.StartsWith(ShortRootPrefix, StringComparison.Ordinal)
+            || name.StartsWith(DefaultRootPrefix, StringComparison.Ordinal));
 
     /// <summary>
     /// Creates a private scratch directory for a test that passes it as the scratch root, so that the fixture stays
@@ -115,15 +120,13 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
     /// <summary>Whether a generated subdirectory of the temporary path leaves room for a fixture root and its socket.</summary>
     internal static bool ScratchDirectoryFits(string prefix, string temporaryPath)
         // CreateTempSubdirectory appends six characters.
-        => OperatingSystem.IsWindows() || Fits(Path.Combine(temporaryPath, prefix + "XXXXXX", $"iv-{Guid.Empty:N}"));
+        => OperatingSystem.IsWindows() || Fits(Path.Combine(temporaryPath, prefix + "XXXXXX", $"{ShortRootPrefix}{Guid.Empty:N}"));
 
     internal static DirectoryInfo CreateFallbackScratchDirectory(string prefix)
         => CreatePrivateDirectory(Path.Combine(ShortTemporaryRoot, $"{prefix}{Guid.NewGuid():N}"));
 
-    internal static bool IsTemporaryPath(string path, string temporaryPath)
-        => string.Equals(Path.TrimEndingDirectorySeparator(path), Path.TrimEndingDirectorySeparator(temporaryPath),
-            StringComparison.Ordinal);
-
+    private const string DefaultRootPrefix = "hvo-cameraagent-browser-";
+    private const string ShortRootPrefix = "iv-";
     private const string ShortTemporaryRoot = "/tmp";
 
     private static bool Fits(string root) => Encoding.UTF8.GetByteCount(SocketPath(root)) <= MaximumSocketPathBytes;
@@ -157,7 +160,7 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         var temporaryRoot = useCalibrationLibrary && Directory.Exists("/dev/shm")
             ? "/dev/shm"
             : Path.GetTempPath();
-        var root = ChooseRoot(scratchRoot, temporaryRoot, Path.GetTempPath());
+        var root = ChooseRoot(scratchRoot, temporaryRoot);
         CreatePrivateDirectory(root);
         CameraAgentKestrelFixture? fixture = null;
         CatalogFixtureInstallation? catalog = null;

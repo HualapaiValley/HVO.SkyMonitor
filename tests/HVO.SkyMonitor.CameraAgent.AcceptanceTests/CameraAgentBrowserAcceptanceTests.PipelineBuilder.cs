@@ -93,7 +93,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
         await using var host = await CameraAgentKestrelFixture.CreateAsync(
-            prepareRoot: ConfigureBuilderPipelineAsync, scratchRoot: Path.GetTempPath(),
+            prepareRoot: ConfigureBuilderPipelineAsync,
             settingsOverrides: new Dictionary<string, string?> { ["LocalIdentity:AdminEmail"] = ownerEmail }).ConfigureAwait(false);
         await ConfigureBuilderAutomationsAsync(host).ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync(

@@ -29,7 +29,7 @@ internal sealed partial class InstallationReadAttributionFixture
     internal async Task<ProductionCorpus> SeedProductionStartupAsync(int captures, DateTimeOffset now, Action? beforeHostStart = null,
         bool stageRawAdmission = false)
     {
-        Assert.IsTrue(Path.GetFileName(Host.Root).StartsWith("iv-", StringComparison.Ordinal));
+        Assert.IsTrue(CameraAgentKestrelFixture.IsGeneratedRoot(Host.Root));
 #if HVO_BASELINE
         var config = await Loader.LoadAsync(CancellationToken.None).ConfigureAwait(false);
 #else
