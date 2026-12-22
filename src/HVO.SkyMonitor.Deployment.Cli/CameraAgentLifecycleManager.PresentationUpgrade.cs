@@ -93,22 +93,32 @@ internal sealed partial class CameraAgentLifecycleManager
 
     private static ConfigurationFile? MigratePresentation(ConfigurationFile file, Guid instanceId)
     {
-        if (file.Steps is not { } steps || !HasRetiredPresentation(steps)) return null;
         if (file.Document["pipeline"] is not JsonObject pipeline ||
-            InstallerPresentationGraph.StringValue(pipeline["schemaVersion"]) != CapturePipelineSchemaVersions.ExplicitV2 ||
+            MigratePresentationPipeline(pipeline, instanceId) is not { } migratedPipeline)
+            return null;
+
+        var migrated = (JsonObject)file.Document.DeepClone();
+        migrated["pipeline"] = migratedPipeline;
+        return ParseConfigurationFile(migrated.ToJsonString(IndentedConfiguration));
+    }
+
+    internal static JsonObject? MigratePresentationPipeline(JsonObject pipeline, Guid instanceId)
+    {
+        if (pipeline["steps"] is not JsonArray steps || !HasRetiredPresentation(steps)) return null;
+        if (InstallerPresentationGraph.StringValue(pipeline["schemaVersion"]) != CapturePipelineSchemaVersions.ExplicitV2 ||
             steps.Any(static step => step is not JsonObject) ||
             InstallerPresentationGraph.MatchLegacy(steps.Cast<JsonObject>().ToArray()) is not { } replacements)
             throw CameraConfigurationRefusals.CustomRetiredPresentation(instanceId);
 
-        var migrated = (JsonObject)file.Document.DeepClone();
-        var migratedSteps = migrated["pipeline"]!["steps"]!.AsArray();
+        var migrated = (JsonObject)pipeline.DeepClone();
+        var migratedSteps = migrated["steps"]!.AsArray();
         for (var index = 0; index < migratedSteps.Count; index++)
         {
             var id = InstallerPresentationGraph.StringValue(migratedSteps[index]!["id"])!;
             if (replacements.TryGetValue(id, out var replacement))
                 migratedSteps[index] = InstallerPresentationGraph.ToJson(replacement);
         }
-        return ParseConfigurationFile(migrated.ToJsonString(IndentedConfiguration));
+        return migrated;
     }
 
     private static bool Registered(ConfigurationFile file) =>
