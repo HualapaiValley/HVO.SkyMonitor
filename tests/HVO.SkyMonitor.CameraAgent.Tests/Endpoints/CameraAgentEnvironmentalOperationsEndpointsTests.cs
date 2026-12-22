@@ -121,11 +121,10 @@ public sealed class CameraAgentEnvironmentalOperationsEndpointsTests : IAsyncDis
     }
 
     [TestMethod]
-    public void AcquisitionRequiresBothOwnerPoliciesAndAntiforgery()
+    public void AcquisitionRequiresMutatePolicyAndAntiforgery()
     {
         var policies = _endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>().Select(item => item.Policy).ToArray();
-        Assert.Contains(CameraAgentAuthorizationPolicyNames.OperationsReadV1, policies);
-        Assert.Contains(CameraAgentAuthorizationPolicyNames.OperationsMutateV1, policies);
+        CollectionAssert.AreEqual(new[] { CameraAgentAuthorizationPolicyNames.OperationsMutateV1 }, policies);
         Assert.IsTrue(_endpoint.Metadata.GetMetadata<IAntiforgeryMetadata>()?.RequiresValidation);
     }
 

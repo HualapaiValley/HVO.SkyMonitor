@@ -368,6 +368,88 @@ public sealed partial class KeycloakAuthenticationTests
     }
 
     [TestMethod]
+    public async Task WriteOnlyJwtMutatesAndCannotReadSplitOperationsRouteGroupsAsync()
+    {
+        using var identity = new OfflineIdentityProvider();
+        using var fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync(identity.Install, OfflineIdentityProvider.Settings(), useRealAuthentication: true).ConfigureAwait(false);
+        using var client = fixture.CreateCameraAgentClient(Https);
+
+        var readOnly = identity.Token(scope: "hvo:sky:read");
+        var writeOnly = identity.Token(scope: "hvo:sky:write");
+        var dualScope = identity.Token(scope: "hvo:sky:read hvo:sky:write");
+        var unrelated = identity.Token(scope: "hvo:other:write");
+        var wrongAudience = identity.Token(scope: "hvo:sky:read hvo:sky:write", audience: "https://other.invalid/api");
+
+        var readPaths = new[]
+        {
+            "/api/v1/operations/environmental/sources",
+            "/api/v1/operations/raw-evidence",
+            "/api/v1/operations/calibration/status",
+            "/api/v1/operations/processing-lane-quarantine"
+        };
+        foreach (var path in readPaths)
+        {
+            await ExpectAsync(client, path, HttpStatusCode.OK, readOnly).ConfigureAwait(false);
+            await ExpectAsync(client, path, HttpStatusCode.OK, dualScope).ConfigureAwait(false);
+            await ExpectAsync(client, path, HttpStatusCode.Forbidden, writeOnly).ConfigureAwait(false);
+            await ExpectAsync(client, path, HttpStatusCode.Forbidden, unrelated).ConfigureAwait(false);
+            await ExpectAsync(client, path, HttpStatusCode.Unauthorized, wrongAudience).ConfigureAwait(false);
+            await ExpectAsync(client, path, HttpStatusCode.Unauthorized).ConfigureAwait(false);
+        }
+
+        var mutations = new (string Path, object Payload, HttpStatusCode AuthorizedOutcome)[]
+        {
+            ("/api/v1/operations/environmental/sources/nonexistent-source/acquisitions", new { reason = "jwt-parity" }, HttpStatusCode.NotFound),
+            ("/api/v1/operations/raw-evidence/revalidate", new { actionToken = "invalid", reasonCode = "jwt-parity" }, HttpStatusCode.NotFound),
+            ("/api/v1/operations/raw-evidence/write-off", new { actionToken = "invalid", reasonCode = "jwt-parity" }, HttpStatusCode.NotFound),
+            ("/api/v1/operations/calibration/acquisitions", new
+            {
+                expectedVersion = (long?)null,
+                gain = 0.0,
+                offset = 0.0,
+                temperatureC = 0.0,
+                biasExposure = "00:00:01",
+                darkExposure = "00:00:01",
+                flatExposure = "00:00:01",
+                defectExposure = "00:00:01",
+                applicableLightExposure = "00:00:01",
+                effectiveFromUtc = "2026-01-01T00:00:00Z",
+                sourceModel = (object?)null
+            }, HttpStatusCode.BadRequest),
+            ("/api/v1/operations/calibration/acquisitions/nonexistent-job/cancel", new { expectedVersion = 0L, reason = "jwt-parity" }, HttpStatusCode.NotFound),
+            ("/api/v1/operations/calibration/bundles/nonexistent-bundle/activate", new { expectedVersion = 0L, reason = "jwt-parity" }, HttpStatusCode.NotFound),
+            ("/api/v1/operations/calibration/bundles/nonexistent-bundle/rollback", new { expectedVersion = 0L, reason = "jwt-parity" }, HttpStatusCode.NotFound),
+            ("/api/v1/operations/processing-lane-quarantine/acknowledge", new { actionToken = "invalid", reasonCode = "jwt-parity" }, HttpStatusCode.NotFound)
+        };
+        foreach (var (path, payload, authorizedOutcome) in mutations)
+        {
+            Assert.AreEqual(authorizedOutcome, await PostOperationsMutationAsync(client, path, payload, writeOnly).ConfigureAwait(false), $"{path} write-only JWT");
+            Assert.AreEqual(authorizedOutcome, await PostOperationsMutationAsync(client, path, payload, dualScope).ConfigureAwait(false), $"{path} dual-scope JWT");
+            Assert.AreEqual(HttpStatusCode.Forbidden, await PostOperationsMutationAsync(client, path, payload, readOnly).ConfigureAwait(false), $"{path} read-only JWT");
+            Assert.AreEqual(HttpStatusCode.Forbidden, await PostOperationsMutationAsync(client, path, payload, unrelated).ConfigureAwait(false), $"{path} unrelated-scope JWT");
+            Assert.AreEqual(HttpStatusCode.Unauthorized, await PostOperationsMutationAsync(client, path, payload, wrongAudience).ConfigureAwait(false), $"{path} wrong-audience JWT");
+            Assert.AreEqual(HttpStatusCode.Unauthorized, await PostOperationsMutationAsync(client, path, payload, bearer: null).ConfigureAwait(false), $"{path} unauthenticated");
+        }
+    }
+
+    private static async Task<HttpStatusCode> PostOperationsMutationAsync(HttpClient client, string path, object payload, string? bearer)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, Relative(path))
+        {
+            Content = JsonContent.Create(payload)
+        };
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("N"));
+        if (bearer is not null)
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+        }
+
+        using var response = await client.SendAsync(request).ConfigureAwait(false);
+        return response.StatusCode;
+    }
+
+    [TestMethod]
     public async Task BearerDoesNotEnterInternalOrBrowserRoutesOrFallBackToAnOwnerCookieAsync()
     {
         using var identity = new OfflineIdentityProvider();

@@ -1,12 +1,22 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Claims;
+using HVO.SkyMonitor.CameraAgent.Authentication;
+using HVO.SkyMonitor.CameraAgent.Components.Account;
 using HVO.SkyMonitor.CameraAgent.Configuration;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Authentication;
 
@@ -145,6 +155,111 @@ public sealed class KeycloakConfigurationTests
         var external = await ForwardAsync(loopbackOnly, "192.0.2.11", "localhost").ConfigureAwait(false);
         Assert.AreEqual("http", external.Request.Scheme);
     }
+
+    [TestMethod]
+    public void OidcBrowserAuthentication_TiesCookieLifespanToIdTokenAndDisablesSlidingExpiration()
+    {
+        var settings = OidcSettings.Load(Configuration(
+            ("Oidc:Authority", "https://example.invalid/realms/hvo"),
+            ("Oidc:ClientId", "hvo-skymonitor"),
+            ("Oidc:ClientSecret", "fixture-only-secret")));
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(TimeProvider.System);
+        services.AddAuthentication().AddCameraAgentOidc(settings);
+
+        using var provider = services.BuildServiceProvider();
+        var oidcOptions = provider.GetRequiredService<IOptionsMonitor<OpenIdConnectOptions>>()
+            .Get(CameraAgentOidcAuthentication.OidcScheme);
+        var cookieOptions = provider.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(CameraAgentOidcAuthentication.CookieScheme);
+
+        Assert.IsTrue(oidcOptions.UseTokenLifetime);
+        Assert.IsFalse(oidcOptions.SaveTokens);
+        Assert.IsFalse(oidcOptions.RemoteSignOutPath.HasValue);
+        Assert.IsTrue(oidcOptions.TokenValidationParameters.ValidateLifetime);
+        Assert.AreEqual(TimeSpan.Zero, oidcOptions.TokenValidationParameters.ClockSkew);
+
+        Assert.AreEqual("__Host-SkyMonitor.Oidc", cookieOptions.Cookie.Name);
+        Assert.IsFalse(cookieOptions.SlidingExpiration);
+        Assert.AreEqual(CookieSecurePolicy.Always, cookieOptions.Cookie.SecurePolicy);
+        Assert.AreEqual(SameSiteMode.Lax, cookieOptions.Cookie.SameSite);
+    }
+
+    [TestMethod]
+    public async Task OidcBrowserSession_EnforcesStrictIdTokenExpiryOnCookieAndCircuitAsync()
+    {
+        var now = new DateTimeOffset(2026, 12, 22, 8, 0, 0, TimeSpan.Zero);
+        var expiry = now.AddMinutes(5);
+        var clock = new FakeTimeProvider(now);
+        var settings = OidcSettings.Load(Configuration(
+            ("Oidc:Authority", "https://example.invalid/realms/hvo"),
+            ("Oidc:ClientId", "hvo-skymonitor"),
+            ("Oidc:ClientSecret", "fixture-only-secret")));
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddAuthentication().AddCameraAgentOidc(settings);
+        services.Configure<CookieAuthenticationOptions>(
+            CameraAgentOidcAuthentication.CookieScheme,
+            options => options.TimeProvider = clock);
+
+        using var provider = services.BuildServiceProvider();
+        var cookieOptions = provider.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(CameraAgentOidcAuthentication.CookieScheme);
+        var scheme = new AuthenticationScheme(
+            CameraAgentOidcAuthentication.CookieScheme,
+            displayName: null,
+            typeof(CookieAuthenticationHandler));
+
+        var principal = CreateOidcBrowserPrincipal(settings.Authority);
+        Assert.IsFalse(CameraAgentOidcAuthentication.IsValidBrowserSession(principal, settings, now),
+            "A browser principal without an authenticated ticket expiry must fail closed.");
+
+        var activeTicket = new AuthenticationTicket(
+            principal,
+            new AuthenticationProperties { ExpiresUtc = expiry },
+            CameraAgentOidcAuthentication.CookieScheme);
+        var activeContext = new CookieValidatePrincipalContext(new DefaultHttpContext(), scheme, cookieOptions, activeTicket);
+        await cookieOptions.Events.OnValidatePrincipal(activeContext).ConfigureAwait(false);
+        Assert.IsNotNull(activeContext.Principal);
+        Assert.AreEqual(expiry, CameraAgentOidcAuthentication.GetBrowserTicketExpiry(activeContext.Principal));
+
+        using var revalidator = new IdentityRevalidatingAuthenticationStateProvider(
+            NullLoggerFactory.Instance,
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            Options.Create(new IdentityOptions()),
+            settings,
+            clock);
+
+        clock.SetUtcNow(expiry - TimeSpan.FromMilliseconds(1));
+        Assert.IsTrue(CameraAgentOidcAuthentication.IsValidBrowserSession(activeContext.Principal, settings, clock.GetUtcNow()));
+        Assert.IsTrue(await revalidator.ValidatePrincipalAsync(activeContext.Principal).ConfigureAwait(false));
+
+        clock.SetUtcNow(expiry);
+        Assert.IsFalse(CameraAgentOidcAuthentication.IsValidBrowserSession(activeContext.Principal, settings, clock.GetUtcNow()));
+        Assert.IsFalse(await revalidator.ValidatePrincipalAsync(activeContext.Principal).ConfigureAwait(false));
+
+        var expiredTicket = new AuthenticationTicket(
+            CreateOidcBrowserPrincipal(settings.Authority),
+            new AuthenticationProperties { ExpiresUtc = expiry },
+            CameraAgentOidcAuthentication.CookieScheme);
+        var expiredContext = new CookieValidatePrincipalContext(new DefaultHttpContext(), scheme, cookieOptions, expiredTicket);
+        await cookieOptions.Events.OnValidatePrincipal(expiredContext).ConfigureAwait(false);
+        Assert.IsNull(expiredContext.Principal);
+    }
+
+    private static ClaimsPrincipal CreateOidcBrowserPrincipal(string authority)
+        => new(new ClaimsIdentity(
+            [
+                new Claim("iss", authority),
+                new Claim("sub", "operator-subject"),
+                new Claim("roles", "Admin")
+            ],
+            CameraAgentOidcAuthentication.CookieScheme,
+            "preferred_username",
+            "roles"));
 
     private static ServiceProvider ConfigureForwarding(IConfiguration config, out RequestDelegate pipeline)
     {

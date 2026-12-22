@@ -43,10 +43,14 @@ public sealed class CameraAgentRawEvidenceOperationsEndpointsTests
         foreach (var name in new[] { "ReadCameraAgentRawEvidence", "RevalidateCameraAgentRawEvidence", "WriteOffCameraAgentRawEvidence" })
         {
             var endpoint = FindEndpoint(app, name);
-            CollectionAssert.Contains(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>().Select(data => data.Policy).ToArray(), CameraAgentAuthorizationPolicyNames.OperationsReadV1);
-            if (name != "ReadCameraAgentRawEvidence")
+            var policies = endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>().Select(data => data.Policy).ToArray();
+            if (name == "ReadCameraAgentRawEvidence")
             {
-                CollectionAssert.Contains(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>().Select(data => data.Policy).ToArray(), CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
+                CollectionAssert.AreEqual(new[] { CameraAgentAuthorizationPolicyNames.OperationsReadV1 }, policies);
+            }
+            else
+            {
+                CollectionAssert.AreEqual(new[] { CameraAgentAuthorizationPolicyNames.OperationsMutateV1 }, policies);
                 Assert.IsTrue(endpoint.Metadata.GetMetadata<IAntiforgeryMetadata>()!.RequiresValidation);
             }
         }
