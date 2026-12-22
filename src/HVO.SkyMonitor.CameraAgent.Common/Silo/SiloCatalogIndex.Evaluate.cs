@@ -83,6 +83,7 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<int> EvaluatePublicationsAsync(
         SiloStoreSet stores, SiloFreshEvidence? fresh, bool retryClosed, CancellationToken cancellationToken, Operation? catchUp = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this, catchUp);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -127,6 +128,7 @@ internal sealed partial class SiloCatalogIndex
     {
         var awaitingFirstP4 = writer?.AwaitingFirstP4 ?? SiloWriterEvidence.Empty.AwaitingFirstP4;
         var anchored = (anchoredP4 ?? []).Select(static publication => (publication.GroupId, publication.RevisionId)).ToHashSet();
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -172,6 +174,7 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<string?> ConfirmP4Async(
         SiloStoreSet stores, string groupId, string revisionId, SiloFreshEvidence fresh, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -536,6 +539,7 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<int> VerifyRolesAsync(SiloStoreSet stores, int limit, CancellationToken cancellationToken, bool includeAvailable = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -600,6 +604,7 @@ internal sealed partial class SiloCatalogIndex
     internal async ValueTask<CameraAgentSiloVerificationResult> VerifyHistoryAsync(
         SiloStoreSet stores, SiloJournalPosition cutoff, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this);
         const int batchSize = 16;
         VerificationRow? after = null;
@@ -654,19 +659,22 @@ internal sealed partial class SiloCatalogIndex
     /// required reopen dependency must each verify now, by exact read, through an eligible locator, falling back from the
     /// local copy to eligible replicas. A reopen only reads: it never changes a revision's publication state.
     /// </summary>
-    public ValueTask<SiloReopenResult> ReopenAsync(SiloStoreSet stores, string groupId, string revisionId, CancellationToken cancellationToken) =>
-        ReopenCoreAsync(stores, groupId, revisionId, null, cancellationToken);
+    public ValueTask<SiloReopenResult> ReopenAsync(
+        SiloStoreSet stores, string groupId, string revisionId, CancellationToken cancellationToken, Operation? parent = null) =>
+        ReopenCoreAsync(stores, groupId, revisionId, null, cancellationToken, parent);
 
     /// <summary>An exact link (#1965 6.3) names the stream and reference capture too; a link that does not match is refused.</summary>
     public ValueTask<SiloReopenResult> ReopenViewAsync(
-        SiloStoreSet stores, string streamId, string referenceCaptureId, string baseId, string revisionId, CancellationToken cancellationToken) =>
-        ReopenCoreAsync(stores, baseId, revisionId, (streamId, referenceCaptureId), cancellationToken);
+        SiloStoreSet stores, string streamId, string referenceCaptureId, string baseId, string revisionId,
+        CancellationToken cancellationToken, Operation? parent = null) =>
+        ReopenCoreAsync(stores, baseId, revisionId, (streamId, referenceCaptureId), cancellationToken, parent);
 
     private async ValueTask<SiloReopenResult> ReopenCoreAsync(
         SiloStoreSet stores, string groupId, string revisionId, (string StreamId, string ReferenceCaptureId)? link,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Operation? parent = null)
     {
-        using var operation = new Operation(this);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var operation = new Operation(this, parent);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

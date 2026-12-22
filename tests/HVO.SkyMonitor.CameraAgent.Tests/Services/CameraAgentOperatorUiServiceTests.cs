@@ -801,7 +801,8 @@ public sealed partial class CameraAgentOperatorUiServiceTests
         ICenteredViewLookup? centeredViewLookup = null,
         ICenteredViewReadIndex? centeredViewIndex = null,
         ICenteredViewPublisher? centeredViewPublisher = null,
-        ICenteredViewPresentationReader? centeredViewPresentation = null) => new(
+        ICenteredViewPresentationReader? centeredViewPresentation = null,
+        Microsoft.Extensions.Logging.ILogger<CameraAgentOperatorUiService>? logger = null) => new(
             authentication,
             authorization,
             operationsProvider: null!,
@@ -820,7 +821,7 @@ public sealed partial class CameraAgentOperatorUiServiceTests
             Options.Create(hostOptions ?? new CameraAgentHostOptions { RawIngressRoot = "/unused" }),
             tokenService!,
             TimeProvider.System,
-            NullLogger<CameraAgentOperatorUiService>.Instance,
+            logger ?? NullLogger<CameraAgentOperatorUiService>.Instance,
             rawIngressState: rawIngressState,
             processingCompletion: processingCompletion,
             currentSkyRefresh: currentSkyRefresh, retainedAstrometry: retainedAstrometry,

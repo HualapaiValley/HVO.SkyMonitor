@@ -1,7 +1,12 @@
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using HVO.SkyMonitor.Deployment.Contracts;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
@@ -114,6 +119,399 @@ public sealed class SiloCatalogIndexLifetimeTests
             Assert.AreSame(failure, await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => read).ConfigureAwait(false));
         }
         Assert.IsTrue((await waiter.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false)).Reopenable);
+    }
+
+    [TestMethod]
+    public async Task CanceledOperationsOnDisposedCatalogThrowOperationCanceledInsteadOfObjectDisposed()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .Build().GetSection("CameraAgent:Silo"));
+        using var storage = new SiloInstalledStorage(settings,
+            Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, "canceled") }),
+            silo.Clock, faults: null, decorateReadStore: null,
+            new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+            silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var draft = SiloDrafts.Capture(silo.Payloads, 1);
+        await storage.Publisher.StageAsync(draft, token).ConfigureAwait(false);
+        await storage.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, token).ConfigureAwait(false);
+        var writer = await storage.State.ReadWriterEvidenceAsync(token).ConfigureAwait(false);
+
+        storage.Dispose();
+        Assert.IsFalse(storage.BindingVerified);
+
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync().ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            storage.Catalog.ReopenAsync(draft.GroupId, draft.RevisionId, canceled.Token).AsTask()).ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            storage.Catalog.CatchUpAsync(writer, null, canceled.Token).AsTask()).ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            storage.VerifyReadinessAsync(canceled.Token).AsTask()).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task DisposingInstalledStorageClearsBindingVerifiedEvenWhileReadinessDrains()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .Build().GetSection("CameraAgent:Silo"));
+        var verifyStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseVerify = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdVerify = false;
+        using var storage = new SiloInstalledStorage(settings,
+            Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, "readiness") }),
+            silo.Clock, faults: null, decorateReadStore: null,
+            new SiloInstalledStore(settings, bucket.Store, async ct =>
+            {
+                if (holdVerify)
+                {
+                    verifyStarted.TrySetResult();
+                    await releaseVerify.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                return true;
+            }),
+            silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(storage.BindingVerified);
+
+        holdVerify = true;
+        var inFlight = storage.VerifyReadinessAsync(token).AsTask();
+        await verifyStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+        try
+        {
+            storage.Dispose();
+            Assert.IsFalse(storage.BindingVerified);
+            AssertRootHeld(storage.PhysicalState.Path);
+            releaseVerify.SetResult();
+            await inFlight.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+        }
+        finally
+        {
+            releaseVerify.TrySetResult();
+        }
+        Assert.IsFalse(storage.BindingVerified);
+        using var reopened = SiloStateRoot.Acquire(storage.PhysicalState.Path);
+    }
+
+    [TestMethod]
+    public async Task CenteredArchiveReadRevisionDrainsInFlightReadAndAvoidsObjectDisposedAfterShutdown()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .Build().GetSection("CameraAgent:Silo"));
+        var store = new HeldStore(bucket.Store);
+        var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, "archive-drain") });
+        using var storage = new SiloInstalledStorage(settings, hostOptions, silo.Clock, faults: null,
+            decorateReadStore: _ => store,
+            new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+            silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+        using var processing = new SqliteCaptureProcessingStore(hostOptions);
+        var views = new SqliteCenteredViews(processing, silo.Clock, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+        var published = await PublishCenteredViewAsync(storage, hostOptions.Value.RawIngressRoot, views, silo.Payloads, silo.Clock.GetUtcNow(), "drain", token)
+            .ConfigureAwait(false);
+        var root = storage.PhysicalState.Path;
+
+        // Live reads succeed.
+        var live = await views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).ConfigureAwait(false);
+        Assert.IsNotNull(live);
+        Assert.AreEqual(published.Revision.RevisionId, live.Revision.RevisionId);
+        Assert.IsNotEmpty(await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token).ConfigureAwait(false));
+
+        // In-flight ReadRevisionAsync drains cleanly across concurrent storage.Dispose(), keeping the root locked until it returns.
+        var hold = store.HoldNext();
+        var inFlight = views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).AsTask();
+        await hold.Started.Task.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+        try
+        {
+            storage.Dispose();
+            AssertRootHeld(root);
+            Assert.IsFalse(storage.BindingVerified);
+
+            // Late post-dispose reads and SaveAsync return cleanly without ObjectDisposedException.
+            Assert.IsNull(await views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token)
+                .ConfigureAwait(false));
+            Assert.IsEmpty(await views.ReadArchiveAsync(published.Base.Definition.Reference.Capture.CaptureId, token)
+                .ConfigureAwait(false));
+            Assert.IsEmpty(await views.ReadRevisionsAsync(published.Base.BaseId, 0, 16, token).ConfigureAwait(false));
+            Assert.IsEmpty(await views.ReadLiveHistoryAsync(published.Base.BaseId, 0, 16, token).ConfigureAwait(false));
+            Assert.IsEmpty(await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token).ConfigureAwait(false));
+            Assert.IsNull(await views.ReadBaseAsync(published.Base.BaseId, token).ConfigureAwait(false));
+            Assert.IsNull(await views.ReadCurrentAsync(published.Base.Definition.Stream, token).ConfigureAwait(false));
+            Assert.IsNull(await views.SaveAsync("owner-shutdown", Guid.NewGuid(), published.Base.BaseId,
+                published.Revision.RevisionId, [], token).ConfigureAwait(false));
+
+            hold.Release.SetResult();
+            var drained = await inFlight.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+            Assert.IsNotNull(drained);
+            Assert.AreEqual(published.Revision.RevisionId, drained.Revision.RevisionId);
+        }
+        finally
+        {
+            hold.Release.TrySetResult();
+        }
+        using var reopened = SiloStateRoot.Acquire(root);
+    }
+
+    [TestMethod]
+    public async Task SaveAsyncRefusesWhenLiveBindingAuthorityIsInvalidatedWhileWaitingForWriterAndSucceedsAfterReverification()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .Build().GetSection("CameraAgent:Silo"));
+        var hostOptions = Options.Create(new CameraAgentHostOptions
+        {
+            RawIngressRoot = Path.Combine(silo.RootPath, "live-authority-save"),
+            RawIngressSqliteBusyTimeoutSeconds = 10
+        });
+        using var storage = new SiloInstalledStorage(settings, hostOptions, silo.Clock, faults: null,
+            decorateReadStore: null,
+            new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+            silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+        using var processing = new SqliteCaptureProcessingStore(hostOptions);
+        var views = new SqliteCenteredViews(processing, silo.Clock, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+        var published = await PublishCenteredViewAsync(storage, hostOptions.Value.RawIngressRoot, views, silo.Payloads,
+            silo.Clock.GetUtcNow(), "authority-save", token).ConfigureAwait(false);
+        await views.SelectLiveAsync(published.Base.Definition.Stream, published.Base.BaseId, token).ConfigureAwait(false);
+        var (_, liveStatus) = await views.PublishSiloChangesAsync(8, token).ConfigureAwait(false);
+        Assert.IsNull(liveStatus);
+
+        var markerVersion = bucket.Store.Current(CameraAgentSiloBinding.MarkerKey);
+        Assert.IsNotNull(markerVersion);
+        var originalMarker = bucket.Store.Read(CameraAgentSiloBinding.MarkerKey, markerVersion);
+
+        var selectionId = Guid.NewGuid();
+        using var blocker = await processing.OpenCenteredViewsAsync(token).ConfigureAwait(false);
+        using var holdTx = SiloSqlite.BeginImmediate(blocker);
+        Task<CenteredViewSavedSelection?> saveTask;
+        try
+        {
+            saveTask = Task.Run(() => views.SaveAsync("owner-authority", selectionId, published.Base.BaseId,
+                published.Revision.RevisionId, [], token).AsTask(), token);
+
+            // Wait until SaveAsync has passed TryEnterSiloRead and is blocked on SQLite's write lock.
+            using var waitDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (storage.Index.ActiveOperations == 0)
+            {
+                Assert.IsFalse(saveTask.IsCompleted, "SaveAsync should still be waiting on the processing DB writer.");
+                await Task.Delay(5, waitDeadline.Token).ConfigureAwait(false);
+            }
+            Assert.IsFalse(saveTask.IsCompleted);
+
+            // Invalidate live remote binding authority while keeping the local catalog completely intact.
+            bucket.Store.Plant(CameraAgentSiloBinding.MarkerKey, "{}"u8.ToArray());
+            var refusal = await Assert.ThrowsExactlyAsync<SiloConflictException>(() => storage.VerifyReadinessAsync(token).AsTask())
+                .ConfigureAwait(false);
+            Assert.AreEqual("silo.installed-binding-refused", refusal.Code);
+            Assert.IsFalse(storage.BindingVerified);
+        }
+        finally
+        {
+            await holdTx.RollbackAsync(token).ConfigureAwait(false);
+        }
+        blocker.Dispose();
+
+        var refusedSave = await saveTask.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+        Assert.IsNull(refusedSave, "SaveAsync must refuse to commit a selection after live binding authority is invalidated.");
+
+        // Verify zero rows were persisted in SQLite and affected reads refuse while unverified.
+        using (var verifyConn = await processing.OpenCenteredViewsAsync(token).ConfigureAwait(false))
+        using (var countCmd = verifyConn.CreateCommand())
+        {
+            countCmd.CommandText = "SELECT COUNT(*) FROM processing_centered_view_selections;";
+            Assert.AreEqual(0L, (long)(await countCmd.ExecuteScalarAsync(token).ConfigureAwait(false))!);
+        }
+        Assert.IsNull(await views.ReadSavedAsync("owner-authority", selectionId, token).ConfigureAwait(false));
+        Assert.IsNull(await views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).ConfigureAwait(false));
+        Assert.IsEmpty(await views.ReadArchiveAsync(published.Base.Definition.Reference.Capture.CaptureId, token).ConfigureAwait(false));
+        Assert.IsEmpty(await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token).ConfigureAwait(false));
+        Assert.IsNull(await views.ReadCurrentAsync(published.Base.Definition.Stream, token).ConfigureAwait(false));
+        Assert.IsNull(await views.ReadLastLiveAsync(published.Base.Definition.Stream.Camera, token).ConfigureAwait(false));
+
+        // Restore remote binding marker, re-verify, and confirm SaveAsync and reads succeed cleanly.
+        bucket.Store.Plant(CameraAgentSiloBinding.MarkerKey, originalMarker);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(storage.BindingVerified);
+
+        var saved = await views.SaveAsync("owner-authority", selectionId, published.Base.BaseId,
+            published.Revision.RevisionId, [], token).ConfigureAwait(false);
+        Assert.IsNotNull(saved);
+        Assert.AreEqual(selectionId, saved.SelectionId);
+        Assert.IsNotNull(await views.ReadSavedAsync("owner-authority", selectionId, token).ConfigureAwait(false));
+        Assert.IsNotNull(await views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).ConfigureAwait(false));
+        Assert.IsNotEmpty(await views.ReadArchiveAsync(published.Base.Definition.Reference.Capture.CaptureId, token).ConfigureAwait(false));
+        Assert.IsNotEmpty(await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token).ConfigureAwait(false));
+        Assert.IsNotNull(await views.ReadCurrentAsync(published.Base.Definition.Stream, token).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task InFlightReadRevisionRefusesWhenLiveAuthorityIsInvalidatedWhileDrainingOnOrderlyShutdown()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .Build().GetSection("CameraAgent:Silo"));
+        var store = new HeldStore(bucket.Store);
+        var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, "live-authority-read") });
+        using var storage = new SiloInstalledStorage(settings, hostOptions, silo.Clock, faults: null,
+            decorateReadStore: _ => store,
+            new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+            silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+        using var processing = new SqliteCaptureProcessingStore(hostOptions);
+        var views = new SqliteCenteredViews(processing, silo.Clock, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+        var published = await PublishCenteredViewAsync(storage, hostOptions.Value.RawIngressRoot, views, silo.Payloads,
+            silo.Clock.GetUtcNow(), "authority-read", token).ConfigureAwait(false);
+        var markerVersion = bucket.Store.Current(CameraAgentSiloBinding.MarkerKey)!;
+        var originalMarker = bucket.Store.Read(CameraAgentSiloBinding.MarkerKey, markerVersion);
+
+        var hold = store.HoldNext();
+        var inFlight = views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).AsTask();
+        await hold.Started.Task.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+        try
+        {
+            bucket.Store.Plant(CameraAgentSiloBinding.MarkerKey, "{}"u8.ToArray());
+            await Assert.ThrowsExactlyAsync<SiloConflictException>(() => storage.VerifyReadinessAsync(token).AsTask())
+                .ConfigureAwait(false);
+            Assert.IsFalse(storage.BindingVerified);
+
+            hold.Release.SetResult();
+            var refused = await inFlight.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+            Assert.IsNull(refused, "In-flight ReadRevisionAsync must refuse returning a view after live authority invalidation.");
+        }
+        finally
+        {
+            hold.Release.TrySetResult();
+        }
+
+        // Re-verify and confirm subsequent reads succeed again.
+        bucket.Store.Plant(CameraAgentSiloBinding.MarkerKey, originalMarker);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var recovered = await views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token)
+            .ConfigureAwait(false);
+        Assert.IsNotNull(recovered);
+        Assert.AreEqual(published.Revision.RevisionId, recovered.Revision.RevisionId);
+    }
+
+    [TestMethod]
+    public async Task CenteredArchiveReadRevisionPreservesLiveCorruptionErrorsAndSurvivesShutdownRaceStress()
+    {
+        var token = TestContext.CancellationToken;
+
+        // Part 1: Live corruption must still raise CenteredViewReopenException (Conflict), never swallowed.
+        using (var silo = await SiloHarness.CreateAsync().ConfigureAwait(false))
+        {
+            var bucket = new SiloInfrastructureFixture.Bucket();
+            var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+                .Build().GetSection("CameraAgent:Silo"));
+            var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, "live-corrupt") });
+            using var storage = new SiloInstalledStorage(settings, hostOptions, silo.Clock, faults: null,
+                decorateReadStore: null,
+                new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+                silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+            using var processing = new SqliteCaptureProcessingStore(hostOptions);
+            var views = new SqliteCenteredViews(processing, silo.Clock, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+            await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+            var published = await PublishCenteredViewAsync(storage, hostOptions.Value.RawIngressRoot, views, silo.Payloads, silo.Clock.GetUtcNow(), "corrupt", token)
+                .ConfigureAwait(false);
+            var role = await storage.Index.ReadRoleAsync(
+                new SiloRoleKey(SiloIdentityKind.Manifest, published.Base.BaseId, published.Revision.RevisionId), token)
+                .ConfigureAwait(false);
+            Assert.IsNotNull(role?.AvailableAt);
+            bucket.Store.Damage(role.AvailableAt);
+
+            var reopenFailure = await Assert.ThrowsExactlyAsync<CenteredViewReopenException>(() =>
+                views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token).AsTask())
+                .ConfigureAwait(false);
+            Assert.AreEqual(CameraAgentArtifactReadStatus.Conflict, reopenFailure.Status);
+        }
+
+        // Part 2: Concurrent shutdown race stress across repeated iterations — zero ObjectDisposedException, zero leaked root locks.
+        for (var iteration = 0; iteration < 12; iteration++)
+        {
+            using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+            var bucket = new SiloInfrastructureFixture.Bucket();
+            var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+                .Build().GetSection("CameraAgent:Silo"));
+            var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, $"stress-{iteration}") });
+            using var storage = new SiloInstalledStorage(settings, hostOptions, silo.Clock, faults: null,
+                decorateReadStore: null,
+                new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+                silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+            using var processing = new SqliteCaptureProcessingStore(hostOptions);
+            var views = new SqliteCenteredViews(processing, silo.Clock, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+            await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+            var published = await PublishCenteredViewAsync(storage, hostOptions.Value.RawIngressRoot, views, silo.Payloads, silo.Clock.GetUtcNow(), $"stress-{iteration}", token)
+                .ConfigureAwait(false);
+            var root = storage.PhysicalState.Path;
+            using var gate = new ManualResetEventSlim(false);
+            var readers = Enumerable.Range(0, 4).Select(readerIndex => Task.Run(async () =>
+            {
+                _ = readerIndex;
+                gate.Wait(token);
+                for (var attempt = 0; attempt < 5; attempt++)
+                {
+                    var view = await views.ReadRevisionAsync(published.Base.BaseId, published.Revision.RevisionId, token)
+                        .ConfigureAwait(false);
+                    if (view is not null)
+                        Assert.AreEqual(published.Revision.RevisionId, view.Revision.RevisionId);
+                    _ = await views.ReadArchiveAsync(published.Base.Definition.Reference.Capture.CaptureId, token)
+                        .ConfigureAwait(false);
+                    _ = await views.ReadChangesAsync(published.Base.Definition.Stream, 0, 16, token)
+                        .ConfigureAwait(false);
+                    _ = await views.SaveAsync($"stress-owner-{readerIndex}", Guid.NewGuid(),
+                        published.Base.BaseId, published.Revision.RevisionId, [], token).ConfigureAwait(false);
+                }
+            }, token)).ToArray();
+            var disputer = Task.Run(() =>
+            {
+                gate.Wait(token);
+                if (iteration % 2 == 1) Thread.Yield();
+                storage.Dispose();
+            }, token);
+
+            gate.Set();
+            await Task.WhenAll([.. readers, disputer]).WaitAsync(TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
+            using var reopened = SiloStateRoot.Acquire(root);
+        }
+    }
+
+    internal static async Task<CenteredView> PublishCenteredViewAsync(
+        SiloInstalledStorage storage, string rawIngressRoot, SqliteCenteredViews views, SiloTestPayloads payloads,
+        DateTimeOffset now, string tag, CancellationToken token)
+    {
+        await new SqliteRawCaptureJournal(Path.Combine(rawIngressRoot, "journal", "raw-ingress.db"), 1)
+            .InitializeAsync(token).ConfigureAwait(false);
+        var stack = SiloTypedViews.Stack(tag);
+        await storage.Publisher.StageAsync(new("product", $"view-evidence-{tag}", "r1", now, now, now,
+            [.. stack.Products.Select(product => product.Member(payloads))], [], new([])), token).ConfigureAwait(false);
+        var evidence = await storage.Publisher.PublishAsync($"view-evidence-{tag}", "r1", token).ConfigureAwait(false);
+        Assert.AreEqual(SiloStagedState.Visible, evidence.State);
+
+        var view = await views.RegisterBaseAsync(stack.Definition, [], token).ConfigureAwait(false);
+        var (_, status) = await views.PublishSiloChangesAsync(8, token).ConfigureAwait(false);
+        Assert.IsNull(status);
+        var publication = await storage.Index.ReadPublicationAsync(view.Base.BaseId, view.Revision.RevisionId, token)
+            .ConfigureAwait(false);
+        Assert.AreEqual("visible", publication?.State);
+        return view;
     }
 
     private sealed class Hold

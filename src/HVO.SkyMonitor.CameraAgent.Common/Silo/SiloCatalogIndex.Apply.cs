@@ -25,6 +25,7 @@ internal sealed partial class SiloCatalogIndex
         SiloJournalPosition position, string sha256, string? previousSha256, IReadOnlyList<SiloPositionedRecord> records,
         bool generationWitnessed, CancellationToken cancellationToken, Operation? catchUp = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this, catchUp);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -67,6 +68,7 @@ internal sealed partial class SiloCatalogIndex
     /// <summary>Load a trusted anchor's checkpoint into an empty index: its records, in order, then the cursor.</summary>
     public async ValueTask ApplyCheckpointAsync(SiloJournalCheckpoint checkpoint, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
