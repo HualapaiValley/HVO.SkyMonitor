@@ -128,7 +128,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         if (captureId == Guid.Empty) return null;
         cancellationToken.ThrowIfCancellationRequested();
 
-        await InitializeRawIngressAsync(cancellationToken).ConfigureAwait(false);
+        await _rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
         RawGalleryRow row;
         using (var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -1653,15 +1653,8 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
 
     private async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
-        await InitializeRawIngressAsync(cancellationToken).ConfigureAwait(false);
+        await _rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
         await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async ValueTask InitializeRawIngressAsync(CancellationToken cancellationToken)
-    {
-        // A validated journal is readable even when missing evidence prevents capture admission.
-        if (_rawIngress is not null)
-            await _rawIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The interpolated value is a validated integer host option used only for SQLite PRAGMA configuration.")]

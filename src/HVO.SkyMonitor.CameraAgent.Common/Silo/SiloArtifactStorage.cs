@@ -393,8 +393,8 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         return await ReadMemberCoreAsync(role, null, cancellationToken).ConfigureAwait(false);
     }
 
-    // The caller holds the exclusive storage lifecycle lease after verifying the input bytes
-    // under a shared lease. Check the current exact binding without opening the payload again.
+    // Under the caller's exclusive storage lifecycle lease, check that the exact member
+    // is visible and has an active, unfenced copy without reopening its payload.
     internal async ValueTask<bool> IsReadableMemberBindingAsync(Guid artifactId, string revision, long length, string sha256,
         CancellationToken cancellationToken)
     {

@@ -73,7 +73,7 @@ internal sealed partial class RawCaptureIngress
         => !string.IsNullOrWhiteSpace(value) && value.Length <= 128 && !value.Any(char.IsControl);
 
     private ValueTask<bool> InitializeEvidenceOperationsAsync(CancellationToken cancellationToken)
-        => InitializeCoreAsync(allowEvidenceUnavailable: true, cancellationToken);
+        => InitializeCoreAsync(allowEvidenceUnavailable: true, readStartupOnly: false, cancellationToken);
 
     private async Task RevalidateEvidenceAsync(RawIngressJournalEntry entry, CancellationToken cancellationToken)
     {

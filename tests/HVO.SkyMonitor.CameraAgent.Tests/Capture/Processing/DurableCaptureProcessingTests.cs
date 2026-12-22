@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
@@ -784,6 +786,7 @@ public sealed partial class DurableCaptureProcessingTests
             var following = await CreateFixtureAsync(root, 2, "following", [8, 0, 7, 0, 6, 0, 5, 0]).ConfigureAwait(false);
             var captureStorageWriter = Stopwatch.StartNew();
             await lifecycle.WaitSharedAsync("capture-storage", null, token).ConfigureAwait(false);
+            var writerOwnsLease = true;
             var firstSave = Task.Run(() => onDemand.MaterializePresentationAsync(
                 captureId, manifestOutput.ArtifactId, selected, "operator-test", token).AsTask(), token);
             OnDemandMaterializationResult first;
@@ -799,9 +802,6 @@ public sealed partial class DurableCaptureProcessingTests
                 Assert.AreEqual(CameraAgentArtifactReadStatus.Found, evidence.Status);
                 await evidence.Content!.DisposeAsync().ConfigureAwait(false);
                 Assert.IsFalse(firstSave.IsCompleted);
-                var exclusive = await lifecycle.WaitAsync(0, token).ConfigureAwait(false);
-                if (exclusive) lifecycle.Release();
-                Assert.IsFalse(exclusive, "Retirement must remain fenced as long as an input read or capture publication owns a shared lease.");
                 Console.WriteLine($"Gallery detail and artifact read took {read.Elapsed.TotalMilliseconds:F1} ms with capture storage and composition held.");
                 var followingRun = await FrameProcessingWorker.ProcessGraphItemAsync(
                     following.Item, new CaptureProcessingGraph([CreateNode(new ProducingStep())]),
@@ -809,6 +809,12 @@ public sealed partial class DurableCaptureProcessingTests
                 Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, followingRun.Outcome, followingRun.Reason);
                 Assert.IsFalse(firstSave.IsCompleted);
                 Console.WriteLine($"Following capture through durable processing completed while composition was paused ({captureStorageWriter.Elapsed.TotalMilliseconds:F1} ms since the first shared lease).");
+
+                writerOwnsLease = false;
+                lifecycle.ReleaseShared();
+                var exclusive = await lifecycle.WaitAsync(0, token).ConfigureAwait(false);
+                if (exclusive) lifecycle.Release();
+                Assert.IsFalse(exclusive, "Paused composition alone must fence retirement.");
 
                 using var canceled = new CancellationTokenSource();
                 var canceledSave = onDemand.MaterializePresentationAsync(
@@ -822,7 +828,7 @@ public sealed partial class DurableCaptureProcessingTests
             }
             finally
             {
-                lifecycle.ReleaseShared();
+                if (writerOwnsLease) lifecycle.ReleaseShared();
                 resumeComposition.Set();
                 first = await firstSave.ConfigureAwait(false);
             }
@@ -953,6 +959,241 @@ public sealed partial class DurableCaptureProcessingTests
             count.CommandText = "SELECT COUNT(*) FROM processing_nodes WHERE node_id GLOB 'gallery-materialization-*';";
             return (long)(await count.ExecuteScalarAsync(token).ConfigureAwait(false))!;
         }
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RetryingInterruptedMaterializationCannotResurrectAnExpiredResult(bool expireSidecar)
+    {
+        var root = CreateTestRoot();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        try
+        {
+            var fixture = await CreateFixtureAsync(root).ConfigureAwait(false);
+            var captureId = fixture.Manifest.Descriptor.Capture.CaptureId;
+            using var telemetry = new CaptureProcessingTelemetry();
+            using var store = new SqliteCaptureProcessingStore(fixture.Options);
+            var fault = new MaterializationFaultInjector
+            {
+                Target = CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit
+            };
+            var persistence = new CaptureProcessingPersistence(fixture.Options, store, telemetry,
+                NullLogger<CaptureProcessingPersistence>.Instance, SiloInfrastructureFixture.ProductStorage(root), fault);
+            var (manifestId, selected) = await PrepareOperatorMaterializationFixtureAsync(fixture, root, store, persistence, telemetry, token)
+                .ConfigureAwait(false);
+
+            var services = SiloInfrastructureFixture.ProductStore(root);
+            var storage = services.GetRequiredService<SiloInstalledStorage>();
+            var before = await storage.Index.QueryVisibleAsync(DateTimeOffset.MinValue, DateTimeOffset.MaxValue, null, 100, token)
+                .ConfigureAwait(false);
+            fault.Trigger = static () => throw new IOException("interrupted before node commit");
+            await Assert.ThrowsExactlyAsync<IOException>(() =>
+                persistence.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token).AsTask()).ConfigureAwait(false);
+            fault.Trigger = null;
+            var after = await storage.Index.QueryVisibleAsync(DateTimeOffset.MinValue, DateTimeOffset.MaxValue, null, 100, token)
+                .ConfigureAwait(false);
+            var resultPublication = after.Single(publication => before.All(previous => previous.GroupId != publication.GroupId));
+            var group = await storage.State.ReadGroupAsync(resultPublication.GroupId, resultPublication.RevisionId, token).ConfigureAwait(false);
+            var payload = group!.Draft.Members.Single(member => member.ArtifactRevision != SiloArtifactStorage.ProductEvidenceRevision);
+            var member = expireSidecar
+                ? group.Draft.Members.Single(part => part.ArtifactRevision == SiloArtifactStorage.ProductEvidenceRevision)
+                : payload;
+            var resultId = Guid.Parse(payload.ArtifactId);
+            var nodeId = $"gallery-materialization-{payload.ArtifactRevision[..16]}";
+            Assert.IsNull(await store.ReadNodeAsync(captureId, nodeId, token).ConfigureAwait(false));
+            Assert.IsNull(await store.ReadOutputByArtifactIdAsync(resultId, token).ConfigureAwait(false));
+            var target = await SiloInfrastructureFixture.ReadLocalLocatorAsync(services, resultId, member.ArtifactRevision, token)
+                .ConfigureAwait(false);
+            var retention = SiloRetentionTests.OpenForFixture(storage, services.GetRequiredService<SiloTestStore>(),
+                services.GetRequiredService<TimeProvider>());
+            await retention.SetPolicyAsync(new(false, [new(member.Role, TimeSpan.Zero, false, true)]), token).ConfigureAwait(false);
+            var swept = await retention.SweepAsync(true, static _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]),
+                null, token, select: locator => locator == target, storageLifecycle: StorageLifecycleLock.ForRoot(root)).ConfigureAwait(false);
+            Assert.AreEqual("deleted", swept);
+            Assert.IsFalse(await storage.Index.HasVisibleMemberAsync(member.ArtifactId, member.ArtifactRevision, token).ConfigureAwait(false));
+            Assert.AreEqual("visible", (await storage.Index.ReadPublicationAsync(resultPublication.GroupId,
+                resultPublication.RevisionId, token).ConfigureAwait(false))!.State);
+
+            using var restartedStore = new SqliteCaptureProcessingStore(fixture.Options);
+            var restarted = CreatePersistence(fixture.Options, restartedStore, telemetry);
+            await Assert.ThrowsExactlyAsync<FileNotFoundException>(() =>
+                restarted.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token).AsTask()).ConfigureAwait(false);
+            Assert.IsNull(await restartedStore.ReadNodeAsync(captureId, nodeId, token).ConfigureAwait(false));
+            Assert.IsNull(await restartedStore.ReadOutputByArtifactIdAsync(resultId, token).ConfigureAwait(false));
+            Assert.IsFalse(await storage.Index.HasVisibleMemberAsync(member.ArtifactId, member.ArtifactRevision, token).ConfigureAwait(false));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(3)]
+    public async Task MaterializationPendingObserverFailureReleasesTheAcquiredLease(int failedDecrement)
+    {
+        var root = CreateTestRoot();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = deadline.Token;
+        try
+        {
+            var fixture = await CreateFixtureAsync(root).ConfigureAwait(false);
+            var captureId = fixture.Manifest.Descriptor.Capture.CaptureId;
+            using var telemetry = new CaptureProcessingTelemetry();
+            using var store = new SqliteCaptureProcessingStore(fixture.Options);
+            var persistence = CreatePersistence(fixture.Options, store, telemetry);
+            var (manifestId, selected) = await PrepareOperatorMaterializationFixtureAsync(fixture, root, store, persistence, telemetry, token)
+                .ConfigureAwait(false);
+            using (var observer = StartPendingSaveObserver(ThrowOnDecrement))
+            {
+                var failure = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+                    persistence.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token).AsTask())
+                    .ConfigureAwait(false);
+                Assert.AreEqual("pending measurement failed", failure.Message);
+            }
+
+            var lifecycle = StorageLifecycleLock.ForRoot(root);
+            var exclusive = await lifecycle.WaitAsync(0, token).ConfigureAwait(false);
+            if (exclusive) lifecycle.Release();
+            Assert.IsTrue(exclusive, "A failed observer must leave storage available for exclusive work.");
+            await lifecycle.WaitSharedAsync(token).ConfigureAwait(false);
+            lifecycle.ReleaseShared();
+            var saved = await persistence.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token)
+                .ConfigureAwait(false);
+            Assert.IsFalse(saved.Replayed, "A failed observer must also leave the per-root save queue open.");
+
+            void ThrowOnDecrement(long delta)
+            {
+                if (delta < 0 && --failedDecrement == 0) throw new InvalidOperationException("pending measurement failed");
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public async Task MaterializationCountsCanceledSharedWaitAndExcludesPublicationWaitFromDuration()
+    {
+        var root = CreateTestRoot();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = deadline.Token;
+        try
+        {
+            var fixture = await CreateFixtureAsync(root).ConfigureAwait(false);
+            var captureId = fixture.Manifest.Descriptor.Capture.CaptureId;
+            using var telemetry = new CaptureProcessingTelemetry();
+            using var store = new SqliteCaptureProcessingStore(fixture.Options);
+            var publicationReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var resumePublication = new ManualResetEventSlim();
+            var fault = new MaterializationFaultInjector
+            {
+                Target = CaptureProcessingFaultPoint.BeforePresentationPublicationLease,
+                Trigger = () =>
+                {
+                    publicationReady.SetResult();
+                    resumePublication.Wait(token);
+                }
+            };
+            var persistence = new CaptureProcessingPersistence(fixture.Options, store, telemetry,
+                NullLogger<CaptureProcessingPersistence>.Instance, SiloInfrastructureFixture.ProductStorage(root), fault);
+            var (manifestId, selected) = await PrepareOperatorMaterializationFixtureAsync(fixture, root, store, persistence, telemetry, token)
+                .ConfigureAwait(false);
+
+            var lifecycle = StorageLifecycleLock.ForRoot(root);
+            var deltas = new List<long>();
+            using (var observer = StartPendingSaveObserver(deltas.Add))
+            {
+                await lifecycle.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    using var cancel = new CancellationTokenSource();
+                    var save = persistence.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", cancel.Token).AsTask();
+                    try
+                    {
+                        Assert.IsFalse(save.IsCompleted);
+                        CollectionAssert.AreEqual(new long[] { 1, -1, 1 }, deltas);
+                    }
+                    finally
+                    {
+                        await cancel.CancelAsync().ConfigureAwait(false);
+                        await Assert.ThrowsAsync<OperationCanceledException>(() => save).ConfigureAwait(false);
+                    }
+                    CollectionAssert.AreEqual(new long[] { 1, -1, 1, -1 }, deltas);
+                    var exclusive = await lifecycle.WaitAsync(0, token).ConfigureAwait(false);
+                    if (exclusive) lifecycle.Release();
+                    Assert.IsFalse(exclusive, "Cancellation must leave the existing exclusive owner in place.");
+                }
+                finally { lifecycle.Release(); }
+            }
+
+            var completedSave = Task.Run(() =>
+                persistence.MaterializePresentationAsync(captureId, manifestId, selected, "operator-test", token).AsTask(), token);
+            try
+            {
+                await publicationReady.Task.WaitAsync(token).ConfigureAwait(false);
+                // Enter as a capture writer before letting the save request its exclusive lease.
+                await lifecycle.WaitSharedAsync(token).ConfigureAwait(false);
+                TimeSpan held;
+                var startedWaiting = Stopwatch.StartNew();
+                try
+                {
+                    resumePublication.Set();
+                    await Task.Delay(TimeSpan.FromMilliseconds(150), token).ConfigureAwait(false);
+                    Assert.IsFalse(completedSave.IsCompleted);
+                    held = startedWaiting.Elapsed;
+                }
+                finally { lifecycle.ReleaseShared(); }
+
+                var saved = await completedSave.ConfigureAwait(false);
+                var node = await store.ReadNodeAsync(captureId, $"gallery-materialization-{saved.OutputIdentitySha256[..16]}", token)
+                    .ConfigureAwait(false);
+                Assert.IsNotNull(node?.StartedUtc);
+                Assert.IsNotNull(node.Duration);
+                var elapsed = node.CompletedUtc - node.StartedUtc.Value;
+                Assert.IsGreaterThanOrEqualTo(held - TimeSpan.FromMilliseconds(5), elapsed - node.Duration.Value,
+                    "Recorded processing work must exclude the time held behind the capture writer.");
+            }
+            finally
+            {
+                resumePublication.Set();
+                await completedSave.ConfigureAwait(false);
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task<(Guid ManifestId, string[] Selected)> PrepareOperatorMaterializationFixtureAsync(
+        Fixture fixture, string root, SqliteCaptureProcessingStore store, CaptureProcessingPersistence persistence,
+        CaptureProcessingTelemetry telemetry, CancellationToken cancellationToken)
+    {
+        var graph = await CreateProductionLayeredGraphAsync(fixture, root).ConfigureAwait(false);
+        var processed = await FrameProcessingWorker.ProcessGraphItemAsync(
+            fixture.Item, graph, persistence, telemetry, 1, NullLogger.Instance, cancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, processed.Outcome, processed.Reason);
+        var node = await store.ReadNodeAsync(fixture.Manifest.Descriptor.Capture.CaptureId, "overlay-manifest", cancellationToken)
+            .ConfigureAwait(false);
+        var output = node!.Outputs.Single();
+        var manifest = LayeredPresentationJson.ParseManifest(await ReadProductPartAsync(root, output).ConfigureAwait(false)).Document!;
+        return (output.ArtifactId, [manifest.Layers[0].LayerIdentitySha256]);
+    }
+
+    private static MeterListener StartPendingSaveObserver(Action<long> observe)
+    {
+        var listener = new MeterListener
+        {
+            InstrumentPublished = static (instrument, subscriber) =>
+            {
+                if (instrument.Meter.Name == CameraAgentWorkloadTelemetry.MeterName &&
+                    instrument.Name == "camera_agent.workload.materialization.pending")
+                    subscriber.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => observe(value));
+        listener.Start();
+        return listener;
     }
 
     private sealed class MaterializationFaultInjector : ICaptureProcessingFaultInjector

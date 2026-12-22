@@ -103,22 +103,14 @@ internal sealed partial class CaptureProcessingPersistence(
         var selected = enabledLayerIdentitySha256.ToArray();
         var lifecycleGate = StorageLifecycleLock.ForRoot(_storageRoot);
         var materializationGate = PresentationMaterializationGates.GetValue(lifecycleGate, static _ => new SemaphoreSlim(1, 1));
-        CameraAgentWorkloadTelemetry.RecordMaterializationPending(1);
+        await WaitForMaterializationAsync(
+            () => new ValueTask(materializationGate.WaitAsync(cancellationToken)), () => materializationGate.Release()).ConfigureAwait(false);
         try
         {
-            await materializationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            CameraAgentWorkloadTelemetry.RecordMaterializationPending(-1);
-        }
-        try
-        {
-            var started = _timeProvider.GetUtcNow();
             var prepared = await PreparePresentationAsync(lifecycleGate, captureId, manifestArtifactId,
                 selected, cancellationToken).ConfigureAwait(false);
             _faultInjector.Inject(CaptureProcessingFaultPoint.BeforePresentationPublicationLease, "gallery-materialization");
-            return await PublishPresentationAsync(lifecycleGate, captureId, prepared, selected, actor, started, cancellationToken)
+            return await PublishPresentationAsync(lifecycleGate, captureId, prepared, selected, actor, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -133,20 +125,14 @@ internal sealed partial class CaptureProcessingPersistence(
         PreparedPresentation prepared,
         IReadOnlyList<string> selected,
         string actor,
-        DateTimeOffset started,
         CancellationToken cancellationToken)
     {
-        CameraAgentWorkloadTelemetry.RecordMaterializationPending(1);
+        await WaitForMaterializationAsync(
+            () => StorageLifecycleLock.WaitAsync(lifecycleGate, "capture-storage", _logger, cancellationToken),
+            lifecycleGate.Release).ConfigureAwait(false);
         try
         {
-            await StorageLifecycleLock.WaitAsync(lifecycleGate, "capture-storage", _logger, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            CameraAgentWorkloadTelemetry.RecordMaterializationPending(-1);
-        }
-        try
-        {
+            var publicationStarted = _timeProvider.GetTimestamp();
             // Retention can run between leases. Recheck the immutable inputs and their exact
             // Silo members before either replaying or publishing the result.
             foreach (var source in prepared.Sources)
@@ -156,12 +142,7 @@ internal sealed partial class CaptureProcessingPersistence(
                     !current.EvidenceJson.AsSpan().SequenceEqual(source.EvidenceJson))
                     throw new InvalidDataException("A retained presentation source changed during materialization.");
 
-                var length = source.Descriptor?.Layout.ByteLength ?? source.ProductManifest!.ByteLength;
-                if (!await Silo.IsReadableMemberBindingAsync(source.ArtifactId, source.OutputIdentitySha256,
-                        length, source.Artifact.ChecksumSha256, cancellationToken).ConfigureAwait(false) ||
-                    !await Silo.IsReadableMemberBindingAsync(source.ArtifactId, SiloArtifactStorage.ProductEvidenceRevision,
-                        source.EvidenceJson.LongLength, SiloHash.Sha256(source.EvidenceJson), cancellationToken).ConfigureAwait(false))
-                    throw new FileNotFoundException("A retained presentation source is no longer readable.");
+                await RequireReadablePresentationMembersAsync(source, cancellationToken).ConfigureAwait(false);
             }
 
             var product = prepared.Product;
@@ -248,8 +229,11 @@ internal sealed partial class CaptureProcessingPersistence(
                 inputs.Count, "CanonicalContext", "operator", null, null, null, null,
                 "cameraagent-operator-v1", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(actor))), false));
             var completed = _timeProvider.GetUtcNow();
+            var duration = prepared.CompositionDuration + _timeProvider.GetElapsedTime(publicationStarted);
             await PersistSiloOutputsAsync(prepared.BaseDescriptor, [durableOutput], [product], nodeId, null, cancellationToken)
                 .ConfigureAwait(false);
+            // Idempotent Silo publication can return a visible group whose members have since expired.
+            await RequireReadablePresentationMembersAsync(durableOutput, cancellationToken).ConfigureAwait(false);
             _faultInjector.Inject(CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit, nodeId);
             await _store.WriteNodeAsync(
                 captureId,
@@ -258,9 +242,9 @@ internal sealed partial class CaptureProcessingPersistence(
                 null,
                 1,
                 null,
-                started,
+                prepared.CompositionStartedUtc,
                 completed,
-                completed - started,
+                duration,
                 ProcessingOutcomeStatus.Produced,
                 inputs,
                 0,
@@ -298,7 +282,9 @@ internal sealed partial class CaptureProcessingPersistence(
         ProcessingArtifact BaseArtifact,
         ProcessingArtifact ManifestArtifact,
         IReadOnlyList<PresentationLayerProductInput> Layers,
-        IReadOnlyList<DurableProcessingOutput> Sources);
+        IReadOnlyList<DurableProcessingOutput> Sources,
+        DateTimeOffset CompositionStartedUtc,
+        TimeSpan CompositionDuration);
 
     private async ValueTask<PreparedPresentation> PreparePresentationAsync(
         StorageLifecycleLock lifecycleGate,
@@ -307,7 +293,9 @@ internal sealed partial class CaptureProcessingPersistence(
         IReadOnlyList<string> enabledLayerIdentitySha256,
         CancellationToken cancellationToken)
     {
-        await lifecycleGate.WaitSharedAsync("capture-storage", _logger, cancellationToken).ConfigureAwait(false);
+        await WaitForMaterializationAsync(
+            () => lifecycleGate.WaitSharedAsync("capture-storage", _logger, cancellationToken),
+            lifecycleGate.ReleaseShared).ConfigureAwait(false);
         try
         {
             var manifestOutput = await RequireOutputAsync(manifestArtifactId, captureId, cancellationToken).ConfigureAwait(false);
@@ -338,6 +326,8 @@ internal sealed partial class CaptureProcessingPersistence(
             }
 
             _faultInjector.Inject(CaptureProcessingFaultPoint.BeforePresentationComposition, "gallery-materialization");
+            var started = _timeProvider.GetUtcNow();
+            var compositionStarted = _timeProvider.GetTimestamp();
             var product = CameraAgentWorkloadTelemetry.MaterializePacked(
                 baseArtifact,
                 manifestArtifact,
@@ -347,12 +337,47 @@ internal sealed partial class CaptureProcessingPersistence(
                 "operator-stack-v1",
                 cancellationToken: cancellationToken);
             return new(product, descriptor, restoredBase.Artifact.Frame, baseOutput.CaptureSequence,
-                baseArtifact, manifestArtifact, layerProducts, sources);
-
+                baseArtifact, manifestArtifact, layerProducts, sources, started,
+                _timeProvider.GetElapsedTime(compositionStarted));
         }
         finally
         {
             lifecycleGate.ReleaseShared();
+        }
+    }
+
+    private async ValueTask RequireReadablePresentationMembersAsync(
+        DurableProcessingOutput output, CancellationToken cancellationToken)
+    {
+        var length = output.Descriptor?.Layout.ByteLength ?? output.ProductManifest!.ByteLength;
+        if (!await Silo.IsReadableMemberBindingAsync(output.ArtifactId, output.OutputIdentitySha256,
+                length, output.Artifact.ChecksumSha256, cancellationToken).ConfigureAwait(false) ||
+            !await Silo.IsReadableMemberBindingAsync(output.ArtifactId, SiloArtifactStorage.ProductEvidenceRevision,
+                output.EvidenceJson.LongLength, SiloHash.Sha256(output.EvidenceJson), cancellationToken).ConfigureAwait(false))
+            throw new FileNotFoundException("A retained presentation member is no longer readable.");
+    }
+
+    private static async ValueTask WaitForMaterializationAsync(Func<ValueTask> wait, Action release)
+    {
+        var acquired = false;
+        CameraAgentWorkloadTelemetry.RecordMaterializationPending(1);
+        try
+        {
+            try
+            {
+                await wait().ConfigureAwait(false);
+                acquired = true;
+            }
+            finally
+            {
+                // Measurement callbacks run synchronously and can throw after a successful wait.
+                CameraAgentWorkloadTelemetry.RecordMaterializationPending(-1);
+            }
+        }
+        catch
+        {
+            if (acquired) release();
+            throw;
         }
     }
 

@@ -181,8 +181,7 @@ internal sealed class CameraAgentArtifactService : ICameraAgentArtifactService, 
         try
         {
             // Raw startup can take the raw-ingress lifecycle lock. Do this before the storage lease.
-            if (_rawIngress is not null)
-                await _rawIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
+            await _rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             ArtifactEvidenceLookup evidence;
             var lifecycle = StorageLifecycleLock.ForRoot(_root);
             await lifecycle.WaitSharedAsync("artifact-read", _logger, cancellationToken).ConfigureAwait(false);

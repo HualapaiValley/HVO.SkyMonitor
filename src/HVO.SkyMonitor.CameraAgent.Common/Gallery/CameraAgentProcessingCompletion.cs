@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Gallery;
 
@@ -25,17 +26,23 @@ public interface ICameraAgentProcessingCompletion
 }
 
 internal sealed class CameraAgentProcessingCompletionReader(
-    SqliteCaptureProcessingStore store) : ICameraAgentProcessingCompletion
+    SqliteCaptureProcessingStore store, IRawCaptureIngress? rawIngress = null) : ICameraAgentProcessingCompletion
 {
-    public ValueTask<CameraAgentProcessingCompletion> ReadAsync(
+    public async ValueTask<CameraAgentProcessingCompletion> ReadAsync(
         Guid captureId,
         int maximumFinished,
         CancellationToken cancellationToken)
-        => store.ReadStandardCompletionAsync(captureId, maximumFinished, cancellationToken);
+    {
+        await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
+        return await store.ReadStandardCompletionAsync(captureId, maximumFinished, cancellationToken).ConfigureAwait(false);
+    }
 
-    public ValueTask<IReadOnlyList<Guid>> ReadFinishedBeforeAsync(
+    public async ValueTask<IReadOnlyList<Guid>> ReadFinishedBeforeAsync(
         Guid captureId,
         int maximum,
         CancellationToken cancellationToken)
-        => store.ReadFinishedStandardBeforeAsync(captureId, maximum, cancellationToken);
+    {
+        await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
+        return await store.ReadFinishedStandardBeforeAsync(captureId, maximum, cancellationToken).ConfigureAwait(false);
+    }
 }
