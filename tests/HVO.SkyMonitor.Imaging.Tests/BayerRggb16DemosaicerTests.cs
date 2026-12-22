@@ -182,7 +182,7 @@ public sealed class BayerRggb16DemosaicerTests
     [TestMethod]
     public void DemosaicToRgb24_CancelsAtTheNextRowAfterDemosaicStarts()
     {
-        const int size = 5;
+        const int size = 35;
         var raw = new byte[size * size * sizeof(ushort)];
         using var cancellation = new CancellationTokenSource();
         var startedRows = new List<int>();
@@ -209,18 +209,24 @@ public sealed class BayerRggb16DemosaicerTests
     [DataRow(BayerPattern.Bggr, "BGGR")]
     [DataRow(BayerPattern.Grbg, "GRBG")]
     [DataRow(BayerPattern.Gbrg, "GBRG")]
-    public void DemosaicToRgb24_MatchesScalarNeighborhoodForSmallFramesAndPaddedRows(BayerPattern pattern, string tile)
+    public void DemosaicToRgb24_MatchesScalarNeighborhoodAcrossVectorBoundariesAndPaddedRows(BayerPattern pattern, string tile)
     {
         int[] paddings = [0, 1, 6];
+        int[] widths = [1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 18, 19, 31, 32, 33, 34, 35, 48, 50, 65];
         for (var height = 1; height <= 7; height++)
         {
-            for (var width = 1; width <= 8; width++)
+            foreach (var width in widths)
             {
                 var packedStride = width * 2;
                 var packed = new byte[height * packedStride];
                 for (var i = 0; i < width * height; i++)
                 {
-                    var sample = (ushort)((1170 + 7919 * i + 31 * i * i) & ushort.MaxValue);
+                    var sample = (i % 7) switch
+                    {
+                        0 => ushort.MinValue,
+                        1 => ushort.MaxValue,
+                        _ => (ushort)((1170 + 7919 * i + 31 * i * i) & ushort.MaxValue)
+                    };
                     BinaryPrimitives.WriteUInt16LittleEndian(packed.AsSpan(i * 2), sample);
                 }
                 var mosaic = Mono16DisplayStretch.Apply(width, height, packed);

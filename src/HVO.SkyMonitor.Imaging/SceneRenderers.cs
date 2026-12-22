@@ -469,6 +469,7 @@ public static class Mono16SceneRenderer
         double transientSkyScale = 1,
         Func<CelestialCatalogObject, double>? stellarScale = null,
         double[]? rates = null,
+        bool packedBayerOutput = false,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -487,15 +488,23 @@ public static class Mono16SceneRenderer
 
         var projection = scene.Request.Projection;
         var skyChannel = options is Mono16SceneRenderOptions ? -1 : transientChannel;
+        var uniformBackground = options.SolarDisks is null &&
+            (options.SkyIllumination is null || options.SkyIllumination.IsUniformNight);
+        var backgroundRate = uniformBackground ? options.BackgroundRate(0, 0, skyChannel) + 0d : 0d;
         for (var y = 0; y < layout.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            for (var x = 0; x < layout.Width; x++)
+            var (first, end) = ActiveColumns(y, layout.Width, projection);
+            var row = rates.AsSpan(y * layout.Width, layout.Width);
+            row[..first].Clear();
+            row[end..].Clear();
+            if (uniformBackground)
             {
-                rates[y * layout.Width + x] = InsideAperture(x, y, projection)
-                    ? options.BackgroundRate(x, y, skyChannel) + options.DiskRate(x, y, skyChannel)
-                    : 0;
+                row[first..end].Fill(backgroundRate);
+                continue;
             }
+            for (var x = first; x < end; x++)
+                row[x] = options.BackgroundRate(x, y, skyChannel) + options.DiskRate(x, y, skyChannel);
         }
         if (options.DeepSkySources is { } deepSkyPreCloud)
         {
@@ -545,18 +554,17 @@ public static class Mono16SceneRenderer
             if (options.StellarExposure is { } stellar)
             {
                 var visits = 0L;
+                var raster = new TemporalPointSpreadRaster.Workspace();
                 foreach (var source in stellar.Sources)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var raster = TemporalPointSpreadRaster.Rasterize(source.Samples, projection,
-                        options.PsfSigmaPixels, options.PsfRadiusPixels,
-                        StellarExposureRenderPlan.Remaining(stellar.Settings, visits),
-                        stellar.Settings.MaximumSparsePixels, cancellationToken);
-                    visits += raster.KernelCellVisits;
-                    stellarCellVisits += raster.KernelCellVisits;
                     var flux = RelativeFlux(source.Source.Source.Magnitude) * options.MagnitudeZeroElectronsPerSecond *
                         (stellarScale?.Invoke(source.Source.Source) ?? 1);
-                    foreach (var pixel in raster.Pixels) rates[pixel.Index] += flux * pixel.AfterTransmission;
+                    var sourceVisits = raster.AddRates(source.Samples, projection, options.PsfSigmaPixels,
+                        options.PsfRadiusPixels, StellarExposureRenderPlan.Remaining(stellar.Settings, visits),
+                        stellar.Settings.MaximumSparsePixels, flux, rates, cancellationToken);
+                    visits += sourceVisits;
+                    stellarCellVisits += sourceVisits;
                     footprints.Add(source.Prediction.Footprint);
                 }
             }
@@ -571,7 +579,8 @@ public static class Mono16SceneRenderer
 
         if (transient is null)
         {
-            RenderSensorPlane(scene, layout, options, rates, cloudEffects, skyChannel, cloudAppliedInCore, cancellationToken);
+            RenderSensorPlane(scene, layout, options, rates, cloudEffects, skyChannel, cloudAppliedInCore,
+                packedBayerOutput, cancellationToken);
         }
         else
         {
@@ -593,6 +602,7 @@ public static class Mono16SceneRenderer
         CloudPixelEffect[]? cloudEffects,
         int skyChannel,
         bool cloudAppliedInCore,
+        bool packedBayerOutput,
         CancellationToken cancellationToken)
     {
         var projection = scene.Request.Projection;
@@ -603,18 +613,24 @@ public static class Mono16SceneRenderer
         var cloudProjector = !requiresCloudEvaluation || cloudEffects is not null
             ? null
             : ProjectorFactory.Create(projection);
+        var response = options switch
+        {
+            Mono16SceneRenderOptions { SensorResponse: { } monoResponse } => monoResponse,
+            BayerRggb16RenderOptions bayerOptions => bayerOptions.SensorResponse,
+            _ => null
+        };
         for (var y = 0; y < layout.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            for (var x = 0; x < layout.Width; x++)
+            var bayerColumnParity = skyChannel - (y & 1);
+            var (first, end) = ActiveColumns(y, layout.Width, projection);
+            var rowStart = y * layout.Width;
+            var row = rates.AsSpan(rowStart, layout.Width);
+            row[..first].Clear();
+            row[end..].Clear();
+            for (var x = first; x < end; x++)
             {
-                var index = y * layout.Width + x;
-                if (!InsideAperture(x, y, projection))
-                {
-                    rates[index] = 0;
-                    continue;
-                }
-
+                var index = rowStart + x;
                 if (requiresCloudEvaluation)
                 {
                     var effect = cloudEffects is null
@@ -625,17 +641,21 @@ public static class Mono16SceneRenderer
 
                 var vignetting = 1 - options.VignettingStrength * projection.NormalizedRadiusSquared(x + 0.5, y + 0.5);
                 var electrons = rates[index] * vignetting * options.ExposureSeconds;
+                if (packedBayerOutput && (x & 1) != bayerColumnParity)
+                {
+                    // This channel does not own the photosite. Consume its draws in sensor order
+                    // without evaluating Gaussian values that cannot affect the packed mosaic.
+                    if (options.ShotNoiseEnabled) random.SkipPoisson(electrons);
+                    if (options.DarkNoiseEnabled) random.SkipPoisson(darkExpected);
+                    random.SkipGaussian();
+                    continue;
+                }
+
                 if (options.ShotNoiseEnabled)
                 {
                     electrons = random.Poisson(electrons);
                 }
                 electrons += options.DarkNoiseEnabled ? random.Poisson(darkExpected) : darkExpected;
-                var response = options switch
-                {
-                    Mono16SceneRenderOptions { SensorResponse: { } monoResponse } => monoResponse,
-                    BayerRggb16RenderOptions bayerOptions => bayerOptions.SensorResponse,
-                    _ => null
-                };
                 if (response is not null)
                 {
                     var collectedCharge = Math.Min(electrons, response.FullWellElectrons);
@@ -934,6 +954,37 @@ public static class Mono16SceneRenderer
     internal static bool InsideAperture(int x, int y, ProjectionContext projection)
         => projection.ContainsSample(x + 0.5, y + 0.5);
 
+    internal static (int First, int End) ActiveColumns(int y, int width, ProjectionContext projection)
+    {
+        var sensorWidth = Math.Min(width, projection.WidthPixels);
+        if (sensorWidth <= 0 || (uint)y >= (uint)projection.HeightPixels) return (0, 0);
+        if (projection.Aperture == ProjectionAperture.Rectangular) return (0, sensorWidth);
+
+        // The circle covers a contiguous interval on each row. Find both edges with the same
+        // sample-center test as the per-pixel path, including fractional projection centers.
+        var nearest = (int)Math.Clamp(Math.Floor(projection.PrincipalPointX), 0, sensorWidth - 1);
+        if (!InsideAperture(nearest, y, projection)) return (0, 0);
+        var lower = 0;
+        var upper = nearest;
+        while (lower < upper)
+        {
+            var middle = lower + (upper - lower) / 2;
+            if (InsideAperture(middle, y, projection)) upper = middle;
+            else lower = middle + 1;
+        }
+        var first = lower;
+
+        lower = nearest + 1;
+        upper = sensorWidth;
+        while (lower < upper)
+        {
+            var middle = lower + (upper - lower) / 2;
+            if (InsideAperture(middle, y, projection)) lower = middle + 1;
+            else upper = middle;
+        }
+        return (first, lower);
+    }
+
     internal static string AppendScenarioVersions(string algorithmVersion, LinearSceneRenderOptions options)
     {
         if (options.SkyIllumination is not null) algorithmVersion += "+" + SolarSkyIllumination.AlgorithmVersion;
@@ -1091,7 +1142,7 @@ public static class BayerRggb16Renderer
         for (var channel = 0; channel < responses.Length; channel++)
         {
             var selected = channel;
-            // Render the full channel in sensor order so every seeded noise draw is preserved.
+            // The noise stream still advances in full sensor order for each channel.
             rates = Mono16SceneRenderer.RenderCore(
                 scene,
                 layout,
@@ -1107,6 +1158,7 @@ public static class BayerRggb16Renderer
                 stellarScale: item => Rgb24CompatibilityRenderer.ColorFactors(item.ColorIndex ?? options.FallbackColorIndex)[selected] *
                     responses[selected],
                 rates: rates,
+                packedBayerOutput: true,
                 cancellationToken: cancellationToken);
             geometry ??= currentGeometry;
             stellarVisits += channelVisits;
@@ -1147,13 +1199,16 @@ public static class BayerRggb16Renderer
         {
             cancellationToken.ThrowIfCancellationRequested();
             // In RGGB, channel = (x & 1) + (y & 1). Only green occurs on both row parities.
-            var firstX = channel - (y & 1);
-            if (firstX is < 0 or > 1) continue;
-            for (var x = firstX; x < layout.Width; x += 2)
+            var parity = channel - (y & 1);
+            if (parity is < 0 or > 1) continue;
+            var (first, end) = transient is null
+                ? Mono16SceneRenderer.ActiveColumns(y, layout.Width, projection)
+                : (0, layout.Width);
+            for (var x = first + ((parity - first) & 1); x < end; x += 2)
             {
                 var index = y * layout.Width + x;
-                if (!Mono16SceneRenderer.InsideAperture(x, y, projection) &&
-                    (transient?.TryGet(index, out var signal) != true || signal.SensorElectrons <= 0))
+                if (transient is not null && !Mono16SceneRenderer.InsideAperture(x, y, projection) &&
+                    (!transient.TryGet(index, out var signal) || signal.SensorElectrons <= 0))
                 {
                     continue;
                 }
@@ -1243,9 +1298,13 @@ internal readonly record struct StoredCodeMapper(
 
 internal sealed class StableRandom
 {
+    private const double GaussianPoissonThreshold = 30;
     private ulong _state;
     private bool _hasGaussian;
     private double _gaussian;
+    private bool _deferredGaussian;
+    private double _deferredRadialUniform;
+    private double _deferredAngleUniform;
 
     public StableRandom(int seed) => _state = unchecked((uint)seed) + 0x9e3779b97f4a7c15UL;
 
@@ -1254,14 +1313,46 @@ internal sealed class StableRandom
         if (_hasGaussian)
         {
             _hasGaussian = false;
-            return _gaussian;
+            return _deferredGaussian
+                ? GaussianRadius(_deferredRadialUniform) * Math.Sin(2 * Math.PI * _deferredAngleUniform)
+                : _gaussian;
         }
 
-        var radius = Math.Sqrt(-2 * Math.Log(Math.Max(double.Epsilon, Uniform())));
+        var radius = GaussianRadius(Uniform());
         var angle = 2 * Math.PI * Uniform();
         _gaussian = radius * Math.Sin(angle);
+        _deferredGaussian = false;
         _hasGaussian = true;
         return radius * Math.Cos(angle);
+    }
+
+    private static double GaussianRadius(double sample) => Math.Sqrt(-2 * Math.Log(Math.Max(double.Epsilon, sample)));
+
+    internal void SkipGaussian()
+    {
+        if (_hasGaussian)
+        {
+            _hasGaussian = false;
+            return;
+        }
+
+        // Keep the sine half available if the following draw belongs to a retained site.
+        _deferredRadialUniform = Uniform();
+        _deferredAngleUniform = Uniform();
+        _deferredGaussian = true;
+        _hasGaussian = true;
+    }
+
+    internal void SkipPoisson(double mean)
+    {
+        if (mean >= GaussianPoissonThreshold)
+        {
+            SkipGaussian();
+        }
+        else
+        {
+            _ = Poisson(mean);
+        }
     }
 
     public double Poisson(double mean)
@@ -1271,7 +1362,7 @@ internal sealed class StableRandom
             return 0;
         }
 
-        if (mean >= 30)
+        if (mean >= GaussianPoissonThreshold)
         {
             return Math.Max(0, Math.Round(mean + Math.Sqrt(mean) * Gaussian()));
         }
