@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -9,7 +10,9 @@ public sealed record RegisteredStackStatus(
     string? CatalogGraphRevisionId,
     bool ScheduleCatalogPinMismatch,
     bool HasPendingScheduleDraft,
-    string? CatalogDraftRevisionId);
+    string? CatalogDraftRevisionId,
+    long? CatalogHistoryRevisionNumber,
+    bool CatalogHistoryIsRollback);
 
 /// <summary>Reads the active runtime and durable selections without activating graphs or schedule revisions.</summary>
 public sealed class RegisteredStackStatusReader
@@ -17,13 +20,16 @@ public sealed class RegisteredStackStatusReader
     private readonly CaptureScheduleRuntimeCoordinator _schedule;
     private readonly SqliteCaptureScheduleStore _schedules;
     private readonly ProcessingGraphOperationsCoordinator _graphs;
+    private readonly Func<IAstrometricCatalogSource?> _catalog;
 
     internal RegisteredStackStatusReader(CaptureScheduleRuntimeCoordinator schedule,
-        SqliteCaptureScheduleStore schedules, ProcessingGraphOperationsCoordinator graphs)
+        SqliteCaptureScheduleStore schedules, ProcessingGraphOperationsCoordinator graphs,
+        Func<IAstrometricCatalogSource?> catalog)
     {
         _schedule = schedule;
         _schedules = schedules;
         _graphs = graphs;
+        _catalog = catalog;
     }
 
     public async ValueTask<RegisteredStackStatus?> ReadAsync(CancellationToken cancellationToken)
@@ -39,14 +45,34 @@ public sealed class RegisteredStackStatusReader
                 : null;
         var graph = await _graphs.ReadRegisteredStackGraphStatusAsync(runtime.Configuration, filePin, cancellationToken)
             .ConfigureAwait(false);
-        if (filePin is null || filePin == CenteredStackPreset.ReadCatalogPin(runtime.Configuration.Pipeline.Steps))
-            return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, false, false, null);
+        if (filePin is null || await MatchesScheduleAsync(runtime.Configuration.Pipeline.Steps, filePin, cancellationToken).ConfigureAwait(false))
+            return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, false, false, null, null, false);
 
-        var durable = await _schedules.ReadInitializedSnapshotAsync(cancellationToken).ConfigureAwait(false);
+        var (durable, history) = await _schedules.ReadCatalogRecoveryStateAsync(cancellationToken).ConfigureAwait(false);
         var pending = durable.PendingRevision;
-        var matchingDraft = pending is not null && CenteredStackPreset.ReadCatalogPin(pending.Profile.ProcessingSteps) == filePin
+        var matchingDraft = pending is not null &&
+            await MatchesRegisteredRevisionAsync(pending, filePin, cancellationToken).ConfigureAwait(false)
             ? pending.RevisionId : null;
-        // Be conservative if an activation crossed the sample: the runtime above still used the old pin.
-        return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, pending is not null, matchingDraft);
+        foreach (var revision in history)
+        {
+            if (revision.RevisionId != durable.ActiveRevision.RevisionId &&
+                await MatchesRegisteredRevisionAsync(revision, filePin, cancellationToken).ConfigureAwait(false))
+                return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, false, null,
+                    revision.RevisionNumber, revision.RevisionNumber < durable.ActiveRevision.RevisionNumber);
+        }
+        return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, pending is not null, matchingDraft, null, false);
+    }
+
+    private async ValueTask<bool> MatchesRegisteredRevisionAsync(CaptureScheduleRevisionSnapshot revision,
+        MeasuredAstrometryCatalogSelection installedPin, CancellationToken cancellationToken) =>
+        revision.Profile.CenteredExposure?.StackPreset == CenteredExposureProfile.RegisteredStack &&
+        await MatchesScheduleAsync(revision.Profile.ProcessingSteps, installedPin, cancellationToken).ConfigureAwait(false);
+
+    private async ValueTask<bool> MatchesScheduleAsync(IReadOnlyList<CaptureProcessingStepConfig> steps,
+        MeasuredAstrometryCatalogSelection installedPin, CancellationToken cancellationToken)
+    {
+        var pins = CenteredStackPreset.ReadCatalogPins(steps).ToArray();
+        return pins.Length != 0 &&
+            await CenteredStackPreset.MatchesCatalogAsync(pins, installedPin, _catalog(), cancellationToken).ConfigureAwait(false);
     }
 }

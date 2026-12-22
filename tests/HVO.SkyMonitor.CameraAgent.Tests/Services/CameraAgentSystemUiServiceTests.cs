@@ -50,6 +50,18 @@ public sealed partial class CameraAgentSystemUiServiceTests
     }
 
     [TestMethod]
+    public async Task Health_IdentifiesCatalogRecoveryRevisionInSignedInProcessingChecks()
+    {
+        const string notice = "In Revision history, choose Review rollback for the revision that pins the installed catalog.";
+        using var fixture = new Fixture();
+        fixture.Report(("registered-stack", new HealthReportEntry(HealthStatus.Degraded, notice, TimeSpan.Zero, null,
+            new Dictionary<string, object> { ["CatalogHistoryRevisionNumber"] = 12L })));
+
+        var view = (await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false)).Value!;
+        Assert.AreEqual($"{notice} The matching row is revision 12.", Check(view, "registered-stack").Detail);
+    }
+
+    [TestMethod]
     public async Task Health_ReportsTheClockCheckUnderAcquisitionAndTheDriftAsAgentMinusNetwork()
     {
         var monitor = new Mock<IClockSyncMonitor>();

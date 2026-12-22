@@ -405,7 +405,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         }
 
         var mismatch = installedPin is not null &&
-            !await CenteredStackPreset.MatchesCatalogAsync(revision.Pipeline.Steps, installedPin,
+            !await CenteredStackPreset.MatchesCatalogAsync(CenteredStackPreset.ReadCatalogPins(revision.Pipeline.Steps), installedPin,
                 _astrometricCatalog?.Invoke(), cancellationToken).ConfigureAwait(false);
         return (null, mismatch ? id : null);
     }

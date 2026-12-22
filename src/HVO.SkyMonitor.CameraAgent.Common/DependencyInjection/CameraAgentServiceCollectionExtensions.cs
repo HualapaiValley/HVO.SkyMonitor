@@ -407,7 +407,8 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton(provider => new RegisteredStackStatusReader(
             provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>(),
             provider.GetRequiredService<SqliteCaptureScheduleStore>(),
-            provider.GetRequiredService<ProcessingGraphOperationsCoordinator>()));
+            provider.GetRequiredService<ProcessingGraphOperationsCoordinator>(),
+            () => provider.GetService<IAstrometricCatalogSource>()));
         services.AddSingleton<ICenteredViewLookup, CenteredViewLookup>();
         services.AddSingleton<ICenteredViewLayerProgressReader, CenteredViewLayerProgressReader>();
         services.AddSingleton<CenteredViewSourceLayers>();

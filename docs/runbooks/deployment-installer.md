@@ -2716,10 +2716,14 @@ pending draft while the active schedule keeps its existing pin. In
 the installed catalog, including a draft saved by an operator. Confirm that
 it preserves your intended capture settings, then activate it. Reconcile a
 pending draft that pins a different catalog before applying it. If no draft
-is pending, use **Revision history → Review apply** on the revision that pins
-the installed catalog. For an earlier revision, use **Review rollback**.
-Restoring the catalog already pinned by the active schedule requires no
-schedule activation.
+is pending, the signed-in **Registered stack** check identifies the matching
+revision if it is among the newest 20 shown in **Revision history**. Use
+**Review apply** for that row or **Review rollback** if it predates the active
+revision. If the history has no matching row, restore the catalog pinned by the
+active schedule. Use `hvo-sky-install catalog rollback --instance-id <uuid>`
+if that catalog is the previous selection, or `catalog select` to restore its
+version. Restoring the active schedule's catalog takes effect without a schedule
+activation.
 
 A named processing graph can retain a separate astrometry pin, including a
 `configured-basic` revision selected by rollback. After resolving the schedule

@@ -23,8 +23,8 @@ namespace HVO.SkyMonitor.CameraAgent.Services;
 
 /// <summary>
 /// Read projections for the System pages: registered health checks, host process facts, the running software and
-/// installed catalog, and the durable control receipts. Every value is mapped to a fixed label or a number; no
-/// health-check description or data, filesystem path, actor identifier or idempotency key leaves this service.
+/// installed catalog, and the durable control receipts. The registered-stack check can supply bounded
+/// operator guidance and the schedule revision number it refers to.
 /// </summary>
 internal interface ICameraAgentSystemUiService
 {
@@ -480,6 +480,12 @@ internal sealed class CameraAgentSystemUiService(
             };
         var detail = name == "registered-stack" && state == SystemCheckState.Degraded && entry.Exception is null
             ? entry.Description : null;
+        if (detail is not null &&
+            entry.Data.TryGetValue(HealthChecks.RegisteredStackHealthCheck.HistoryRevisionNumberKey, out var value) &&
+            value is long revisionNumber)
+        {
+            detail = $"{detail} The matching row is revision {revisionNumber}.";
+        }
         return new SystemHealthCheck(name, label, scope, state, entry.Duration, href, detail);
     }
 

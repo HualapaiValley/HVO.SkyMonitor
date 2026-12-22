@@ -29,9 +29,13 @@ catalog. CameraAgent can stage a schedule draft with the new pin while the
 active schedule and retained captures keep their original pins. In
 **Operations → Health & diagnostics**, check **Registered stack**. Review and
 apply a matching pending draft in **Operations → Schedule**, including a
-draft saved by an operator. If no draft is pending, open **Revision history**
-and choose **Review apply** on the revision that pins the installed catalog.
-For an earlier revision, use **Review rollback**.
+draft saved by an operator. With no pending draft, **Registered stack** in the
+signed-in health view identifies a matching revision if it is among the newest
+20 shown in **Revision history**. Choose **Review apply** for that row or
+**Review rollback** if it predates the active revision. If the history has no
+matching row, restore the catalog pinned by the active schedule with
+`hvo-sky-install catalog rollback` when it is the previous selection, or use
+`catalog select` to restore its version.
 
 A named graph can retain its own immutable astrometry pin, including a
 `configured-basic` revision selected by rollback. After applying the schedule

@@ -10,6 +10,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 internal static class CenteredStackPreset
 {
     internal const double CatalogMagnitude = 5;
+    private const string PresetSolverId = "StackAstrometry";
     private static readonly CaptureProcessingPublicationPolicy Durable = new(CaptureProcessingPersistenceMode.DurableLocal);
 
     internal static async ValueTask<CameraModuleConfig> BindAsync(
@@ -40,7 +41,7 @@ internal static class CenteredStackPreset
         // ExposureMeasurementGraphPlan supplies the fixed measurement and independent prediction.
         steps.Add(new("MeasuredStellarAssociations", "StackAssociations", DependsOn: ["$raw"],
             Required: false, Publication: Durable));
-        steps.Add(new("MeasuredAstrometry", "StackAstrometry", DependsOn: ["StackAssociations"],
+        steps.Add(new("MeasuredAstrometry", PresetSolverId, DependsOn: ["StackAssociations"],
             Required: false, Publication: Durable, Options: JsonSerializer.SerializeToElement(new MeasuredAstrometryCaptureOptions
             {
                 CaptureStride = 1,
@@ -50,22 +51,24 @@ internal static class CenteredStackPreset
         return configuration with { Pipeline = configuration.Pipeline with { Steps = steps.ToArray() } };
     }
 
-    internal static MeasuredAstrometryCatalogSelection? ReadCatalogPin(IReadOnlyList<CaptureProcessingStepConfig> steps)
-    {
-        var step = steps.FirstOrDefault(static step => IsAstrometryStep(step) &&
-            string.Equals(step.Id, "StackAstrometry", StringComparison.OrdinalIgnoreCase));
-        return step is null ? null : ReadCatalogPin(step);
-    }
+    // The bootstrap file is bound by this preset, which appends the installed catalog's pin.
+    internal static MeasuredAstrometryCatalogSelection? ReadCatalogPin(IReadOnlyList<CaptureProcessingStepConfig> steps) =>
+        steps.Where(static step => IsAstrometryStep(step) &&
+                string.Equals(step.Id, PresetSolverId, StringComparison.OrdinalIgnoreCase))
+            .Select(ReadSolverPin).FirstOrDefault();
 
-    // Custom graphs may rename the node or already store the expanded exposure alias.
-    internal static async ValueTask<bool> MatchesCatalogAsync(IReadOnlyList<CaptureProcessingStepConfig> steps,
+    // Node IDs are operator-defined. The runtime selects the solver implementation by alias.
+    internal static IEnumerable<MeasuredAstrometryCatalogSelection> ReadCatalogPins(IReadOnlyList<CaptureProcessingStepConfig> steps) =>
+        steps.Where(IsAstrometryStep)
+            .Select(ReadSolverPin)
+            .OfType<MeasuredAstrometryCatalogSelection>();
+
+    internal static async ValueTask<bool> MatchesCatalogAsync(IEnumerable<MeasuredAstrometryCatalogSelection> pins,
         MeasuredAstrometryCatalogSelection installedPin, IAstrometricCatalogSource? catalog, CancellationToken cancellationToken)
     {
-        var solvers = steps.Where(IsAstrometryStep).ToArray();
-        if (solvers.Length == 0) return false;
-        foreach (var solver in solvers)
+        foreach (var pin in pins)
         {
-            if (ReadCatalogPin(solver) is not { } pin || pin.CatalogIdentitySha256 != installedPin.CatalogIdentitySha256)
+            if (pin.CatalogIdentitySha256 != installedPin.CatalogIdentitySha256)
                 return false;
             if (pin == installedPin) continue;
             // A named graph may request a different subset of the same installed package.
@@ -86,7 +89,7 @@ internal static class CenteredStackPreset
         (string.Equals(step.Type, MeasuredAstrometryCaptureProcessingStep.Alias, StringComparison.OrdinalIgnoreCase) ||
          string.Equals(step.Type, ExposureAstrometryCaptureProcessingStep.CenteredAlias, StringComparison.OrdinalIgnoreCase));
 
-    private static MeasuredAstrometryCatalogSelection? ReadCatalogPin(CaptureProcessingStepConfig step) =>
+    private static MeasuredAstrometryCatalogSelection? ReadSolverPin(CaptureProcessingStepConfig step) =>
         ((ExposureAstrometryCaptureOptions)CaptureProcessingPipelineFactory.CreateOptionsInstance(
             step.Options, typeof(ExposureAstrometryCaptureOptions))).CatalogSelection;
 

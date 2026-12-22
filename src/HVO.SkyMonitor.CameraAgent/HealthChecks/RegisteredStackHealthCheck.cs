@@ -7,6 +7,8 @@ namespace HVO.SkyMonitor.CameraAgent.HealthChecks;
 /// <summary>Reports operator actions required by a registered-stack profile.</summary>
 internal sealed class RegisteredStackHealthCheck(RegisteredStackStatusReader statusReader) : IHealthCheck
 {
+    internal const string HistoryRevisionNumberKey = "CatalogHistoryRevisionNumber";
+
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The anonymous health boundary never discloses persistence exceptions.")]
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
@@ -45,9 +47,16 @@ internal sealed class RegisteredStackHealthCheck(RegisteredStackStatusReader sta
             {
                 notices.Add("In Operations → Schedule, reconcile the pending draft with the installed catalog before activating it, or restore the catalog pinned by the active schedule.");
             }
+            else if (status.CatalogHistoryRevisionNumber is { } historyRevisionNumber)
+            {
+                var action = status.CatalogHistoryIsRollback ? "Review rollback" : "Review apply";
+                notices.Add($"In Operations → Schedule → Revision history, choose {action} for the revision that pins the installed catalog.");
+                // The detailed anonymous health response omits this check's data.
+                data[HistoryRevisionNumberKey] = historyRevisionNumber;
+            }
             else
             {
-                notices.Add("In Operations → Schedule → Revision history, choose Review apply (or Review rollback for an earlier revision) for the revision that pins the installed catalog, or restore the catalog pinned by the active schedule.");
+                notices.Add("Restore the catalog pinned by the active schedule. Run hvo-sky-install catalog rollback if that catalog is the previous selection, or use catalog select to restore its version.");
             }
         }
 

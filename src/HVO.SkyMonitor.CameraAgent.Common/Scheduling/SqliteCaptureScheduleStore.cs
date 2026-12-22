@@ -400,28 +400,34 @@ public sealed class SqliteCaptureScheduleStore(
     {
         _ = await _rawCaptureIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        return await ReadInitializedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginRead(connection);
+        var snapshot = await ReadRequiredSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return snapshot;
     }
 
     // The owner initializes this journal before publishing the schedule runtime. A health probe must
     // never join operational initialization, acquire a lifecycle lease, or checkpoint the journal.
-    internal async Task<CaptureScheduleStoreSnapshot> ReadInitializedSnapshotAsync(CancellationToken cancellationToken)
+    internal async Task<(CaptureScheduleStoreSnapshot Snapshot, IReadOnlyList<CaptureScheduleRevisionSnapshot> History)>
+        ReadCatalogRecoveryStateAsync(CancellationToken cancellationToken)
     {
         var settings = new SqliteConnectionStringBuilder(_connectionString) { Mode = SqliteOpenMode.ReadOnly };
         using var connection = new SqliteConnection(settings.ToString());
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        return await ReadInitializedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginRead(connection);
+        var snapshot = await ReadRequiredSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        var history = snapshot.PendingRevision is null
+            ? await ReadHistoryAsync(connection, transaction, CaptureScheduleRuntimeCoordinator.OperatorHistoryCount,
+                cancellationToken).ConfigureAwait(false)
+            : [];
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return (snapshot, history);
     }
 
-    private static async Task<CaptureScheduleStoreSnapshot> ReadInitializedSnapshotAsync(
-        SqliteConnection connection, CancellationToken cancellationToken)
-    {
-        using var transaction = BeginRead(connection);
-        var snapshot = await ReadSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+    private static async Task<CaptureScheduleStoreSnapshot> ReadRequiredSnapshotAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+        => await ReadSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Capture schedule state has not been initialized.");
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return snapshot;
-    }
 
     /// <summary>The original action and target of a revision command; payload matching remains the mutation's job.</summary>
     internal async Task<(bool Rollback, string RevisionId)?> FindRevisionCommandAsync(
@@ -522,8 +528,7 @@ public sealed class SqliteCaptureScheduleStore(
         {
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = BeginRead(connection);
-            var snapshot = await ReadSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("Capture schedule state has not been initialized.");
+            var snapshot = await ReadRequiredSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             var history = await ReadHistoryAsync(
                 connection, transaction, historyCount, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
