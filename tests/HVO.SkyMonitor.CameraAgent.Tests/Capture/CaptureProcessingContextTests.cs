@@ -5,6 +5,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.Astronomy;
 using Microsoft.Extensions.Logging.Abstractions;
 using HVO.SkyMonitor.Processing;
+using System.Text.Json;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Capture;
 
@@ -15,6 +16,30 @@ public sealed class CaptureProcessingContextTests
 {
     private static CameraAgentRecipeExecutionAdapter Adapter { get; } =
         new(new ProcessingRecipeExecutor());
+
+    [TestMethod]
+    public async Task PresentationSceneReusesValidatedBytesAndRejectsMutation()
+    {
+        var visible = await ProjectedSceneStagingStoreTests.CreateSceneAsync(
+            new DateTimeOffset(2026, 1, 15, 8, 0, 0, TimeSpan.Zero), 10).ConfigureAwait(false);
+        var source = new ProjectedSceneSource(Guid.NewGuid(), Guid.NewGuid(), new string('A', 64));
+        var scene = ProjectedSceneJson.Create(ProjectedSceneKind.Predicted, visible,
+            ProjectedSceneImageTransformV1.Identity(64, 64), source,
+            visible.Request.ProjectionVersion, visible.Request.ProjectionVersion);
+        var payload = ProjectedSceneJson.Serialize(scene);
+        var product = new ProcessingProduct(FrameArtifactRole.Metadata, "projected-scene", scene.SceneIdentitySha256,
+            "application/vnd.hvo.projected-scene+json", null, payload, ProcessingIdentity.ComputePayloadSha256(payload),
+            BuiltInProcessingRecipes.CreateExecutionIdentity(BuiltInProcessingRecipes.ProjectedScene,
+                JsonSerializer.SerializeToElement(new Dictionary<string, string>()), ProcessingInputSelector.Raw()),
+            [], [source.ArtifactId], TimeSpan.Zero, new("rig", "orientation", "calibration", "mask", "sensor", "setpoint", "profile"));
+        var context = new CaptureProcessingContext(CreateConfig(), CreateSubmission(CreateFrame([1, 2, 3, 4])));
+        var parsed = context.ReadPresentationScene(product);
+        Assert.AreEqual(scene.SceneIdentitySha256, parsed.SceneIdentitySha256);
+        Assert.AreSame(parsed, context.ReadPresentationScene(product));
+
+        payload[0] = (byte)'[';
+        Assert.ThrowsExactly<InvalidDataException>(() => context.ReadPresentationScene(product));
+    }
 
     [TestMethod]
     public void PublicConstructor_PreservesOriginalThreeParameterClrSignature()

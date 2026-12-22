@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
@@ -39,6 +40,7 @@ public sealed partial class ProjectedSceneStagingStoreTests
             Assert.IsNotNull(recovered);
             Assert.AreEqual(identity, recovered.StageIdentitySha256);
             Assert.AreEqual(stagedPixel, recovered.Objects[0].Pixel);
+            await AssertPreviousCanonicalStageAsync(root, recovered).ConfigureAwait(false);
         }
         finally
         {
@@ -81,6 +83,7 @@ public sealed partial class ProjectedSceneStagingStoreTests
             var bound = staged.Bind(source, ProjectedSceneKind.Predicted);
             Assert.AreEqual(ProjectedSceneV1.ResolvedFootprintSchemaVersion, bound.SchemaVersion);
             Assert.AreEqual(expected, JsonSerializer.Serialize(bound.ResolvedFootprints));
+            await AssertPreviousCanonicalStageAsync(root, staged).ConfigureAwait(false);
 
             // A stage without resolved footprints keeps binding the released v1 scene.
             var plainStaged = await restarted.ReadAsync(new string('2', 64), CancellationToken.None).ConfigureAwait(false);
@@ -759,6 +762,19 @@ public sealed partial class ProjectedSceneStagingStoreTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    private static async Task AssertPreviousCanonicalStageAsync(string root, StagedProjectedSceneDocument staged)
+    {
+        var previousOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var previousIdentity = CaptureContractJson.ComputeCanonicalJsonSha256(JsonSerializer.SerializeToElement(
+            staged with { StageIdentitySha256 = string.Empty }, previousOptions));
+        Assert.AreEqual(previousIdentity, staged.StageIdentitySha256);
+        var previousBytes = JsonSerializer.SerializeToUtf8Bytes(
+            CaptureContractJson.Canonicalize(JsonSerializer.SerializeToElement(staged, previousOptions)));
+        var path = Path.Combine(root, "staging", "projected-scenes", $"{staged.StageKey}.json");
+        var actualBytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+        CollectionAssert.AreEqual(previousBytes, actualBytes);
     }
 
     private static ProjectedSceneStagingStore CreateStore(

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Telemetry;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.Processing;
@@ -31,6 +32,7 @@ public sealed class CaptureProcessingContext
     private readonly List<DurableProcessingNodeInput> _currentInputs = [];
     private readonly Func<CancellationToken, ValueTask<CaptureResult>>? _rawFrameLoader;
     private bool _rawFrameLoaded;
+    private (ProcessingProduct Product, string PayloadSha256, ProjectedSceneV1 Scene)? _presentationScene;
 
     public CaptureProcessingContext(
         CameraModuleConfig config,
@@ -76,6 +78,21 @@ public sealed class CaptureProcessingContext
     public ProcessingExecutionContext? ProcessingExecution { get; }
 
     public ReconstructionDescriptor? ReconstructionDescriptor => RawCapture?.Manifest.Descriptor;
+
+    internal ProjectedSceneV1 ReadPresentationScene(ProcessingProduct product)
+    {
+        // Presentation consumers share this context for one capture. Check the current bytes
+        // before reuse because the backing memory need not be immutable.
+        var payloadSha256 = ProcessingIdentity.ComputePayloadSha256(product.Payload);
+        if (_presentationScene is { } cached && ReferenceEquals(cached.Product, product) &&
+            string.Equals(cached.PayloadSha256, payloadSha256, StringComparison.Ordinal))
+            return cached.Scene;
+
+        var scene = ProjectedSceneJson.Parse(product.Payload).Scene
+            ?? throw new InvalidDataException("The projected-scene dependency is invalid.");
+        _presentationScene = (product, payloadSha256, scene);
+        return scene;
+    }
 
     internal async ValueTask EnsureRawFrameAsync(CancellationToken cancellationToken)
     {

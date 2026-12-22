@@ -59,8 +59,7 @@ internal sealed class FrameFactsPresentationCaptureProcessingStep(
             ?? throw new InvalidOperationException("Environment presentation requires a reconstruction descriptor.");
         var dependencyProducts = context.GetDependencyProducts();
         var sceneProduct = dependencyProducts.Single(product => ProjectedSceneV1.IsSupportedSchemaVersion(product.SchemaVersion));
-        var scene = ProjectedSceneJson.Parse(sceneProduct.Payload).Scene
-            ?? throw new InvalidDataException("The projected-scene dependency is invalid.");
+        var scene = context.ReadPresentationScene(sceneProduct);
         var previewProduct = dependencyProducts.Single(product => product.Role == FrameArtifactRole.Preview);
         var stackProduct = ResolveStackProduct(context, previewProduct) ?? throw new InvalidDataException(
             "Environment presentation requires combined-preview stack lineage.");

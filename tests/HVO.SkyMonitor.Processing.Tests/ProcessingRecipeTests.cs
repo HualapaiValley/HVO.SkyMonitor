@@ -1010,7 +1010,7 @@ public sealed class ProcessingRecipeTests
     {
         var input = CreateArtifact(FrameArtifactRole.Raw, "source", CameraPixelFormat.Mono16, 1, 1, [1, 0]);
         var other = input with { ArtifactId = Guid.NewGuid(), Variant = "other" };
-        var payload = Encoding.UTF8.GetBytes("{\"a\":[{\"b\":1}]}");
+        var payload = Encoding.UTF8.GetBytes("{\"a\":[{\"b\":1,\"c\":\"\\u003C\"}]}");
         var identity = ProcessingIdentity.ComputePayloadSha256(payload);
         var validCanonical = new ProcessingAuxiliaryInput(
             "context", ProcessingAuxiliaryInputKind.CanonicalJson,
@@ -1019,8 +1019,9 @@ public sealed class ProcessingRecipeTests
             "artifact", ProcessingAuxiliaryInputKind.Artifact,
             ProcessingInputSelector.Raw("other"), ArtifactId: other.ArtifactId);
         var invalidJson = Encoding.UTF8.GetBytes("{");
-        var duplicateJson = Encoding.UTF8.GetBytes("{\"a\":1,\"A\":2}");
+        var duplicateJson = Encoding.UTF8.GetBytes("{\"a\":[{\"A\":1,\"B\":2,\"a\":3}]}");
         var noncanonicalJson = Encoding.UTF8.GetBytes("{ \"a\": 1 }");
+        var wrongOrder = Encoding.UTF8.GetBytes("{\"a\":[{\"b\":1,\"a\":2}]}");
         var invalidAuxiliaryCases = new IReadOnlyList<ProcessingAuxiliaryInput>[]
         {
             Enumerable.Range(0, 33).Select(index => validCanonical with { Name = $"context-{index}" }).ToArray(),
@@ -1058,6 +1059,11 @@ public sealed class ProcessingRecipeTests
                 {
                     IdentitySha256 = ProcessingIdentity.ComputePayloadSha256(noncanonicalJson),
                     Payload = noncanonicalJson
+                }],
+            [validCanonical with
+                {
+                    IdentitySha256 = ProcessingIdentity.ComputePayloadSha256(wrongOrder),
+                    Payload = wrongOrder
                 }],
             [validCanonical with { Kind = (ProcessingAuxiliaryInputKind)999 }]
         };
