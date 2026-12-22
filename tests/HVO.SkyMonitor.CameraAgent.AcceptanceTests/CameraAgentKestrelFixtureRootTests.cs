@@ -1,0 +1,57 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Text;
+using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
+
+namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests;
+
+/// <summary>#2581: a long TMPDIR must not push the fixture's recovery socket past the Linux sun_path limit.</summary>
+[TestClass]
+[TestCategory("Unit")]
+[SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
+public sealed class CameraAgentKestrelFixtureRootTests
+{
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [DataRow(4, null, "hvo-cameraagent-browser-")]
+    [DataRow(30, null, "hvo-cameraagent-browser-")]
+    [DataRow(31, null, "iv-")]
+    [DataRow(51, null, "iv-")]
+    [DataRow(52, "/tmp", "iv-")]
+    [DataRow(200, "/tmp", "iv-")]
+    public void DefaultRootStaysInTheTemporaryDirectoryUntilTheSocketCannotFit(int length, string? expectedParent, string prefix)
+    {
+        var temporary = "/" + new string('t', length - 1);
+
+        var root = CameraAgentKestrelFixture.ChooseRoot(null, temporary, temporary);
+        var requested = CameraAgentKestrelFixture.ChooseRoot(temporary + "/", temporary, temporary);
+
+        AssertRoot(root, expectedParent ?? temporary, prefix);
+        AssertRoot(requested, expectedParent ?? temporary, "iv-");
+        Assert.AreNotEqual(root, CameraAgentKestrelFixture.ChooseRoot(null, temporary, temporary), "Every fixture owns its root.");
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public void TheLimitCountsEncodedBytes()
+    {
+        var temporary = "/" + new string('\u00e9', 40);
+        AssertRoot(CameraAgentKestrelFixture.ChooseRoot(null, temporary, temporary), "/tmp", "iv-");
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public void ADirectoryTheCallerChoseIsNeverReplaced()
+    {
+        var evidence = "/" + new string('e', 90);
+        Assert.AreEqual(evidence, Path.GetDirectoryName(CameraAgentKestrelFixture.ChooseRoot(evidence, "/short", "/short")));
+    }
+
+    private static void AssertRoot(string root, string parent, string prefix)
+    {
+        Assert.AreEqual(parent, Path.GetDirectoryName(root));
+        StringAssert.StartsWith(Path.GetFileName(root), prefix, StringComparison.Ordinal);
+        Assert.IsLessThanOrEqualTo(CameraAgentKestrelFixture.MaximumSocketPathBytes,
+            Encoding.UTF8.GetByteCount(root + "/identity/owner.sock"));
+        _ = new System.Net.Sockets.UnixDomainSocketEndPoint(root + "/identity/owner.sock");
+    }
+}

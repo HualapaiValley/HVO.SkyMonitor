@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Concurrency;
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
@@ -146,7 +147,7 @@ internal sealed class ProjectedSceneStagingStore :
     private readonly ProjectedSceneStageLifecycleCoordinator _lifecycle;
     internal ProjectedSceneStageLifecycleCoordinator Lifecycle => _lifecycle;
     private readonly Func<CancellationToken, ValueTask>? _beforeNonLinuxPublish;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly DrainingGate _gate = new(nameof(ProjectedSceneStagingStore));
 
     public ProjectedSceneStagingStore(
         IOptions<CameraAgentHostOptions> options,
@@ -1195,5 +1196,6 @@ internal sealed class ProjectedSceneStagingStore :
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
+    // A reconciliation pass or capture can still be running when the container disposes this store.
     public void Dispose() => _gate.Dispose();
 }

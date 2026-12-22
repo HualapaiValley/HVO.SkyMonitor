@@ -1883,6 +1883,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await VisibleAsync(page.GetByText(first.BundleId!, new() { Exact = true }).First).ConfigureAwait(false);
         var activeBundle = page.Locator("#calibration-active-bundle");
         Assert.AreEqual(first.BundleId, (await activeBundle.InnerTextAsync().ConfigureAwait(false)).Trim());
+        await AssertTableLabelsContainedAsync(page, ".operations-content", "Calibration", TestContext).ConfigureAwait(false);
         var acquireDialog = page.Locator("dialog:has(#calibration-acquire-heading)");
         await OpenDialogAsync(page.Locator("#start-calibration-acquisition"), acquireDialog).ConfigureAwait(false);
         Assert.IsEmpty(browserErrors, string.Join(Environment.NewLine, browserErrors));
@@ -2861,6 +2862,33 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         {
             await response.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// A hidden header label must be positioned by its table scroller, or it widens a narrow page. Leaves the page at
+    /// 1440x900.
+    /// </summary>
+    internal static async Task AssertTableLabelsContainedAsync(IPage page, string section, string name, TestContext output)
+    {
+        foreach (var viewport in ResponsiveViewports)
+        {
+            await page.SetViewportSizeAsync(viewport.Width, viewport.Height).ConfigureAwait(false);
+            await VisibleAsync(page.Locator($"{section} .ops-table-wrap tbody tr").First).ConfigureAwait(false);
+            var measured = await page.EvaluateAsync<int[]>("""
+                section => {
+                  const labels = [...document.querySelectorAll(`${section} .ops-table-wrap th .visually-hidden`)];
+                  const escaped = labels.filter(label => !label.closest('.ops-table-wrap').contains(label.offsetParent));
+                  return [labels.length, escaped.length,
+                    document.documentElement.scrollWidth - document.documentElement.clientWidth];
+                }
+                """, section).ConfigureAwait(false);
+            var description = $"{name} {viewport.Width}x{viewport.Height}";
+            output.WriteLine($"{description} labels={measured[0]} escaped={measured[1]} overflow={measured[2]}px");
+            Assert.IsGreaterThan(0, measured[0], $"{description} has no hidden table label to check.");
+            Assert.AreEqual(0, measured[1], $"{description} has a hidden label outside its table scroller.");
+            Assert.AreEqual(0, measured[2], $"{description} overflow");
+        }
+        await page.SetViewportSizeAsync(1440, 900).ConfigureAwait(false);
     }
 
     private static async Task AssertSystemNavigationAsync(IPage page)

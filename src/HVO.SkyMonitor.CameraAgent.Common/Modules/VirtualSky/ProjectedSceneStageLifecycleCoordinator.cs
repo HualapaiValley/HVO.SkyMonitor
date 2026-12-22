@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using System.Threading.Channels;
+using HVO.SkyMonitor.CameraAgent.Common.Concurrency;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 
 public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timeProvider = null) : IDisposable
 {
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly DrainingGate _gate = new(nameof(ProjectedSceneStageLifecycleCoordinator));
     private readonly ProjectedScenePendingRegistrations _pending = new();
     private long _gateHoldTicks;
 
@@ -64,7 +65,8 @@ public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timePr
     internal async ValueTask ResolvePendingAsync(string stageKey)
     {
         var started = _timeProvider.GetTimestamp();
-        await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        // Registrations are in memory only, so none is left to resolve once the host has disposed this.
+        if (!await _gate.TryWaitAsync(CancellationToken.None).ConfigureAwait(false)) return;
         RecordAcquired();
         try
         {
@@ -93,6 +95,7 @@ public sealed class ProjectedSceneStageLifecycleCoordinator(TimeProvider? timePr
         }
     }
 
+    // The reconciliation service holds a lease for a whole pass, which can outlive the host's shutdown deadline.
     public void Dispose() => _gate.Dispose();
 
     private readonly Channel<bool> _reconciliationWake = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)

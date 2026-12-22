@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Data;
@@ -78,10 +79,41 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
     /// <summary>The operator settings file the host loads, as an installer deployment loads its own.</summary>
     internal string SettingsFilePath => Path.Combine(_root, DeploymentLocalSettings.FileName);
 
-    internal string RecoverySocketPath => Path.Combine(
-        _root,
-        "identity",
-        OwnerRecoveryTransport.SocketFileName);
+    internal string RecoverySocketPath => SocketPath(_root);
+
+    /// <summary>The bytes Linux accepts for a filesystem socket address: sun_path is 108 with its terminator.</summary>
+    internal const int MaximumSocketPathBytes = 107;
+
+    private static string SocketPath(string root)
+        => Path.Combine(root, "identity", OwnerRecoveryTransport.SocketFileName);
+
+    /// <summary>
+    /// Chooses a unique root whose recovery socket fits the platform limit. A long default temporary directory first
+    /// gets a shorter root name, and then a root under /tmp. A directory the caller chose is never replaced.
+    /// </summary>
+    internal static string ChooseRoot(string? scratchRoot, string defaultRoot, string temporaryPath)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var root = Path.Combine(scratchRoot ?? defaultRoot,
+            scratchRoot is null ? $"hvo-cameraagent-browser-{id}" : $"iv-{id}");
+        if (OperatingSystem.IsWindows() || Fits(root)) return root;
+        root = Path.Combine(scratchRoot ?? defaultRoot, $"iv-{id}");
+        var callerChosen = scratchRoot is not null && !string.Equals(
+            Path.TrimEndingDirectorySeparator(scratchRoot), Path.TrimEndingDirectorySeparator(temporaryPath),
+            StringComparison.Ordinal);
+        return callerChosen || Fits(root) ? root : Path.Combine("/tmp", $"iv-{id}");
+
+        static bool Fits(string candidate) => Encoding.UTF8.GetByteCount(SocketPath(candidate)) <= MaximumSocketPathBytes;
+    }
+
+    // The fallback parent is shared, so only this user may enter the root.
+    private static void CreatePrivateDirectory(string root)
+    {
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(root);
+        else
+            Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
 
     internal IServiceProvider Services => (_factory
         ?? throw new InvalidOperationException("The Kestrel fixture is not running.")).Services;
@@ -106,9 +138,8 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         var temporaryRoot = useCalibrationLibrary && Directory.Exists("/dev/shm")
             ? "/dev/shm"
             : Path.GetTempPath();
-        var rootName = scratchRoot is null ? $"hvo-cameraagent-browser-{Guid.NewGuid():N}" : $"iv-{Guid.NewGuid():N}";
-        var root = Path.Combine(scratchRoot ?? temporaryRoot, rootName);
-        Directory.CreateDirectory(root);
+        var root = ChooseRoot(scratchRoot, temporaryRoot, Path.GetTempPath());
+        CreatePrivateDirectory(root);
         CameraAgentKestrelFixture? fixture = null;
         CatalogFixtureInstallation? catalog = null;
         try
