@@ -125,6 +125,8 @@ internal sealed partial class SqliteCenteredViews
     {
         ArgumentOutOfRangeException.ThrowIfEqual(referenceCaptureId, Guid.Empty);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var siloRead = silo is null ? null : TryEnterSiloRead(cancellationToken);
+        if (silo is not null && siloRead is null) return [];
         using var command = streamId is null
             ? CreateCommand(connection, null, ArchiveBasesByReferenceSql, ("$reference", referenceCaptureId))
             : CreateCommand(connection, null, ArchiveBasesByStreamAndReferenceSql, ("$stream", streamId), ("$reference", referenceCaptureId));
@@ -139,7 +141,7 @@ internal sealed partial class SqliteCenteredViews
             var initialVisible = true;
             if (silo is not null)
             {
-                if (!silo.BindingVerified) continue;
+                if (!silo.AuthorityVerified) continue;
                 var visible = await silo.Index.ReadVisibleViewRevisionsAsync(viewBase.BaseId, cancellationToken).ConfigureAwait(false);
                 if (visible.Count == 0) continue;
                 initialVisible = visible.Contains(initial);
@@ -157,6 +159,7 @@ internal sealed partial class SqliteCenteredViews
                 }
                 if (latest is null) continue;
                 live = await silo.Index.ReadLastVisibleLiveRevisionAsync(viewBase.BaseId, cancellationToken).ConfigureAwait(false);
+                if (!silo.AuthorityVerified) continue;
             }
             values.Add(new(viewBase, initial, latest, live) { InitialRevisionVisible = initialVisible });
         }
@@ -170,11 +173,13 @@ internal sealed partial class SqliteCenteredViews
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         var view = await ReadExactAsync(connection, null, baseId, revisionId, cancellationToken).ConfigureAwait(false);
         if (silo is null || view is null) return view;
-        if (!silo.BindingVerified ||
-            await silo.Index.ReadPublicationAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false) is not { ReachedP4: true })
+        using var operation = TryEnterSiloRead(cancellationToken);
+        if (operation is null ||
+            await silo.Index.ReadPublicationAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false) is not { ReachedP4: true } ||
+            !silo.AuthorityVerified)
             return null;
 
-        var reopened = await silo.Catalog.ReopenAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false);
+        var reopened = await silo.Catalog.ReopenAsync(baseId, revisionId, cancellationToken, operation).ConfigureAwait(false);
         if (!reopened.Reopenable)
         {
             var blocking = reopened.Blocking.ToArray();
@@ -190,7 +195,7 @@ internal sealed partial class SqliteCenteredViews
                 (reopened.ClosedOutcome == SiloDisposition.PolicyExpired || reopened.ClosedOutcome is null && blocking.Length > 0) &&
                 blocking.All(static item => item.Disposition == SiloDisposition.PolicyExpired));
         }
-        return view;
+        return silo.AuthorityVerified ? view : null;
     }
 
     public async ValueTask<CenteredViewStream?> ReadReferenceStreamAsync(CameraKey camera, Guid referenceCaptureId,
@@ -283,7 +288,8 @@ internal sealed partial class SqliteCenteredViews
         ValidatePage(afterOrder, limit);
         if (silo is not null)
         {
-            if (!silo.BindingVerified) return [];
+            using var operation = TryEnterSiloRead(cancellationToken);
+            if (operation is null) return [];
             var live = await silo.Index.ReadVisibleLiveIntervalsAsync(baseId, afterOrder, limit, cancellationToken).ConfigureAwait(false);
             return live.Select(static item => new CenteredViewLiveInterval(item.GroupId, item.RevisionId, item.StartedOrder,
                 item.StartedUtc, item.EndedOrder, item.EndedUtc)).ToArray();
@@ -308,6 +314,8 @@ internal sealed partial class SqliteCenteredViews
         var streamId = StreamId(stream);
         ValidatePage(afterOrder, limit);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var siloRead = silo is null ? null : TryEnterSiloRead(cancellationToken);
+        if (silo is not null && siloRead is null) return [];
         using var command = CreateCommand(connection, null, """
             SELECT change_order, committed_utc, base_id, revision_id, selected_live
             FROM processing_centered_view_changes
@@ -319,9 +327,13 @@ internal sealed partial class SqliteCenteredViews
         while (values.Count < limit && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             var change = new CenteredViewChange(reader.GetInt64(0), ReadTime(reader, 1), reader.GetString(2), reader.GetString(3), reader.GetBoolean(4));
-            if (await IsSiloViewVisibleAsync(change.BaseId, change.RevisionId, cancellationToken).ConfigureAwait(false) &&
+            if ((silo is null ||
+                    silo.AuthorityVerified &&
+                    await silo.Index.HasVisibleViewManifestAsync(change.BaseId, change.RevisionId, cancellationToken).ConfigureAwait(false)) &&
                 (silo is null || !change.SelectedLive ||
-                    await silo.Index.HasLiveIssueAsync(change.BaseId, change.Order, cancellationToken).ConfigureAwait(false)))
+                    silo.AuthorityVerified &&
+                    await silo.Index.HasLiveIssueAsync(change.BaseId, change.Order, cancellationToken).ConfigureAwait(false)) &&
+                (silo is null || silo.AuthorityVerified))
                 values.Add(change);
         }
         return values.AsReadOnly();
@@ -337,8 +349,12 @@ internal sealed partial class SqliteCenteredViews
         return await ReadSavedAsync(connection, null, owner, selectionId, cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask<bool> HasVisibleBaseAsync(string baseId, CancellationToken cancellationToken) =>
-        silo is null || silo.BindingVerified && await silo.Index.HasVisibleViewAsync(baseId, cancellationToken).ConfigureAwait(false);
+    private async ValueTask<bool> HasVisibleBaseAsync(string baseId, CancellationToken cancellationToken)
+    {
+        if (silo is null) return true;
+        using var operation = TryEnterSiloRead(cancellationToken);
+        return operation is not null && await silo.Index.HasVisibleViewAsync(baseId, cancellationToken).ConfigureAwait(false);
+    }
 
     private static async ValueTask<CenteredViewCurrent?> ReadCurrentAsync(
         SqliteConnection connection, SqliteTransaction? transaction, string? streamId, string? cameraId, CancellationToken token)
