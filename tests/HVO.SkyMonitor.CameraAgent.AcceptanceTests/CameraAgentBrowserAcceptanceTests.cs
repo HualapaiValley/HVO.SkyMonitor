@@ -1772,6 +1772,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await VisibleAsync(page.Locator("#evidence-panel-Technical").GetByText(capture.CaptureId.ToString("D"), new() { Exact = true }))
             .ConfigureAwait(false);
         await page.Locator("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+        await AssertDownloadMenuOutsideClicksAsync(page).ConfigureAwait(false);
         await page.Locator("#evidence-panel-Artifacts .download-menu__toggle").First.ClickAsync().ConfigureAwait(false);
         await VisibleAsync(page.Locator("#evidence-panel-Artifacts a[download][data-format='original']").First).ConfigureAwait(false);
         var backLink = page.GetByRole(AriaRole.Link, new() { Name = "Back to gallery results", Exact = true });
@@ -2657,6 +2658,55 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         TestContext.WriteLine($"At 390x844, keyboard reopened {detailUrl}, tabbed to its download, and Escape restored toggle focus. Pointer returned to {resultsUrl} with the menu reopened.");
         await page.SetViewportSizeAsync(1440, 900).ConfigureAwait(false);
         return detailUrl;
+    }
+
+    private static async Task AssertDownloadMenuOutsideClicksAsync(IPage page)
+    {
+        var toggle = page.Locator("#evidence-panel-Artifacts .download-menu__toggle").First;
+        var open = page.Locator("#evidence-panel-Artifacts .download-menu--open");
+        async Task OpenAsync()
+        {
+            await toggle.ClickAsync().ConfigureAwait(false);
+            await Assertions.Expect(open).ToHaveCountAsync(1).ConfigureAwait(false);
+        }
+
+        // At this width the open menu leaves the first row's identifiers uncovered.
+        await page.SetViewportSizeAsync(1440, 900).ConfigureAwait(false);
+
+        // A second listener with a counting receiver sees the page's reports: none while every menu is closed.
+        await page.EvaluateAsync("""
+            async () => {
+                const module = await import(new URL('Components/Pages/GalleryDetail.razor.js', document.baseURI).href);
+                window.menuReports = 0;
+                module.watchOutsideClicks(document.querySelector('.detail-page'),
+                    { invokeMethodAsync: async () => { window.menuReports++; } });
+            }
+            """).ConfigureAwait(false);
+        await page.Locator("#capture-evidence-heading").ClickAsync().ConfigureAwait(false);
+        Assert.AreEqual(0, await page.EvaluateAsync<int>("() => window.menuReports").ConfigureAwait(false));
+
+        // The shell footer and the page gutter are both outside .detail-page.
+        await OpenAsync().ConfigureAwait(false);
+        await page.Locator(".app-frame > footer").ClickAsync(new() { Position = new() { X = 2, Y = 2 } }).ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await OpenAsync().ConfigureAwait(false);
+        Assert.IsTrue(await page.EvaluateAsync<bool>(
+            "() => !document.elementFromPoint(3, innerHeight / 2).closest('.detail-page')").ConfigureAwait(false));
+        await page.Mouse.ClickAsync(3, page.ViewportSize!.Height / 2f).ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+
+        Assert.AreEqual(2, await page.EvaluateAsync<int>("() => window.menuReports").ConfigureAwait(false));
+
+        // One click both closes the open menu and reaches its own target.
+        await OpenAsync().ConfigureAwait(false);
+        var identifiers = page.Locator("#evidence-panel-Artifacts .evidence-identifiers").First;
+        await identifiers.Locator("summary").ClickAsync().ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await Assertions.Expect(identifiers).ToHaveAttributeAsync("open", "").ConfigureAwait(false);
+        await OpenAsync().ConfigureAwait(false);
+        await page.Locator("#evidence-tab-Overview").ClickAsync().ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await page.Locator("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
     }
 
     private static async Task AssertKeyboardDownloadMenuAsync(IPage page, ILocator toggle, ILocator download)

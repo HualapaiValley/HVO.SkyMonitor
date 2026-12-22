@@ -22,7 +22,15 @@ public sealed class GalleryDetailTests
     {
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService());
         context.Services.AddSingleton<TimeProvider>(new FixedTimeProvider(OperatorUiTestData.Now));
+        SetupMenuModule(context).SetVoidResult();
     }
+
+    internal static JSRuntimeInvocationHandler SetupMenuModule(BunitContext context) =>
+        context.JSInterop.SetupModule("./Components/Pages/GalleryDetail.razor.js").SetupVoid("watchOutsideClicks", _ => true);
+
+    /// <summary>Delivers the call the browser makes for a click outside the open menu.</summary>
+    private static void Dismiss(IRenderedComponent<GalleryDetail> cut, Guid artifactId) =>
+        cut.InvokeAsync(() => cut.Instance.DismissDownloadMenu(artifactId)).GetAwaiter().GetResult();
 
     private static BunitJSModuleInterop SetupViewerModule(BunitContext context)
     {
@@ -568,7 +576,7 @@ public sealed class GalleryDetailTests
         Toggle().Click();
         Assert.AreEqual("true", Toggle().GetAttribute("aria-expanded"));
         Assert.IsFalse(cut.FindAll(".download-menu ul")[0].HasAttribute("hidden"));
-        cut.Find(".detail-page").Click();
+        Dismiss(cut, capture.Artifacts[0].ArtifactId);
         AssertClosed();
 
         Toggle().Click();
@@ -590,6 +598,81 @@ public sealed class GalleryDetailTests
         cut.Find("#evidence-tab-Processing").Click();
         cut.Find("#evidence-tab-Artifacts").Click();
         Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+    }
+
+    [TestMethod]
+    public void OutsideClicksReachTheServerOnlyFromTheBrowserListener()
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        var watch = SetupMenuModule(context);
+        watch.SetVoidResult();
+        var capture = OperatorUiTestData.Capture();
+        var (first, second) = (capture.Artifacts[0].ArtifactId, capture.Artifacts[1].ArtifactId);
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
+        {
+            DetailHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(capture))
+        });
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        cut.WaitForElement("#evidence-tab-Artifacts").Click();
+        cut.WaitForAssertion(() => Assert.HasCount(1, watch.Invocations));
+
+        // The page itself has no server click handler, so a click with every menu closed costs nothing.
+        Assert.Throws<MissingEventHandlerException>(() => cut.Find(".detail-page").Click());
+
+        // The listener reads the open menu's artifact from its markup.
+        cut.FindAll(".download-menu__toggle")[0].Click();
+        Assert.AreEqual(first.ToString(), cut.Find(".download-menu--open").GetAttribute("data-artifact-id"));
+        Dismiss(cut, first);
+        Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+
+        // A late dismissal of the previous menu leaves the one opened since alone.
+        cut.FindAll(".download-menu__toggle")[1].Click();
+        var renders = cut.RenderCount;
+        Dismiss(cut, first);
+        Assert.AreEqual(second.ToString(), cut.Find(".download-menu--open").GetAttribute("data-artifact-id"));
+        Assert.AreEqual(renders, cut.RenderCount);
+
+        cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask()).GetAwaiter().GetResult();
+        Dismiss(cut, second);
+        Assert.AreEqual(renders, cut.RenderCount);
+        Assert.HasCount(1, watch.Invocations);
+    }
+
+    [TestMethod]
+    public void StagedRawDownloadsReportPendingPublication()
+    {
+        const string pending = "The raw capture is waiting to be published.";
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        var sample = OperatorUiTestData.Capture();
+        var capture = sample with
+        {
+            Artifacts =
+            [
+                sample.Artifacts[0] with { Availability = "Unavailable", AvailabilityReason = "raw-evidence-not-visible" },
+                sample.Artifacts[1]
+            ]
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
+        {
+            DetailHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(capture))
+        });
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        cut.WaitForElement("#evidence-tab-Artifacts").Click();
+
+        var menus = cut.FindAll(".download-menu");
+        Assert.IsEmpty(menus[0].QuerySelectorAll("a[download]"));
+        foreach (var format in ScientificFormats.Append("original").Append("jpeg"))
+        {
+            var option = menus[0].QuerySelector($"[data-format='{format}'][aria-disabled='true']");
+            Assert.AreEqual(pending, option?.QuerySelector("small")?.TextContent, format);
+        }
+        // The published derivative keeps its own bytes; only the exports that need the raw capture wait.
+        Assert.IsNotNull(menus[1].QuerySelector("a[download][data-format='original']"));
+        foreach (var format in ScientificFormats)
+            Assert.AreEqual(pending, menus[1].QuerySelector($"[data-format='{format}'] small")?.TextContent, format);
+        Assert.IsFalse(cut.Markup.Contains("layout could not be verified", StringComparison.Ordinal));
     }
 
     [TestMethod]

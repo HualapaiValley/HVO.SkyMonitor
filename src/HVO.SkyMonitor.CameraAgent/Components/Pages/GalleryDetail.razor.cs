@@ -8,6 +8,7 @@ using HVO.SkyMonitor.Imaging;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 
@@ -23,12 +24,17 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     private EvidenceTab _evidenceTab;
     private Guid? _openDownloadMenu;
     private readonly Dictionary<Guid, ElementReference> _downloadMenuButtons = [];
+    private ElementReference _page;
+    private IJSObjectReference? _module;
+    private DotNetObjectReference<GalleryDetail>? _reference;
+    private bool _disposed;
     private Guid? _previousCaptureId;
     private Guid? _nextCaptureId;
     private readonly Dictionary<EvidenceTab, ElementReference> _evidenceTabButtons = [];
 
     [Inject] internal ICameraAgentOperatorUiService OperatorService { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
+    [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
     [Parameter] public Guid CaptureId { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
     [SuppressMessage("Design", "CA1056:Uri properties should not be strings", Justification = "The raw query value is validated as an application-local return URL before use.")]
@@ -87,6 +93,35 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     protected override Task OnParametersSetAsync() => LoadAsync();
 
     internal Task RefreshAuthorizationAsync() => LoadAsync();
+
+    // The browser reports a click only when it lands outside an open menu, so other clicks never reach the server.
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _disposed) return;
+        try
+        {
+            _module = await JSRuntime.InvokeAsync<IJSObjectReference>(
+                "import", "./Components/Pages/GalleryDetail.razor.js");
+            if (_disposed)
+            {
+                await _module.DisposeAsync();
+                return;
+            }
+            _reference = DotNetObjectReference.Create(this);
+            await _module.InvokeVoidAsync("watchOutsideClicks", _page, _reference);
+        }
+        // Without the listener the menu still closes from its toggle, Escape, a selection or a tab change.
+        catch (Exception exception) when (exception is JSException or JSDisconnectedException or TaskCanceledException) { }
+    }
+
+    /// <summary>Closes the menu after a click outside it, unless another menu has opened since.</summary>
+    [JSInvokable]
+    public Task DismissDownloadMenu(Guid artifactId) => InvokeAsync(() =>
+    {
+        if (_disposed || _openDownloadMenu != artifactId) return;
+        _openDownloadMenu = null;
+        StateHasChanged();
+    });
 
     private async Task LoadAsync()
     {
@@ -378,9 +413,9 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     // Formats are declared here so new exports only add an entry; unsupported ones stay visible but disabled.
     private IEnumerable<DownloadOption> DownloadOptions(CameraAgentGalleryArtifact artifact)
     {
-        var expired = IsPolicyExpired(artifact);
-        var originalDescription = expired ? "Policy expired" : OriginalDescription(artifact.MediaType);
-        var originalUrl = expired ? null : ContentUrl(artifact.ArtifactId);
+        var unavailable = IsPolicyExpired(artifact) ? "Policy expired" : IsPendingPublication(artifact) ? PendingPublication : null;
+        var originalDescription = unavailable ?? OriginalDescription(artifact.MediaType);
+        var originalUrl = unavailable is null ? ContentUrl(artifact.ArtifactId) : null;
         if (artifact.Role is FrameArtifactRole.Metadata)
         {
             // Metadata and overlay layers are structured JSON; image formats do not apply.
@@ -390,10 +425,10 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         var jpeg = string.Equals(artifact.MediaType, "image/jpeg", StringComparison.OrdinalIgnoreCase);
         if (!jpeg)
         {
-            yield return !expired && IsProjectedArtifact(artifact.ArtifactId)
+            yield return unavailable is null && IsProjectedArtifact(artifact.ArtifactId)
                 ? new("jpeg", "JPEG image", "8-bit, adjusted for display",
                     FormattableString.Invariant($"/api/v1/operations/artifacts/{artifact.ArtifactId:D}/preview?download=1"))
-                : new("jpeg", "JPEG image", expired ? "Policy expired" : "Not available for this artifact", null);
+                : new("jpeg", "JPEG image", unavailable ?? "Not available for this artifact", null);
         }
         var reason = ScientificDownloadUnavailable(artifact);
         var exportUrl = _capture is null ? null :
@@ -417,6 +452,8 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             return "The raw capture artifact is missing.";
         if (_capture?.RawState == "quarantined" || raw.Availability == "Quarantined")
             return "The raw capture artifact is quarantined.";
+        if (IsPendingPublication(raw))
+            return PendingPublication;
         if (raw.Availability != "Available" || raw.PixelFormat is null)
             return "The raw capture layout could not be verified.";
         if (!ScientificCaptureExport.Supports(raw.PixelFormat.Value))
@@ -428,6 +465,12 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     private static bool IsPolicyExpired(CameraAgentGalleryArtifact artifact) =>
         artifact.Availability == "Expired" || artifact.AvailabilityReason == "policy-expired";
+
+    private const string PendingPublication = "The raw capture is waiting to be published.";
+
+    // A staged raw capture is retained, but its bytes cannot be read until Silo publishes them.
+    private static bool IsPendingPublication(CameraAgentGalleryArtifact artifact) =>
+        artifact.AvailabilityReason == "raw-evidence-not-visible";
 
     private static string OriginalDescription(string? mediaType) => mediaType?.ToUpperInvariant() switch
     {
@@ -504,6 +547,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         Interlocked.Increment(ref _generation);
         var cancellation = Interlocked.Exchange(ref _loadCancellation, null);
         if (cancellation is not null)
@@ -511,5 +555,11 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             await cancellation.CancelAsync().ConfigureAwait(false);
             cancellation.Dispose();
         }
+        if (_module is not null)
+        {
+            try { await _module.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception exception) when (exception is JSException or JSDisconnectedException or TaskCanceledException) { }
+        }
+        _reference?.Dispose();
     }
 }
