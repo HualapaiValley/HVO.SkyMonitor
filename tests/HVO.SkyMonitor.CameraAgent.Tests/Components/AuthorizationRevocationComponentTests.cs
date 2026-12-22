@@ -53,6 +53,7 @@ public sealed class AuthorizationRevocationComponentTests
     {
         using var context = new BunitContext();
         var service = Configure(context);
+        GalleryDetailTests.SetupMenuModule(context).SetVoidResult();
         var capture = OperatorUiTestData.Capture();
         service.DetailHandler = (_, _) => ValueTask.FromResult(
             OperatorUiResult<CameraAgentGalleryCapture>.Success(capture));

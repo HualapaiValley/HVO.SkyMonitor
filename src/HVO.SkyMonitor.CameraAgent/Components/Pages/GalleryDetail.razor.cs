@@ -8,6 +8,7 @@ using HVO.SkyMonitor.Imaging;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 
@@ -23,12 +24,21 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     private EvidenceTab _evidenceTab;
     private Guid? _openDownloadMenu;
     private readonly Dictionary<Guid, ElementReference> _downloadMenuButtons = [];
+    private ElementReference _page;
+    private IJSObjectReference? _module;
+    private DotNetObjectReference<GalleryDetail>? _reference;
+    private int _menuOpens;
+    private int _watchAttempt = -1;
+    private int _failedImports;
+    private bool _watchPending;
+    private bool _disposed;
     private Guid? _previousCaptureId;
     private Guid? _nextCaptureId;
     private readonly Dictionary<EvidenceTab, ElementReference> _evidenceTabButtons = [];
 
     [Inject] internal ICameraAgentOperatorUiService OperatorService { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
+    [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
     [Parameter] public Guid CaptureId { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
     [SuppressMessage("Design", "CA1056:Uri properties should not be strings", Justification = "The raw query value is validated as an application-local return URL before use.")]
@@ -87,6 +97,89 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     protected override Task OnParametersSetAsync() => LoadAsync();
 
     internal Task RefreshAuthorizationAsync() => LoadAsync();
+
+    private bool OutsideClicksWatched => _module is not null;
+
+    // Until the browser listener is in place, an open menu still closes on a click inside the page. With every menu
+    // closed the page has no click handler, so those clicks never reach the server.
+    private EventCallback<MouseEventArgs> PageClick => _openDownloadMenu is null || OutsideClicksWatched
+        ? default
+        : EventCallback.Factory.Create<MouseEventArgs>(this, CloseDownloadMenu);
+
+    // The listener is set up on the first render. If that fails, each later menu open tries once more.
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_watchPending) return;
+        _watchPending = true;
+        try
+        {
+            while (!_disposed && !OutsideClicksWatched && _watchAttempt != _menuOpens)
+            {
+                _watchAttempt = _menuOpens;
+                await WatchOutsideClicksAsync();
+            }
+        }
+        finally { _watchPending = false; }
+    }
+
+    private async Task WatchOutsideClicksAsync()
+    {
+        IJSObjectReference? module = null;
+        DotNetObjectReference<GalleryDetail>? reference = null;
+        try
+        {
+            // A browser can remember a failed import, so a retry asks for a new address.
+            var retry = _failedImports == 0 ? string.Empty : FormattableString.Invariant($"?retry={_failedImports}");
+            module = await JSRuntime.InvokeAsync<IJSObjectReference>("import", $"./Components/Pages/GalleryDetail.razor.js{retry}");
+            if (_disposed) return;
+            reference = DotNetObjectReference.Create(this);
+            await module.InvokeVoidAsync("watchOutsideClicks", _page, reference);
+            if (_disposed) return;
+
+            // The attempt owns these resources until it completes, so disposal cannot invalidate a pending call.
+            _module = module;
+            _reference = reference;
+            module = null;
+            reference = null;
+        }
+        catch (Exception exception) when (IsInteropUnavailable(exception))
+        {
+            if (module is null) _failedImports++;
+        }
+        finally
+        {
+            if (module is not null) await ReleaseWatchAsync(module, reference);
+        }
+    }
+
+    private async Task ReleaseWatchAsync(IJSObjectReference module, DotNetObjectReference<GalleryDetail>? reference)
+    {
+        try
+        {
+            try
+            {
+                if (reference is not null) await module.InvokeVoidAsync("unwatchOutsideClicks", _page);
+            }
+            finally
+            {
+                await module.DisposeAsync();
+            }
+        }
+        catch (Exception exception) when (IsInteropUnavailable(exception)) { }
+        finally { reference?.Dispose(); }
+    }
+
+    private static bool IsInteropUnavailable(Exception exception) =>
+        exception is JSException or JSDisconnectedException or OperationCanceledException or ObjectDisposedException;
+
+    /// <summary>Closes the menu after a click outside it, unless another menu has opened since.</summary>
+    [JSInvokable]
+    public Task DismissDownloadMenu(Guid artifactId) => InvokeAsync(() =>
+    {
+        if (_disposed || _openDownloadMenu != artifactId) return;
+        _openDownloadMenu = null;
+        StateHasChanged();
+    });
 
     private async Task LoadAsync()
     {
@@ -358,8 +451,11 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         _openDownloadMenu = null;
     }
 
-    private void ToggleDownloadMenu(Guid artifactId) =>
+    private void ToggleDownloadMenu(Guid artifactId)
+    {
         _openDownloadMenu = _openDownloadMenu == artifactId ? null : artifactId;
+        if (_openDownloadMenu is not null) _menuOpens++;
+    }
 
     // Choosing a format closes the menu; the browser still follows the download link.
     private void CloseDownloadMenu() => _openDownloadMenu = null;
@@ -378,9 +474,9 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     // Formats are declared here so new exports only add an entry; unsupported ones stay visible but disabled.
     private IEnumerable<DownloadOption> DownloadOptions(CameraAgentGalleryArtifact artifact)
     {
-        var expired = IsPolicyExpired(artifact);
-        var originalDescription = expired ? "Policy expired" : OriginalDescription(artifact.MediaType);
-        var originalUrl = expired ? null : ContentUrl(artifact.ArtifactId);
+        var unavailable = IsPolicyExpired(artifact) ? "Policy expired" : IsPendingPublication(artifact) ? PendingPublication : null;
+        var originalDescription = unavailable ?? OriginalDescription(artifact.MediaType);
+        var originalUrl = unavailable is null ? ContentUrl(artifact.ArtifactId) : null;
         if (artifact.Role is FrameArtifactRole.Metadata)
         {
             // Metadata and overlay layers are structured JSON; image formats do not apply.
@@ -390,10 +486,10 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         var jpeg = string.Equals(artifact.MediaType, "image/jpeg", StringComparison.OrdinalIgnoreCase);
         if (!jpeg)
         {
-            yield return !expired && IsProjectedArtifact(artifact.ArtifactId)
+            yield return unavailable is null && IsProjectedArtifact(artifact.ArtifactId)
                 ? new("jpeg", "JPEG image", "8-bit, adjusted for display",
                     FormattableString.Invariant($"/api/v1/operations/artifacts/{artifact.ArtifactId:D}/preview?download=1"))
-                : new("jpeg", "JPEG image", expired ? "Policy expired" : "Not available for this artifact", null);
+                : new("jpeg", "JPEG image", unavailable ?? "Not available for this artifact", null);
         }
         var reason = ScientificDownloadUnavailable(artifact);
         var exportUrl = _capture is null ? null :
@@ -417,6 +513,8 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             return "The raw capture artifact is missing.";
         if (_capture?.RawState == "quarantined" || raw.Availability == "Quarantined")
             return "The raw capture artifact is quarantined.";
+        if (IsPendingPublication(raw))
+            return PendingPublication;
         if (raw.Availability != "Available" || raw.PixelFormat is null)
             return "The raw capture layout could not be verified.";
         if (!ScientificCaptureExport.Supports(raw.PixelFormat.Value))
@@ -428,6 +526,12 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     private static bool IsPolicyExpired(CameraAgentGalleryArtifact artifact) =>
         artifact.Availability == "Expired" || artifact.AvailabilityReason == "policy-expired";
+
+    private const string PendingPublication = "The raw capture is waiting to be published.";
+
+    // A staged raw capture is retained, but its bytes cannot be read until Silo publishes them.
+    private static bool IsPendingPublication(CameraAgentGalleryArtifact artifact) =>
+        artifact.AvailabilityReason == "raw-evidence-not-visible";
 
     private static string OriginalDescription(string? mediaType) => mediaType?.ToUpperInvariant() switch
     {
@@ -504,6 +608,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         Interlocked.Increment(ref _generation);
         var cancellation = Interlocked.Exchange(ref _loadCancellation, null);
         if (cancellation is not null)
@@ -511,5 +616,9 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             await cancellation.CancelAsync().ConfigureAwait(false);
             cancellation.Dispose();
         }
+        var (module, reference) = (_module, _reference);
+        _module = null;
+        _reference = null;
+        if (module is not null) await ReleaseWatchAsync(module, reference).ConfigureAwait(false);
     }
 }

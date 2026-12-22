@@ -1,3 +1,4 @@
+using AngleSharp.Html.Parser;
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
@@ -5,7 +6,9 @@ using HVO.SkyMonitor.CameraAgent.Components.Presentation;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Services;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.HtmlRendering.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
@@ -750,6 +753,43 @@ public sealed class GalleryPageTests
         cut.Find("form.gallery-toolbar").Submit();
         Assert.AreEqual(before, navigation.Uri);
         StringAssert.Contains(cut.Markup, reason, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task FiltersStayDisabledInPrerenderedMarkupUntilThePageIsInteractive()
+    {
+        using var context = new BunitContext();
+        Configure(context).GalleryHandler = (_, _) => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentGalleryPage>.Success(new([OperatorUiTestData.Capture()], null)));
+
+        // Static rendering never reaches OnAfterRender, exactly like the prerendered response.
+        var renderer = new PrerenderRenderer(context.Services);
+        await using var _ = renderer.ConfigureAwait(false);
+        var html = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.BeginRenderingComponent(typeof(GalleryPage), ParameterView.Empty);
+            await root.QuiescenceTask.ConfigureAwait(true);
+            return root.ToHtmlString();
+        }).ConfigureAwait(false);
+        var prerendered = await new HtmlParser().ParseDocumentAsync(html).ConfigureAwait(false);
+        Assert.HasCount(1, prerendered.QuerySelectorAll(".capture-card"));
+        Assert.IsTrue(prerendered.QuerySelector("button[type='submit']")!.HasAttribute("disabled"));
+        Assert.IsTrue(prerendered.QuerySelector("fieldset.advanced-filters__grid")!.HasAttribute("disabled"));
+
+        var cut = context.Render<GalleryPage>();
+        cut.WaitForAssertion(() =>
+        {
+            Assert.IsFalse(cut.Find("button[type='submit']").HasAttribute("disabled"));
+            Assert.IsFalse(cut.Find("fieldset.advanced-filters__grid").HasAttribute("disabled"));
+        });
+    }
+
+    /// <summary>Renders the page statically where the stock renderer refuses its interactive render mode.</summary>
+    private sealed class PrerenderRenderer(IServiceProvider services) : StaticHtmlRenderer(services, NullLoggerFactory.Instance)
+    {
+        protected override IComponent ResolveComponentForRenderMode(
+            Type componentType, int? parentComponentId, IComponentActivator componentActivator, IComponentRenderMode renderMode)
+            => componentActivator.CreateInstance(componentType);
     }
 
     private static TestOperatorUiService Configure(BunitContext context, bool configureGrid = true)
