@@ -362,6 +362,7 @@ internal sealed partial class RawCaptureIngress
             // Recheck raw health on the next admission. A failed initialization already requested reconciliation.
             if (Volatile.Read(ref _initialized)) RequireReconciliation();
             Volatile.Write(ref _evidenceUnavailable, false);
+            _projectedSceneLifecycle?.ResetOwnershipRetry();
             _processingStore?.NotifyRawEvidenceRevalidated(entry.CaptureId);
         }
         ReleaseSiloRawIntent(entry.ArtifactId);

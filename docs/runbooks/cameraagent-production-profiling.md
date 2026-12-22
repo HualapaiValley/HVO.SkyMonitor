@@ -60,6 +60,49 @@ can still make the check Unhealthy.
 | `live-cadence-warning` | `ProcessingGraphs:LiveCadenceWarningFraction` (default 0.8, range 0.05–1.0) warns after three consecutive successful Live executions each use at least that fraction of the capture interval. Three samples below 75% of the threshold clear the warning. Gaps between executions longer than the greater of 60 s and five capture intervals clear the sample history. Cancellation or failure interrupts the streak. Continuous capture and nonpositive intervals use the queue-age and gate signals. Replay leaves the sample history alone. | `LiveCadenceWarning`, `LiveExecutionCadenceRatio` (present after a paced Live sample) |
 | `projected-scene-gate-pressure` | A current projected-scene lifecycle gate hold reaches the lesser of 30 s and the queue-age warning threshold. Check projected-scene reconciliation and storage latency. Releasing the gate clears this signal. | `ProjectedSceneGateActiveHoldSeconds` for the current hold, `ProjectedSceneGateSeconds` for cumulative wait plus hold time from completed gate operations |
 
+### Projected-scene stage cleanup
+
+The `raw-ingress` health check is Degraded with this description when an invalid
+retained capture manifest prevents CameraAgent from proving which staged scenes
+are still needed:
+
+> Raw ingress is accepting captures. An invalid retained capture manifest blocks projected-scene stage cleanup.
+
+The health data does not name the cause. The exception in one of two log events
+names the capture:
+
+- Event 2106, from startup, periodic initialization and background cleanup.
+- Event 2087, from the frame processing worker, when the cleanup right after a
+  processing commit finds the invalid manifest. Event 2106 follows only if the
+  manifest is still invalid at the next attempt.
+
+No stage is deleted while cleanup is blocked. CameraAgent retries after 5
+seconds and doubles the delay up to 5 minutes. Startup, periodic initialization
+and background cleanup share this delay. Log event 2107 reports that background
+cleanup resumed.
+
+This description appears only when raw ingress has no other finding. Another
+Degraded finding, such as a preserved quarantine, replaces it, and capture
+continues. An Unhealthy finding, such as missing or mismatched evidence, also
+replaces it, and capture stays paused. Events 2106 and 2087 do not depend on the
+health description. Raw evidence is still checked on every attempt.
+
+Compare the named capture's raw evidence with a backup before you change it, and
+leave the staged files in place. What ends the block depends on when CameraAgent
+found the invalid manifest:
+
+| Found | Recovery |
+| --- | --- |
+| While running, in a capture that still has work | Cleanup resumes at the next attempt after the original manifest is restored. |
+| At startup | CameraAgent keeps the refusal it recorded at startup. Stop CameraAgent, restore the original manifest from the backup, and start it again. |
+| Either, when the evidence cannot be restored | Write off the capture under raw evidence on the Quarantine page, if it is listed there. The next attempt runs at once. |
+
+Log event 2109 warns that more captures than expected depend on their retained
+manifest for stage ownership. Ownership stays exact, but each cleanup pass reads
+those captures from the journal until they settle. Event 2110 reports the
+return to normal. If 2109 repeats, check that the `standard` lane is enabled and
+that no newer CameraAgent version wrote the captures.
+
 ### Collection policy
 
 - Scrape every 30 seconds with a 5-second timeout. Qualify a 15-second cadence

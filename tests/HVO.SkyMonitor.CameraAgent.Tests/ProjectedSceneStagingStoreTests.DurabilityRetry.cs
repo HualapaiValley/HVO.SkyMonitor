@@ -8,6 +8,7 @@ public sealed partial class ProjectedSceneStagingStoreTests
     [DataRow("complete")]
     [DataRow("delete")]
     [DataRow("delete-completed")]
+    [DataRow("remove-unowned")]
     public async Task StageNamespaceRetryMustRepeatFailedDirectoryBarrier(string operation)
         => await VerifyStagingRetryAsync(operation, kernelFault: false).ConfigureAwait(false);
 
@@ -38,6 +39,8 @@ public sealed partial class ProjectedSceneStagingStoreTests
             {
                 if (operation == "complete") await store.MarkCompletedAsync(key, CancellationToken.None).ConfigureAwait(false);
                 else if (operation == "delete") await store.DeleteAsync(key, CancellationToken.None).ConfigureAwait(false);
+                else if (operation == "remove-unowned")
+                    Assert.IsTrue(await store.RemoveUnownedAsync(key, CancellationToken.None).ConfigureAwait(false));
                 else await store.DeleteCompletedAsync(key, CancellationToken.None).ConfigureAwait(false);
             }
             for (var attempt = 0; attempt < 2; attempt++)

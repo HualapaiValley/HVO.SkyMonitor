@@ -157,10 +157,11 @@ internal sealed partial class RetainedIntegrityLedger
         return root;
     }
 
-    private void SaveIntent(Intent intent)
+    private void SaveIntent(Intent intent, Entry? confirmedPredecessor)
     {
         using var transaction = _database.BeginTransaction();
         ValidateLiveMetadata(transaction, _generation - 1);
+        if (confirmedPredecessor is not null) SaveChanged(confirmedPredecessor, transaction);
         using var command = _database.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = "INSERT OR REPLACE INTO pending(key,tree,generation,planned,source,denied,auth) VALUES($key,$tree,$gen,$planned,$source,$denied,$auth);";
