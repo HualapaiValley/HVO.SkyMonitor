@@ -510,7 +510,7 @@ public sealed class SmtpNotificationTransportTests
             (listener, token) =>
             {
                 accepting.SetResult((listener.Server, token));
-                return new ValueTask<TcpClient>(accept.Task);
+                return accept.Task;
             },
             beforeObservingAccept: () => resume.Task).ConfigureAwait(false);
         var (socket, token) = await accepting.Task.ConfigureAwait(false);
@@ -556,13 +556,47 @@ public sealed class SmtpNotificationTransportTests
         {
             token.Register(static () => throw new InvalidOperationException("callback"));
             accepting.SetResult((listener.Server, token));
-            return listener.AcceptTcpClientAsync(token);
+            return listener.AcceptTcpClientAsync(token).AsTask();
         }).ConfigureAwait(false);
         var (socket, token) = await accepting.Task.ConfigureAwait(false);
 
         var error = await Assert.ThrowsExactlyAsync<AggregateException>(() => server.DisposeAsync().AsTask()).ConfigureAwait(false);
 
         Assert.IsInstanceOfType<InvalidOperationException>(error.InnerException);
+        AssertReleased(socket, token);
+    }
+
+    [TestMethod]
+    [DataRow("connection-reset")]
+    [DataRow("invalid-argument")]
+    [DataRow("disposed")]
+    [DataRow("canceled")]
+    public async Task CaptureServerDisposeAsync_AcceptFailureAndCancellationCallbackThrows_SurfacesAcceptFailureAsync(string kind)
+    {
+        var accepting = new TaskCompletionSource<(Socket Socket, CancellationToken Token)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accept = new TaskCompletionSource<TcpClient>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = await InProcessSmtpCaptureServer.StartAsync(
+            new SmtpServerBehavior(),
+            (listener, token) =>
+            {
+                token.Register(static () => throw new InvalidOperationException("callback"));
+                accepting.SetResult((listener.Server, token));
+                return accept.Task;
+            },
+            beforeObservingAccept: () => resume.Task).ConfigureAwait(false);
+        var (socket, token) = await accepting.Task.ConfigureAwait(false);
+        var failure = CreateAcceptFailure(kind);
+        accept.SetException(failure);
+
+        var disposal = server.DisposeAsync().AsTask();
+        // The callback failure completes while the loop is still held.
+        await server.Cancellation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Assert.IsTrue(server.Cancellation.IsFaulted);
+        resume.SetResult();
+
+        var error = await Assert.ThrowsAsync<Exception>(() => disposal).ConfigureAwait(false);
+        Assert.AreSame(failure, error);
         AssertReleased(socket, token);
     }
 
@@ -575,7 +609,7 @@ public sealed class SmtpNotificationTransportTests
             (listener, token) =>
             {
                 accepting.SetResult((listener.Server, token));
-                return listener.AcceptTcpClientAsync(CancellationToken.None);
+                return listener.AcceptTcpClientAsync(CancellationToken.None).AsTask();
             },
             shutdownTimeout: TimeSpan.FromMilliseconds(200)).ConfigureAwait(false);
         var (socket, token) = await accepting.Task.ConfigureAwait(false);
@@ -639,7 +673,7 @@ public sealed class SmtpNotificationTransportTests
         private readonly TcpListener _listener;
         private readonly SmtpServerBehavior _behavior;
         private readonly CancellationTokenSource _cts = new();
-        private readonly Func<TcpListener, CancellationToken, ValueTask<TcpClient>> _acceptAsync;
+        private readonly Func<TcpListener, CancellationToken, Task<TcpClient>> _acceptAsync;
         private readonly Func<Task> _beforeObservingAccept;
         private readonly TimeSpan _shutdownTimeout;
         private readonly Task _acceptLoop;
@@ -652,6 +686,7 @@ public sealed class SmtpNotificationTransportTests
         public int Port { get; }
         public bool ReceivedAnyAuthCommand { get; private set; }
         public Task AcceptLoop => _acceptLoop;
+        public Task Cancellation { get; private set; } = Task.CompletedTask;
 
         public IReadOnlyList<CapturedSmtpMessage> CapturedMessages
         {
@@ -661,7 +696,7 @@ public sealed class SmtpNotificationTransportTests
         private InProcessSmtpCaptureServer(
             TcpListener listener,
             SmtpServerBehavior behavior,
-            Func<TcpListener, CancellationToken, ValueTask<TcpClient>> acceptAsync,
+            Func<TcpListener, CancellationToken, Task<TcpClient>> acceptAsync,
             Func<Task> beforeObservingAccept,
             TimeSpan shutdownTimeout)
         {
@@ -676,7 +711,7 @@ public sealed class SmtpNotificationTransportTests
 
         public static Task<InProcessSmtpCaptureServer> StartAsync(
             SmtpServerBehavior behavior,
-            Func<TcpListener, CancellationToken, ValueTask<TcpClient>>? acceptAsync = null,
+            Func<TcpListener, CancellationToken, Task<TcpClient>>? acceptAsync = null,
             Func<Task>? beforeObservingAccept = null,
             TimeSpan? shutdownTimeout = null)
         {
@@ -685,7 +720,7 @@ public sealed class SmtpNotificationTransportTests
             return Task.FromResult(new InProcessSmtpCaptureServer(
                 listener,
                 behavior,
-                acceptAsync ?? (static (l, token) => l.AcceptTcpClientAsync(token)),
+                acceptAsync ?? (static (l, token) => l.AcceptTcpClientAsync(token).AsTask()),
                 beforeObservingAccept ?? (static () => Task.CompletedTask),
                 shutdownTimeout ?? TimeSpan.FromSeconds(5)));
         }
@@ -722,8 +757,8 @@ public sealed class SmtpNotificationTransportTests
         {
             try
             {
-                // No async wrapper: the task must already be faulted when the accept is.
-                return _acceptAsync(_listener, _cts.Token).AsTask();
+                // No adapter: this task must already be faulted when the accept is.
+                return _acceptAsync(_listener, _cts.Token);
             }
             catch (Exception ex) when (ex is SocketException or InvalidOperationException or OperationCanceledException)
             {
@@ -900,14 +935,24 @@ public sealed class SmtpNotificationTransportTests
                 }
             }
 
-            // Loop first, so its failure wins over a failing cancellation callback.
             var cancellation = _cts.CancelAsync();
+            Cancellation = cancellation;
             var shutdown = Task.WhenAll(_acceptLoop, cancellation);
             try
             {
                 // Cancellation ends the pending accept. Stopping the listener before the loop
                 // exits races it (EINVAL, OperationAborted or "Not listening" on Linux).
-                await shutdown.WaitAsync(_shutdownTimeout).ConfigureAwait(false);
+                var bounded = shutdown.WaitAsync(_shutdownTimeout);
+                await bounded.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                // WhenAll reports whichever failed first. The accept failure (faulted, or
+                // canceled) outranks a cancellation callback's.
+                if (_acceptLoop is { IsCompleted: true, IsCompletedSuccessfully: false })
+                {
+                    _ = cancellation.Exception;
+                    await _acceptLoop.ConfigureAwait(false);
+                }
+
+                await bounded.ConfigureAwait(false);
             }
             finally
             {
