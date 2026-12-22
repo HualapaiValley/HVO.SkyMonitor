@@ -761,7 +761,7 @@ internal sealed partial class SqliteCaptureProcessingStore
         foreach (var input in selected)
         {
             await EnsureFrozenOutputMembersExistAsync(
-                connection, null, input.OutputIdentitySha256, cancellationToken).ConfigureAwait(false);
+                connection, input.OutputIdentitySha256, cancellationToken).ConfigureAwait(false);
         }
 #pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
         using var transaction = connection.BeginTransaction(deferred: false);
@@ -780,8 +780,7 @@ internal sealed partial class SqliteCaptureProcessingStore
             await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         await InsertFrozenOutputPinsAsync(
-            connection, transaction, execution.ExecutionId, nodeId, selected, cancellationToken,
-            validateRetainedMembers: false).ConfigureAwait(false);
+            connection, transaction, execution.ExecutionId, nodeId, selected, cancellationToken).ConfigureAwait(false);
         var outputs = await ReadPinnedOutputsAsync(
             connection, transaction, execution.ExecutionId, nodeId, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);

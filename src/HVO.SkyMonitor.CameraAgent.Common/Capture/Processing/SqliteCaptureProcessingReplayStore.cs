@@ -107,41 +107,40 @@ internal sealed partial class SqliteCaptureProcessingStore
             actor,
             submission.Reason);
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using (var idempotencyConnection = await OpenAsync(cancellationToken).ConfigureAwait(false))
-        {
-            if (await ReadCommandAsync(idempotencyConnection, transaction: null, idempotencyKey, cancellationToken)
-                    .ConfigureAwait(false) is { } existingCommand)
-            {
-                EnsureIdempotent(existingCommand, "replay", commandSha256);
-                var replayed = await ReadExecutionAsync(
-                    idempotencyConnection, transaction: null,
-                    Guid.ParseExact(existingCommand.ResultReference, "N"), cancellationToken)
-                    .ConfigureAwait(false) ?? throw new InvalidDataException("The replay command result is missing.");
-                return new(replayed, true);
-            }
-        }
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        if (await ReadPriorSubmissionAsync(transaction: null).ConfigureAwait(false) is { } existing)
+            return existing;
+
         // Do not revalidate an acknowledged command, but refuse a new one before input preparation or pins.
         ensureCompatible?.Invoke();
         var preparedInputs = await PrepareReplayInputsAsync(source, revision, cancellationToken).ConfigureAwait(false);
         // Retention takes this gate while it rechecks holds and records an exact-version delete fence.
-        // Recheck readability and commit the replay pins under the same gate.
+        // Keep it through catalog validation and pin commit so retention cannot interleave.
         var lifecycle = RawIngressLifecycleLock.ForRoot(_root);
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            if (await ReadPriorSubmissionAsync(transaction: null).ConfigureAwait(false) is { } concurrent)
+                return concurrent;
+
+            // Leave the journal writer available during Silo inspection. The pin inserts below
+            // still recheck exact raw identities, output availability, and output delete fences.
+            foreach (var frozen in preparedInputs.PinnedRawInputs)
+            {
+                if (!await ReplaySilo.HasRawEvidenceAsync(frozen.Descriptor, cancellationToken).ConfigureAwait(false))
+                    throw new ProcessingGraphStoreConflictException("A frozen replay input has no settled Silo publication.");
+            }
+            foreach (var output in preparedInputs.FrozenOutputBytes.Keys)
+            {
+                await EnsureFrozenOutputMembersExistAsync(connection, output, cancellationToken).ConfigureAwait(false);
+            }
+
 #pragma warning disable CA1849
             using var transaction = connection.BeginTransaction(deferred: false);
 #pragma warning restore CA1849
-            if (await ReadCommandAsync(connection, transaction, idempotencyKey, cancellationToken).ConfigureAwait(false) is { } prior)
-            {
-                EnsureIdempotent(prior, "replay", commandSha256);
-                var replayed = await ReadExecutionAsync(
-                    connection, transaction, Guid.ParseExact(prior.ResultReference, "N"), cancellationToken)
-                    .ConfigureAwait(false) ?? throw new InvalidDataException("The replay command result is missing.");
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                return new(replayed, true);
-            }
+            // Other graph commands share this key space and can write while Silo is inspected.
+            if (await ReadPriorSubmissionAsync(transaction).ConfigureAwait(false) is { } prior)
+                return prior;
             using (var verifyRevision = connection.CreateCommand())
             {
                 verifyRevision.Transaction = transaction;
@@ -306,8 +305,6 @@ internal sealed partial class SqliteCaptureProcessingStore
             }
             foreach (var frozen in preparedInputs.PinnedRawInputs)
             {
-                await EnsureFrozenRawMembersExistAsync(connection, transaction, frozen, cancellationToken)
-                    .ConfigureAwait(false);
                 using var pin = connection.CreateCommand();
                 pin.Transaction = transaction;
                 pin.CommandText = """
@@ -386,6 +383,17 @@ internal sealed partial class SqliteCaptureProcessingStore
         finally
         {
             lifecycle.Release();
+        }
+
+        async ValueTask<ProcessingReplaySubmissionResult?> ReadPriorSubmissionAsync(SqliteTransaction? transaction)
+        {
+            var command = await ReadCommandAsync(connection, transaction, idempotencyKey, cancellationToken).ConfigureAwait(false);
+            if (command is null) return null;
+            EnsureIdempotent(command, "replay", commandSha256);
+            var execution = await ReadExecutionAsync(
+                connection, transaction, Guid.ParseExact(command.ResultReference, "N"), cancellationToken)
+                .ConfigureAwait(false) ?? throw new InvalidDataException("The replay command result is missing.");
+            return new(execution, true);
         }
     }
 
@@ -700,24 +708,17 @@ internal sealed partial class SqliteCaptureProcessingStore
         => (nodeIds.Count == 1 ? "node id " : "node ids ") +
            string.Join(", ", nodeIds.Select(static candidate => $"'{candidate}'"));
 
-    private async ValueTask InsertFrozenOutputPinsAsync(
+    private static async ValueTask InsertFrozenOutputPinsAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         Guid executionId,
         string nodeId,
         IReadOnlyList<ProcessingFrozenOutputInput> inputs,
         CancellationToken cancellationToken,
-        bool validateRetainedMembers = true,
         int ordinalOffset = 0)
     {
         for (var ordinal = 0; ordinal < inputs.Count; ordinal++)
         {
-            if (validateRetainedMembers)
-            {
-                await EnsureFrozenOutputMembersExistAsync(
-                    connection, transaction, inputs[ordinal].OutputIdentitySha256, cancellationToken)
-                    .ConfigureAwait(false);
-            }
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
@@ -743,50 +744,21 @@ internal sealed partial class SqliteCaptureProcessingStore
         await RecordFrozenOutputInputCountAsync(connection, transaction, executionId, nodeId, cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask EnsureFrozenRawMembersExistAsync(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        ProcessingFrozenRawInput input,
-        CancellationToken cancellationToken)
-    {
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            SELECT 1
-            FROM raw_captures
-            WHERE raw_capture_row_id = $raw AND raw_artifact_id = $artifact
-              AND descriptor_sha256 = $descriptor AND payload_sha256 = $payload
-              AND state = 'committed';
-            """;
-        command.Parameters.AddWithValue("$raw", input.RawCaptureRowId);
-        command.Parameters.AddWithValue("$artifact", input.Descriptor.Artifact.ArtifactId.ToString("N"));
-        command.Parameters.AddWithValue("$descriptor", input.DescriptorSha256);
-        command.Parameters.AddWithValue("$payload", input.PayloadSha256);
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            throw new ProcessingGraphStoreConflictException("A frozen replay input changed before it could be pinned.");
-        if (!await ReplaySilo.HasRawEvidenceAsync(input.Descriptor, cancellationToken).ConfigureAwait(false))
-            throw new ProcessingGraphStoreConflictException("A frozen replay input has no settled Silo publication.");
-    }
-
     private async ValueTask EnsureFrozenOutputMembersExistAsync(
         SqliteConnection connection,
-        SqliteTransaction? transaction,
         string outputIdentitySha256,
         CancellationToken cancellationToken)
     {
         using var command = connection.CreateCommand();
-        command.Transaction = transaction;
         command.CommandText = """
             SELECT artifact_id
             FROM processing_outputs
             WHERE output_identity_sha256 = $output AND availability_state = 'Available';
             """;
         command.Parameters.AddWithValue("$output", outputIdentitySha256);
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not string artifactId)
             throw new ProcessingGraphStoreConflictException("A frozen processing window output changed before it could be pinned.");
-        var id = Guid.ParseExact(reader.GetString(0), "N");
+        var id = Guid.ParseExact(artifactId, "N");
         if (!await ReplaySilo.HasMemberAsync(id, outputIdentitySha256, cancellationToken).ConfigureAwait(false) ||
             !await ReplaySilo.HasMemberAsync(id, SiloArtifactStorage.ProductEvidenceRevision, cancellationToken).ConfigureAwait(false))
             throw new ProcessingGraphStoreConflictException("A frozen processing window output has no settled Silo publication.");
