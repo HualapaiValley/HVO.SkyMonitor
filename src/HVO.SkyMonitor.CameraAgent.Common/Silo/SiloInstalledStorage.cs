@@ -130,6 +130,13 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     public bool BindingVerified => Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _bindingVerified);
 
+    /// <summary>
+    /// Whether live binding authority remains verified for an already-admitted operation.
+    /// Orderly <see cref="Dispose"/> clears <see cref="BindingVerified"/> without clearing this flag,
+    /// so drained reads complete while live authority refusals are still enforced immediately.
+    /// </summary>
+    internal bool AuthorityVerified => Volatile.Read(ref _bindingVerified);
+
     internal ValueTask CleanExpiredRestoreCacheAsync(Func<IDisposable?> enterMaintenance, CancellationToken cancellationToken)
     {
         using var lease = enterMaintenance();
@@ -397,7 +404,6 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        Volatile.Write(ref _bindingVerified, false);
         if (Index.Close(DisposeResources)) DisposeResources();
     }
 

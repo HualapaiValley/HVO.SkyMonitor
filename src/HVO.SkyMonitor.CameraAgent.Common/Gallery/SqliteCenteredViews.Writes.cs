@@ -288,7 +288,8 @@ internal sealed partial class SqliteCenteredViews
             using var transaction = BeginWrite(connection);
             var view = await ReadExactAsync(connection, transaction, baseId, revisionId, cancellationToken).ConfigureAwait(false);
             if (view is null || silo is not null &&
-                !await silo.Index.HasVisibleViewManifestAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false))
+                (!silo.BindingVerified ||
+                 !await silo.Index.HasVisibleViewManifestAsync(baseId, revisionId, cancellationToken).ConfigureAwait(false)))
                 return null;
             var requested = enabledLayerIds.ToHashSet(StringComparer.Ordinal);
             var ordered = Array.AsReadOnly(view.Revision.Manifest.Layers.Select(layer => layer.LayerIdentitySha256)

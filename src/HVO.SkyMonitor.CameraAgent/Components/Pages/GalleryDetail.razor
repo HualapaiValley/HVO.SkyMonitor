@@ -10,7 +10,12 @@
 <PageTitle>Capture detail</PageTitle>
 
 <div class="detail-page" @ref="_page" @onclick="PageClick">
-    @if (_isLoading)
+    @if (_stopping.IsCancellationRequested)
+    {
+        <PageHeader Title="Capture detail" />
+        <section class="detail-state" role="status"><strong>CameraAgent is stopping</strong><p>Capture detail is paused while the host shuts down.</p></section>
+    }
+    else if (_isLoading)
     {
         <PageHeader Title="Capture detail" />
         <section class="detail-state" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><strong>Loading exact capture facts</strong></section>

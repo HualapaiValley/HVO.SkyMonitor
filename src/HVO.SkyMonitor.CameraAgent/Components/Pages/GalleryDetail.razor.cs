@@ -107,7 +107,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     // Until the browser listener is in place, an open menu still closes on a click inside the page. With every menu
     // closed the page has no click handler, so those clicks never reach the server.
-    private EventCallback<MouseEventArgs> PageClick => _openDownloadMenu is null || OutsideClicksWatched
+    private EventCallback<MouseEventArgs> PageClick => _stopping.IsCancellationRequested || _openDownloadMenu is null || OutsideClicksWatched
         ? default
         : EventCallback.Factory.Create<MouseEventArgs>(this, CloseDownloadMenu);
 
@@ -186,6 +186,19 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         StateHasChanged();
     });
 
+    private void ClearLoadedState()
+    {
+        _errorMessage = null;
+        _view = null;
+        _capturePresentation = null;
+        _capture = null;
+        _previousCaptureId = null;
+        _nextCaptureId = null;
+        _evidenceTab = EvidenceTab.Overview;
+        _openDownloadMenu = null;
+        _downloadMenuButtons.Clear();
+    }
+
     private async Task LoadAsync()
     {
         var generation = Interlocked.Increment(ref _generation);
@@ -199,17 +212,14 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
             await prior.CancelAsync();
             prior.Dispose();
         }
-        if (_disposed || token.IsCancellationRequested || generation != Volatile.Read(ref _generation)) return;
+        if (_disposed || generation != Volatile.Read(ref _generation)) return;
+        ClearLoadedState();
+        if (token.IsCancellationRequested)
+        {
+            _isLoading = false;
+            return;
+        }
         _isLoading = true;
-        _errorMessage = null;
-        _view = null;
-        _capturePresentation = null;
-        _capture = null;
-        _previousCaptureId = null;
-        _nextCaptureId = null;
-        _evidenceTab = EvidenceTab.Overview;
-        _openDownloadMenu = null;
-        _downloadMenuButtons.Clear();
         var captureId = CaptureId;
         try
         {
@@ -244,8 +254,12 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         }
         finally
         {
-            if (!_disposed && !token.IsCancellationRequested && generation == Volatile.Read(ref _generation))
+            if (!_disposed && generation == Volatile.Read(ref _generation))
             {
+                if (token.IsCancellationRequested)
+                {
+                    ClearLoadedState();
+                }
                 _isLoading = false;
             }
         }

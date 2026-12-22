@@ -218,7 +218,9 @@ internal sealed partial class SqliteCenteredViews
         if (operation is null ||
             await silo!.Index.ReadCurrentLiveAsync(cameraId, cancellationToken).ConfigureAwait(false) is not { } live ||
             streamId is not null && live.StreamId != streamId ||
-            !await silo.Index.HasVisibleViewManifestAsync(live.GroupId, live.RevisionId, cancellationToken).ConfigureAwait(false))
+            !silo.AuthorityVerified ||
+            !await silo.Index.HasVisibleViewManifestAsync(live.GroupId, live.RevisionId, cancellationToken).ConfigureAwait(false) ||
+            !silo.AuthorityVerified)
             return null;
 
         var view = await ReadExactAsync(connection, null, live.GroupId, live.RevisionId, cancellationToken).ConfigureAwait(false);

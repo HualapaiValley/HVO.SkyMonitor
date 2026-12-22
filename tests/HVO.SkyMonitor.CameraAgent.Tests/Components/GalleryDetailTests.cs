@@ -1294,6 +1294,7 @@ public sealed class GalleryDetailTests
         if (alreadyStopping)
         {
             Assert.AreEqual(0, Volatile.Read(ref calls));
+            StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal);
         }
         else
         {
@@ -1301,10 +1302,164 @@ public sealed class GalleryDetailTests
             await stopping.CancelAsync().ConfigureAwait(false);
             await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             Assert.AreEqual(1, Volatile.Read(ref calls));
+            cut.WaitForAssertion(() =>
+                StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal));
         }
 
         Assert.AreEqual(navigation.ToAbsoluteUri(initialUri).ToString(), navigation.Uri);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.IsEmpty(cut.FindAll("[role='alert']"));
         Assert.IsEmpty(cut.FindAll(".centered-selection-error"));
+        Assert.IsEmpty(cut.FindComponents<CurrentSkyPage>());
+        Assert.IsEmpty(cut.FindAll("#technical-evidence"));
+        Assert.IsEmpty(cut.FindAll("a[href*='/operations/pipeline/replays/new']"));
+    }
+
+    [TestMethod]
+    public async Task GalleryDetailClearsStaleCaptureAndSuppressesActionsWhenParametersChangeAfterHostStop()
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var captureA = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000a1")) with { CaptureSequence = 42 };
+        var captureB = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000b2")) with { CaptureSequence = 99 };
+        var calls = 0;
+        var service = new TestOperatorUiService
+        {
+            DetailHandler = (id, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                Assert.AreEqual(captureA.CaptureId, id);
+                return ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(captureA));
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{captureA.CaptureId:D}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, captureA.CaptureId));
+        cut.WaitForElement("#technical-evidence");
+        Assert.AreEqual("Capture #42", cut.Find("h1").TextContent);
+        Assert.AreEqual(1, Volatile.Read(ref calls));
+
+        await stopping.CancelAsync().ConfigureAwait(false);
+        var updatedUri = $"/gallery/{captureB.CaptureId:D}?base={new string('c', 64)}&revision={new string('d', 64)}";
+        navigation.NavigateTo(updatedUri);
+        cut.Render(parameters => parameters.Add(page => page.CaptureId, captureB.CaptureId));
+
+        Assert.AreEqual(1, Volatile.Read(ref calls));
+        StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.IsEmpty(cut.FindAll("[role='alert']"));
+        Assert.IsEmpty(cut.FindComponents<CurrentSkyPage>());
+        Assert.IsEmpty(cut.FindAll("#technical-evidence"));
+        Assert.IsEmpty(cut.FindAll("a[href*='/operations/pipeline/replays/new']"));
+        Assert.IsFalse(cut.Markup.Contains("Capture #42", StringComparison.Ordinal));
+        Assert.IsFalse(cut.Markup.Contains(captureA.CaptureId.ToString("D"), StringComparison.Ordinal));
+        Assert.IsFalse(cut.Markup.Contains(captureB.CaptureId.ToString("D"), StringComparison.Ordinal));
+        Assert.AreEqual(navigation.ToAbsoluteUri(updatedUri).ToString(), navigation.Uri);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task GalleryDetailIgnoresLateUncanceledResultOnHostStop(bool returnUnauthorized)
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var capture = OperatorUiTestData.Capture();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<OperatorUiResult<CameraAgentCaptureDetailView>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new TestOperatorUiService
+        {
+            CenteredDetailViewHandler = (_, _, _) =>
+            {
+                started.TrySetResult();
+                return new ValueTask<OperatorUiResult<CameraAgentCaptureDetailView>>(completion.Task);
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{capture.CaptureId:D}?base={new string('a', 64)}&revision={new string('b', 64)}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, capture.CaptureId));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        await stopping.CancelAsync().ConfigureAwait(false);
+
+        completion.SetResult(returnUnauthorized
+            ? OperatorUiResult<CameraAgentCaptureDetailView>.Failure(OperatorUiResultKind.Unauthorized, "Denied")
+            : OperatorUiResult<CameraAgentCaptureDetailView>.Success(
+                new(capture, new TestOperatorUiService().Project(capture))));
+
+        cut.WaitForAssertion(() =>
+            StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal));
+        Assert.AreEqual(navigation.ToAbsoluteUri(initialUri).ToString(), navigation.Uri);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.IsEmpty(cut.FindAll("[role='alert']"));
+        Assert.IsEmpty(cut.FindComponents<CurrentSkyPage>());
+        Assert.IsEmpty(cut.FindAll("#technical-evidence"));
+    }
+
+    [TestMethod]
+    public async Task GalleryDetailSupersededGenerationNeverClearsNewerCaptureState()
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var captureA = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000c1")) with { CaptureSequence = 42 };
+        var captureB = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000d2")) with { CaptureSequence = 99 };
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCompletion = new TaskCompletionSource<OperatorUiResult<CameraAgentGalleryCapture>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new TestOperatorUiService
+        {
+            DetailHandler = (id, _) =>
+            {
+                if (id == captureA.CaptureId)
+                {
+                    firstStarted.TrySetResult();
+                    return new ValueTask<OperatorUiResult<CameraAgentGalleryCapture>>(firstCompletion.Task);
+                }
+                return ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(captureB));
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{captureA.CaptureId:D}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, captureA.CaptureId));
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        cut.Render(parameters => parameters.Add(page => page.CaptureId, captureB.CaptureId));
+        cut.WaitForAssertion(() => Assert.AreEqual("Capture #99", cut.Find("h1").TextContent));
+
+        firstCompletion.SetResult(OperatorUiResult<CameraAgentGalleryCapture>.Failure(OperatorUiResultKind.Unauthorized, "Denied"));
+        await Task.Delay(50).ConfigureAwait(false);
+
+        Assert.AreEqual("Capture #99", cut.Find("h1").TextContent);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.AreEqual(navigation.ToAbsoluteUri(initialUri).ToString(), navigation.Uri);
     }
 
     private sealed class NoPollingTimeProvider : TimeProvider

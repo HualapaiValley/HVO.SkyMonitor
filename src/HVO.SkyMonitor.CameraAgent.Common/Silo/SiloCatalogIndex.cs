@@ -444,6 +444,17 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
         }
     }
 
+    internal int ActiveOperations
+    {
+        get
+        {
+            lock (_lifetime)
+            {
+                return _active;
+            }
+        }
+    }
+
     public void Dispose() => Close(null);
 
     // The installed owner calls once. Return true if it can release its resources now,
