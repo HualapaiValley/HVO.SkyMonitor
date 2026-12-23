@@ -77,7 +77,8 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
         ILocalAutomationStore? automations = null,
         bool withSceneContent = false,
         Action<ConfigurationManager>? beforeSettingsFile = null,
-        Func<ConfigurationManager, CaptureAdmissionCoordinator>? createMeteorAdmission = null)
+        Func<ConfigurationManager, CaptureAdmissionCoordinator>? createMeteorAdmission = null,
+        bool centered = false)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var root = Path.Combine(Path.GetTempPath(), "hvo-settings-harness", Guid.NewGuid().ToString("N"));
@@ -116,6 +117,10 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
             var sceneObjects = CameraAgentServiceCollectionExtensions.CreateSceneObjectBound(configuration);
 
             var camera = Camera(moduleType);
+            if (centered)
+            {
+                camera = camera with { CenteredExposure = new("test", CenteredExposureProfile.CurrentExecutionVersion) };
+            }
             if (illuminationMode is not null)
             {
                 camera = camera with
@@ -225,14 +230,26 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
             $"stage-{profileId}", current.Version, Actor, null, CancellationToken.None).ConfigureAwait(false);
     }
 
+    public async Task<(long Previews, long AdmissionExpansions, long Intervals)> SchedulePreviewCountsAsync()
+    {
+        using var connection = CreateJournalConnection();
+        await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT (SELECT COUNT(*) FROM capture_schedule_expansions WHERE expansion_algorithm_version = $preview),
+                   (SELECT COUNT(*) FROM capture_schedule_expansions WHERE expansion_algorithm_version = $admission),
+                   (SELECT COUNT(*) FROM capture_schedule_intervals);
+            """;
+        command.Parameters.AddWithValue("$preview", CaptureScheduleIntervalExpander.AlgorithmVersion);
+        command.Parameters.AddWithValue("$admission", CaptureScheduleIntervalExpander.AdmissionAlgorithmVersion);
+        using var reader = await command.ExecuteReaderAsync(CancellationToken.None).ConfigureAwait(false);
+        _ = await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+        return (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));
+    }
+
     public async Task<(long Commands, long Activations)> ScheduleMutationCountsAsync()
     {
-        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = Path.Combine(_root, "journal", "raw-ingress.db"),
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false
-        }.ToString());
+        using var connection = CreateJournalConnection();
         await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = """
@@ -243,6 +260,13 @@ internal sealed class CameraAgentSettingsHarness : IDisposable
         _ = await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false);
         return (reader.GetInt64(0), reader.GetInt64(1));
     }
+
+    private SqliteConnection CreateJournalConnection() => new(new SqliteConnectionStringBuilder
+    {
+        DataSource = Path.Combine(_root, "journal", "raw-ingress.db"),
+        Mode = SqliteOpenMode.ReadOnly,
+        Pooling = false
+    }.ToString());
 
     private T Own<T>(T value) where T : IDisposable
     {

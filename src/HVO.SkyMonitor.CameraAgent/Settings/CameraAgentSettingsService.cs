@@ -87,12 +87,12 @@ internal sealed partial class CameraAgentSettingsService(
     internal Func<string, CancellationToken, Task>? BeforeStoreWriteAsync { get; init; }
 
     public async Task<CameraAgentSettingsResponse> GetAsync(
-        CancellationToken cancellationToken, bool readOnly = false, string? ownerEmail = null)
+        CancellationToken cancellationToken, bool readOnly = false, string? ownerEmail = null, bool viewer = false)
     {
         var groups = new List<CameraAgentSettingsGroupState>(CameraAgentSettingsCatalogue.Groups.Count);
         foreach (var group in CameraAgentSettingsCatalogue.Groups)
         {
-            groups.Add(await ReadGroupAsync(group, cancellationToken, readOnly, ownerEmail).ConfigureAwait(false));
+            groups.Add(await ReadGroupAsync(group, cancellationToken, readOnly, ownerEmail, viewer).ConfigureAwait(false));
         }
 
         return new(CameraAgentSettingsContract.SchemaVersion, groups);
@@ -100,9 +100,9 @@ internal sealed partial class CameraAgentSettingsService(
 
     /// <summary>One group as it is now, or null when no group has that name.</summary>
     public async Task<CameraAgentSettingsGroupState?> GetGroupAsync(
-        string group, CancellationToken cancellationToken, bool readOnly = false, string? ownerEmail = null)
+        string group, CancellationToken cancellationToken, bool readOnly = false, string? ownerEmail = null, bool viewer = false)
         => CameraAgentSettingsCatalogue.FindGroup(group) is { } found
-            ? await ReadGroupAsync(found, cancellationToken, readOnly, ownerEmail).ConfigureAwait(false)
+            ? await ReadGroupAsync(found, cancellationToken, readOnly, ownerEmail, viewer).ConfigureAwait(false)
             : null;
 
     /// <summary>
@@ -276,11 +276,12 @@ internal sealed partial class CameraAgentSettingsService(
         CameraAgentSettingsGroup group,
         CancellationToken cancellationToken,
         bool readOnly = false,
-        string? ownerEmail = null)
+        string? ownerEmail = null,
+        bool viewer = false)
     {
         try
         {
-            if (readOnly && scheduleRuntime.Snapshot is null &&
+            if ((readOnly || viewer) && scheduleRuntime.Snapshot is null &&
                 group.Name is CameraAgentSettingsCatalogue.CameraGroup or CameraAgentSettingsCatalogue.ScheduleGroup)
             {
                 return Unavailable(group, "The capture schedule has not started yet.");
@@ -308,7 +309,7 @@ internal sealed partial class CameraAgentSettingsService(
                     .ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.LocationGroup => ReadLocation(group),
                 CameraAgentSettingsCatalogue.CameraGroup => await ReadCameraAsync(group, cancellationToken).ConfigureAwait(false),
-                CameraAgentSettingsCatalogue.ScheduleGroup => await ReadScheduleAsync(group, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.ScheduleGroup => await ReadScheduleAsync(group, viewer, cancellationToken).ConfigureAwait(false),
                 _ => Unavailable(group, "This settings group has no reader.")
             };
             return readOnly
@@ -700,14 +701,17 @@ internal sealed partial class CameraAgentSettingsService(
 
     private async Task<CameraAgentSettingsGroupState> ReadScheduleAsync(
         CameraAgentSettingsGroup group,
+        bool viewer,
         CancellationToken cancellationToken)
     {
-        if (!await TryStartScheduleRuntimeAsync(cancellationToken).ConfigureAwait(false))
+        if (!viewer && !await TryStartScheduleRuntimeAsync(cancellationToken).ConfigureAwait(false))
         {
             return Unavailable(group, "The capture schedule has not started yet.");
         }
 
-        var state = await scheduleRuntime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
+        var state = viewer
+            ? await scheduleRuntime.ReadOperatorStateAsync(cancellationToken).ConfigureAwait(false)
+            : await scheduleRuntime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
         var active = state.ActiveRevision;
         var revisions = new[] { active }
             .Concat(state.PendingRevision is { } draft ? [draft] : [])

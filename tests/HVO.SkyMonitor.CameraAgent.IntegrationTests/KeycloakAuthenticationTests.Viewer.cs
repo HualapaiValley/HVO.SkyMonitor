@@ -50,6 +50,13 @@ public sealed partial class KeycloakAuthenticationTests
         await ExpectAsync(admin, schedule, HttpStatusCode.OK).ConfigureAwait(false);
         await ExpectAsync(viewer, schedule, HttpStatusCode.OK).ConfigureAwait(false);
         await ExpectAsync(viewer, "/api/v1/operations/pipeline", HttpStatusCode.OK).ConfigureAwait(false);
+        foreach (var path in new[] { "/api/v1/operations/settings", "/api/v1/operations/settings/schedule" })
+        {
+            await ExpectAsync(viewer, path, HttpStatusCode.OK).ConfigureAwait(false);
+            await ExpectAsync(admin, path, HttpStatusCode.OK).ConfigureAwait(false);
+            await ExpectAsync(api, path, HttpStatusCode.OK,
+                identity.Token(scope: "hvo:sky:read", isViewer: true)).ConfigureAwait(false);
+        }
 
         await AssertViewerRoutePoliciesAsync(fixture).ConfigureAwait(false);
     }
