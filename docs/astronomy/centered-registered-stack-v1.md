@@ -34,13 +34,22 @@ the installed catalog and preserves the selected rig equipment, or
 the signed-in health view identifies a compatible revision among the newest 20
 shown in **Revision history** and gives the corresponding action.
 
-If a matching file draft falls outside those 20 rows and `hvo-sky-install`
-skips re-staging the unchanged profile, save an edited schedule profile that
-preserves the active rig equipment and carries the installed catalog pin, or
-restore the catalog pinned by the active schedule. Use these same options if
-the draft or visible history conflicts with the selected rig. Run
-`hvo-sky-install catalog rollback` if the active schedule pins the previous
-selection, or `catalog select` to restore its version.
+If the pending draft already pins the installed catalog but its equipment
+differs from the selected rig, complete any pending named-rig restart and
+check **Registered stack** again. If the equipment can be matched in
+**Operations → Schedule**, edit that pending draft to match the selected rig
+and save it. The editor preserves the pending draft's opaque options,
+including its catalog pin. Use **Review apply** on the saved draft, or
+**Review rollback** if it predates the active revision.
+
+If no compatible revision is available and no pending draft pins the installed
+catalog, restore the catalog pinned by the active schedule with
+`hvo-sky-install catalog select`. Use that same action if the pending draft's
+equipment cannot be matched in the editor. The Schedule editor and API restore
+opaque options for the existing solver step from the pending basis, or from
+the active basis when no draft is pending. Editing that step keeps the basis's pin.
+CameraAgent skips re-staging unchanged file profiles, even if the matching
+revision has fallen outside the newest 20 rows.
 
 A named graph can retain its own immutable astrometry pin, including a
 `configured-basic` revision selected by rollback. After applying the schedule

@@ -63,8 +63,8 @@ public sealed partial class ProcessingGraphOperationsTests
                 Assert.AreEqual(HealthStatus.Degraded, warning.Status);
                 Assert.IsFalse(warning.Data.ContainsKey("CatalogDraftRevisionId"));
                 Assert.IsFalse(warning.Data.ContainsKey("CatalogHistoryRevisionNumber"));
-                await AssertAnonymousCatalogGuidanceAsync(health, "preserves the active rig equipment", deadline.Token,
-                    fileDraft, active).ConfigureAwait(false);
+                var expected = useHistory ? "hvo-sky-install catalog select" : "edit the pending draft";
+                await AssertAnonymousCatalogGuidanceAsync(health, expected, deadline.Token, fileDraft, active).ConfigureAwait(false);
             }
             finally { lifecycle.Release(); }
 

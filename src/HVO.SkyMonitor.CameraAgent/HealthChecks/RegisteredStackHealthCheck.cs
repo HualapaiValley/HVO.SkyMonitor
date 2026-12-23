@@ -44,9 +44,11 @@ internal sealed class RegisteredStackHealthCheck(RegisteredStackStatusReader sta
                 notices.Add($"In Operations → Schedule, choose {action} for the pending draft that pins the installed catalog.");
                 data["CatalogDraftRevisionId"] = draft;
             }
-            else if (status.HasEquipmentCompatibleScheduleDraft)
+            else if (status.CatalogDraftEquipmentMismatch)
             {
-                notices.Add("In Operations → Schedule, reconcile the pending draft with the installed catalog before activating it, or restore the catalog pinned by the active schedule.");
+                notices.Add("The pending draft pins the installed catalog. Complete any pending named-rig restart first and check Registered stack again. " +
+                    "If the equipment can be matched in Operations → Schedule, edit the pending draft to match the selected rig. Save it and choose Review apply, or Review rollback if the saved draft predates the active revision. " +
+                    "To keep the active schedule, restore its catalog with hvo-sky-install catalog select.");
             }
             else if (status.CatalogHistoryRevisionNumber is { } historyRevisionNumber)
             {
@@ -56,7 +58,7 @@ internal sealed class RegisteredStackHealthCheck(RegisteredStackStatusReader sta
             }
             else
             {
-                notices.Add("In Operations → Schedule, save an edited profile that pins the installed catalog and preserves the active rig equipment. To keep the active schedule, run hvo-sky-install catalog rollback if its catalog is the previous selection, or use catalog select to restore its version.");
+                notices.Add("Restore the catalog pinned by the active schedule with hvo-sky-install catalog select. The Schedule editor and API preserve the existing solver options from the active or pending basis revision.");
             }
         }
 

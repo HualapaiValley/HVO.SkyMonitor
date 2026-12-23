@@ -9,7 +9,7 @@ public sealed record RegisteredStackStatus(
     string? IncompatibleGraphRevisionId,
     string? CatalogGraphRevisionId,
     bool ScheduleCatalogPinMismatch,
-    bool HasEquipmentCompatibleScheduleDraft,
+    bool CatalogDraftEquipmentMismatch,
     string? CatalogDraftRevisionId,
     long? CatalogHistoryRevisionNumber,
     bool CatalogRecoveryIsRollback);
@@ -52,9 +52,11 @@ public sealed class RegisteredStackStatusReader
 
         var (durable, pendingEquipmentCompatible, history) =
             await _schedules.ReadCatalogRecoveryStateAsync(cancellationToken).ConfigureAwait(false);
-        if (pendingEquipmentCompatible && durable.PendingRevision is { } pending &&
+        // An equipment-incompatible draft can still supply its pin as the editor's basis.
+        if (durable.PendingRevision is { } pending &&
             await MatchesRegisteredRevisionAsync(pending, filePin, cancellationToken).ConfigureAwait(false))
-            return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, true, pending.RevisionId,
+            return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true,
+                !pendingEquipmentCompatible, pendingEquipmentCompatible ? pending.RevisionId : null,
                 null, pending.RevisionNumber < durable.ActiveRevision.RevisionNumber);
 
         foreach (var revision in history)
@@ -64,7 +66,7 @@ public sealed class RegisteredStackStatusReader
                 return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, false, null,
                     revision.RevisionNumber, revision.RevisionNumber < durable.ActiveRevision.RevisionNumber);
         }
-        return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, pendingEquipmentCompatible, null, null, false);
+        return new(graph.IncompatibleRevisionId, graph.CatalogMismatchRevisionId, true, false, null, null, false);
     }
 
     private async ValueTask<bool> MatchesRegisteredRevisionAsync(CaptureScheduleRevisionSnapshot revision,

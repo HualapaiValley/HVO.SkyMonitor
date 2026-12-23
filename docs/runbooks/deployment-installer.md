@@ -2719,14 +2719,24 @@ capture settings before activating it. If no draft is pending, the signed-in
 **Registered stack** check identifies a compatible revision among the newest
 20 shown in **Revision history** and gives the corresponding action.
 
-If a matching file draft falls outside those 20 rows and `hvo-sky-install`
-skips re-staging the unchanged profile, save an edited schedule profile that
-preserves the active rig equipment and carries the installed catalog pin, or
-restore the catalog pinned by the active schedule. Use these same options if
-the draft or visible history conflicts with the selected rig. Use
-`hvo-sky-install catalog rollback --instance-id <uuid>` if that catalog is the
-previous selection, or `catalog select` to restore its version. Restoring the
-active schedule's catalog takes effect without a schedule activation.
+If the pending draft already pins the installed catalog but its equipment
+differs from the selected rig, complete any pending named-rig restart and
+check **Registered stack** again. If the equipment can be matched in
+**Operations → Schedule**, edit that pending draft to match the selected rig
+and save it. The editor preserves the pending draft's opaque options,
+including its catalog pin. Use **Review apply** on the saved draft, or
+**Review rollback** if it predates the active revision.
+
+If no compatible revision is available and no pending draft pins the installed
+catalog, restore the catalog version pinned by the active schedule with
+`hvo-sky-install catalog select --instance-id <uuid> --catalog-version <version>`.
+Use that same action if the pending draft's equipment cannot be matched in
+the editor.
+The Schedule editor and API restore opaque options for the existing solver
+step from the pending basis, or from the active basis when no draft is pending.
+Editing that step keeps the basis's pin. CameraAgent skips re-staging unchanged
+file profiles, even if the matching revision has fallen outside the newest 20
+rows. Restoring the pinned catalog takes effect without a schedule activation.
 
 A named processing graph can retain a separate astrometry pin, including a
 `configured-basic` revision selected by rollback. After resolving the schedule

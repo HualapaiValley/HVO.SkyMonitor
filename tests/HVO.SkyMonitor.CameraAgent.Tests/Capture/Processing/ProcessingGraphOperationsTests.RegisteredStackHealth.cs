@@ -227,7 +227,7 @@ public sealed partial class ProcessingGraphOperationsTests
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            var description = await AssertAnonymousCatalogGuidanceAsync(health, "hvo-sky-install catalog rollback",
+            var description = await AssertAnonymousCatalogGuidanceAsync(health, "hvo-sky-install catalog select",
                 deadline.Token, matching, state.ActiveRevision).ConfigureAwait(false);
             Assert.IsFalse(description.Contains("Revision history", StringComparison.Ordinal), description);
             Assert.IsTrue(File.Exists(partial));
@@ -269,6 +269,7 @@ public sealed partial class ProcessingGraphOperationsTests
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
         Assert.AreEqual("Degraded", check.GetProperty("status").GetString());
         Assert.AreEqual(JsonValueKind.Null, check.GetProperty("data").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, check.GetProperty("error").ValueKind);
         var description = check.GetProperty("description").GetString()!;
         StringAssert.Contains(description, expected, StringComparison.Ordinal);
         foreach (var revision in revisions)
