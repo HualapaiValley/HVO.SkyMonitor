@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Data;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
@@ -230,6 +231,54 @@ public sealed class ArtifactEndpointTests
     }
 
     [TestMethod]
+    public async Task ViewerFitsExportLeavesInstallerSettingsAndLegacySiteProfileUntouchedAsync()
+    {
+        var directory = Directory.CreateTempSubdirectory("viewer-fits-");
+        var settingsPath = Path.Combine(directory.FullName, "appsettings.local.json");
+        const string settingsJson = """{ "CameraAgent": { "DisplayName": "Installer Camera" } }""";
+        const string legacyJson = """{ "profile": { "observatoryName": "Legacy Observatory", "cameraName": "Legacy Camera" } }""";
+        try
+        {
+            using var identity = new OfflineIdentityProvider();
+            using var fixture = new CameraAgentIntegrationFixture();
+            var artifact = CreateScientificArtifact();
+            await fixture.InitializeAsync(services =>
+            {
+                identity.Install(services);
+                services.RemoveAll<ICameraAgentArtifactService>();
+                services.AddSingleton<ICameraAgentArtifactService>(artifact);
+                services.AddSingleton(_ => new OperatorSettingsFile(settingsPath, static () => { }, static _ => []));
+            }, OfflineIdentityProvider.Settings(), useRealAuthentication: true).ConfigureAwait(false);
+
+            var legacyPath = Path.Combine(fixture.StorageRoot, ".site", "site-profile.v1.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyPath)!);
+            await File.WriteAllTextAsync(settingsPath, settingsJson, CancellationToken.None).ConfigureAwait(false);
+            await File.WriteAllTextAsync(legacyPath, legacyJson, CancellationToken.None).ConfigureAwait(false);
+            var settingsBytes = await File.ReadAllBytesAsync(settingsPath, CancellationToken.None).ConfigureAwait(false);
+            var legacyBytes = await File.ReadAllBytesAsync(legacyPath, CancellationToken.None).ConfigureAwait(false);
+            var settingsWriteTime = File.GetLastWriteTimeUtc(settingsPath);
+            var legacyWriteTime = File.GetLastWriteTimeUtc(legacyPath);
+
+            using var viewer = fixture.CreateCameraAgentClient(new Uri("https://cameraagent.invalid"));
+            await KeycloakAuthenticationTests.CompleteLoginAsync(viewer, identity, isAdmin: false, isViewer: true).ConfigureAwait(false);
+            using var response = await viewer.GetAsync(ExportUri(artifact.CaptureId, artifact.ArtifactId, "fits")).ConfigureAwait(false);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            var fits = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+            Assert.AreEqual("SIMPLE  ", Encoding.ASCII.GetString(fits, 0, 8));
+            Assert.Contains("Legacy Observatory", Encoding.ASCII.GetString(fits));
+
+            CollectionAssert.AreEqual(settingsBytes, await File.ReadAllBytesAsync(settingsPath, CancellationToken.None).ConfigureAwait(false));
+            CollectionAssert.AreEqual(legacyBytes, await File.ReadAllBytesAsync(legacyPath, CancellationToken.None).ConfigureAwait(false));
+            Assert.AreEqual(settingsWriteTime, File.GetLastWriteTimeUtc(settingsPath));
+            Assert.AreEqual(legacyWriteTime, File.GetLastWriteTimeUtc(legacyPath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task ScientificExportsUseReadAuthorizationExactBindingAndVerifiedDownloadAsync()
     {
         var failures = new ConcurrentQueue<(long Count, string? Format, string? Reason, int? Status)>();
@@ -246,19 +295,7 @@ public sealed class ArtifactEndpointTests
         listener.SetMeasurementEventCallback<long>((_, count, tags, _) => failures.Enqueue((count,
             GetTagValue(tags, "format") as string, GetTagValue(tags, "reason") as string, GetTagValue(tags, "status") as int?)));
         listener.Start();
-        var service = new StubArtifactService { MediaType = "application/x-skymonitor-mono16" };
-        var utc = new DateTimeOffset(2026, 11, 26, 12, 0, 0, TimeSpan.Zero);
-        var profile = new ProfileIdentityDescriptor("test", "1", new string('A', 64));
-        service.Descriptor = new ReconstructionDescriptor(
-            new("agent", "rig", 42, service.CaptureId),
-            new(utc, utc, utc.AddSeconds(1), utc.AddSeconds(2), utc.AddSeconds(3)),
-            new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), 5, 5, null, null, null, null),
-            new(profile, profile, profile, profile, profile),
-            new(2, 2, 4, CameraPixelFormat.Mono16, FrameByteOrder.LittleEndian, 16, 16,
-                FrameSamplePacking.ByteAligned, ColorFilterArrayPattern.None, null, null, service.Content.Length),
-            new(service.ArtifactId, FrameArtifactRole.Raw, "Test instrument", "native", utc.AddSeconds(3), [],
-                RecipeIdentityDescriptor.Create("raw", "1.0.0", "test-v1", JsonSerializer.SerializeToElement(new { })),
-                service.MediaType, PayloadChecksum.ComputeSha256(service.Content)));
+        var service = CreateScientificArtifact();
         using var factory = AssemblyHooks.Fixture.CreateCameraAgentFactory(services =>
         {
             services.RemoveAll<ICameraAgentArtifactService>();
@@ -366,6 +403,24 @@ public sealed class ArtifactEndpointTests
             Assert.IsEmpty(await headResponse.Content.ReadAsByteArrayAsync().ConfigureAwait(false));
             Assert.AreEqual("Cookie", headResponse.Headers.Vary.Single());
         }
+    }
+
+    private static StubArtifactService CreateScientificArtifact()
+    {
+        var service = new StubArtifactService { MediaType = "application/x-skymonitor-mono16" };
+        var utc = new DateTimeOffset(2026, 11, 26, 12, 0, 0, TimeSpan.Zero);
+        var profile = new ProfileIdentityDescriptor("test", "1", new string('A', 64));
+        service.Descriptor = new ReconstructionDescriptor(
+            new("agent", "rig", 42, service.CaptureId),
+            new(utc, utc, utc.AddSeconds(1), utc.AddSeconds(2), utc.AddSeconds(3)),
+            new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), 5, 5, null, null, null, null),
+            new(profile, profile, profile, profile, profile),
+            new(2, 2, 4, CameraPixelFormat.Mono16, FrameByteOrder.LittleEndian, 16, 16,
+                FrameSamplePacking.ByteAligned, ColorFilterArrayPattern.None, null, null, service.Content.Length),
+            new(service.ArtifactId, FrameArtifactRole.Raw, "Test instrument", "native", utc.AddSeconds(3), [],
+                RecipeIdentityDescriptor.Create("raw", "1.0.0", "test-v1", JsonSerializer.SerializeToElement(new { })),
+                service.MediaType, PayloadChecksum.ComputeSha256(service.Content)));
+        return service;
     }
 
     private static Uri ExportUri(Guid captureId, Guid artifactId, string format) =>

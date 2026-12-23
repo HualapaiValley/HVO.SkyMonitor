@@ -17,9 +17,28 @@ public sealed class EnvironmentalPageTests
     private static readonly DateTimeOffset Epoch = new(2026, 1, 15, 8, 0, 0, TimeSpan.Zero);
 
     [TestMethod]
+    public void ViewerCannotOpenAcquisitionDialogByDeepLink()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        var service = new TestEnvironmentalUiService
+        {
+            Status = OperatorUiResult<EnvironmentalUiStatus>.Success(Status(
+                [Source("virtual-rain", EnvironmentalObservationKind.RainState, onDemand: true)]))
+        };
+        context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(service);
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/environment?action=acquire");
+
+        var cut = context.Render<EnvironmentalPage>();
+        cut.WaitForElement("#environment-history-heading");
+        Assert.IsEmpty(cut.FindAll("dialog"));
+        Assert.DoesNotContain("Request observation", cut.Markup);
+    }
+
+    [TestMethod]
     public void VirtualPerKindSourcesDoNotShowAMixedEnvironmentBadge()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -37,7 +56,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void FailedSourceWithRetainedHistoryShowsUnavailableInsteadOfNoObservationYet()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -60,7 +79,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void ImportedStationMetadataAndMixedSourceLabelsAreVisible()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var air = Observation(EnvironmentalObservationKind.AirTemperature, EnvironmentalObservationUnit.DegreesCelsius, 20, null,
             sourceKind: EnvironmentalObservationSourceKind.Imported) with
@@ -97,7 +116,7 @@ public sealed class EnvironmentalPageTests
     [DataRow("SkyQualityMeter", EnvironmentalObservationSourceKind.Simulated)]
     public void LocalDevicesDoNotShowUnknownStationMetadata(string provider, EnvironmentalObservationSourceKind kind)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -119,7 +138,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void ImportedStationWithoutMetadataStillShowsUnknownDistanceAndElevation()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -140,7 +159,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void SuccessRendersFreshSourceHistoryAttemptsAndLoadsOlderPage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = new TestEnvironmentalUiService
         {
@@ -181,7 +200,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void OnDemandRequestRendersDurableReceiptAndRefreshesHistory()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var observationId = Guid.NewGuid();
         var service = new TestEnvironmentalUiService
@@ -222,7 +241,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void UnavailableRetryReusesIdempotencyKeyAndRendersReplayedReceipt()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var calls = 0;
         var service = CreateOnDemandService();
@@ -250,7 +269,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void FailedDurableReceiptIsAnnouncedWithoutFabricatedObservation()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = CreateOnDemandService();
         service.Acquire = (_, _, _, _) => ValueTask.FromResult(
@@ -273,7 +292,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void SubmissionIsSingleFlightWhileCommandIsPending()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var completion = new TaskCompletionSource<OperatorUiResult<EnvironmentalOnDemandAcquisitionResult>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -302,7 +321,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void ConflictAndCapacityOutcomesRemainExplicitAndDoNotFabricateReceipts()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var calls = 0;
         var service = CreateOnDemandService();
@@ -334,7 +353,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public async Task DisposalWhileCommandIsPendingAllowsSettlementWithoutRenderingOrDuplicateExecution()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var completion = new TaskCompletionSource<OperatorUiResult<EnvironmentalOnDemandAcquisitionResult>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -360,7 +379,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public async Task DisposalWhileStatusRefreshIsPendingDoesNotReadHistoryOrDisposedLifetime()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var refreshCompletion = new TaskCompletionSource<OperatorUiResult<EnvironmentalUiStatus>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -389,7 +408,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public async Task DisposalWhileInitialStatusIsPendingDoesNotContinueIntoHistory()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var completion = new TaskCompletionSource<OperatorUiResult<EnvironmentalUiStatus>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -417,7 +436,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public async Task DisposalWhileInitialHistoryIsPendingDoesNotApplyHistoryResult()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var completion = new TaskCompletionSource<OperatorUiResult<EnvironmentalUiHistoryPage>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -447,7 +466,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void InvalidReasonDoesNotInvokeMutationService()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = CreateOnDemandService();
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(service);
@@ -466,7 +485,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void UnauthorizedMutationClearsCommandStateAndNavigatesToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = CreateOnDemandService();
         service.Acquire = (_, _, _, _) => ValueTask.FromResult(
@@ -486,7 +505,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void RefreshFailureDoesNotHideDurableReceipt()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var historyCalls = 0;
         var service = CreateOnDemandService();
@@ -542,7 +561,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void UnauthorizedStatusNavigatesToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -560,7 +579,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void FailureRendersOnlySanitizedAlert()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -581,7 +600,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void ReadingsShowTheNewestRecordedValueForEachSlotAndNameWhatIsMissing()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = new TestEnvironmentalUiService
         {
@@ -630,7 +649,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void SourceScheduleNamesTriggersFailuresAndTheNextPoll()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -667,7 +686,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void AcquireAction_OpensTheDialogOnceThePageHasLoaded()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = new TestEnvironmentalUiService
         {
@@ -686,7 +705,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void AcquireIsDisabledWithAnAnnouncedReasonWhenNoSourceSupportsOnDemand()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -711,7 +730,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void DisabledAcquisitionIsNamedAndHistoryStaysReadable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(new TestEnvironmentalUiService
         {
@@ -735,7 +754,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void KindFilterReadsHistoryForTheChosenKindFromTheNewestPage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = CreateOnDemandService();
         service.History = cursor => OperatorUiResult<EnvironmentalUiHistoryPage>.Success(new([], cursor is null ? "next" : null));
@@ -764,7 +783,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public async Task AHistoryReadForAFormerKindThatFinishesLastDoesNotReplaceTheCurrentKind()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = CreateOnDemandService();
         var pending = new Dictionary<EnvironmentalObservationKind, TaskCompletionSource<OperatorUiResult<EnvironmentalUiHistoryPage>>>();
@@ -806,7 +825,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void CancellingAnUncertainRetryReleasesItsKeyAndLocksOnlyWhileUncertain()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = CreateOnDemandService();
         service.Acquire = (_, _, _, _) => ValueTask.FromResult(OperatorUiResult<EnvironmentalOnDemandAcquisitionResult>.Failure(
@@ -839,7 +858,7 @@ public sealed class EnvironmentalPageTests
     [TestMethod]
     public void LatestReadingFailureLeavesTheRestOfThePageReadable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = CreateOnDemandService();
         service.Latest = () => OperatorUiResult<IReadOnlyList<EnvironmentalUiObservation>>.Failure(

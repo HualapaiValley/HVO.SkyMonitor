@@ -1,9 +1,12 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Endpoints;
 
@@ -18,7 +21,12 @@ internal static class CameraAgentSettingsEndpoints
     internal static IEndpointRouteBuilder MapCameraAgentSettingsEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var settings = endpoints.MapGroup(CameraAgentSettingsContract.Route)
-            .WithTags("CameraAgent Settings");
+            .WithTags("CameraAgent Settings")
+            .AddEndpointFilter(static (context, next) =>
+            {
+                context.HttpContext.Response.Headers.CacheControl = "private, no-store";
+                return next(context);
+            });
 
         settings.MapGet("/catalogue", static () => Results.Ok(CameraAgentSettingsCatalogue.ToResponse()))
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
@@ -72,16 +80,29 @@ internal static class CameraAgentSettingsEndpoints
         return endpoints;
     }
 
-    private static async Task<IResult> GetAsync(CameraAgentSettingsService service, CancellationToken cancellationToken)
-        => Results.Ok(await service.GetAsync(cancellationToken).ConfigureAwait(false));
+    private static async Task<IResult> GetAsync(
+        HttpContext context, CameraAgentSettingsService service, IOptions<LocalIdentityOptions> identity,
+        IAuthorizationService authorization, CancellationToken cancellationToken)
+        => Results.Ok(await service.GetAsync(cancellationToken,
+            !await CanEditAsync(context, authorization).ConfigureAwait(false),
+            identity.Value.AdminEmail.Trim()).ConfigureAwait(false));
 
     private static async Task<IResult> GetGroupAsync(
         string group,
+        HttpContext context,
         CameraAgentSettingsService service,
+        IOptions<LocalIdentityOptions> identity,
+        IAuthorizationService authorization,
         CancellationToken cancellationToken)
-        => await service.GetGroupAsync(group, cancellationToken).ConfigureAwait(false) is { } state
+        => await service.GetGroupAsync(group, cancellationToken,
+            !await CanEditAsync(context, authorization).ConfigureAwait(false),
+            identity.Value.AdminEmail.Trim()).ConfigureAwait(false) is { } state
             ? Results.Ok(state)
             : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No settings group has this name.");
+
+    private static async Task<bool> CanEditAsync(HttpContext context, IAuthorizationService authorization)
+        => (await authorization.AuthorizeAsync(context.User, context,
+            CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false)).Succeeded;
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The authenticated operator boundary returns only fixed failure details.")]

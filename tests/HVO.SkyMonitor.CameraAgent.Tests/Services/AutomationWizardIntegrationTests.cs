@@ -505,7 +505,7 @@ public sealed class AutomationWizardIntegrationTests
 
     private static BunitContext Context(AutomationWizardFixture fixture)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentAutomationUiService>(fixture.Service);
         context.Services.AddSingleton<ICameraAgentScheduleUiService>(new SchedulePageTests.ScheduleUiService(SchedulePageTests.State()));

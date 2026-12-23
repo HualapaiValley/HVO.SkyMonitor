@@ -17,7 +17,7 @@ public sealed class GpsTimeUiTests
     [TestMethod]
     public void QualifiedPpsShowsReferenceOffsetAndUncertaintyEvenWhenSettingsAreOverridden()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = TimeSyncPanelTests.Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View() with
         {
@@ -47,7 +47,7 @@ public sealed class GpsTimeUiTests
     [TestMethod]
     public async Task InvalidPathIsRejectedLocallyAndCorrectingItClearsTheErrorWhileSaving()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = TimeSyncPanelTests.Configure(context);
         var receiver = new GpsReceiverSettings(true, "/dev/ttyACM0", 9600, false);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View() with { Receiver = receiver });
@@ -122,7 +122,7 @@ public sealed class GpsTimeUiTests
             $"Set {GpsReceiverSettings.SectionKey}:{key} to true or false.", problem);
         Assert.AreEqual(key == "BaudRate" ? 0 : GpsReceiverSettings.Default.BaudRate, gps.BaudRate);
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = TimeSyncPanelTests.Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View() with { Receiver = gps });
         var panel = context.Render<TimeSyncPanel>();

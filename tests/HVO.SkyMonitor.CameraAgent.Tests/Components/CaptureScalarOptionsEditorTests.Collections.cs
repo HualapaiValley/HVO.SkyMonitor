@@ -12,7 +12,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void CollectionPanelEditsOccurrencesWithNativeAccessibleButtonsAndPreservesOtherBytes()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{ "ConstellationIds":[ "\u004fRI", "retained-id", "Ori" ], "SolarSystemBodies":[ 4, "mArS", "Moon" ], "future":[1e+02] }""";
         var service = Configure(context, "ProjectedScene", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -55,7 +55,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void InvalidCollectionItemClearsAPreviouslyValidPreview()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ProjectedScene", """{"solarSystemBodies":["Moon"]}""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-solarSystemBodies-0").Change("Mars");
@@ -74,7 +74,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("{\"constellationIds\":[\"ORI\",\"retained-id\"],\"solarSystemBodies\":[4,\"mArS\"]}")]
     public void RestoredCollectionsKeepNoOpAndDefaultIdentity(string? source)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ProjectedScene", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         const string id = "#node-options-0-solarSystemBodies";
@@ -97,7 +97,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("projected-scene-presentation-v15-explicit-style")]
     public void SceneStyleDescriptorsLinkToSceneSettingsAndPreserveOrderedSelections(string version)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var descriptor = ProcessingNodeOptionsCatalog.BuiltIn.Resolve("SceneStylePresentationLayerV1", version).Descriptor!;
         const string source = """{ "ConstellationIds":[ "retained-id", "Ori", "Ori" ], "future":1e+02 }""";
         var form = new ProcessingNodeOptionsForm(descriptor, JsonSerializer.Deserialize<JsonElement>(source));
@@ -135,7 +135,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void ExplicitNullSelectionRequiresAnExplicitRepairBeforeSaving()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ProjectedScene", """{"solarSystemBodies":null,"future":1e+02}""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.ValidateBuilder(expectEnabled: false);
@@ -151,7 +151,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void DeniedCollectionSaveLeavesSourceAndActivationUnchanged()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{"constellationIds":["ORI"]}""";
         var service = Configure(context, "ProjectedScene", source);
         service.Create = _ => OperatorUiResult<HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.ProcessingGraphRevisionState>
@@ -169,7 +169,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void CollectionControlsAndSharedFormEnforceCountsAndClosedEnumChoices()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context, "ProjectedScene", JsonSerializer.Serialize(new
         { constellationIds = Enumerable.Repeat("ORI", 128), solarSystemBodies = Enumerable.Repeat(4, 9) }));
         var cut = PipelineBuilderTestSetup.RenderBuilder(context);

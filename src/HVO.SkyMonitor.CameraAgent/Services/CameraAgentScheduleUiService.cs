@@ -117,7 +117,10 @@ internal sealed class CameraAgentScheduleUiService(
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CaptureScheduleOperatorState>("The capture schedule has not started yet.");
+            }
             return OperatorUiResult<CaptureScheduleOperatorState>.Success(
                 CameraAgentScheduleOperatorProjection.Sanitize(
                     await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false)));
@@ -147,7 +150,10 @@ internal sealed class CameraAgentScheduleUiService(
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CameraAgentScheduleCalendar>("The capture schedule has not started yet.");
+            }
             var state = await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
             var current = runtime.Snapshot ?? throw new InvalidOperationException("Capture schedule runtime is not initialized.");
             var now = timeProvider.GetUtcNow().ToUniversalTime();
@@ -283,7 +289,10 @@ internal sealed class CameraAgentScheduleUiService(
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CameraAgentPipelineOperatorState>("The capture schedule has not started yet.");
+            }
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
             var state = await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
             return OperatorUiResult<CameraAgentPipelineOperatorState>.Success(
@@ -355,7 +364,10 @@ internal sealed class CameraAgentScheduleUiService(
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<T>("The capture schedule has not started yet.");
+            }
             var basis = await store.GetRevisionAsync(basisRevisionId, cancellationToken).ConfigureAwait(false);
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(
                 ParseProfile(profileJson),
@@ -456,6 +468,20 @@ internal sealed class CameraAgentScheduleUiService(
         }
     }
 
+    private async Task<bool> EnsureReadInitializedAsync(CancellationToken cancellationToken)
+    {
+        if (runtime.Snapshot is not null)
+        {
+            return true;
+        }
+        if (!await IsAuthorizedAsync(CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false))
+        {
+            return false;
+        }
+        await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
     {
         if (runtime.Snapshot is null)
@@ -493,7 +519,10 @@ internal sealed class CameraAgentScheduleUiService(
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CameraAgentPipelineProfilePreview>("The capture schedule has not started yet.");
+            }
             var basis = await store.GetRevisionAsync(basisRevisionId, cancellationToken).ConfigureAwait(false);
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(
                 ParseProfile(profileJson), basis.Profile);

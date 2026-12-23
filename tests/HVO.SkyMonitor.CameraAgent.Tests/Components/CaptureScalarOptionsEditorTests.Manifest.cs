@@ -13,7 +13,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void ManifestPanelEditsNestedRowsPreservingUnknownBytesAndDisabledNode()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string row = "{ \"KiNd\":\"cloud-mask\", \"EnAbLed\":true, \"ZOrder\":null, \"future\":1e+02 }";
         const string untouched = "{ \"kind\":\"environment\", \"future\":\"\\u0041\" }";
         const string source = "{ \"Layers\":[" + row + ", " + untouched + "], \"UseRichFrameFacts\":false, \"OutputVariant\":\"saved\", \"future\":1e+02 }";
@@ -51,7 +51,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("{ \"Layers\":[{\"kind\":\"environment\",\"zOrder\":null},{\"kind\":\"cloud-mask\"}],\"future\":1e+02 }")]
     public void ManifestRestoredEditsDoNotCreateRevisionOrMaterializeDefaults(string? source)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "OverlayManifest", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         const string id = "#node-options-0-layers";
@@ -80,7 +80,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("kind", "Environment")]
     public void ManifestInvalidRowInvalidatesPreviouslyValidPreview(string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "OverlayManifest", "{\"layers\":[{\"kind\":\"environment\"}]}");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-constellationOpacityMillionths").Change("0");
@@ -95,7 +95,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void ManifestCanonicalCollisionAndCountAreBoundedAndDefaultActionRepairsNull()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "OverlayManifest", "{\"layers\":null,\"future\":1e+02}");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-layers-clear").Click();
@@ -121,7 +121,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void DeniedManifestSaveDoesNotActivateOrRewriteSource()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "OverlayManifest", null);
         service.Create = _ => OperatorUiResult<ProcessingGraphRevisionState>.Failure(OperatorUiResultKind.Unauthorized, "Denied");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);

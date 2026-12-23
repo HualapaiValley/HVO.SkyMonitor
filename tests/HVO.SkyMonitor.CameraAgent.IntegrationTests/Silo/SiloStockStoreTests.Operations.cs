@@ -75,7 +75,10 @@ public sealed partial class SiloStockStoreTests
         Assert.AreEqual("disabled", status.Archive.State);
         Assert.IsTrue(status.Capacity?.InstallerReserveBytes > 0);
 
-        using var planResponse = await reader.PostAsJsonAsync(SiloOperationsRoute + "/restore/plan", request, token).ConfigureAwait(false);
+        using (var denied = await reader.PostAsJsonAsync(SiloOperationsRoute + "/restore/plan", request, token).ConfigureAwait(false))
+            Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        using var planResponse = await writer.PostAsJsonAsync(SiloOperationsRoute + "/restore/plan", request, token).ConfigureAwait(false);
         planResponse.EnsureSuccessStatusCode();
         var plan = await planResponse.Content.ReadFromJsonAsync<CameraAgentSiloRestorePlan>(token).ConfigureAwait(false);
         Assert.IsNotNull(plan);

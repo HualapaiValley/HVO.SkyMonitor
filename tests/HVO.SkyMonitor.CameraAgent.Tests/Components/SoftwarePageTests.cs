@@ -16,7 +16,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void SoftwareShowsBothIndependentlySelectedCatalogsAndAttribution()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var software = TestSystemUiService.Software();
         service.SoftwareHandler = _ => ValueTask.FromResult(OperatorUiResult<SystemSoftwareView>.Success(software with
@@ -36,7 +36,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void Software_ShowsTheRunningVersionAndTheSelectedCatalog()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<SoftwarePage>();
@@ -64,7 +64,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void MissingRevisionAndFixturePackage_ReadPlainly()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var system = Configure(context);
         system.SoftwareHandler = _ => ValueTask.FromResult(OperatorUiResult<SystemSoftwareView>.Success(
             TestSystemUiService.Software(revision: null, packageKind: "Fixture")));
@@ -81,7 +81,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void UnboundedActions_AreDisabledWithTheReason()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<SoftwarePage>();
@@ -104,7 +104,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void OrbitalSnapshot_FeedsTheRailAndReplacesTheNoSourceText()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, orbital) = ConfigureWithOrbital(context);
 
         var cut = context.Render<SoftwarePage>();
@@ -127,7 +127,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void OrbitalReload_UpdatesTheRail()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, orbital) = ConfigureWithOrbital(context);
         var cut = context.Render<SoftwarePage>();
         cut.WaitForAssertion(() => Assert.AreEqual("Fresh", cut.Find("#software-orbital-state").TextContent));
@@ -152,7 +152,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void OrbitalReadFailure_LeavesTheSoftwareFactsAndSaysUnavailable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, orbital) = ConfigureWithOrbital(context);
         orbital.GetHandler = _ => ValueTask.FromResult(OperatorUiResult<OrbitalDataStatusView>.Failure(
             OperatorUiResultKind.Unavailable, "Orbital data status is unavailable."));
@@ -220,7 +220,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void ReadFailure_ShowsAnAlertWithoutAnyFacts()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var system = Configure(context);
         system.SoftwareHandler = _ => ValueTask.FromResult(OperatorUiResult<SystemSoftwareView>.Failure(
             OperatorUiResultKind.Unavailable, "The catalog snapshot was not validated."));
@@ -239,7 +239,7 @@ public sealed class SoftwarePageTests
     [TestMethod]
     public void Unauthorized_NavigatesToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var system = Configure(context);
         system.SoftwareHandler = _ => ValueTask.FromResult(OperatorUiResult<SystemSoftwareView>.Failure(
             OperatorUiResultKind.Unauthorized, "Denied."));

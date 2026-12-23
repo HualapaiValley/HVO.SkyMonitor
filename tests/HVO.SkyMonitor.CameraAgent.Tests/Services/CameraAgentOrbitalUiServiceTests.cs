@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Tests.Components;
 using System.Security.Claims;
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Authorization;
@@ -340,7 +341,7 @@ public sealed class CameraAgentOrbitalUiServiceTests : OrbitalStoreTestBase
         Assert.IsFalse(view.CanResume);
         Assert.IsFalse(view.CanRefresh, "The failed attempt still holds the provider floor.");
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentOrbitalUiService>(service);
         var panel = context.Render<OrbitalSnapshotPanel>();

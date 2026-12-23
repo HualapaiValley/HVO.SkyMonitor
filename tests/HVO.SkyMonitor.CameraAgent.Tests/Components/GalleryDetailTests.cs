@@ -63,9 +63,11 @@ public sealed class GalleryDetailTests
         };
     }
     [TestMethod]
-    public void DetailReusesDashboardWithExactStageFactsAndFullscreen()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DetailReusesDashboardWithExactStageFactsAndFullscreen(bool canMutate)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var capture = OperatorUiTestData.Capture();
@@ -85,6 +87,12 @@ public sealed class GalleryDetailTests
         Assert.AreEqual("true", cut.Find("#evidence-tab-Overview").GetAttribute("aria-selected"));
         Assert.IsTrue(cut.Find("#evidence-panel-Artifacts").HasAttribute("hidden"));
         Assert.AreEqual("Capture #42", cut.Find("h1").TextContent);
+        cut.Find("#evidence-tab-Replay").Click();
+        Assert.IsFalse(cut.Find("#evidence-panel-Replay").HasAttribute("hidden"));
+        var replay = cut.FindAll("#evidence-panel-Replay a[href*='/operations/pipeline/replays/new']");
+        Assert.HasCount(canMutate ? 1 : 0, replay);
+        if (canMutate) Assert.AreEqual("Replay this capture", replay[0].TextContent);
+        cut.Find("#evidence-tab-Overview").Click();
         Assert.IsEmpty(cut.FindAll(".image-heading .eyebrow"));
         Assert.IsNotNull(cut.Find(".sky-primary > #technical-evidence"));
         Assert.IsNotNull(cut.Find(".sky-primary > .operations-strip"));
@@ -112,7 +120,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void DetailNavigationStaysWithinOriginatingBoundedArchivePage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var current = OperatorUiTestData.Capture();
         var newer = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-000000000011")) with { CaptureSequence = 43 };
@@ -231,7 +239,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void LayeredDetailRendersOneBaseOneGroupedSvgAndLocalToggleControls()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var capture = OperatorUiTestData.Capture();
@@ -278,7 +286,7 @@ public sealed class GalleryDetailTests
         const string liveKey = "hvo.currentSky.layerVisibility.v1:/";
         const string archivedKey = "hvo.archivedCapture.layerVisibility.v1:/";
         const string toggle = ".sky-layer-controls input[data-layer-target]";
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var archived = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-000000000051"));
@@ -325,7 +333,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task SaveSelectedStackUsesLocalSelectionAndReportsSuccessOrFailure()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var capture = OperatorUiTestData.Capture();
         var selectedIdentity = new string('D', 64);
@@ -384,7 +392,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task NavigatingDuringSaveNeverShowsReceiptOnAnotherCaptureAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var first = OperatorUiTestData.Capture();
         var second = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-000000000021"));
@@ -437,7 +445,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void Detail_RetainsExactLineageRecipesNodesAndDirectEndpointsInTechnicalDisclosure()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var service = new TestOperatorUiService();
         var capture = OperatorUiTestData.Capture();
@@ -500,7 +508,7 @@ public sealed class GalleryDetailTests
     [DataRow("committed", CameraPixelFormat.Mono16, true, "The raw capture exceeds the scientific export size limit.")]
     public void ScientificDownloadsExplainUnavailableRawEvidence(string state, CameraPixelFormat? format, bool tooLarge, string reason)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var sample = OperatorUiTestData.Capture();
         var capture = sample with
@@ -536,7 +544,7 @@ public sealed class GalleryDetailTests
     [DataRow("Unavailable", "policy-expired")]
     public void PolicyExpiredRawDisablesOriginalAndScientificDownloads(string availability, string? reason)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var sample = OperatorUiTestData.Capture();
         var capture = sample with
@@ -562,7 +570,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void DownloadMenuClosesOnOutsideClickSelectionEscapeAndTabChange()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var capture = OperatorUiTestData.Capture();
@@ -610,7 +618,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void OutsideClicksReachTheServerOnlyFromTheBrowserListener()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var watch = SetupMenuModule(context);
         watch.SetVoidResult();
@@ -653,7 +661,7 @@ public sealed class GalleryDetailTests
     [DataRow("watchOutsideClicks", true)]
     public async Task FailedOutsideClickSetupRecoversWhenAMenuOpens(string failingCall, bool timesOut)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (js, capture) = ConfigureMenuJs(context);
         js.Intercept = call => call != failingCall ? Task.CompletedTask : Task.FromException(
             timesOut ? new TaskCanceledException("The JS call timed out.") : new JSException("The JS call failed."));
@@ -697,7 +705,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task MenuOpenedDuringAFailingSetupIsWatchedWithoutAnotherRender()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (js, capture) = ConfigureMenuJs(context);
         var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         js.Intercept = _ => js.Imports.Count == 1 ? first.Task : Task.CompletedTask;
@@ -721,7 +729,7 @@ public sealed class GalleryDetailTests
     [DataRow("watchOutsideClicks")]
     public async Task DisposalDuringOutsideClickSetupReleasesItWhenItCompletes(string delayedCall)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (js, capture) = ConfigureMenuJs(context);
         var delay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         js.Intercept = call => call == delayedCall ? delay.Task : Task.CompletedTask;
@@ -809,7 +817,7 @@ public sealed class GalleryDetailTests
     public void StagedRawDownloadsReportPendingPublication()
     {
         const string pending = "The raw capture is waiting to be published.";
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var sample = OperatorUiTestData.Capture();
         var capture = sample with
@@ -844,7 +852,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void MetadataArtifactsOfferOnlyJsonDownload()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var baseline = OperatorUiTestData.Capture();
         var metadata = baseline.Artifacts[0] with
@@ -878,7 +886,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void ReturnUrl_AllowsGalleryQueryAndRejectsExternalOrNonGalleryTargets()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var service = new TestOperatorUiService();
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
@@ -905,7 +913,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void MissingExtendedDetail_RendersExplicitUnavailableStates()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var capture = OperatorUiTestData.Capture() with { Detail = null };
         var service = new TestOperatorUiService
@@ -927,7 +935,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void DetailWithoutDisplayableArtifact_KeepsOriginalAndScientificDownloads()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var service = new TestOperatorUiService();
         var capture = OperatorUiTestData.Capture() with
@@ -956,7 +964,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void CurrentEvidenceDistinguishesInfrastructureAndUnexecutedNodesFromLegacyRecords()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var baseline = OperatorUiTestData.Capture();
         var completedUtc = OperatorUiTestData.Now;
@@ -1000,7 +1008,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task ArchivedWorkspaceNeverPollsLatestAndKeepsSelectionOnRetry()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.Services.AddSingleton<TimeProvider>(new NoPollingTimeProvider());
         var service = new TestOperatorUiService();
@@ -1041,7 +1049,7 @@ public sealed class GalleryDetailTests
     [DataRow(true)]
     public void MissingOrMismatchedCaptureNeverRendersAnotherCapture(bool mismatched)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var requested = Guid.NewGuid();
         var service = new TestOperatorUiService
@@ -1060,7 +1068,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task LateNeighbourResponseCannotReplaceNewCaptureNavigation()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var first = OperatorUiTestData.Capture();
         var second = first with { CaptureId = Guid.NewGuid(), CaptureSequence = 99 };
@@ -1088,7 +1096,7 @@ public sealed class GalleryDetailTests
     [DataRow("q=single&product=Combined", false)]
     public void NeighbourQueryKeepsArchiveFiltersOrDisablesPageLocalSearch(string query, bool expectedRead)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         CameraAgentGalleryQuery? observed = null;
         var service = new TestOperatorUiService
@@ -1117,7 +1125,7 @@ public sealed class GalleryDetailTests
     [DataRow(false)]
     public async Task DisclosureInteropFailurePreservesCaptureAndManualEvidence(bool importFails)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var capture = OperatorUiTestData.Capture();
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
@@ -1137,7 +1145,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task DisposalCancelsPendingCaptureRead()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
@@ -1178,7 +1186,7 @@ public sealed class GalleryDetailTests
 
         void AssertRequest(string url, string? expectedBase, string? expectedRevision, Guid? expectedSelection)
         {
-            using var context = new BunitContext();
+            using var context = OperatorUiTestData.CreateContext();
             ConfigureGraphService(context);
             context.JSInterop.Mode = JSRuntimeMode.Loose;
             CameraAgentCenteredArchiveRequest? observed = null;
@@ -1209,7 +1217,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public void DetailHandlesMalformedSelectionQueryParameterWithExplicitUnavailableNotice()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var capture = OperatorUiTestData.Capture();
@@ -1259,7 +1267,7 @@ public sealed class GalleryDetailTests
     [DataRow(false)]
     public async Task GalleryDetailSkipsAndCancelsArchiveLoadWhenHostApplicationIsStopping(bool alreadyStopping)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         using var stopping = new CancellationTokenSource();
@@ -1318,7 +1326,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task GalleryDetailClearsStaleCaptureAndSuppressesActionsWhenParametersChangeAfterHostStop()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         using var stopping = new CancellationTokenSource();
@@ -1372,7 +1380,7 @@ public sealed class GalleryDetailTests
     [DataRow(false)]
     public async Task GalleryDetailIgnoresLateUncanceledResultOnHostStop(bool returnUnauthorized)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         using var stopping = new CancellationTokenSource();
@@ -1418,7 +1426,7 @@ public sealed class GalleryDetailTests
     [TestMethod]
     public async Task GalleryDetailSupersededGenerationNeverClearsNewerCaptureState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         using var stopping = new CancellationTokenSource();

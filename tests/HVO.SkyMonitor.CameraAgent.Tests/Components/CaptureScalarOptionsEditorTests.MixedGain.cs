@@ -9,7 +9,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void MixedGainPanelRendersEditsRejectsSavesAndReloadsWithoutChangingBindings()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = "{ \"Recipe\":\"mixed-gain-normalized-mean\", \"WindowSize\":7, \"normalizationPlan\":{\"future\":1e+02} }";
         var service = Configure(context, "RollingCombination", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);

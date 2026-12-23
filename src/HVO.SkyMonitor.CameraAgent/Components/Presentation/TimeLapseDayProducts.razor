@@ -24,7 +24,9 @@
                 @if (_queued.Contains(job.JobId)) { <span>Retry queued</span> }
                 else if (job.State is CameraAgentTimeLapseState.Failed or CameraAgentTimeLapseState.Unavailable)
                 {
-                    <button type="button" class="btn btn-outline-light btn-sm" disabled="@_retrying" @onclick="() => RetryAsync(job)">Retry retained inputs</button>
+                    <OperationsEdit>
+                        <button type="button" class="btn btn-outline-light btn-sm" disabled="@_retrying" @onclick="() => RetryAsync(job)">Retry retained inputs</button>
+                    </OperationsEdit>
                 }
             </p>
         }

@@ -63,7 +63,7 @@
         }
         @if (!projection.Enabled)
         {
-            <div id="space-weather-off" class="ops-note-banner compact" role="status"><span class="status-icon skipped" aria-hidden="true"></span><span><strong>Space weather is off.</strong> Nothing is fetched. Notices retained earlier are still listed below. <a href="@SpaceWeatherSwitchUrl">Turning it on</a></span></div>
+            <div id="space-weather-off" class="ops-note-banner compact" role="status"><span class="status-icon skipped" aria-hidden="true"></span><span><strong>Space weather is off.</strong> Nothing is fetched. Notices retained earlier are still listed below. <OperationsEdit><a href="@SpaceWeatherSwitchUrl">Turning it on</a></OperationsEdit></span></div>
         }
         else if (projection.HasData && projection.NoFirstSuccess)
         {
@@ -71,7 +71,7 @@
         }
         @if (projection is { Enabled: true, HasData: true, DefinitionExists: false })
         {
-            <div id="space-weather-setup" class="ops-note-banner compact" role="status"><span class="status-icon pending" aria-hidden="true"></span><span>Space weather is on, but no refresh schedule exists, so nothing is fetched. <a id="space-weather-setup-link" href="@AutomationsSetupLink">Set up schedule</a></span></div>
+            <div id="space-weather-setup" class="ops-note-banner compact" role="status"><span class="status-icon pending" aria-hidden="true"></span><span>Space weather is on, but no refresh schedule exists, so nothing is fetched. <OperationsEdit><a id="space-weather-setup-link" href="@AutomationsSetupLink">Set up schedule</a></OperationsEdit></span></div>
         }
         else if (projection is { Enabled: true, HasData: true, DefinitionEnabled: false })
         {
@@ -87,27 +87,31 @@
         </dl>
 
         <div class="ops-action-list space-weather-actions">
-            <article class="ops-action-row">
-                <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 3v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 16h12"></path></svg></span>
-                <span><strong>Refresh now (all enabled products)</strong><small>Queues one run of the space-weather-refresh schedule. Each run checks every enabled product; the provider's own cadence decides what is fetched.</small>
-                    @if (RefreshUnavailableReason is { } refreshUnavailable)
-                    {
-                        <small id="space-weather-refresh-unavailable" class="space-weather-blocked">@refreshUnavailable</small>
-                    }
-                </span>
-                <button type="button" id="@RefreshTriggerId" class="button primary" disabled="@(Busy || RefreshUnavailableReason is not null)"
-                        aria-describedby="@(RefreshUnavailableReason is null ? null : "space-weather-refresh-unavailable")"
-                        @onclick="RefreshAsync">@(_refreshing ? "Requesting…" : _refreshKey is null ? "Refresh now (all enabled products)" : "Retry refresh")</button>
-            </article>
+            <OperationsEdit>
+                <article class="ops-action-row">
+                    <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 3v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 16h12"></path></svg></span>
+                    <span><strong>Refresh now (all enabled products)</strong><small>Queues one run of the space-weather-refresh schedule. Each run checks every enabled product; the provider's own cadence decides what is fetched.</small>
+                        @if (RefreshUnavailableReason is { } refreshUnavailable)
+                        {
+                            <small id="space-weather-refresh-unavailable" class="space-weather-blocked">@refreshUnavailable</small>
+                        }
+                    </span>
+                    <button type="button" id="@RefreshTriggerId" class="button primary" disabled="@(Busy || RefreshUnavailableReason is not null)"
+                            aria-describedby="@(RefreshUnavailableReason is null ? null : "space-weather-refresh-unavailable")"
+                            @onclick="RefreshAsync">@(_refreshing ? "Requesting…" : _refreshKey is null ? "Refresh now (all enabled products)" : "Retry refresh")</button>
+                </article>
+            </OperationsEdit>
             <article class="ops-action-row">
                 <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"></circle><path d="M10 6v4l3 2"></path></svg></span>
                 <span><strong>Schedule and run history</strong><small>The refresh schedule is the space-weather-refresh automation, edited with its revision and audit in Automations.</small></span>
                 <span class="space-weather-links">
                     <a id="space-weather-schedule-link" href="@AutomationsDefinitionLink">Schedule</a>
-                    @if (projection is { HasData: true, DefinitionExists: false })
-                    {
-                        <a id="space-weather-setup-schedule" href="@AutomationsSetupLink">Set up schedule</a>
-                    }
+                    <OperationsEdit>
+                        @if (projection is { HasData: true, DefinitionExists: false })
+                        {
+                            <a id="space-weather-setup-schedule" href="@AutomationsSetupLink">Set up schedule</a>
+                        }
+                    </OperationsEdit>
                     <a id="space-weather-runs-link" href="@AutomationsRunsLink">Run history</a>
                 </span>
             </article>
@@ -144,12 +148,14 @@
                                         <small id="@($"{triggerId}-unavailable")" class="space-weather-blocked">@blocked</small>
                                     }
                                 </span>
-                                @if (!unconfigured)
-                                {
-                                    <button type="button" id="@triggerId" class="button secondary" disabled="@(Busy || blocked is not null)"
-                                            aria-describedby="@(blocked is null ? null : $"{triggerId}-unavailable")"
-                                            @onclick="() => OpenResumeDialog(halt, triggerId)">Resume</button>
-                                }
+                                <OperationsEdit>
+                                    @if (!unconfigured)
+                                    {
+                                        <button type="button" id="@triggerId" class="button secondary" disabled="@(Busy || blocked is not null)"
+                                                aria-describedby="@(blocked is null ? null : $"{triggerId}-unavailable")"
+                                                @onclick="() => OpenResumeDialog(halt, triggerId)">Resume</button>
+                                    }
+                                </OperationsEdit>
                             </article>
                         }
                     </div>

@@ -919,7 +919,7 @@ public sealed class OperatorNotificationMonitorService(
         {
             try
             {
-                var state = await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false);
+                var state = await siteProfileStore.ReadAsync(cancellationToken).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(state.EffectiveCameraName))
                 {
                     return OperatorNotificationRedactor.SanitizeOperationalText(state.EffectiveCameraName, 80);

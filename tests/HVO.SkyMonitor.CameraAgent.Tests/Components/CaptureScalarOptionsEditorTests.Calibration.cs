@@ -16,7 +16,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void CalibrationPanelRetainsModelAndCompatibilityMembersAndExportsAccessibleFixture()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "Calibration", """{ "Strategy":"SyntheticReferences", "SyntheticCalibration": { "gain":1, "future":[1e+02] }, "CalibrationPasses":2, "MaxCalibrationSeconds":60, "future":[1e+02] }""");
         var source = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value;
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=calibration#calibration");
@@ -53,7 +53,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("outputVariant", " ")]
     public void InvalidCalibrationScalarInvalidatesPreview(string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "Calibration", null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-outputVariant").Change("corrected");
@@ -72,7 +72,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow(true, "CalibrationLibrary")]
     public void CalibrationModelConsistencyFailureCannotSaveAPreviousValidPreview(bool hasModel, string strategy)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "Calibration", hasModel ? """{"strategy":"SyntheticReferences","syntheticCalibration":{}}""" : null);
         service.Preview = pipeline =>
         {
@@ -95,7 +95,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void CalibrationStrategyChangePreservesOpaqueLibrarySelection()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "Calibration", """{ "masterIdentity":"retained", "future":[1e+02] }""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-strategy").Change("CalibrationLibrary");
@@ -112,7 +112,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void RestoredCalibrationScalarsDoNotMaterializeAbsentDefaults()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "Calibration", """{ "future": [1e+02] }""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-strategy").Change("CalibrationLibrary");

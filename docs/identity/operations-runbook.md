@@ -31,7 +31,7 @@ unset for standalone local Identity and scoped API keys.
 | `SignedOutCallbackPath` | `/signout-callback-oidc` by default. |
 | `RequireHttpsMetadata` | `true` by default. Use `false` only for an isolated HTTP test provider. |
 | `MetadataAddress` | Optional absolute discovery URL override, primarily for tests. |
-| `RoleClaimType`, `AdminRole` | Defaults are `roles` and `Admin`. The claim must contain flat role values. |
+| `RoleClaimType`, `AdminRole`, `ViewerRole` | Defaults are `roles`, `Admin`, and `Viewer`. The claim must contain flat role values. Set `Oidc__ViewerRole` to a blank value to disable Viewer access. Nonblank role names must be distinct identifiers. |
 | `NameClaimType` | Defaults to `preferred_username`, then uses `name` or `sub` for display. |
 | `ApiAudience` | Exact SkyMonitor access-token audience, for example `https://skymonitor.hualapaivalleyobservatory.org/api`. Setting it enables JWT authentication independently of browser sign-in. |
 
@@ -46,7 +46,7 @@ URLs, desired API audience, and the approved users and service accounts for each
 permission. For `https://cameraagent01.hualapaivalleyobservatory.org`, register
 that origin with `/signin-oidc` and `/signout-callback-oidc` as the two callback
 paths. The confidential client uses Authorization Code with S256 PKCE. Map the
-client's `Admin` role into a flat multivalued `roles` claim on ID tokens for
+client's `Admin` and `Viewer` roles into a flat multivalued `roles` claim on ID tokens for
 browser operators. Use an access-token audience mapper for the SkyMonitor API
 and grant service accounts only their required scopes. An access token with
 `hvo:sky:read` can read operations, `hvo:sky:write` can change operations, and
@@ -118,7 +118,7 @@ without lengthening machine-to-machine API tokens:
   idle state or fresh roles, or refresh tokens after sign-in
   (`SaveTokens = false`). An already-issued `__Host-SkyMonitor.Oidc` cookie and
   live Blazor circuit will therefore outlive Keycloak **SSO Session Idle**
-  expiry and Keycloak-side revocation or `Admin` role removal until the ticket
+  expiry and Keycloak-side revocation or `Admin`/`Viewer` role removal until the ticket
   `exp` is reached. For example, with a 30-minute SSO Session Idle timeout, a
   10-hour Session Max, and a 4-hour browser-client lifespan, an unattended
   console retains local `Admin` access for up to 4 hours.
@@ -193,6 +193,22 @@ does not reset a ready owner and is not a recovery workflow.
 CameraAgent email delivery is not implemented; its email sender only records a
 development message. Do not rely on local password-reset email as a recovery
 path.
+
+### Viewer browser access
+
+Create the `Viewer` client role on `hvo-skymonitor` in realm `hvo`. Assign it only
+to users who should see observatory data and operational status. Map it into
+the browser client's flat `roles` ID-token claim. When both roles are present,
+`Admin` takes precedence. Role removal takes effect when the active browser
+ticket expires.
+
+Viewers can browse Operations pages, read Operations APIs, run compute-only
+previews, and read metrics and deployment status. Changes, API key management,
+and owner bootstrap return HTTP 403. Viewer sessions see notification delivery
+status with delivery addresses and SMTP host withheld, and the site profile
+with the owner sign-in address and settings file path withheld. The Viewer
+role has no effect on bearer tokens. Machine authorization continues to use
+`hvo:sky:read`, `hvo:sky:write`, and `Admin` as configured.
 
 ### Owner bootstrap status contract
 

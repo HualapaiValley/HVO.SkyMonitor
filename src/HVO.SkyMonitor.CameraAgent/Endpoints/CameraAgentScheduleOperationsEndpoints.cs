@@ -7,6 +7,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace HVO.SkyMonitor.CameraAgent.Endpoints;
@@ -51,13 +52,17 @@ internal static class CameraAgentScheduleOperationsEndpoints
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The authenticated operator boundary returns only fixed failure details.")]
     private static async Task<IResult> GetAsync(
+        HttpContext context,
         CaptureScheduleRuntimeCoordinator runtime,
         ICameraAgentConfigurationAccessor configurationAccessor,
         CancellationToken cancellationToken)
     {
         try
         {
-            await EnsureInitializedAsync(runtime, configurationAccessor, cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(context, runtime, configurationAccessor, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
             return Results.Ok(CameraAgentScheduleOperatorProjection.Sanitize(
                 await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false)));
         }
@@ -77,6 +82,7 @@ internal static class CameraAgentScheduleOperationsEndpoints
         Justification = "The authenticated operator boundary returns only fixed failure details.")]
     private static async Task<IResult> PreviewAsync(
         [FromBody] SchedulePreviewRequest request,
+        HttpContext context,
         CaptureScheduleRuntimeCoordinator runtime,
         SqliteCaptureScheduleStore store,
         ICameraAgentConfigurationAccessor configurationAccessor,
@@ -84,7 +90,10 @@ internal static class CameraAgentScheduleOperationsEndpoints
     {
         try
         {
-            await EnsureInitializedAsync(runtime, configurationAccessor, cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(context, runtime, configurationAccessor, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
             var basis = await store.GetRevisionAsync(request.BasisRevisionId, cancellationToken).ConfigureAwait(false);
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(
                 request.Profile,
@@ -303,6 +312,29 @@ internal static class CameraAgentScheduleOperationsEndpoints
                 statusCode: StatusCodes.Status500InternalServerError,
                 title: "The schedule command could not be completed.");
         }
+    }
+
+    internal static async Task<bool> EnsureReadInitializedAsync(
+        HttpContext context,
+        CaptureScheduleRuntimeCoordinator runtime,
+        ICameraAgentConfigurationAccessor configurationAccessor,
+        CancellationToken cancellationToken)
+    {
+        if (runtime.Snapshot is not null)
+        {
+            return true;
+        }
+
+        // Runtime initialization can publish the initial schedule and perform recovery.
+        var authorization = context.RequestServices.GetRequiredService<IAuthorizationService>();
+        if (!(await authorization.AuthorizeAsync(context.User, context,
+            CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false)).Succeeded)
+        {
+            return false;
+        }
+
+        await EnsureInitializedAsync(runtime, configurationAccessor, cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     private static async Task EnsureInitializedAsync(

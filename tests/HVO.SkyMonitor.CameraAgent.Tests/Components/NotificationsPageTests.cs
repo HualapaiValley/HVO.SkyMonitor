@@ -48,7 +48,7 @@ public sealed class NotificationsPageTests
     }
 
     [TestMethod]
-    public void Render_ReadOnlyUser_DisablesFormAndTestButtons()
+    public void Render_ReadOnlyUser_HidesFormAndTestButtons()
     {
         using var context = CreateContext(out var service);
         service.CurrentView = service.CurrentView with { CanMutate = false };
@@ -57,11 +57,8 @@ public sealed class NotificationsPageTests
 
         cut.WaitForAssertion(() =>
         {
-            Assert.IsNotNull(cut.Find("fieldset.notifications-fieldset").GetAttribute("disabled"));
-            Assert.IsNotNull(cut.Find("#notifications-save").GetAttribute("disabled"));
-            Assert.IsNotNull(cut.Find("#notifications-test-all").GetAttribute("disabled"));
-            Assert.IsNotNull(cut.Find("#notifications-test-smtp").GetAttribute("disabled"));
-            Assert.IsNotNull(cut.Find("#notifications-test-webhook").GetAttribute("disabled"));
+            Assert.IsNotNull(cut.Find("#notifications-smtp-state"));
+            Assert.IsEmpty(cut.FindAll(".notifications-form, #notifications-test-heading, #smtp-host, #smtp-from-address, #smtp-recipients"));
         });
     }
 

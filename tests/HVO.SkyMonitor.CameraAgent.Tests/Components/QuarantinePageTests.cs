@@ -12,9 +12,25 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed class QuarantinePageTests
 {
     [TestMethod]
+    public void ViewerCanReadQuarantineWithoutReleaseCommands()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        var service = Configure(context);
+        service.QuarantineHandler = (_, _, _, _, _) => ValueTask.FromResult(
+            OperatorUiResult<OperatorQuarantinePage>.Success(new("RawEvidence", [], null,
+                [new OperatorQuarantineItem("RawEvidence", "missing_evidence", null, "Raw evidence", 0, 4,
+                    OperatorUiTestData.Now, "required-file-missing", "restore-token", "loss-token")], null)));
+        context.Services.GetRequiredService<Microsoft.AspNetCore.Components.NavigationManager>().NavigateTo("/operations/quarantine?kind=RawEvidence");
+        var cut = context.Render<QuarantinePage>();
+        cut.WaitForElement(".quarantine-list");
+        Assert.IsEmpty(cut.FindAll("button[id$='-replay'], button[id$='-abandon'], dialog"));
+    }
+
+    [TestMethod]
     public void RawEvidenceSource_ExplainsRevalidationAndTerminalWriteOff()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         service.QuarantineHandler = (_, _, _, _, _) => ValueTask.FromResult(
@@ -35,7 +51,7 @@ public sealed class QuarantinePageTests
     [TestMethod]
     public void RetryRecord_ShowsAgeAttemptsReasonAndOnlyAuditedAbandonment()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         service.QuarantineHandler = (_, _, _, _, _) => ValueTask.FromResult(
@@ -63,7 +79,7 @@ public sealed class QuarantinePageTests
     [TestMethod]
     public void NewlyQueuedOldArtifact_DistinguishesArtifactAgeFromLatestUpdate()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<TimeProvider>(new FixedTimeProvider(OperatorUiTestData.Now));
         var service = Configure(context);
@@ -86,7 +102,7 @@ public sealed class QuarantinePageTests
     [TestMethod]
     public void CursorPages_ExposeRecordsBeyondFiftyWithoutPaths()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         service.QuarantineHandler = (kind, alias, cursor, pageSize, _) =>
@@ -120,7 +136,7 @@ public sealed class QuarantinePageTests
     [TestMethod]
     public void ReplayFailure_KeepsNativeDialogOpenAndCancelClosesIt()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         service.QuarantineHandler = (_, _, _, _, _) => ValueTask.FromResult(
@@ -149,7 +165,7 @@ public sealed class QuarantinePageTests
     [TestMethod]
     public void TransientRuntimeSource_RendersExactIdentityAndSafeAbandonmentWarning()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var captureId = Guid.NewGuid();
@@ -213,7 +229,7 @@ public sealed class QuarantinePageTests
     [TestMethod]
     public void TransientRuntimeFailure_PreservesSealedOwnershipForRetry()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         service.QuarantineHandler = (_, _, _, _, _) => ValueTask.FromResult(

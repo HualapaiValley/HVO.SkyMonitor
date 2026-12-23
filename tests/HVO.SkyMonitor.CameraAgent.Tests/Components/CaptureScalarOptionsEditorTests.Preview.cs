@@ -11,7 +11,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("CombinedPreview", "combined-preview")]
     public void PreviewPanelEditsEffectiveScalarsAndRetainsAccessibleFixture(string alias, string section)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, """{ "FixedTransfer":null, "BlackPercentile":0.25, "future":[1e+02] }""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.IsNotNull(cut.Find("#" + section));
@@ -48,7 +48,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("CombinedPreview")]
     public void FixedPreviewPanelNeverOffersIneffectiveControlsOrChangesMode(string alias)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{ "FixedTransfer": { "BlackLevel":1e+02, "WhiteLevel":4095, "Gamma":1.2, "future":[1e+02] }, "blackPercentile":0.25, "AsinhStrength":8, "future":true }""";
         var service = Configure(context, alias, source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -79,7 +79,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("JpegEncoding", "outputVariant", " ")]
     public void InvalidPreviewOrJpegInputInvalidatesPreviouslyValidSave(string alias, string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-outputVariant").Change("edited");
@@ -98,7 +98,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("4096")]
     public void JpegPanelPreservesResizeAndRestoredAbsentQuality(string? resize)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var source = "{ \"future\":[1e+02]" + (resize is null ? "" : ", \"MaximumDimension\":" + resize) + " }";
         var service = Configure(context, "JpegEncoding", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);

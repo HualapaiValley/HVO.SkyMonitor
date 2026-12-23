@@ -48,8 +48,11 @@ Every setting carries `key`, `group`, `title`, `description`, `type` (`Integer`,
 description), `unit`, `default`, `readRole` and `writeRole`, `safety`, `application`, `appliesAfterRestart`, `secret`
 and, for a settings-file setting, its host `configurationKey`.
 
-- **Roles.** `OperationsRead` is the owner's session or any of the owner's API keys; `OperationsMutate` is the
-  owner's session or a `ReadWrite` key. They are the operations read and mutate policies.
+- **Roles.** The local owner and an OIDC browser `Admin` can read and write settings. An OIDC browser `Viewer`
+  can read settings and run compute-only previews. Viewer reads report `canWrite: false` and withhold the
+  owner contact if it contains the owner sign-in address. The site settings API does not return a settings file path.
+  API keys grant their configured `Read` or `ReadWrite` rights. Keycloak bearer authorization uses the
+  read and write scopes independently, with the existing `Admin` override.
 - **Safety.** `Descriptive` (labels and what a page shows; capture never reads it), `CaptureOutput` (changes what future
   captures record) or `CaptureGeometry` (changes the location and time basis future captures are stamped with).
   Captures already taken never change.

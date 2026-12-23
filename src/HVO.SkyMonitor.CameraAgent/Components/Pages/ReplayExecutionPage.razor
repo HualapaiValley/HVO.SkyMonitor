@@ -68,10 +68,12 @@
             </dl>
             <div class="execution-actions">
                 <button type="button" class="btn btn-outline-light btn-sm" disabled="@_busy" @onclick="RefreshAsync">Refresh</button>
-                @if (!_execution.IsTerminal)
-                {
-                    <button type="button" id="replay-cancel-trigger" class="btn btn-outline-warning" disabled="@_busy" @onclick="BeginCancel">Request cancellation</button>
-                }
+                <OperationsEdit>
+                    @if (!_execution.IsTerminal)
+                    {
+                        <button type="button" id="replay-cancel-trigger" class="btn btn-outline-warning" disabled="@_busy" @onclick="BeginCancel">Request cancellation</button>
+                    }
+                </OperationsEdit>
                 <a class="btn btn-outline-light" href="@SourceCaptureUrl">Return to source capture</a>
             </div>
             @if (_execution.IsTerminal)

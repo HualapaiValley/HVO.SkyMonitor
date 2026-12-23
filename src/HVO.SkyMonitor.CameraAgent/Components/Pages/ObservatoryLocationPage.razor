@@ -24,8 +24,10 @@
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
             </button>
             <a class="button secondary" href="/operations/site#site-history-heading">View revision history</a>
-            <button id="@LocationTriggerId" type="button" class="button primary" disabled="@(_loading || _busy || _manual is not { Supported: true } || _state is null)"
-                    title="@(_manual is { Supported: true } ? null : "This CameraAgent's location owner does not accept local drafts.")" @onclick="OpenLocationDialog">Create local draft</button>
+            <OperationsEdit>
+                <button id="@LocationTriggerId" type="button" class="button primary" disabled="@(_loading || _busy || _manual is not { Supported: true } || _state is null)"
+                        title="@(_manual is { Supported: true } ? null : "This CameraAgent's location owner does not accept local drafts.")" @onclick="OpenLocationDialog">Create local draft</button>
+            </OperationsEdit>
         </Actions>
     </OperationsPageHeading>
 </div>
@@ -120,15 +122,17 @@ else
             }
             else
             {
-                @if (_site.Profile.Problem is { } problem)
-                {
-                    <p class="site-note">@problem</p>
-                }
-                else
-                {
-                    <p class="site-note">Saved in the operator settings file, <code>@_site.Profile.SettingsFilePath</code>.</p>
-                }
-                <button id="@ProfileTriggerId" type="button" class="text-button" disabled="@(_busy || _loading || _site.Profile.SettingsFilePath is null)" @onclick="OpenProfileDialog">Edit profile</button>
+                <OperationsEdit>
+                    @if (_site.Profile.Problem is { } problem)
+                    {
+                        <p class="site-note">@problem</p>
+                    }
+                    else
+                    {
+                        <p class="site-note">Saved in the operator settings file, <code>@_site.Profile.SettingsFilePath</code>.</p>
+                    }
+                    <button id="@ProfileTriggerId" type="button" class="text-button" disabled="@(_busy || _loading || _site.Profile.SettingsFilePath is null)" @onclick="OpenProfileDialog">Edit profile</button>
+                </OperationsEdit>
             }
         </section>
     </div>
@@ -174,7 +178,9 @@ else
                 <div><dt>Boresight</dt><dd>Alt @Number(_state.Geometry.BoresightAltitudeDegrees, 1)&deg; / Az @Number(_state.Geometry.BoresightAzimuthDegrees, 1)&deg;</dd></div>
                 <div><dt>Roll / flip</dt><dd>@Number(_state.Geometry.RollDegrees, 1)&deg; / @(_state.Geometry.HorizontalFlip ? "Flipped" : "None")</dd></div>
             </dl>
-            <a class="text-button" href="/operations/camera">Edit in Camera &amp; rig</a>
+            <OperationsEdit>
+                <a class="text-button" href="/operations/camera">Edit in Camera &amp; rig</a>
+            </OperationsEdit>
         </section>
     </div>
 
@@ -327,7 +333,12 @@ else
                             {
                                 <tr @key="entry.Sequence">
                                     <td>@Timestamp(entry.RecordedAtUtc)</td>
-                                    <td>@ActorName(entry.Actor)</td>
+                                    <td>
+                                        <OperationsEdit>
+                                            <ChildContent>@ActorName(entry.Actor, canMutate: true)</ChildContent>
+                                            <ReadOnly>@ActorName(entry.Actor, canMutate: false)</ReadOnly>
+                                        </OperationsEdit>
+                                    </td>
                                     <td>@Latitude(entry.LatitudeDegrees), @Longitude(entry.LongitudeDegrees) / @Elevation(entry.ElevationMeters)</td>
                                     <td>@entry.TimeZoneId</td>
                                     <td>@(entry.Reason ?? "Not recorded")</td>
@@ -339,44 +350,57 @@ else
             }
         </section>
 
-        <section class="ops-panel" aria-labelledby="site-settings-heading">
-            <header class="ops-panel-heading"><div><h2 id="site-settings-heading">Operator settings</h2><p>One file holds every setting changed on this camera.</p></div><span class="state-chip @(SettingsFileState.Tone)">@SettingsFileState.Label</span></header>
-            @if (_site is null)
-            {
-                <p class="site-note">The operator settings could not be read. Refresh to try again.</p>
-            }
-            else if (_site.Profile.SettingsFilePath is not { } settingsPath)
-            {
-                <p class="site-note">This host loads no operator settings file, so settings are changed in its own configuration instead.</p>
-            }
-            else
-            {
-                <dl class="ops-facts">
-                    <div class="full"><dt>File</dt><dd><code>@settingsPath</code></dd></div>
-                </dl>
-                @if (_site.Profile.Problem is { } settingsProblem)
-                {
-                    <p class="site-note">@settingsProblem</p>
-                }
-                @if (_site.CurrentSkyRefresh is { } currentSkyRefresh)
-                {
-                    <fieldset class="site-settings-form" disabled="@(_busy || _loading || _site.Profile.Problem is not null)">
-                        <legend class="visually-hidden">@CurrentSkyRefresh.Title</legend>
-                        <label class="ops-field">@CurrentSkyRefreshLabel<input id="site-current-sky-refresh" inputmode="numeric" autocomplete="off" placeholder="@CurrentSkyRefreshPlaceholder" @bind="_currentSkyRefreshInput" @bind:after="CurrentSkyRefreshFormChanged" /></label>
-                        <div class="site-settings-actions">
-                            <button type="button" class="button secondary" @onclick="() => SaveCurrentSkyRefreshAsync(useDefault: false)">Save interval</button>
-                            <button type="button" class="text-button" disabled="@(currentSkyRefresh.SavedValue is null)" @onclick="() => SaveCurrentSkyRefreshAsync(useDefault: true)">Use default interval</button>
-                        </div>
-                    </fieldset>
-                    <p class="site-note">The minimum image refresh is the shortest time the Current Sky page shows one capture before it moves to a newer one. It moves only to a capture whose overlays are complete, and once this time has passed it shows the newest such capture, skipping any in between. Refresh image moves at once. Captures are not affected.</p>
-                    @if (currentSkyRefresh.Overridden)
+        <OperationsEdit>
+            <ChildContent>
+                <section class="ops-panel" aria-labelledby="site-settings-heading">
+                    <header class="ops-panel-heading"><div><h2 id="site-settings-heading">Operator settings</h2><p>One file holds every setting changed on this camera.</p></div><span class="state-chip @(SettingsFileState.Tone)">@SettingsFileState.Label</span></header>
+                    @if (_site is null)
                     {
-                        <p class="site-note">Another setting source supplies the minimum image refresh, so the value saved here has no effect until that source no longer sets it.</p>
+                        <p class="site-note">The operator settings could not be read. Refresh to try again.</p>
                     }
+                    else if (_site.Profile.SettingsFilePath is not { } settingsPath)
+                    {
+                        <p class="site-note">This host loads no operator settings file, so settings are changed in its own configuration instead.</p>
+                    }
+                    else
+                    {
+                        <dl class="ops-facts">
+                            <div class="full"><dt>File</dt><dd><code>@settingsPath</code></dd></div>
+                        </dl>
+                        @if (_site.Profile.Problem is { } settingsProblem)
+                        {
+                            <p class="site-note">@settingsProblem</p>
+                        }
+                        @if (_site.CurrentSkyRefresh is { } currentSkyRefresh)
+                        {
+                            <fieldset class="site-settings-form" disabled="@(_busy || _loading || _site.Profile.Problem is not null)">
+                                <legend class="visually-hidden">@CurrentSkyRefresh.Title</legend>
+                                <label class="ops-field">@CurrentSkyRefreshLabel<input id="site-current-sky-refresh" inputmode="numeric" autocomplete="off" placeholder="@CurrentSkyRefreshPlaceholder" @bind="_currentSkyRefreshInput" @bind:after="CurrentSkyRefreshFormChanged" /></label>
+                                <div class="site-settings-actions">
+                                    <button type="button" class="button secondary" @onclick="() => SaveCurrentSkyRefreshAsync(useDefault: false)">Save interval</button>
+                                    <button type="button" class="text-button" disabled="@(currentSkyRefresh.SavedValue is null)" @onclick="() => SaveCurrentSkyRefreshAsync(useDefault: true)">Use default interval</button>
+                                </div>
+                            </fieldset>
+                            <p class="site-note">The minimum image refresh is the shortest time the Current Sky page shows one capture before it moves to a newer one. It moves only to a capture whose overlays are complete, and once this time has passed it shows the newest such capture, skipping any in between. Refresh image moves at once. Captures are not affected.</p>
+                            @if (currentSkyRefresh.Overridden)
+                            {
+                                <p class="site-note">Another setting source supplies the minimum image refresh, so the value saved here has no effect until that source no longer sets it.</p>
+                            }
+                        }
+                        <p class="site-note">Other settings can be added to this file by hand; it loads over the image's defaults and survives upgrades. On an installer deployment it is <code>state/identity/appsettings.local.json</code> in the instance directory. The minimum image refresh and site profile apply at once.</p>
+                    }
+                </section>
+            </ChildContent>
+            <ReadOnly>
+                @if (_site?.CurrentSkyRefresh is { } refresh)
+                {
+                    <section class="ops-panel" aria-labelledby="site-settings-heading">
+                        <h2 id="site-settings-heading">Operator settings</h2>
+                        <p>Minimum Current Sky refresh interval: @(refresh.Overridden ? "Host configuration" : refresh.SavedValue is { } seconds ? $"{seconds} seconds" : "Default").</p>
+                    </section>
                 }
-                <p class="site-note">Other settings can be added to this file by hand; it loads over the image's defaults and survives upgrades. On an installer deployment it is <code>state/identity/appsettings.local.json</code> in the instance directory. The minimum image refresh and site profile apply at once.</p>
-            }
-        </section>
+            </ReadOnly>
+        </OperationsEdit>
     </div>
 }
 

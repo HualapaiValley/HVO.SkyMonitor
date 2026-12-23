@@ -104,7 +104,7 @@
                 <div><dt>Activated</dt><dd id="orbital-activated">@TimeWithAge(status.LastActivationUtc, view.ActivationAge, "Never")</dd></div>
                 <div><dt>Validity</dt><dd id="orbital-validity">@OrbitalOperatorText.ValidityText</dd></div>
             }
-            <div><dt>Refresh</dt><dd><span id="orbital-enabled">@(status.Enabled ? "On" : "Off")</span> <a href="/operations/site#orbitalElements-switch">Change orbital refresh switch</a></dd></div>
+            <div><dt>Refresh</dt><dd><span id="orbital-enabled">@(status.Enabled ? "On" : "Off")</span> <OperationsEdit><a href="/operations/site#orbitalElements-switch">Change orbital refresh switch</a></OperationsEdit></dd></div>
             @if (known)
             {
                 <div><dt>Schedule</dt><dd id="orbital-schedule">@ScheduleText(view.Schedule)<small>@ScheduleDetail(view.Schedule) <a href="@AutomationsDefinitionLink">Open in Automations</a></small></dd></div>
@@ -127,12 +127,14 @@
             <div class="full"><dt>Use boundary</dt><dd>Predicted geometry only; ordinary orbital data does not establish optical visibility.</dd></div>
         </dl>
 
-        @if (status.Enabled && view.Schedule is { Exists: false })
-        {
-            <div id="orbital-setup" class="ops-note-banner compact" role="status">
-                <span>Refresh is on. <a href="/operations/automations?setup=orbital">Create the refresh automation</a> with a six-hour default (21,600 seconds; minimum 7,200). After saving, optionally return here for the first Refresh now.</span>
-            </div>
-        }
+        <OperationsEdit>
+            @if (status.Enabled && view.Schedule is { Exists: false })
+            {
+                <div id="orbital-setup" class="ops-note-banner compact" role="status">
+                    <span>Refresh is on. <a href="/operations/automations?setup=orbital">Create the refresh automation</a> with a six-hour default (21,600 seconds; minimum 7,200). After saving, optionally return here for the first Refresh now.</span>
+                </div>
+            }
+        </OperationsEdit>
         <p class="orbital-policy">
             CelesTrak GP refresh allows at most one attempt every two hours. Requests run one at a time without automatic retries.
             Every non-200 response halts refresh until an operator resumes. The two-hour minimum still applies after resuming.
@@ -145,31 +147,33 @@
         </p>
 
         <div class="ops-action-list orbital-actions">
-            <article class="ops-action-row">
-                <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 3v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 16h12"></path></svg></span>
-                <span><strong>Refresh now</strong><small>Queues one run of the orbital-elements-refresh schedule. The provider allows at most one attempt every two hours, and a halt blocks every request.</small></span>
-                <button type="button" id="@RefreshTriggerId" class="button primary" disabled="@(Busy || RefreshUnavailableReason is not null)"
-                        title="@RefreshUnavailableReason" aria-describedby="@(RefreshUnavailableReason is null ? null : "orbital-refresh-unavailable")"
-                        @onclick="RefreshAsync">@(_refreshing ? "Requesting…" : _refreshKey is null ? "Refresh now" : "Retry refresh")</button>
-                @if (RefreshUnavailableReason is { } refreshUnavailable)
-                {
-                    <span id="orbital-refresh-unavailable" class="visually-hidden">@refreshUnavailable</span>
-                }
-            </article>
-            @if (view.IsHalted)
-            {
+            <OperationsEdit>
                 <article class="ops-action-row">
-                    <span class="ops-action-icon warning" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M7 5v10"></path><path d="M13 5v10"></path></svg></span>
-                    <span><strong>Resume provider</strong><small>Clears the halt shown above after you record why. The two-hour minimum and the 15-minute backoff after server errors (5xx) still apply.</small></span>
-                    <button type="button" id="@ResumeTriggerId" class="button secondary" disabled="@(Busy || ResumeUnavailableReason is not null)"
-                            title="@ResumeUnavailableReason" aria-describedby="@(ResumeUnavailableReason is null ? null : "orbital-resume-unavailable")"
-                            @onclick="OpenResumeDialog">Resume provider</button>
-                    @if (ResumeUnavailableReason is { } resumeUnavailable)
+                    <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 3v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 16h12"></path></svg></span>
+                    <span><strong>Refresh now</strong><small>Queues one run of the orbital-elements-refresh schedule. The provider allows at most one attempt every two hours, and a halt blocks every request.</small></span>
+                    <button type="button" id="@RefreshTriggerId" class="button primary" disabled="@(Busy || RefreshUnavailableReason is not null)"
+                            title="@RefreshUnavailableReason" aria-describedby="@(RefreshUnavailableReason is null ? null : "orbital-refresh-unavailable")"
+                            @onclick="RefreshAsync">@(_refreshing ? "Requesting…" : _refreshKey is null ? "Refresh now" : "Retry refresh")</button>
+                    @if (RefreshUnavailableReason is { } refreshUnavailable)
                     {
-                        <span id="orbital-resume-unavailable" class="visually-hidden">@resumeUnavailable</span>
+                        <span id="orbital-refresh-unavailable" class="visually-hidden">@refreshUnavailable</span>
                     }
                 </article>
-            }
+                @if (view.IsHalted)
+                {
+                    <article class="ops-action-row">
+                        <span class="ops-action-icon warning" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M7 5v10"></path><path d="M13 5v10"></path></svg></span>
+                        <span><strong>Resume provider</strong><small>Clears the halt shown above after you record why. The two-hour minimum and the 15-minute backoff after server errors (5xx) still apply.</small></span>
+                        <button type="button" id="@ResumeTriggerId" class="button secondary" disabled="@(Busy || ResumeUnavailableReason is not null)"
+                                title="@ResumeUnavailableReason" aria-describedby="@(ResumeUnavailableReason is null ? null : "orbital-resume-unavailable")"
+                                @onclick="OpenResumeDialog">Resume provider</button>
+                        @if (ResumeUnavailableReason is { } resumeUnavailable)
+                        {
+                            <span id="orbital-resume-unavailable" class="visually-hidden">@resumeUnavailable</span>
+                        }
+                    </article>
+                }
+            </OperationsEdit>
             <article class="ops-action-row">
                 <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"></circle><path d="M10 6v4l3 2"></path></svg></span>
                 <span><strong>Schedule and run history</strong><small>The refresh schedule is the orbital-elements-refresh automation, edited with its revision and audit in Automations.</small></span>

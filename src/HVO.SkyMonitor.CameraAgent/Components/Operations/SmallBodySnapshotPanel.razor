@@ -50,7 +50,9 @@
             {
                 <p role="status">Candidate quarantined at @Utc(quarantine.ObservedUtc) (@quarantine.Reason). SHA-256 <code>@quarantine.RawSha256</code></p>
             }
-            <a href="/operations/automations?setup=small-bodies">Manage the small-body refresh schedule</a>
+            <OperationsEdit>
+                <a href="/operations/automations?setup=small-bodies">Manage the small-body refresh schedule</a>
+            </OperationsEdit>
             <AuthorizeView Policy="@CameraAgentAuthorizationPolicyNames.OperationsMutateV1">
                 <Authorized>
                     <div class="small-body-controls">

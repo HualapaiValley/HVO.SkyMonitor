@@ -25,7 +25,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredStartupSequenceDisplaysSinglesHolds103SwitchesInPlaceToStackAndAdvancesTo104()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
 
         var exp101 = CenteredExposure(101, OperatorUiTestData.Now.AddSeconds(-50));
@@ -122,7 +122,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredSingleModeAdvancesImmediatelyAndPauseRetainsLastViewWithUpdatingAge()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
 
         var exp103 = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-30));
@@ -210,7 +210,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredBaseNeverWaitsForOptionalLayersAndDistinguishesEveryReadinessState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var exp103 = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-10));
         var refId = exp103.Capture.CaptureId;
@@ -279,7 +279,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CenteredPendingDeepSkyAssociationsAppearInMeasuredLayers()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var reference = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-10));
         var view = CenteredStack(reference,
@@ -304,7 +304,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CenteredEmptySatellitePredictionHasItsOwnReadinessState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var reference = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-10));
         var layers = new CenteredViewLayer[]
@@ -333,7 +333,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("predicted-satellites")]
     public void CenteredPredictedSatelliteTrackKindsRenderTheSameDiagnosticCopy(string layerKind)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var reference = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-10));
         var compatibility = new PresentationCompatibilityDescriptor(640, 480, new string('B', 64), new string('C', 64));
@@ -365,7 +365,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task CenteredAstrometryShowsThePersistedSkipReason(string reason, bool productUnavailable, string status, string explanation)
     {
         using var fixture = await CameraAgentArtifactServiceTests.ArtifactFixture.CreateAsync().ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var now = clock.GetUtcNow();
         var reference = CenteredExposure(103, now.AddSeconds(-10));
@@ -411,7 +411,7 @@ public sealed partial class CurrentSkyPageTests
         var astrometry = (await AstrometryEvidenceAsync().ConfigureAwait(false)) with { ArtifactId = Guid.NewGuid() };
         var latestSummary = CameraAgentLatestAstrometry.FromVerified(astrometry)!;
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var exp103 = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-20));
         var exp104 = CenteredExposure(104, clock.GetUtcNow().AddSeconds(-10));
@@ -482,7 +482,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredReconnectOutOfOrderBaseAndLateTrailOn103CannotReplace104()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var publisher = new TestCenteredViewPublisher();
         context.Services.AddSingleton<ICenteredViewPublisher>(publisher);
@@ -537,7 +537,9 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
-    public async Task CenteredArchiveOffersSingleAndStackRevisionsSavedSelectionAndLegacyFallback()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CenteredArchiveOffersSingleAndStackRevisionsSavedSelectionAndLegacyFallback(bool canMutate)
     {
         var exp101 = CenteredExposure(101, OperatorUiTestData.Now.AddSeconds(-50));
         var exp102 = CenteredExposure(102, OperatorUiTestData.Now.AddSeconds(-40));
@@ -578,13 +580,14 @@ public sealed partial class CurrentSkyPageTests
         ];
 
         // 1. Open archive 103 -> offers Single exposure & Live stack centered on #103, and distinctly labels later archive enrichment
-        using (var context = new BunitContext())
+        using (var context = OperatorUiTestData.CreateContext(canMutate))
         {
             var service = Configure(context);
             var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
             module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
             module.Setup<string?>("readLayerVisibility", _ => true).SetResult(null);
             module.SetupVoid("writeLayerVisibility", _ => true).SetVoidResult();
+            module.Setup<bool>("requestFullScreen", _ => true).SetResult(true);
 
             var selectionId = Guid.Parse("19230000-0000-0000-0000-000000009999");
             IReadOnlyList<string>? savedEnabledLayers = null;
@@ -614,11 +617,38 @@ public sealed partial class CurrentSkyPageTests
                 Assert.AreEqual("LastPublishedLive", revLinks[1].GetAttribute("data-revision-role"));
                 Assert.AreEqual("LaterArchiveEnrichment", revLinks[2].GetAttribute("data-revision-role"));
                 StringAssert.Contains(revLinks[2].TextContent, "Later archive enrichment", StringComparison.Ordinal);
-                Assert.IsFalse(cut.Find(".save-centered-selection").HasAttribute("disabled"));
+                var save = cut.FindAll(".save-centered-selection");
+                Assert.HasCount(canMutate ? 1 : 0, save);
+                if (canMutate) Assert.IsFalse(save[0].HasAttribute("disabled"));
             });
 
-            // Turn off constellations and save personal selection
-            await cut.Find("[data-layer-kind='scene-constellations'] input").ChangeAsync(false).ConfigureAwait(false);
+            await cut.Find("#current-sky-view-large").ClickAsync().ConfigureAwait(false);
+            var fullscreen = cut.Find(".fullscreen-controls");
+            var overlayActions = fullscreen.QuerySelector(".overlay-actions")!;
+            var fullscreenSave = overlayActions.QuerySelectorAll("button")
+                .Where(static button => button.TextContent == "Save personal view selection").ToArray();
+            Assert.HasCount(canMutate ? 1 : 0, fullscreenSave);
+            if (canMutate) Assert.IsFalse(fullscreenSave[0].HasAttribute("disabled"));
+
+            const string fullscreenLayer = ".fullscreen-controls [data-layer-kind='scene-constellations'] input";
+            Assert.IsFalse(cut.Find(fullscreenLayer).HasAttribute("disabled"));
+            await cut.Find(fullscreenLayer).ChangeAsync(false).ConfigureAwait(false);
+            Assert.IsFalse(cut.Find(fullscreenLayer).HasAttribute("checked"));
+            var restoreDefaults = cut.FindAll(".fullscreen-controls .overlay-actions button")
+                .Single(static button => button.TextContent == "Restore profile defaults");
+            Assert.IsFalse(restoreDefaults.HasAttribute("disabled"));
+            await restoreDefaults.ClickAsync().ConfigureAwait(false);
+            Assert.IsTrue(cut.Find(fullscreenLayer).HasAttribute("checked"));
+            await cut.Instance.ViewerClosedAsync().ConfigureAwait(false);
+
+            await cut.Find(".sky-layer-controls [data-layer-kind='scene-constellations'] input").ChangeAsync(false).ConfigureAwait(false);
+            Assert.IsFalse(cut.Find(".sky-layer-controls [data-layer-kind='scene-constellations'] input").HasAttribute("checked"));
+            if (!canMutate)
+            {
+                Assert.IsNull(savedEnabledLayers);
+                return;
+            }
+
             await cut.Find(".save-centered-selection").ClickAsync().ConfigureAwait(false);
             cut.WaitForAssertion(() =>
             {
@@ -630,7 +660,7 @@ public sealed partial class CurrentSkyPageTests
         }
 
         // 2. Fresh browser with conflicting localStorage opens the saved personal selection -> reproduces exact saved layers!
-        using (var freshContext = new BunitContext())
+        using (var freshContext = OperatorUiTestData.CreateContext())
         {
             Configure(freshContext);
             var module = freshContext.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
@@ -652,7 +682,7 @@ public sealed partial class CurrentSkyPageTests
         }
 
         // 3. Explicit mismatched/missing centered target -> shows explicit error and never substitutes another base
-        using (var errorContext = new BunitContext())
+        using (var errorContext = OperatorUiTestData.CreateContext())
         {
             Configure(errorContext);
             var detail = CenteredDetailView(capture103Id, summaries, selectedView: null, savedSelection: null,
@@ -666,7 +696,7 @@ public sealed partial class CurrentSkyPageTests
         }
 
         // 4. Older legacy archive capture (CenteredArchive == null) -> renders actual retained stages & historical availability
-        using (var legacyContext = new BunitContext())
+        using (var legacyContext = OperatorUiTestData.CreateContext())
         {
             Configure(legacyContext);
             var legacyCapture = OperatorUiTestData.Capture();
@@ -685,7 +715,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CenteredWarmupPublisherWakesAdvanceReadySinglesWithoutWaitingForRefreshThrottle()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var publisher = new TestCenteredViewPublisher();
         context.Services.AddSingleton<ICenteredViewPublisher>(publisher);
@@ -731,7 +761,7 @@ public sealed partial class CurrentSkyPageTests
         var pinned = astrometry with { ArtifactId = fitArtifactId };
         var fitPin = new CenteredViewArtifact(fitArtifactId, new string('3', 64), new string('4', 64));
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var exp103 = CenteredExposure(103, astrometry.Solution!.Assessment.Frame.ExposureStartUtc);
         var captureId = astrometry.CaptureId;
@@ -798,7 +828,7 @@ public sealed partial class CurrentSkyPageTests
         });
 
         // Null-guard path: centered view with null/incompatible presentation renders base CaptureImage cleanly without NRE
-        using var nullContext = new BunitContext();
+        using var nullContext = OperatorUiTestData.CreateContext();
         var (nullService, nullClock) = ConfigurePolling(nullContext);
         var baseOnlyView = CenteredSkyView(single103, exp103, CenteredViewLiveState.Ready, nullClock.GetUtcNow());
         baseOnlyView = baseOnlyView with
@@ -825,7 +855,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CenteredOverlayOnlyRevisionKeepsBasePreviewUrlAndWorkspaceStable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var publisher = new TestCenteredViewPublisher();
         context.Services.AddSingleton<ICenteredViewPublisher>(publisher);
@@ -870,7 +900,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredHoldAndNoOpRefreshFreshnessFromReadyToStaleOnSameViewAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var exp103 = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-5));
         var single103 = CenteredSingle(exp103, 1);
@@ -929,7 +959,7 @@ public sealed partial class CurrentSkyPageTests
         ]);
 
         // 1. Plain centered archive reopen (no SavedSelection) MUST NOT be overridden by browser localStorage prefs!
-        using (var archiveContext = new BunitContext())
+        using (var archiveContext = OperatorUiTestData.CreateContext())
         {
             Configure(archiveContext);
             var readCount = 0;
@@ -964,7 +994,7 @@ public sealed partial class CurrentSkyPageTests
 
         // 2. Live incompatible base transition clears stale visibility AND scopes browser storage by compatibility!
         var storage = new Dictionary<string, string>(StringComparer.Ordinal);
-        using (var liveContext = new BunitContext())
+        using (var liveContext = OperatorUiTestData.CreateContext())
         {
             var (service, clock) = ConfigurePolling(liveContext);
             var module = liveContext.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
@@ -1014,7 +1044,7 @@ public sealed partial class CurrentSkyPageTests
         }
 
         // 3. Reloading a fresh page on compatB with compatA's saved localStorage key does NOT apply compatA's prefs!
-        using (var reloadContext = new BunitContext())
+        using (var reloadContext = OperatorUiTestData.CreateContext())
         {
             var (service, clock) = ConfigurePolling(reloadContext);
             var module = reloadContext.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
@@ -1048,7 +1078,7 @@ public sealed partial class CurrentSkyPageTests
         var pinned = astrometry with { ArtifactId = fitArtifactId };
         var fitPin = new CenteredViewArtifact(fitArtifactId, new string('5', 64), new string('6', 64));
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var captureId = astrometry.CaptureId;
         var exp103 = CenteredExposure(103, astrometry.Solution!.Assessment.Frame.ExposureStartUtc);
@@ -1112,7 +1142,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredPublisherChangedOffloadsWakeOffCommittingThreadAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var publisher = new TestCenteredViewPublisher();
         context.Services.AddSingleton<ICenteredViewPublisher>(publisher);
@@ -1169,7 +1199,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredReadyBaseRendersImmediatelyWhileOverlayReadIsPendingAndIgnoresStaleOverlayResultsAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -1301,7 +1331,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredHoldPathResolvesExpectedIntervalWhenFactsAreAbsentAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var t0 = clock.GetUtcNow();
         var exp103 = CenteredExposure(103, t0);
@@ -1351,7 +1381,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredRecoveredLayerOnSameRevisionBecomesAvailableAndToggleableAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -1409,7 +1439,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredIncompatibleBaseWithoutPresentationResetsVisibilityBeforePresentationArrivesAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -1483,7 +1513,7 @@ public sealed partial class CurrentSkyPageTests
         var pinned = astrometry with { ArtifactId = fitArtifactId };
         var fitPin = new CenteredViewArtifact(fitArtifactId, new string('7', 64), new string('8', 64));
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var captureId = astrometry.CaptureId;
         var exp103 = CenteredExposure(103, astrometry.Solution!.Assessment.Frame.ExposureStartUtc);
@@ -1539,7 +1569,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CenteredWholeOverlayReadFailureMarksLayerRowsUnavailable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var compat = new PresentationCompatibilityDescriptor(640, 480, new string('B', 64), new string('C', 64));
         var exp103 = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-10));
@@ -1600,7 +1630,7 @@ public sealed partial class CurrentSkyPageTests
         Assert.IsFalse(CurrentSkyPage.CanShowCenteredLayeredHero(true, false, single103, presentation, presentation, null));
 
         // 2. TryLoadLayers centered guard on archive refresh with null presentation (Opus L3)
-        using (var archiveContext = new BunitContext())
+        using (var archiveContext = OperatorUiTestData.CreateContext())
         {
             var service = Configure(archiveContext);
             var legacyCalls = 0;
@@ -1634,7 +1664,7 @@ public sealed partial class CurrentSkyPageTests
         }
 
         // 3. Initial browser-preference hydration cannot apply unscoped pre-centered prefs to a centered base (Opus L4)
-        using (var hydrationContext = new BunitContext())
+        using (var hydrationContext = OperatorUiTestData.CreateContext())
         {
             var (service, clock) = ConfigurePolling(hydrationContext);
             var module = hydrationContext.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
@@ -1675,7 +1705,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredSynchronouslyBlockingLiveOverlayReadNeverBlocksReadyBaseRenderAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -1741,7 +1771,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredArchivedBaseRendersImmediatelyWhileOverlayReadStallsAndAppliesSavedSelectionOnCompletionAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -1806,7 +1836,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredPauseCancelsInFlightOverlayOnlyRevisionAndDropsLateCompletionUntilResumeAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -1903,7 +1933,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow(true)]
     public async Task CenteredDeferredRecoveredLayerOnSameRevisionRebindsAndBecomesToggleableAsync(bool manualRefresh)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         var bindCount = 0;
@@ -2001,7 +2031,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredDisposeAsyncHandlesConcurrentCancellationWithoutNullReferenceExceptionAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string?>("readLayerVisibility", _ => true).SetResult(null);
@@ -2057,7 +2087,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow(true)]
     public async Task CenteredPauseKeepsOverlayLoadsPinnedToTheDisplayedRevisionAsync(bool retryFailedLoad)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -2172,7 +2202,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CenteredArchivedOverlayArrivingWhileViewerOpenAppliesWhenViewerClosesAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -2320,7 +2350,7 @@ public sealed partial class CurrentSkyPageTests
         var centeredView = CenteredSingle(exp101, 1, [starLayer, residualsLayer], compat, width: fit.WidthPixels, height: fit.HeightPixels);
         var centeredSky = CenteredSkyView(centeredView, exp101, CenteredViewLiveState.Ready, OperatorUiTestData.Now);
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var current = first;
         service.CurrentSkyHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentSkyView>.Success(current));
@@ -2371,7 +2401,7 @@ public sealed partial class CurrentSkyPageTests
         var pinned = astrometry with { ArtifactId = fitArtifactId };
         var fitPin = new CenteredViewArtifact(fitArtifactId, new string('A', 64), new string('B', 64));
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");

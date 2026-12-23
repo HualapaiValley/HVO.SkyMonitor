@@ -112,37 +112,39 @@
             @if (_correctionCursor is not null) { <button type="button" disabled="@_busy" @onclick="() => RunAsync((_, token) => LoadDecisionsAsync(null, token))">First decision page</button> }
         }
         @if (!_authorizedWrite && _history?.AssociationEnabled == true) { <p>Your access permits reading retained decisions.</p> }
-        <fieldset disabled="@(!CanWrite)"><legend>Append a decision</legend>
-            <label>Decision <select @bind="_decision"><option value="needs-review">Needs review</option><option value="dispute">Dispute</option><option value="confirm" disabled="@(candidate.Alternatives.Count == 0)">Confirm</option></select></label>
-            <label>Retained alternative <select @bind="_track"><option value="">None selected</option>
-                @foreach (var item in candidate.Alternatives) { <option value="@item.TrackSha256">@detail.Tracks.Single(t => t.TrackSha256 == item.TrackSha256).ObjectIdentity.CatalogNumber · @item.TrackSha256</option> }
-            </select></label>
-            <label>Predecessor <select @bind="_predecessor"><option value="">Independent decision</option>
-                @foreach (var item in _corrections?.Items ?? []) { <option value="@item.CorrectionId">@item.Kind · @item.CorrectionId</option> }
-            </select></label>
-            <label>Reason <textarea maxlength="512" @bind="_reason" @bind:event="oninput"></textarea></label>
-            <button type="button" disabled="@(!CanSubmit)" @onclick="DecideAsync">Record decision</button>
-        </fieldset>
-        <details><summary>Reassess this capture</summary>
-            <fieldset disabled="@(!CanWrite)"><legend>Retrospective selection</legend>
-                <label>Prediction source
-                    <select @bind="_source">
-                        <option value="@PredictionSource.Snapshot">Retained orbital snapshot</option>
-                        <option value="@PredictionSource.Packet">Existing retrospective packet</option>
-                    </select>
-                </label>
-                @if (_source == PredictionSource.Packet)
-                {
-                    <label>Prediction input SHA-256 <input maxlength="64" @bind="_inputs" @bind:event="oninput" /></label>
-                    <label>Prediction result SHA-256 <input maxlength="64" @bind="_prediction" @bind:event="oninput" /></label>
-                }
-                else
-                {
-                    <label>Snapshot manifest SHA-256 <input maxlength="64" @bind="_snapshot" @bind:event="oninput" /></label>
-                }
-                <label>Accepted solution SHA-256 <input maxlength="64" @bind="_solution" @bind:event="oninput" /></label>
-                <button type="button" disabled="@(!CanReassess)" @onclick="ReassessAsync">Append reassessment</button>
+        <OperationsEdit>
+            <fieldset disabled="@(!CanWrite)"><legend>Append a decision</legend>
+                <label>Decision <select @bind="_decision"><option value="needs-review">Needs review</option><option value="dispute">Dispute</option><option value="confirm" disabled="@(candidate.Alternatives.Count == 0)">Confirm</option></select></label>
+                <label>Retained alternative <select @bind="_track"><option value="">None selected</option>
+                    @foreach (var item in candidate.Alternatives) { <option value="@item.TrackSha256">@detail.Tracks.Single(t => t.TrackSha256 == item.TrackSha256).ObjectIdentity.CatalogNumber · @item.TrackSha256</option> }
+                </select></label>
+                <label>Predecessor <select @bind="_predecessor"><option value="">Independent decision</option>
+                    @foreach (var item in _corrections?.Items ?? []) { <option value="@item.CorrectionId">@item.Kind · @item.CorrectionId</option> }
+                </select></label>
+                <label>Reason <textarea maxlength="512" @bind="_reason" @bind:event="oninput"></textarea></label>
+                <button type="button" disabled="@(!CanSubmit)" @onclick="DecideAsync">Record decision</button>
             </fieldset>
-        </details>
+            <details><summary>Reassess this capture</summary>
+                <fieldset disabled="@(!CanWrite)"><legend>Retrospective selection</legend>
+                    <label>Prediction source
+                        <select @bind="_source">
+                            <option value="@PredictionSource.Snapshot">Retained orbital snapshot</option>
+                            <option value="@PredictionSource.Packet">Existing retrospective packet</option>
+                        </select>
+                    </label>
+                    @if (_source == PredictionSource.Packet)
+                    {
+                        <label>Prediction input SHA-256 <input maxlength="64" @bind="_inputs" @bind:event="oninput" /></label>
+                        <label>Prediction result SHA-256 <input maxlength="64" @bind="_prediction" @bind:event="oninput" /></label>
+                    }
+                    else
+                    {
+                        <label>Snapshot manifest SHA-256 <input maxlength="64" @bind="_snapshot" @bind:event="oninput" /></label>
+                    }
+                    <label>Accepted solution SHA-256 <input maxlength="64" @bind="_solution" @bind:event="oninput" /></label>
+                    <button type="button" disabled="@(!CanReassess)" @onclick="ReassessAsync">Append reassessment</button>
+                </fieldset>
+            </details>
+        </OperationsEdit>
     }
 </section>

@@ -192,7 +192,9 @@
 
                     <div id="evidence-panel-@EvidenceTab.Replay" class="evidence-panel replay-entry" role="tabpanel" aria-labelledby="evidence-tab-@EvidenceTab.Replay" hidden="@(_evidenceTab != EvidenceTab.Replay)">
                         <p>Re-run this retained capture with a chosen pipeline revision. Replay never repeats acquisition, never replaces the current view, and never publishes automatically.</p>
-                        <p class="replay-entry__action"><a class="btn btn-outline-light" href="@ReplayUrl">Replay this capture</a></p>
+                        <OperationsEdit>
+                            <p class="replay-entry__action"><a class="btn btn-outline-light" href="@ReplayUrl">Replay this capture</a></p>
+                        </OperationsEdit>
                     </div>
                 </section>
             </Evidence>

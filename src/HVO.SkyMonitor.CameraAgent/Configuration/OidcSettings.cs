@@ -15,6 +15,7 @@ internal sealed class OidcSettings
     public string RoleClaimType { get; init; } = "roles";
     public string NameClaimType { get; init; } = "preferred_username";
     public string AdminRole { get; init; } = "Admin";
+    public string ViewerRole { get; init; } = "Viewer";
     public string? ApiAudience { get; init; }
 
     public bool BrowserEnabled => !string.IsNullOrWhiteSpace(ClientId);
@@ -44,6 +45,10 @@ internal sealed class OidcSettings
             || settings.NameClaimType is "scope" or "scp" or ClaimTypes.NameIdentifier
             || string.Equals(settings.RoleClaimType, settings.NameClaimType, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Oidc role and name claim types and the admin role must be non-empty identifiers.");
+        if (!string.IsNullOrWhiteSpace(settings.ViewerRole) &&
+            (!IsIdentifier(settings.ViewerRole) ||
+             string.Equals(settings.ViewerRole, settings.AdminRole, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Oidc:ViewerRole must be blank or an identifier distinct from Oidc:AdminRole.");
         if (settings.ApiEnabled && !IsIdentifier(settings.ApiAudience!))
             throw new InvalidOperationException("Oidc:ApiAudience must be a non-empty audience identifier.");
         if (settings.BrowserEnabled)

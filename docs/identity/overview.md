@@ -27,6 +27,11 @@ CameraAgent uses a local SQLite ASP.NET Identity database and operates offline.
   on live Blazor Server circuits. See
   [Interactive OIDC session lifespan and Blazor circuits](operations-runbook.md#interactive-oidc-session-lifespan-and-blazor-circuits)
   for recommended Keycloak browser-client token lifespan configuration.
+- HVO browser users with the `Viewer` client role can read Operations pages
+  and data. Camera changes, API key management, and owner bootstrap require
+  additional authorization. The browser `Admin` role takes precedence when
+  both roles are present. Role removal is enforced when the current ticket
+  expires. See [Viewer browser access](operations-runbook.md#viewer-browser-access).
 - The site owner can create scoped local API keys (`Read` or `ReadWrite`) at
   `/Account/Manage/ApiKeys` for the command line and automation. A key is
   accepted only as `Authorization: Bearer hvo_sky_...` under
@@ -36,8 +41,8 @@ CameraAgent uses a local SQLite ASP.NET Identity database and operates offline.
 - Local email delivery, roles, two-factor authentication, and passkeys are not
   implemented.
 - Local self-registration is disabled. Operator pages, frame previews, gallery,
-  artifact retrieval, capture controls, and outbox operations require the
-  configured site owner; API denials return `401` or `403` instead of redirects.
+  artifact retrieval, capture controls, and outbox operations use CameraAgent
+  authorization. API denials return `401` or `403`.
 - Password replacement rotates the Identity security stamp, refreshes only the
   completing session, and invalidates other owner cookies on their next request.
 - Device identity and encrypted secrets are stored under

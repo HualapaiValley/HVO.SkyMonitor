@@ -956,11 +956,15 @@ public sealed partial class ObservatoryLocationPage : SiteTimeComponent, IAsyncD
             _ => "magnitude"
         }}, {(_sortDescending ? "descending" : "ascending")}";
 
-    private string ActorName(string? actor)
+    private string ActorName(string? actor, bool canMutate)
     {
         if (string.IsNullOrWhiteSpace(actor))
         {
             return "Not recorded";
+        }
+        if (!canMutate)
+        {
+            return "Name withheld";
         }
         return _site?.ActorNames.TryGetValue(actor, out var name) == true ? name : "Unrecognized account";
     }

@@ -86,21 +86,23 @@ internal sealed partial class CameraAgentSettingsService(
     /// <summary>Test seam after advisory checks, before the store decides a concurrent write atomically.</summary>
     internal Func<string, CancellationToken, Task>? BeforeStoreWriteAsync { get; init; }
 
-    public async Task<CameraAgentSettingsResponse> GetAsync(CancellationToken cancellationToken)
+    public async Task<CameraAgentSettingsResponse> GetAsync(
+        CancellationToken cancellationToken, bool readOnly = false, string? ownerEmail = null)
     {
         var groups = new List<CameraAgentSettingsGroupState>(CameraAgentSettingsCatalogue.Groups.Count);
         foreach (var group in CameraAgentSettingsCatalogue.Groups)
         {
-            groups.Add(await ReadGroupAsync(group, cancellationToken).ConfigureAwait(false));
+            groups.Add(await ReadGroupAsync(group, cancellationToken, readOnly, ownerEmail).ConfigureAwait(false));
         }
 
         return new(CameraAgentSettingsContract.SchemaVersion, groups);
     }
 
     /// <summary>One group as it is now, or null when no group has that name.</summary>
-    public async Task<CameraAgentSettingsGroupState?> GetGroupAsync(string group, CancellationToken cancellationToken)
+    public async Task<CameraAgentSettingsGroupState?> GetGroupAsync(
+        string group, CancellationToken cancellationToken, bool readOnly = false, string? ownerEmail = null)
         => CameraAgentSettingsCatalogue.FindGroup(group) is { } found
-            ? await ReadGroupAsync(found, cancellationToken).ConfigureAwait(false)
+            ? await ReadGroupAsync(found, cancellationToken, readOnly, ownerEmail).ConfigureAwait(false)
             : null;
 
     /// <summary>
@@ -272,11 +274,18 @@ internal sealed partial class CameraAgentSettingsService(
         Justification = "A group whose store fails is reported as unavailable rather than failing every other group.")]
     private async Task<CameraAgentSettingsGroupState> ReadGroupAsync(
         CameraAgentSettingsGroup group,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool readOnly = false,
+        string? ownerEmail = null)
     {
         try
         {
-            return group.Name switch
+            if (readOnly && scheduleRuntime.Snapshot is null &&
+                group.Name is CameraAgentSettingsCatalogue.CameraGroup or CameraAgentSettingsCatalogue.ScheduleGroup)
+            {
+                return Unavailable(group, "The capture schedule has not started yet.");
+            }
+            var state = group.Name switch
             {
                 CameraAgentSettingsCatalogue.TimeLapsesGroup or CameraAgentSettingsCatalogue.NightlyProductsGroup
                     => await ReadAutomationSettingsAsync(group, cancellationToken).ConfigureAwait(false),
@@ -287,7 +296,7 @@ internal sealed partial class CameraAgentSettingsService(
                 CameraAgentSettingsCatalogue.SceneContentGroup => await ReadSceneContentAsync(group, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SkyMapGroup or CameraAgentSettingsCatalogue.VirtualSkyGroup when sceneContent is not null
                     => await ReadLegacySceneLimitAsync(group, cancellationToken).ConfigureAwait(false),
-                CameraAgentSettingsCatalogue.SiteGroup => await ReadSiteAsync(group, cancellationToken).ConfigureAwait(false),
+                CameraAgentSettingsCatalogue.SiteGroup => await ReadSiteAsync(group, readOnly, ownerEmail, cancellationToken).ConfigureAwait(false),
                 CameraAgentSettingsCatalogue.SkyMapGroup => await ReadFileIntegerAsync(group,
                     CameraAgentSettingsCatalogue.MaximumSceneObjects, _legacySceneBound.Current, cancellationToken)
                     .ConfigureAwait(false),
@@ -302,6 +311,9 @@ internal sealed partial class CameraAgentSettingsService(
                 CameraAgentSettingsCatalogue.ScheduleGroup => await ReadScheduleAsync(group, cancellationToken).ConfigureAwait(false),
                 _ => Unavailable(group, "This settings group has no reader.")
             };
+            return readOnly
+                ? state with { CanWrite = false, Settings = [.. state.Settings.Select(setting => setting with { CanWrite = false })] }
+                : state;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -338,12 +350,20 @@ internal sealed partial class CameraAgentSettingsService(
 
     private async Task<CameraAgentSettingsGroupState> ReadSiteAsync(
         CameraAgentSettingsGroup group,
+        bool readOnly,
+        string? ownerEmail,
         CancellationToken cancellationToken)
     {
-        var state = await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false);
+        var state = readOnly
+            ? await siteProfileStore.ReadAsync(cancellationToken).ConfigureAwait(false)
+            : await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false);
         var canWrite = state.Problem is null && state.SettingsFilePath is not null;
         var reason = canWrite ? null : state.Problem ?? NoSettingsFileReason;
         var profile = state.Profile;
+        var contact = readOnly && !string.IsNullOrWhiteSpace(ownerEmail) &&
+            profile.OwnerContact?.Contains(ownerEmail, StringComparison.OrdinalIgnoreCase) == true
+                ? null
+                : profile.OwnerContact;
         return new(group.Name, state.Version, canWrite, reason,
         [
             FileValue(CameraAgentSettingsCatalogue.ObservatoryName, profile.ObservatoryName),
@@ -353,7 +373,7 @@ internal sealed partial class CameraAgentSettingsService(
                     null, null, null)
                 : FileValue(CameraAgentSettingsCatalogue.CameraName, profile.CameraName),
             FileValue(CameraAgentSettingsCatalogue.OwnerName, profile.OwnerName),
-            FileValue(CameraAgentSettingsCatalogue.OwnerContact, profile.OwnerContact)
+            FileValue(CameraAgentSettingsCatalogue.OwnerContact, contact)
         ]);
 
         CameraAgentSettingState FileValue(CameraAgentSettingDefinition definition, string? value)

@@ -37,7 +37,7 @@ public sealed class SpaceWeatherPanelTests
         var texts = new List<string>();
         for (var state = 0; state < StateCount; state++)
         {
-            using var context = new BunitContext();
+            using var context = OperatorUiTestData.CreateContext();
             var service = Configure(context);
             var selector = ArrangeState(state, service);
 
@@ -55,7 +55,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void Loading_ShowsOnlyTheReadingBanner()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         ArrangeState(0, service);
 
@@ -70,7 +70,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void FailedRead_SaysTheDataIsUnavailableOnceAndReloads()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => service.Reads == 1
             ? ValueTask.FromResult(OperatorUiResult<SpaceWeatherUiView>.Failure(OperatorUiResultKind.Unavailable,
@@ -104,7 +104,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void Ready_ShowsTheRefreshStateSourcesSiteCloudAndNotices()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var projection = Projection();
         service.GetHandler = _ => Success(View(projection));
@@ -151,7 +151,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void Ready_SaysTheCloudTextExactlyOnce()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = SwData.Status(providerHalt: Halt(),
             products: [SwData.Product(rejected: 5, halt: Halt("rejected-repeatedly"))]);
@@ -170,11 +170,13 @@ public sealed class SpaceWeatherPanelTests
     }
 
     [TestMethod]
-    [DataRow(null)]
-    [DataRow("old-target")]
-    public void Off_KeepsRetainedNoticesListedAndPointsToTheSwitch(string? existingFragment)
+    [DataRow(false, null)]
+    [DataRow(false, "old-target")]
+    [DataRow(true, null)]
+    [DataRow(true, "old-target")]
+    public void Off_KeepsRetainedNoticesListedAndReservesTheSwitchLinkForAdmin(bool canMutate, string? existingFragment)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         var service = Configure(context);
         context.Services.GetRequiredService<NavigationManager>().NavigateTo(
             $"/operations/space-weather?view=local{(existingFragment is null ? string.Empty : $"#{existingFragment}")}");
@@ -186,8 +188,16 @@ public sealed class SpaceWeatherPanelTests
         {
             Assert.AreEqual("Off", cut.Find("#space-weather-state").TextContent);
             Assert.AreEqual("Off", cut.Find("#space-weather-enabled").TextContent);
-            Assert.AreEqual("http://localhost/operations/space-weather?view=local#space-weather-switch",
-                cut.Find("#space-weather-off a").GetAttribute("href"));
+            var status = cut.Find("#space-weather-off");
+            Assert.Contains("Nothing is fetched.", status.TextContent, StringComparison.Ordinal);
+            var switchLinks = status.QuerySelectorAll("a");
+            Assert.HasCount(canMutate ? 1 : 0, switchLinks);
+            if (canMutate)
+            {
+                Assert.AreEqual("Turning it on", switchLinks[0].TextContent);
+                Assert.AreEqual("http://localhost/operations/space-weather?view=local#space-weather-switch",
+                    switchLinks[0].GetAttribute("href"));
+            }
             Assert.HasCount(2, cut.FindAll("article.space-weather-notice"));
             StringAssert.Contains(cut.Find("#space-weather-switch").TextContent, "Space weather is off.", StringComparison.Ordinal);
             Assert.IsEmpty(cut.FindAll("#space-weather-setup"));
@@ -201,7 +211,7 @@ public sealed class SpaceWeatherPanelTests
     [DataRow(false)]
     public void UnreadableState_ClaimsNothingAboutNotices(bool storeUnavailable)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Unreadable(
             storeUnavailable ? SpaceWeatherUiState.StoreUnavailable : SpaceWeatherUiState.ReadFailed)));
@@ -224,11 +234,13 @@ public sealed class SpaceWeatherPanelTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void MissingOrDisabledSchedule_LinksToItsAutomation(bool exists)
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public void MissingOrDisabledSchedule_ShowsStatusAndReservesSetupForAdmin(bool canMutate, bool exists)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(SwData.Status(definitionExists: exists, definitionEnabled: false))));
 
@@ -247,8 +259,16 @@ public sealed class SpaceWeatherPanelTests
             }
             else
             {
-                Assert.AreEqual(SpaceWeatherPanel.AutomationsSetupLink, cut.Find("#space-weather-setup-link").GetAttribute("href"));
-                Assert.AreEqual(SpaceWeatherPanel.AutomationsSetupLink, cut.Find("#space-weather-setup-schedule").GetAttribute("href"));
+                Assert.Contains("no refresh schedule exists", cut.Find("#space-weather-setup").TextContent, StringComparison.Ordinal);
+                var setup = cut.FindAll("#space-weather-setup-link, #space-weather-setup-schedule");
+                Assert.HasCount(canMutate ? 2 : 0, setup);
+                foreach (var link in setup)
+                {
+                    Assert.AreEqual("Set up schedule", link.TextContent);
+                    Assert.AreEqual(SpaceWeatherPanel.AutomationsSetupLink, link.GetAttribute("href"));
+                }
+                Assert.AreEqual(SpaceWeatherPanel.AutomationsDefinitionLink, cut.Find("#space-weather-schedule-link").GetAttribute("href"));
+                Assert.IsNotNull(cut.Find("#space-weather-runs-link"));
             }
         });
     }
@@ -262,7 +282,7 @@ public sealed class SpaceWeatherPanelTests
     [DataRow(5, "SWPC fetching is halted for the provider. Resume it first.")]
     public void Refresh_IsDisabledWithAVisibleReason(int blocked, string reason)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var view = blocked switch
         {
@@ -292,7 +312,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void PendingRefresh_IgnoresADuplicateClick()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var completion = new TaskCompletionSource<OperatorUiResult<SpaceWeatherCommandView>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -327,7 +347,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void RefreshKey_IsKeptOnlyWhileTheOutcomeIsUnknownOrARevisionConflict()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var outcomes = new Queue<OperatorUiResult<SpaceWeatherCommandView>>(
         [
@@ -378,7 +398,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void ProviderHalt_ResumeBindsTheUnformattedStartAndTheScope()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var halted = Projection(SwData.Status(providerHalt: Halt()));
         service.GetHandler = _ => Success(View(service.Reads == 1 ? halted : null));
@@ -428,7 +448,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void ProductHalt_ResumeBindsTheProductAndLeavesRefreshAvailable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(SwData.Status(products: [SwData.Product(halt: Halt())]))));
         var cut = context.Render<SpaceWeatherPanel>();
@@ -461,7 +481,7 @@ public sealed class SpaceWeatherPanelTests
     [DataRow(false)]
     public void HaltThatCannotBeResumedHere_SaysWhyAndSendsNothing(bool provider)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = provider
             ? SwData.Status(providerHalt: new SpaceWeatherOperations.HaltStatus("rate-limited", "2026-10-20T13:07:42+02:00"))
@@ -486,7 +506,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void UnconfiguredProductHalt_IsLabelledAndOffersNoResume()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = SwData.Status(products: [SwData.Product(configured: false, halt: Halt()), SwData.Product("scales", halt: Halt())]);
         service.GetHandler = _ => Success(View(Projection(status)));
@@ -511,7 +531,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void ResumeHaltChanged_ClosesTheDialogAndRereads()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(SwData.Status(providerHalt: Halt()))));
         service.ResumeHandler = (_, _) => ValueTask.FromResult(
@@ -538,7 +558,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void ResumeUnavailable_PinsTheRequestAndRetriesWithTheSameKey()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(SwData.Status(providerHalt: Halt()))));
         service.ResumeHandler = (_, _) => ValueTask.FromResult(service.Resumes.Count == 1
@@ -574,7 +594,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void ResumeRevisionConflict_KeepsTheKeyAndAnInvalidOutcomeDoesNot()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(SwData.Status(providerHalt: Halt()))));
         var outcomes = new Queue<OperatorUiResult<SpaceWeatherCommandView>>(
@@ -610,7 +630,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void Acknowledge_SendsTheGroupAndRereads()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(service.Reads == 1 ? null : Acknowledged()));
         var cut = context.Render<SpaceWeatherPanel>();
@@ -635,7 +655,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void AcknowledgeUnavailable_RetriesWithTheSameKey()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.AcknowledgeHandler = (_, _) => ValueTask.FromResult(service.Acknowledgements.Count == 1
             ? Unavailable()
@@ -665,7 +685,7 @@ public sealed class SpaceWeatherPanelTests
     [DataRow(SpaceWeatherEscalation.Unknown, "; escalation since then cannot be determined")]
     public void AcknowledgedNotice_SaysWhenAndWhatChangedSince(SpaceWeatherEscalation escalation, string suffix)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var projection = SwData.Project(EscalationView(escalation));
         var notice = projection.Current.Single();
@@ -686,7 +706,7 @@ public sealed class SpaceWeatherPanelTests
     [DataRow(false)]
     public void UnknownEscalation_OffersAcknowledgeOnlyWithChangeRights(bool canMutate)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(SwData.Project(EscalationView(SpaceWeatherEscalation.Unknown)), canMutate));
         var cut = context.Render<SpaceWeatherPanel>();
@@ -711,7 +731,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void ReadOnlyOperator_SeesTheStateButNoEnabledCommand()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(SwData.Status(providerHalt: Halt())), canMutate: false));
         var cut = context.Render<SpaceWeatherPanel>();
@@ -737,7 +757,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void Reload_RereadsWithoutRunningACommand()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(messages: service.Reads == 1 ? Notices() : [])));
         var cut = context.Render<SpaceWeatherPanel>();
@@ -755,7 +775,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void History_PagesTwentyFiveAtATimeAndCountsOlderNotices()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var messages = Enumerable.Range(0, 210)
             .Select(i => SwData.Warning(i + 1, Now.AddHours(-26).AddMinutes(-i), Now.AddHours(-25).AddMinutes(-i))).ToArray();
@@ -785,7 +805,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void Markup_HoldsNoRawRecordTextPathOrHeaderValue()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var raw = SwData.Warning(3, Now.AddHours(-1), Now.AddHours(1), code: "WARK07", level: "G3");
         raw = raw with
@@ -820,7 +840,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void DriftList_NamesRecordDriftOnlyForConfiguredProducts()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = SwData.Status(products: [SwData.Product(configured: false), SwData.Product("scales", rejected: 5)]);
         service.GetHandler = _ => Success(View(SwData.Project(SwData.View(Notices(), recordDrift: Now.AddHours(-2)), status: status)));
@@ -838,7 +858,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void UnauthorizedRead_NavigatesToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => ValueTask.FromResult(OperatorUiResult<SpaceWeatherUiView>.Failure(
             OperatorUiResultKind.Unauthorized, "Authorization is required."));
@@ -854,7 +874,7 @@ public sealed class SpaceWeatherPanelTests
     [TestMethod]
     public void UnauthorizedRefresh_NavigatesToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.RefreshHandler = _ => ValueTask.FromResult(OperatorUiResult<SpaceWeatherCommandView>.Failure(
             OperatorUiResultKind.Unauthorized, "Authorization is required."));

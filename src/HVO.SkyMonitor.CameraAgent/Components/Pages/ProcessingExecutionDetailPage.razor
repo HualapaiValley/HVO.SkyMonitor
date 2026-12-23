@@ -51,15 +51,32 @@
                 </div>
             </aside>
             <div class="run-workspace__main">
-                <header class="run-overview"><div><p class="run-breadcrumb"><a href="/operations">Operations</a><span>/</span><a href="/operations/pipeline/executions">Pipeline</a><span>/</span>Run</p><div class="run-title"><span class="run-title__glyph @TitleStatusClass status-icon @PipelineRunPresentation.StatusClass(execution.Status.ToString())" aria-hidden="true"></span><div><h1>@(_captureSequence is { } sequence ? $"Capture #{sequence}" : "Capture pipeline run")</h1><p>@PipelineRunPresentation.StatusLabel(execution.Status.ToString()) / @execution.ExecutionClass execution</p></div></div></div><div class="heading-actions"><a class="btn btn-outline-light" href="/operations/pipeline/replays/new?captureId=@execution.CaptureId"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 6V2m0 0h-4m4 0-3 3a7 7 0 1 0 1.7 7" /></svg>Reprocess</a>@if (_view.ManifestUnavailableReason is { } manifestReason)
-                            {
-                                <button type="button" class="btn btn-outline-light" disabled title="@manifestReason" aria-describedby="manifest-unavailable">Download manifest</button>
-                                <span id="manifest-unavailable" class="muted">@manifestReason</span>
-                            }
-                            else
-                            {
-                                <a class="btn btn-outline-light" href="/api/v1/operations/processing-graphs/executions/@execution.ExecutionId/manifest" download>Download manifest</a>
-                            }</div></header>
+                <header class="run-overview">
+                    <div>
+                        <p class="run-breadcrumb"><a href="/operations">Operations</a><span>/</span><a href="/operations/pipeline/executions">Pipeline</a><span>/</span>Run</p>
+                        <div class="run-title">
+                            <span class="run-title__glyph @TitleStatusClass status-icon @PipelineRunPresentation.StatusClass(execution.Status.ToString())" aria-hidden="true"></span>
+                            <div>
+                                <h1>@(_captureSequence is { } sequence ? $"Capture #{sequence}" : "Capture pipeline run")</h1>
+                                <p>@PipelineRunPresentation.StatusLabel(execution.Status.ToString()) / @execution.ExecutionClass execution</p>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="heading-actions">
+                        <OperationsEdit>
+                            <a class="btn btn-outline-light" href="/operations/pipeline/replays/new?captureId=@execution.CaptureId"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 6V2m0 0h-4m4 0-3 3a7 7 0 1 0 1.7 7" /></svg>Reprocess</a>
+                        </OperationsEdit>
+                        @if (_view.ManifestUnavailableReason is { } manifestReason)
+                        {
+                            <button type="button" class="btn btn-outline-light" disabled title="@manifestReason" aria-describedby="manifest-unavailable">Download manifest</button>
+                            <span id="manifest-unavailable" class="muted">@manifestReason</span>
+                        }
+                        else
+                        {
+                            <a class="btn btn-outline-light" href="/api/v1/operations/processing-graphs/executions/@execution.ExecutionId/manifest" download>Download manifest</a>
+                        }
+                    </div>
+                </header>
                 <section class="run-summary" aria-label="Run summary"><div class="run-summary__origin"><span class="camera-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h3l1.5-2h7L17 7h3a2 2 0 0 1 2 2v9H2V9a2 2 0 0 1 2-2Z" /><circle cx="12" cy="12.5" r="4" /></svg></span><div><span>Triggered by @execution.TriggerKind</span><strong>@TriggerLabel</strong><small>Graph @GraphRevisionLabel / @ScheduleLabel</small></div></div><dl class="run-overview__facts"><div><dt>Status</dt><dd>@PipelineRunPresentation.StatusLabel(execution.Status.ToString())</dd></div><div><dt>Total duration</dt><dd>@PipelineRunPresentation.Duration(execution.Duration)</dd></div><div><dt>Artifacts</dt><dd>@_view.Nodes.SelectMany(static node => node.Outputs).Select(static output => output.ArtifactId).Distinct().Count()</dd></div></dl></section>
                 @if (execution.FailureReason is not null || execution.Status == ProcessingGraphExecutionStatus.Failed)
                 {

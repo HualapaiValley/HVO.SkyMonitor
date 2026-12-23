@@ -3068,7 +3068,10 @@ public sealed class ConfigurationOperatorNotificationConfigProvider : IOperatorN
     /// <see cref="SmtpNotificationOptions.Recipients"/> list and nested SMTP, Webhook, and Events instances)
     /// so in-process callers cannot mutate cached configuration snapshots.
     /// </summary>
-    public static OperatorNotificationsOptions CloneOptions(OperatorNotificationsOptions source)
+    public static OperatorNotificationsOptions CloneOptions(OperatorNotificationsOptions source) => CloneOptions(source, includeSmtpAddresses: true);
+
+    /// <summary>Copies the options, optionally removing SMTP host and address details.</summary>
+    public static OperatorNotificationsOptions CloneOptions(OperatorNotificationsOptions source, bool includeSmtpAddresses)
     {
         ArgumentNullException.ThrowIfNull(source);
         var smtp = source.Smtp ?? new SmtpNotificationOptions();
@@ -3093,12 +3096,12 @@ public sealed class ConfigurationOperatorNotificationConfigProvider : IOperatorN
             Smtp = new SmtpNotificationOptions
             {
                 Enabled = smtp.Enabled,
-                Host = smtp.Host,
+                Host = includeSmtpAddresses ? smtp.Host : string.Empty,
                 Port = smtp.Port,
                 SecurityMode = smtp.SecurityMode,
-                FromAddress = smtp.FromAddress,
-                FromDisplayName = smtp.FromDisplayName,
-                Recipients = smtp.Recipients is null ? [] : [.. smtp.Recipients]
+                FromAddress = includeSmtpAddresses ? smtp.FromAddress : string.Empty,
+                FromDisplayName = includeSmtpAddresses ? smtp.FromDisplayName : string.Empty,
+                Recipients = includeSmtpAddresses && smtp.Recipients is not null ? [.. smtp.Recipients] : []
             },
             Webhook = new WebhookNotificationOptions
             {

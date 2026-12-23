@@ -22,9 +22,9 @@ public sealed class SchedulePageTests
         ["_loading", "_busy", "_state", "_rigSelection", "_pipelinePlan", "_calendar", "_calendarMessage", "_dialog", "_showDialog", "_overrideProfile"];
 
     private static BunitContext CreateContext(NamedRigSelection? selection = null, bool unauthorized = false,
-        Mock<ICameraAgentNamedRigUiService>? rig = null, TimeProvider? time = null)
+        Mock<ICameraAgentNamedRigUiService>? rig = null, TimeProvider? time = null, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton(time ?? TimeProvider.System);
         rig ??= new Mock<ICameraAgentNamedRigUiService>();
@@ -42,6 +42,23 @@ public sealed class SchedulePageTests
 
     private static AngleSharp.Dom.IElement SaveDraft(IRenderedComponent<SchedulePage> cut)
         => cut.FindAll("button").Single(button => button.TextContent.Contains("Save draft", StringComparison.Ordinal));
+
+    [TestMethod]
+    public void ViewerCannotOpenOverrideEditorByDeepLink()
+    {
+        using var context = CreateContext(canMutate: false);
+        var service = new ScheduleUiService(State())
+        {
+            Calendar = Calendar("UTC", new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero))
+        };
+        context.Services.AddSingleton<ICameraAgentScheduleUiService>(service);
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/schedule?action=override");
+
+        var cut = context.Render<SchedulePage>();
+        cut.WaitForElement("#schedule-exceptions-heading");
+        Assert.IsEmpty(cut.FindAll("#schedule-override-open, #schedule-edit-open, #schedule-exceptions-edit, dialog"));
+        Assert.IsEmpty(service.OverrideCommands);
+    }
 
     [TestMethod]
     [DataRow(true, false)]

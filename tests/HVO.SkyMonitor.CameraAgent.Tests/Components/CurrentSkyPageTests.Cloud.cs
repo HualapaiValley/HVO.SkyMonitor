@@ -13,7 +13,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow(true)]
     public void CloudControlsRequireRetainedCloudLayers(bool retained)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));

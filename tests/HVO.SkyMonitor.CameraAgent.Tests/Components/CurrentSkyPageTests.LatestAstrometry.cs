@@ -16,7 +16,7 @@ public sealed partial class CurrentSkyPageTests
     {
         var evidence = (await AstrometryEvidenceAsync().ConfigureAwait(false)) with { ArtifactId = Guid.NewGuid() };
         var summary = CameraAgentLatestAstrometry.FromVerified(evidence)!;
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var other = OperatorUiTestData.CurrentImage();
         var next = other.DisplayCapture! with { CaptureId = Guid.NewGuid() };
@@ -53,7 +53,7 @@ public sealed partial class CurrentSkyPageTests
     {
         var evidence = (await AstrometryEvidenceAsync().ConfigureAwait(false)) with { ArtifactId = Guid.NewGuid() };
         var summary = CameraAgentLatestAstrometry.FromVerified(evidence)!;
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var current = AstrometryImage(evidence);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(current));
@@ -108,7 +108,7 @@ public sealed partial class CurrentSkyPageTests
         var headline = scenario == "distinct" ? exact with { ArtifactId = Guid.NewGuid() } : exact;
         var selectedRead = new DeferredAstrometryRead<CameraAgentRetainedAstrometry>();
         var heldHistory = new DeferredAstrometryRead<CameraAgentLatestAstrometryRead>();
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(AstrometryImage(evidence)));
@@ -187,7 +187,7 @@ public sealed partial class CurrentSkyPageTests
         var selectedRead = new DeferredAstrometryRead<CameraAgentRetainedAstrometry>();
         var heldHistory = new DeferredAstrometryRead<CameraAgentLatestAstrometryRead>();
         var heldRecheck = new DeferredAstrometryRead<CameraAgentAstrometryPublicationState>();
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(AstrometryImage(evidence)));
@@ -236,7 +236,7 @@ public sealed partial class CurrentSkyPageTests
         var heldLayer = new DeferredAstrometryRead<CameraAgentLayeredPresentation>();
         var heldHistory = new DeferredAstrometryRead<CameraAgentLatestAstrometryRead>();
         var heldRecheck = new DeferredAstrometryRead<CameraAgentAstrometryPublicationState>();
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(AstrometryImage(evidence)));
@@ -304,7 +304,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task BusyHistoryCoalescesRepeatedManualRefreshesWithoutRetryingItsOwnFailure()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var pending = new DeferredAstrometryRead<CameraAgentLatestAstrometryRead>();
         var failed = new OperatorUiResult<CameraAgentLatestAstrometryRead>(OperatorUiResultKind.Unavailable, new(false));
@@ -328,7 +328,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void BusyWithoutAPriorSummaryShowsTemporaryUnavailability()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.LatestAstrometryHandler = (_, _) => ValueTask.FromResult(
             OperatorUiResult<CameraAgentLatestAstrometryRead>.Failure(OperatorUiResultKind.Unavailable, "Astrometry read capacity is unavailable."));
@@ -344,7 +344,7 @@ public sealed partial class CurrentSkyPageTests
     {
         var evidence = (await AstrometryEvidenceAsync().ConfigureAwait(false)) with { ArtifactId = Guid.NewGuid() };
         var summary = CameraAgentLatestAstrometry.FromVerified(evidence)!;
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var current = WithoutDisplayImage(AstrometryImage(evidence));
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(current));
@@ -367,7 +367,7 @@ public sealed partial class CurrentSkyPageTests
     {
         var evidence = (await AstrometryEvidenceAsync().ConfigureAwait(false)) with { ArtifactId = Guid.NewGuid() };
         var summary = CameraAgentLatestAstrometry.FromVerified(evidence)!;
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var older = WithStructuredBase();
         var displayed = older.DisplayCapture! with
@@ -467,7 +467,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void NoAcceptedSummaryShowsHonestAbsence()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var cut = context.Render<CurrentSkyPage>();
         cut.WaitForAssertion(() => StringAssert.Contains(cut.Find(".latest-measured-solution").TextContent,
@@ -490,7 +490,7 @@ public sealed partial class CurrentSkyPageTests
         var heldHeadline = new DeferredAstrometryRead<CameraAgentLatestAstrometryRead>();
         var publicationChecks = 0;
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(AstrometryImage(evidence)));
@@ -565,7 +565,7 @@ public sealed partial class CurrentSkyPageTests
         var heldHeadline = new DeferredAstrometryRead<CameraAgentLatestAstrometryRead>();
         var publicationChecks = 0;
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js")
             .Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
         var service = Configure(context);
@@ -626,7 +626,7 @@ public sealed partial class CurrentSkyPageTests
         var publicationChecks = 0;
         var headlineReads = 0;
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var current = first;
         service.CurrentSkyHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentSkyView>.Success(current));
@@ -701,7 +701,7 @@ public sealed partial class CurrentSkyPageTests
         var publicationChecks = 0;
         var headlineReads = 0;
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context, module => module.Setup<bool>("requestFullScreen", _ => true).SetResult(true));
         service.CurrentSkyHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentSkyView>.Success(image));
         service.PresentationHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentLayeredPresentation>.Success(layer));

@@ -21,7 +21,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void GenericFormUsesDescriptorKeysDefaultsAndBounds()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var descriptor = new ProcessingNodeOptionsDescriptor("fixture-options-v1", "Fixture", "fixture-v1", "Fixture", "Fixture options.",
         [
             ProcessingOptionDescriptor.WholeNumber("count", "count", "Sample count", "Choose sample count.", 10, 5, 20, "samples"),
@@ -45,7 +45,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void InvalidSourceCanBeRepairedWithoutChangingOtherDisplayedOptions()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context, """{"constellationLineRed":255,"constellationLineGreen":0,"constellationLineBlue":0,"constellationLineThickness":0}""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context);
         Assert.AreEqual("#ff0000", cut.Find("#node-options-0-constellationLineColor").GetAttribute("value"));
@@ -59,7 +59,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void EditPreviewAndSave_ChangesOnlyDescribedValuesInANewRevision()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, """{ "ConstellationLineRed":96, "future":{"keep":[1, 2]}, "constellationLineThickness":2 }""");
         var source = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -91,7 +91,7 @@ public sealed class ConstellationOptionsEditorTests
     [DataRow("{ \"future\": [1, 2] }")]
     public void OpeningAndPreviewingOrRestoringDefaults_DoesNotCreateARevision(string? json)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, json);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
 
@@ -114,7 +114,7 @@ public sealed class ConstellationOptionsEditorTests
     [DataRow("", ProcessingOptionReasonCodes.WrongType)]
     public void InvalidThickness_HasStableDiagnosticsAndCannotSaveAStalePreview(string value, string code)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         var previews = 0;
         service.Preview = pipeline => { previews++; return Plan(pipeline); };
@@ -135,7 +135,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void InvalidColour_CanBeCorrectedUsingTheHexInput()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context, null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context);
         foreach (var invalid in InvalidColours)
@@ -153,7 +153,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void CurrentSkyDeepLink_LoadsTheActiveGraphAndNamedSection()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context, null);
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=constellations#constellations");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context);
@@ -164,7 +164,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void SceneScalarPanelEditsOnlySelectedMembersAndHasAccessibleLabelsAndHelp()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, """{ "constellationIds":["Ori"], "markerRed":44, "labelBlue":17, "cardinalGreen":128, "future": [ 1.50 ] }""");
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -206,7 +206,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void RestoringEverySceneScalarDefaultDoesNotMaterializeAbsentOptions()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         foreach (var member in new[] { "drawMarkers", "drawLabels", "drawConstellationLines", "drawImageCircle", "drawCardinalDirections" })
@@ -230,7 +230,7 @@ public sealed class ConstellationOptionsEditorTests
     [DataRow(true)]
     public void SceneDeepLinkHonorsRegistryAndRevisionDenial(bool denyRevision)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         if (denyRevision)
             service.RevisionDetailFailure = OperatorUiResult<CameraAgentProcessingGraphRevisionDetail>.Failure(OperatorUiResultKind.Unauthorized, "Denied");
@@ -247,7 +247,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void SceneDeepLinkReportsMissingNodeAndRepeatedNodesHaveUniqueAnchors()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         var scene = service.RevisionDetail!.Pipeline.Steps[0];
         service.RevisionDetail = service.RevisionDetail with { Pipeline = new CapturePipelineConfig([]) };
@@ -273,7 +273,7 @@ public sealed class ConstellationOptionsEditorTests
     [DataRow("cardinalScale", "9")]
     public void InvalidSceneScalarCannotSaveAfterAValidPreview(string member, string input)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-drawMarkers").Change(false);
@@ -289,7 +289,7 @@ public sealed class ConstellationOptionsEditorTests
     [TestMethod]
     public void ExistingLifecycle_RollbackUsesTheRetainedRevisionAndCurrentRegistryVersion()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         service.Registry = service.Registry! with
         {

@@ -11,7 +11,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("cLoUdPresentationLayer", "cloud-layer", "Cloud layer", "lineThickness", "4")]
     public void RetainedLayerPanelPreservesSourceAndDisabledGraphWithAccessibleControls(string alias, string section, string title, string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{ "WidthPixels":1936, "HeightPixels":1216, "Value":null, "EnvironmentalKinds":[], "StackPreviewVariant":"retained-stack", "OutputVariant":"retained-output", "FactsOutputVariant":"retained-facts", "MaskOutputVariant":"retained-mask", "LabelOutputVariant":"retained-label", "future":[1e+02], "Future":null }""";
         var service = Configure(context, alias, source);
         var step = service.RevisionDetail!.Pipeline.Steps[0];
@@ -59,7 +59,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("CloudPresentationLayer", "lineThickness", "9")]
     public void RetainedLayerInvalidEditInvalidatesPreview(string alias, string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-" + field).Change("3");
@@ -78,7 +78,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     {
         foreach (var alias in new[] { "Telemetry", unsupported })
         {
-            using var context = new BunitContext();
+            using var context = OperatorUiTestData.CreateContext();
             var service = Configure(context, alias, "{\"future\":null}");
             context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=" + section + "#" + section);
             var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);

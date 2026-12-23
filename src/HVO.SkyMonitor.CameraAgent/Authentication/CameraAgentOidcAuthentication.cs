@@ -151,6 +151,11 @@ internal static class CameraAgentOidcAuthentication
     internal static bool IsAdmin(ClaimsPrincipal principal, OidcSettings settings)
         => principal.HasClaim(claim => claim.Type == settings.RoleClaimType && claim.Value == settings.AdminRole);
 
+    internal static bool IsViewer(ClaimsPrincipal principal, OidcSettings settings)
+        => IsBrowser(principal) && !string.IsNullOrWhiteSpace(settings.ViewerRole)
+            && !IsAdmin(principal, settings)
+            && principal.HasClaim(claim => claim.Type == settings.RoleClaimType && claim.Value == settings.ViewerRole);
+
     internal static bool HasScope(ClaimsPrincipal principal, string scope)
     {
         var claimType = principal.HasClaim(claim => claim.Type == "scope") ? "scope" : "scp";

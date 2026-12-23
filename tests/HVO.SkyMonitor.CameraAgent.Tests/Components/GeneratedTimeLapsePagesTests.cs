@@ -19,11 +19,33 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed class GeneratedTimeLapsePagesTests
 {
     [TestMethod]
+    public void ViewerCanReadFailedTimeLapseWithoutRetry()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        var service = new TestNightlyProductUiService();
+        context.Services.AddSingleton<IObservingDayCalendarProvider>(new CurrentSite());
+        context.Services.AddSingleton<ICameraAgentNightlyProductUiService>(service);
+        var occurrence = NightlyDayFixture.Daily(NightlyProductKind.Keogram);
+        var window = occurrence.SourceWindow!;
+        var preset = new TimeLapseOptions().Freeze(NightlyProductFixture.Configuration());
+        var failed = new CameraAgentTimeLapseJob(Guid.NewGuid(), occurrence, window, null, preset,
+            CameraAgentTimeLapseState.Failed, window.EndUtc, "timelapse.timeout", null)
+        { Revision = 7 };
+        var empty = failed with { JobId = Guid.NewGuid(), ParentJobId = failed.JobId, State = CameraAgentTimeLapseState.NoSources, ReasonCode = "empty" };
+        var cut = context.Render<TimeLapseDayProducts>(parameters => parameters
+            .Add(page => page.Day, new CameraAgentTimeLapseDay(window.ReportingPeriod.ReportDate, [failed, empty], []))
+            .Add(page => page.Enabled, true));
+        Assert.Contains("Generation failed", cut.Markup);
+        Assert.IsEmpty(cut.FindAll("button"));
+        Assert.IsEmpty(service.VideoRetries);
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public void DetailSeparatesVerifiedPlaybackFromMissingBytesAndKeepsProvenance(bool available)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         TimeLapsePlayerTestSupport.Configure(context);
         var product = Product();
         var window = NightlyDayFixture.Daily(NightlyProductKind.Keogram).SourceWindow!;
@@ -52,7 +74,7 @@ public sealed class GeneratedTimeLapsePagesTests
     [TestMethod]
     public void DayShowsFailedAndEmptyStatesAndRetryKeepsTheDisplayedRevision()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = new TestNightlyProductUiService();
         context.Services.AddSingleton<IObservingDayCalendarProvider>(new CurrentSite());
         context.Services.AddSingleton<ICameraAgentNightlyProductUiService>(service);
@@ -80,7 +102,7 @@ public sealed class GeneratedTimeLapsePagesTests
     [TestMethod]
     public void LibraryLinksRealDailyProductsAndPagesByReportingDate()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var date = new DateOnly(2026, 10, 5);
         var service = new TestNightlyProductUiService
         {
@@ -103,7 +125,7 @@ public sealed class GeneratedTimeLapsePagesTests
     [DataRow(CameraAgentTimeLapseState.Working, null, "Running")]
     public void LibraryShowsGenerationWithoutAProducedLink(CameraAgentTimeLapseState state, string? reason, string label)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var window = NightlyDayFixture.Daily(NightlyProductKind.Keogram).SourceWindow!;
         var service = new TestNightlyProductUiService
         {
@@ -136,7 +158,7 @@ public sealed class GeneratedTimeLapsePagesTests
     public void LibraryQueuedDailyJobSaysWhetherItsHourlySegmentsHaveStarted(int hours, int finished, bool working, string? reason,
         string label, bool notStarted)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var window = NightlyDayFixture.Daily(NightlyProductKind.Keogram).SourceWindow!;
         var service = new TestNightlyProductUiService
         {
@@ -169,7 +191,7 @@ public sealed class GeneratedTimeLapsePagesTests
     [TestMethod]
     public void LibraryClearsPreviousSearchBoundaryWhileTheNextPageIsLoading()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var boundary = new DateOnly(2026, 9, 1);
         var service = new TestNightlyProductUiService { VideoLibrary = new([], boundary, boundary) };
         context.Services.AddSingleton<ICameraAgentNightlyProductUiService>(service);

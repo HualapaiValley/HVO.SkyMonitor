@@ -16,14 +16,21 @@
         else
         {
             <p>Expiry @( _settings.Policy.ExpiryHeld ? "held" : "enabled")</p>
-            <label for="silo-policy-json">Policy document</label>
-            <textarea id="silo-policy-json" class="form-control" rows="9" disabled="@_busy" spellcheck="false"
-                      value="@_policyJson" @oninput="EditPolicy"></textarea>
-            <div class="silo-actions">
-                <label><input type="checkbox" @bind="_underPressure" @bind:after="ClearPreview" disabled="@_busy" /> Simulate disk pressure</label>
-                <button type="button" class="button secondary" disabled="@_busy" @onclick="PreviewAsync">Dry run</button>
-                <button type="button" class="button primary" disabled="@(_busy || _previewedPolicy is null)" @onclick="ApplyAsync">Apply previewed policy</button>
-            </div>
+            <OperationsEdit>
+                <ChildContent>
+                    <label for="silo-policy-json">Policy document</label>
+                    <textarea id="silo-policy-json" class="form-control" rows="9" disabled="@_busy" spellcheck="false"
+                              value="@_policyJson" @oninput="EditPolicy"></textarea>
+                    <div class="silo-actions">
+                        <label><input type="checkbox" @bind="_underPressure" @bind:after="ClearPreview" disabled="@_busy" /> Simulate disk pressure</label>
+                        <button type="button" class="button secondary" disabled="@_busy" @onclick="PreviewAsync">Dry run</button>
+                        <button type="button" class="button primary" disabled="@(_busy || _previewedPolicy is null)" @onclick="ApplyAsync">Apply previewed policy</button>
+                    </div>
+                </ChildContent>
+                <ReadOnly>
+                    <details><summary>Retention policy</summary><pre>@_policyJson</pre></details>
+                </ReadOnly>
+            </OperationsEdit>
             @if (_candidates is { } candidates)
             {
                 <p role="status">Dry run at @_asOfUtc.ToString("u"). @candidates.Count version decisions. No changes applied.</p>
@@ -66,7 +73,9 @@
                     @foreach (var pin in _settings.Pins)
                     {
                         <li><strong>@pin.PinId</strong> · @pin.Kind <code>@pin.ArtifactId</code> / <code>@pin.Revision</code>
-                            <button type="button" class="button secondary" aria-label="@($"Release pin {pin.PinId}")" disabled="@_busy" @onclick="() => ReleasePinAsync(pin)">Release</button>
+                            <OperationsEdit>
+                                <button type="button" class="button secondary" aria-label="@($"Release pin {pin.PinId}")" disabled="@_busy" @onclick="() => ReleasePinAsync(pin)">Release</button>
+                            </OperationsEdit>
                         </li>
                     }
                 </ul>
@@ -79,14 +88,16 @@
             {
                 <button type="button" class="button secondary" disabled="@_busy" @onclick="() => ReadPinsAsync(null)">First pins</button>
             }
-            <fieldset disabled="@_busy" class="silo-pin">
-                <legend>Add an exact-version pin</legend>
-                <label>Pin ID <input class="form-control" @bind="_pinId" maxlength="128" /></label>
-                <label>Kind <select class="form-select" @bind="_pinKind"><option value="member">Artifact</option><option value="manifest">Manifest</option></select></label>
-                <label>Artifact or group ID <input class="form-control" @bind="_artifactId" maxlength="256" /></label>
-                <label>Revision <input class="form-control" @bind="_revision" maxlength="256" /></label>
-                <button type="button" class="button secondary" @onclick="AddPinAsync">Pin revision</button>
-            </fieldset>
+            <OperationsEdit>
+                <fieldset disabled="@_busy" class="silo-pin">
+                    <legend>Add an exact-version pin</legend>
+                    <label>Pin ID <input class="form-control" @bind="_pinId" maxlength="128" /></label>
+                    <label>Kind <select class="form-select" @bind="_pinKind"><option value="member">Artifact</option><option value="manifest">Manifest</option></select></label>
+                    <label>Artifact or group ID <input class="form-control" @bind="_artifactId" maxlength="256" /></label>
+                    <label>Revision <input class="form-control" @bind="_revision" maxlength="256" /></label>
+                    <button type="button" class="button secondary" @onclick="AddPinAsync">Pin revision</button>
+                </fieldset>
+            </OperationsEdit>
         }
     </section>
 }

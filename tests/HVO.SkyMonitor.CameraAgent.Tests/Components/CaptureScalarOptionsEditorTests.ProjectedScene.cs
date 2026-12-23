@@ -12,7 +12,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void OpenNgcControlsSaveANewRevisionWithoutChangingTheSource()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ProjectedScene", """{"future":[1e+02],"deepSkyEnabled":false}""");
         var original = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -35,7 +35,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void ProjectedSceneInspectorLinksSharedSettingsAndEditsEndpointInclusion()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "pRoJeCtEdScEnE", """{ "MaximumMagnitude":6.50, "maximumResults":2000, "includeConstellationEndpointStars":false, "OutputVariant":"retained-scene", "AstronomyAlgorithmVersion":"retained-v1", "ConstellationIds":[ "ORI" ], "SolarSystemBodies":[ "Mars" ], "CuratedAnnotations":null, "future":[1e+02] }""");
         var source = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=projected-scene#projected-scene");
@@ -94,7 +94,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("deepSkyMaximumOutlines", "1.5")]
     public void InvalidProjectedSceneEditInvalidatesThePreview(string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ProjectedScene", null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-deepSkyNgc").Change(false);
@@ -114,7 +114,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("{ \"MaximumMagnitude\":6.50, \"maximumResults\":2000, \"includeConstellationEndpointStars\":false }")]
     public void UnchangedOrRestoredProjectedSceneQueryKeepsTheSourceAndCannotSave(string? json)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ProjectedScene", json);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.ValidateBuilder();
@@ -134,7 +134,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         "drawMarkers", "maximumLabelMagnitude", "3.50")]
     public void BuilderResetPreservesManagedSceneSettings(string alias, string source, string toggle, string magnitude, string literal)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         const string reset = "#node-options-0-reset-defaults";
@@ -161,7 +161,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void ProjectedSceneDeepLinkExplainsAMissingNode()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context, "Telemetry", null);
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=projected-scene#projected-scene");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, completeSpine: false);

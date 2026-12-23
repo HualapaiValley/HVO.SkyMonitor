@@ -377,7 +377,7 @@ public sealed class FrameFactsOptionsEditorTests
 
     private static BunitContext Context()
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         return context;
     }

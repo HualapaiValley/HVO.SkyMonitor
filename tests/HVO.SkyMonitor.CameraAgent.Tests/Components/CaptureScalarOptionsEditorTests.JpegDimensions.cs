@@ -13,7 +13,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("4096", "Value set")]
     public void JpegDimensionPanelPreservesNoOpAndSetsOrClearsOnlyTheLimit(string? token, string status)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var source = "{ \"JpegQuality\":90, \"OutputVariant\":\"retained\", \"future\":[1e+02]" +
             (token is null ? "" : ", \"MaximumDimension\":" + token) + " }";
         var service = Configure(context, "jPeGeNcOdInG", source);
@@ -53,7 +53,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("null")]
     public void InvalidJpegDimensionDisablesPreviouslyValidSave(string input)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "JpegEncoding", null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-maximumDimension").Change("4");

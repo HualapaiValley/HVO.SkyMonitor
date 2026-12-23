@@ -16,9 +16,22 @@ public sealed class ProcessingGraphPagesTests
     private static readonly DateTimeOffset Now = ProcessingExecutionPagesTests.Now;
 
     [TestMethod]
+    public void ViewerCanReadNamedGraphRegistryWithoutLifecycleActions()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService { Registry = Registry() });
+
+        var cut = context.Render<ProcessingGraphsPage>();
+        cut.WaitForElement(".revision-table");
+        Assert.HasCount(4, cut.FindAll(".revision-table tbody tr"));
+        Assert.IsEmpty(cut.FindAll(".revision-table button, a[href='/operations/pipeline/graphs/new']"));
+    }
+
+    [TestMethod]
     public void GraphsPage_ListsRevisionsWithLifecycleActions()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService { Registry = Registry() });
 
@@ -40,7 +53,7 @@ public sealed class ProcessingGraphPagesTests
     [TestMethod]
     public void GraphsPage_ActivateConfirmation_UsesTheRegistryVersionAndReusesTheKeyOnRetry()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = new ProcessingExecutionPagesTests.GraphUiService { Registry = Registry() };
         var attempts = 0;
@@ -72,7 +85,7 @@ public sealed class ProcessingGraphPagesTests
     [TestMethod]
     public void GraphsPage_Conflict_ClosesTheDialogRefreshesAndReportsIt()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = new ProcessingExecutionPagesTests.GraphUiService { Registry = Registry() };
         service.RegistryMutation = _ => OperatorUiResult<ProcessingGraphRegistryState>.Failure(OperatorUiResultKind.Conflict, "Graph registry state changed. Refresh and review the command again.");
@@ -95,7 +108,7 @@ public sealed class ProcessingGraphPagesTests
     [TestMethod]
     public void GraphsPage_Validate_DoesNotCarryAnExpectedVersion()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = new ProcessingExecutionPagesTests.GraphUiService { Registry = Registry() };
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(service);
@@ -111,9 +124,11 @@ public sealed class ProcessingGraphPagesTests
     }
 
     [TestMethod]
-    public void DetailPage_ShowsDefinitionIdentitiesAndCompiledPlan()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DetailPage_ShowsDefinitionIdentitiesAndCompiledPlan(bool canMutate)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         var pipeline = new CapturePipelineConfig(
         [
             new CaptureProcessingStepConfig("Preview", "preview", 10, null, ["$raw"], Enabled: true),
@@ -135,13 +150,14 @@ public sealed class ProcessingGraphPagesTests
         Assert.IsNotNull(cut.Find(".definition-node--disabled"));
         Assert.IsTrue(cut.Markup.Contains("depends on preview", StringComparison.Ordinal));
         Assert.IsTrue(cut.Markup.Contains("Effective graph", StringComparison.Ordinal));
-        Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?from=rev-validated']"));
+        Assert.HasCount(canMutate ? 2 : 0, cut.FindAll(".definition-node__link"));
+        Assert.HasCount(canMutate ? 1 : 0, cut.FindAll("a[href='/operations/pipeline/graphs/new?from=rev-validated']"));
     }
 
     [TestMethod]
     public void DetailPage_WhenThePlanDoesNotCompile_ShowsTheSanitizedReason()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService
         {
             RevisionDetail = new CameraAgentProcessingGraphRevisionDetail(Registry().Revisions[0], CapturePipelineConfig.Empty, null, "The desired graph contains a dependency cycle.")
@@ -156,7 +172,7 @@ public sealed class ProcessingGraphPagesTests
     [TestMethod]
     public void Pages_NotFoundAndUnauthorized_AreExplicit()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService
         {

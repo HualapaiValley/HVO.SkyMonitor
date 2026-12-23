@@ -19,6 +19,16 @@ public sealed class ReplaySubmitPageTests
         ["upload", "publish", "promote", "set as current", "preference"];
 
     [TestMethod]
+    public void ViewerCanReadReplayEvidenceWithoutSchedulingReplay()
+    {
+        using var context = Configure(new ReplayUiService(), out _, canMutate: false);
+
+        var cut = Render(context);
+        cut.WaitForAssertion(() => Assert.Contains("nightly / r2", cut.Find(".revision-list").TextContent));
+        Assert.IsEmpty(cut.FindAll("#replay-submit-trigger, #replay-revision, #replay-reason"));
+    }
+
+    [TestMethod]
     public void Render_ShowsTheFreezeSummaryEligibleRevisionsAndRunnerFacts()
     {
         using var context = Configure(new ReplayUiService(), out _);
@@ -230,9 +240,9 @@ public sealed class ReplaySubmitPageTests
         return context.Render<ReplaySubmitPage>();
     }
 
-    private static BunitContext Configure(ReplayUiService service, out ReplayUiService configured)
+    private static BunitContext Configure(ReplayUiService service, out ReplayUiService configured, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentReplayUiService>(service);
         context.Services.AddSingleton(new CameraAgentReplayRunnerFactsProjection(

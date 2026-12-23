@@ -19,7 +19,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void ScalarPanelsRetainBrowserFixtureAndExplicitFalseWithoutRewritingSource()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ImageQuality", null);
         var original = service.RevisionDetail!.Pipeline.Steps[0];
         service.RevisionDetail = service.RevisionDetail with
@@ -63,7 +63,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("CombinedPreview")]
     public void TogglePanelSavesOnlyTheEditedMemberWithAccessibleLabels(string alias)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, """{ "future": [1e+02] }""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var toggle = cut.Find("#node-options-0-enabled");
@@ -95,7 +95,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("CombinedPreview")]
     public void UnchangedSaveAndRestoredToggleDoNotMaterializeDefaults(string alias)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.ValidateBuilder();
@@ -116,7 +116,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void QualityRouteCanChangeAndInvalidInputCannotSaveAStalePreview()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "ImageQuality", null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-outputVariant").Change("quality-custom");
@@ -149,7 +149,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("SceneStylePresentationLayerV1")]
     public void DeniedRevisionShowsNoOptionsOrSave(string alias)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, null);
         service.RevisionDetailFailure = OperatorUiResult<CameraAgentProcessingGraphRevisionDetail>.Failure(OperatorUiResultKind.Unauthorized, "Denied");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -161,7 +161,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void WeatherOverlayDeepLinkEditsVisualFieldsAndRetainsAccessibleBrowserFixture()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "WeatherCloudOverlay", """{ "LineThickness":1, "future":[1e+02], "outputEncoding":"Packed" }""");
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=weather-cloud-overlay#weather-cloud-overlay");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -205,7 +205,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("outputVariant", " ")]
     public void InvalidWeatherOverlayFieldInvalidatesPreview(string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "WeatherCloudOverlay", null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-lineThickness").Change("4");

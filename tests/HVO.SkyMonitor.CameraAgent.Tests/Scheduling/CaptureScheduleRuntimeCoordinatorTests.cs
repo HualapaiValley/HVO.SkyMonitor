@@ -105,6 +105,23 @@ public sealed class CaptureScheduleRuntimeCoordinatorTests
     }
 
     [TestMethod]
+    public async Task OperatorStateProjectsDecisionWithoutRecordingItAsync()
+    {
+        using var fixture = await RuntimeFixture.CreateAsync().ConfigureAwait(false);
+        var token = CancellationToken.None;
+        var before = await fixture.Store.GetSnapshotAsync(token).ConfigureAwait(false);
+        var previousDecision = fixture.Runtime.Snapshot!.CurrentDecision;
+        var state = await fixture.Runtime.GetOperatorStateAsync(token).ConfigureAwait(false);
+        var after = await fixture.Store.GetSnapshotAsync(token).ConfigureAwait(false);
+
+        Assert.AreEqual(before.ActiveRevision.RevisionId, state.ActiveRevision.RevisionId);
+        Assert.AreEqual(fixture.TimeProvider.GetUtcNow(), state.Decision.DecisionUtc);
+        Assert.AreEqual(before.LastEvaluatedUtc, after.LastEvaluatedUtc);
+        Assert.AreEqual(before.UpdatedUtc, after.UpdatedUtc);
+        Assert.AreEqual(previousDecision, fixture.Runtime.Snapshot!.CurrentDecision);
+    }
+
+    [TestMethod]
     public async Task OperatorState_AfterFileConfigurationReload_ExposesReloadedProfileSha256()
     {
         using var fixture = await RuntimeFixture.CreateAsync(initializeRuntime: false).ConfigureAwait(false);

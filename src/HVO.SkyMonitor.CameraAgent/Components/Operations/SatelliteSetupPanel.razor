@@ -8,12 +8,14 @@
             var definition = CameraAgentSettingsCatalogue.Find(group.Group + ".enabled")!;
             var state = group.Settings.Single(setting => setting.Key == definition.Key);
             <div id="@(group.Group + "-switch")" class="feature-switch">
-                <label class="ops-field" for="@(group.Group + "-enabled")">@definition.Title
-                    <select id="@(group.Group + "-enabled")" value="@(state.PendingValue?.GetString() ?? state.Value?.GetString())"
-                            disabled="@(_busy || !group.CanWrite || !state.CanWrite)" @onchange="args => SaveAsync(group, args.Value?.ToString() ?? string.Empty)">
-                        @foreach (var choice in definition.AllowedValues!) { <option value="@choice.Value">@choice.Label</option> }
-                    </select>
-                </label>
+                <OperationsEdit>
+                    <label class="ops-field" for="@(group.Group + "-enabled")">@definition.Title
+                        <select id="@(group.Group + "-enabled")" value="@(state.PendingValue?.GetString() ?? state.Value?.GetString())"
+                                disabled="@(_busy || !group.CanWrite || !state.CanWrite)" @onchange="args => SaveAsync(group, args.Value?.ToString() ?? string.Empty)">
+                            @foreach (var choice in definition.AllowedValues!) { <option value="@choice.Value">@choice.Label</option> }
+                        </select>
+                    </label>
+                </OperationsEdit>
                 <p>@definition.Description</p>
                 <p>In effect: @definition.LabelOf(state.Value?.GetString() ?? "false"). Source: @state.Source.
                     @(definition.AppliesAfterRestart ? "Applies after a restart." : "Applies immediately.")
@@ -22,12 +24,22 @@
                 @if (!group.CanWrite || !state.CanWrite) { <p role="status">@(state.ReadOnlyReason ?? group.ReadOnlyReason)</p> }
             </div>
         }
-        <p><a class="button secondary small" href="/operations/software#software-orbital-heading">Continue orbital refresh setup in Software &amp; Catalog</a></p>
+        <OperationsEdit>
+            <ChildContent>
+                <p><a class="button secondary small" href="/operations/software#software-orbital-heading">Continue orbital refresh setup in Software &amp; Catalog</a></p>
+            </ChildContent>
+            <ReadOnly>
+                <p><a class="button secondary small" href="/operations/software#software-orbital-heading">View orbital refresh status</a></p>
+            </ReadOnly>
+        </OperationsEdit>
         <div id="satellite-availability" role="status">
             <p>Setup checks the default six-hour window from the selected scene instant. Each search validates its requested window and object epochs.</p>
             @foreach (var problem in view.Problems)
             {
-                <p data-reason="@problem.Code">@problem.Message <a class="button secondary small" href="@problem.Link">@problem.Action</a></p>
+                <p data-reason="@problem.Code">
+                    @problem.Message
+                    <OperationsEdit><a class="button secondary small" href="@problem.Link">@problem.Action</a></OperationsEdit>
+                </p>
             }
             @if (view.Problems.Count == 0) { <p>Local snapshot and time data cover this window. Search passes below to validate the selected objects and their epochs.</p> }
         </div>
@@ -38,7 +50,7 @@
                 <div class="full"><dt>Active source</dt><dd>@(view.ActiveSource ?? "Not resolved")</dd></div>
                 @foreach (var file in view.Files)
                 {
-                    <div class="full"><dt>@file.Title</dt><dd>@file.Status<small>Path: @(file.Path ?? "Not configured")</small><small>SHA-256: @(file.Sha256 ?? "Not configured")</small>@if (file.Origin is { } origin) { <small>Provenance: @origin</small> }</dd></div>
+                    <div class="full"><dt>@file.Title</dt><dd>@file.Status<OperationsEdit><small>Path: @(file.Path ?? "Not configured")</small></OperationsEdit><small>SHA-256: @(file.Sha256 ?? "Not configured")</small>@if (file.Origin is { } origin) { <small>Provenance: @origin</small> }</dd></div>
                 }
                 <div class="full"><dt>Earth-orientation coverage</dt><dd>@Interval(view.EarthOrientationCoverage)</dd></div>
                 <div class="full"><dt>Final (Bulletin B)</dt><dd>@Interval(view.FinalCoverage)</dd></div>
@@ -50,7 +62,7 @@
             {
                 <dl id="time-data-refresh" class="ops-facts" data-refresh-outcome="@status.Refresh.Outcome" data-expired="@(status.Expired ? "true" : "false")" data-covers-now="@(status.CoversNow ? "true" : "false")">
                     <div class="full"><dt>Planning coverage</dt><dd>@Coverage(status)</dd></div>
-                    <div class="full"><dt>Time-data refresh</dt><dd>@(status.RefreshEnabled ? "On" : "Off")@if (!status.RefreshScheduled) { <small>The daily automation is not set up. <a class="button secondary small" href="/operations/automations?setup=time-data">Create the time-data refresh automation</a></small> }</dd></div>
+                    <div class="full"><dt>Time-data refresh</dt><dd>@(status.RefreshEnabled ? "On" : "Off")@if (!status.RefreshScheduled) { <small>The daily automation is not set up. <OperationsEdit><a class="button secondary small" href="/operations/automations?setup=time-data">Create the time-data refresh automation</a></OperationsEdit></small> }</dd></div>
                     <div class="full"><dt>Last refresh attempt</dt><dd>@Attempt(status.Refresh)@if (status.Refresh.Detail is { Length: > 0 } detail) { <small>@detail</small> }@if (status.Refresh.NextPermittedAttemptUtc is { } next) { <small>Next permitted attempt: @next.ToString("O")</small> }</dd></div>
                     <div class="full"><dt>Last successful adoption</dt><dd>@Adoption(status.ManagedPair)</dd></div>
                 </dl>

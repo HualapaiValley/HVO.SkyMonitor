@@ -14,14 +14,16 @@
                        Description="Operate this camera and inspect local acquisition, processing and storage.">
     <Actions>
         <a class="button secondary" href="/">View current sky</a>
-        @if (CanPause)
-        {
-            <button id="capture-action" type="button" class="button secondary" disabled="@_isSubmitting" @onclick="BeginPause">Pause capture</button>
-        }
-        else if (CanResume)
-        {
-            <button id="capture-action" type="button" class="button primary" disabled="@_isSubmitting" @onclick="BeginResume">Resume capture</button>
-        }
+        <OperationsEdit>
+            @if (CanPause)
+            {
+                <button id="capture-action" type="button" class="button secondary" disabled="@_isSubmitting" @onclick="BeginPause">Pause capture</button>
+            }
+            else if (CanResume)
+            {
+                <button id="capture-action" type="button" class="button primary" disabled="@_isSubmitting" @onclick="BeginResume">Resume capture</button>
+            }
+        </OperationsEdit>
     </Actions>
 </OperationsPageHeading>
 

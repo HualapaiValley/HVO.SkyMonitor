@@ -286,7 +286,9 @@ else
                             <div class="fullscreen-layer-list">@foreach (var row in GetCenteredLayerRows("Measured").Concat(GetCenteredLayerRows("Sky context")).Concat(GetCenteredLayerRows("Diagnostics"))) { @CenteredLayerToggle(row) }</div>
                             <div class="overlay-actions">
                                 <button class="text-button" type="button" disabled="@(!_layerInteractive)" @onclick="RestoreLayerDefaults">Restore profile defaults</button>
-                                <button class="text-button" type="button" disabled="@(_centeredSaving || !_layerInteractive)" @onclick="SaveCenteredPersonalSelectionAsync">@(_centeredSaving ? "Saving selection..." : "Save personal view selection")</button>
+                                <OperationsEdit>
+                                    <button class="text-button" type="button" disabled="@(_centeredSaving || !_layerInteractive)" @onclick="SaveCenteredPersonalSelectionAsync">@(_centeredSaving ? "Saving selection..." : "Save personal view selection")</button>
+                                </OperationsEdit>
                             </div>
                         }
                         else { <p class="scene-unavailable">Interactive centered overlays are unavailable for this base.</p> }
@@ -296,7 +298,9 @@ else
                         <div class="fullscreen-layer-list">@foreach (var layer in _layers.Layers) { @LayerToggle(layer) }</div>
                         <div class="overlay-actions">
                             <button class="text-button" type="button" disabled="@(!_layerInteractive)" @onclick="RestoreLayerDefaults">Restore profile defaults</button>
-                            <button class="text-button" type="button" disabled="@(_saving || !_layerInteractive)" @onclick="SaveSelectedStackAsync">@(_saving ? "Preparing image..." : "Download selected stack (display JPEG)")</button>
+                            <OperationsEdit>
+                                <button class="text-button" type="button" disabled="@(_saving || !_layerInteractive)" @onclick="SaveSelectedStackAsync">@(_saving ? "Preparing image..." : "Download selected stack (display JPEG)")</button>
+                            </OperationsEdit>
                         </div>
                         @if (_saveMessage is not null) { <p role="status" class="sky-layer-result">@_saveMessage <a href="@SavedArtifactUrl" download>Download JPEG again</a> <a href="@SavedOriginalUrl" download>Download original full-resolution stack</a></p> }
                         @if (_saveError is not null) { <p role="alert" class="sky-layer-result sky-layer-result--error">@_saveError</p> }
@@ -456,7 +460,9 @@ else
                     {
                         <div class="overlay-actions">
                             <button class="text-button restore-layers" type="button" disabled="@(!ShowCenteredLayeredHero || !_layerInteractive)" @onclick="RestoreLayerDefaults">Restore profile defaults</button>
-                            <div class="sky-layer-save"><button type="button" class="text-button save-centered-selection" disabled="@(_centeredSaving || !ShowCenteredLayeredHero || !_layerInteractive)" @onclick="SaveCenteredPersonalSelectionAsync">@(_centeredSaving ? "Saving selection..." : "Save personal view selection")</button></div>
+                            <OperationsEdit>
+                                <div class="sky-layer-save"><button type="button" class="text-button save-centered-selection" disabled="@(_centeredSaving || !ShowCenteredLayeredHero || !_layerInteractive)" @onclick="SaveCenteredPersonalSelectionAsync">@(_centeredSaving ? "Saving selection..." : "Save personal view selection")</button></div>
+                            </OperationsEdit>
                         </div>
                         @if (_centeredSaveMessage is not null)
                         {
@@ -505,20 +511,24 @@ else
                         }
                     </div>
                     <div class="overlay-group" role="group" aria-label="Sky context layers"><p><strong>Sky context</strong><span>Expected projected geometry</span></p>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay">Edit scene visibility, sizes and constellation style</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=deep-sky#deep-sky">Edit deep-sky overlay style and labels</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=projected-scene#projected-scene">Edit deep-sky catalog query</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=frame-facts#frame-facts">Edit Frame Facts corner templates</a>
+                        <OperationsEdit>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay">Edit scene visibility, sizes and constellation style</a>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=deep-sky#deep-sky">Edit deep-sky overlay style and labels</a>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=projected-scene#projected-scene">Edit deep-sky catalog query</a>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=frame-facts#frame-facts">Edit Frame Facts corner templates</a>
+                        </OperationsEdit>
                         @foreach (var layer in RetainedLayers("Sky context")) { @LayerToggle(layer) }
                         @if (!HasLayer("scene-annotation", "star-annotations")) { <label><input type="checkbox" disabled /><span class="layer-swatch stars"></span><span><strong>Sky annotations</strong><small>expected / not retained for this capture</small></span></label> }
                         @if (!HasLayer("scene-constellations", "constellations")) { <label><input type="checkbox" disabled /><span class="layer-swatch constellations"></span><span><strong>Constellation lines</strong><small>expected / not retained for this capture</small></span></label> }
                         @if (!HasLayer("scene-cardinals", "cardinal-directions")) { <label><input type="checkbox" disabled /><span class="layer-swatch cardinals"></span><span><strong>Cardinal directions</strong><small>configured rig geometry / not retained</small></span></label> }
                     </div>
                     <div class="overlay-group" role="group" aria-label="Diagnostics layers"><p><strong>Diagnostics</strong><span>Never a measured-visibility claim</span></p>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=weather-cloud-overlay#weather-cloud-overlay">Edit weather and cloud overlay</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=cloud-layer#cloud-layer">Edit existing cloud layer</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=predicted-satellite-layer#predicted-satellite-layer">Edit predicted satellite layer</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=capture-satellite-tracks#capture-satellite-tracks">Edit satellite object labels</a>
+                        <OperationsEdit>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=weather-cloud-overlay#weather-cloud-overlay">Edit weather and cloud overlay</a>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=cloud-layer#cloud-layer">Edit existing cloud layer</a>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=predicted-satellite-layer#predicted-satellite-layer">Edit predicted satellite layer</a>
+                            <a class="text-button" href="/operations/pipeline/graphs/new?section=capture-satellite-tracks#capture-satellite-tracks">Edit satellite object labels</a>
+                        </OperationsEdit>
                         @SatelliteSourceCredit
                         @if (!HasLayer(MeasuredAssociationPresentation.ExpectedNotDetectedLayerKind))
                         {
@@ -542,7 +552,9 @@ else
                 {
                     <div class="overlay-actions">
                         <button class="text-button restore-layers" type="button" disabled="@(!ShowLayeredHero || !_layerInteractive)" @onclick="RestoreLayerDefaults">Restore profile defaults</button>
-                        <div class="sky-layer-save"><button type="button" class="text-button" disabled="@(_saving || !ShowLayeredHero || !_layerInteractive)" title="Saves the base image with selected overlays as an immutable artifact, then downloads a display JPEG (at most 2048 pixels per side). Analysis is not rerun." @onclick="SaveSelectedStackAsync">@(_saving ? "Preparing image..." : "Download selected stack (display JPEG)")</button></div>
+                        <OperationsEdit>
+                            <div class="sky-layer-save"><button type="button" class="text-button" disabled="@(_saving || !ShowLayeredHero || !_layerInteractive)" title="Saves the base image with selected overlays as an immutable artifact, then downloads a display JPEG (at most 2048 pixels per side). Analysis is not rerun." @onclick="SaveSelectedStackAsync">@(_saving ? "Preparing image..." : "Download selected stack (display JPEG)")</button></div>
+                        </OperationsEdit>
                     </div>
                     @if (_saveMessage is not null) { <p role="status" class="sky-layer-result">@_saveMessage <a href="@SavedArtifactUrl" download>Download JPEG again</a> <a href="@SavedOriginalUrl" download>Download original full-resolution stack</a></p> }
                     @if (_saveError is not null) { <p role="alert" class="sky-layer-result sky-layer-result--error">@_saveError</p> }

@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using System.Globalization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
@@ -106,6 +107,8 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
 
     private sealed record ClockTick(double Fraction, string Label);
 
+    [Inject] private IServiceProvider Services { get; set; } = default!;
+
     [Inject] internal ICameraAgentScheduleUiService ScheduleService { get; set; } = default!;
 
     [Inject] internal ICameraAgentNamedRigUiService NamedRigService { get; set; } = default!;
@@ -146,9 +149,14 @@ public sealed partial class SchedulePage : SiteTimeComponent, IAsyncDisposable
     private async Task InitializeAsync()
     {
         await LoadAsync(resetEditor: true).ConfigureAwait(true);
+        if (!string.Equals(Action, "override", StringComparison.Ordinal) || _disposed ||
+            !await OperationsEdit.CanEditAsync(Services).ConfigureAwait(true))
+        {
+            return;
+        }
         lock (_lifetimeGate)
         {
-            if (!_disposed && string.Equals(Action, "override", StringComparison.Ordinal))
+            if (!_disposed)
             {
                 OpenOverrideDialog();
             }

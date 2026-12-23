@@ -13,7 +13,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("Complete", "NoExposureSegments", "no predicted exposure segment in this image")]
     public void RetainedUnavailableAndNoResultStatusesDisableGeometryAndExplainCoverage(string state, string reason, string text)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
@@ -45,7 +45,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void MissingSatellitePredictionIsUnavailableWithoutInventingARecordedLayer()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<CurrentSkyPage>();
@@ -61,7 +61,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void SatelliteLabelVisibilityLinksToCaptureSatelliteTracksSettings()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var cut = context.Render<CurrentSkyPage>();
 
@@ -73,7 +73,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task RetainedSatellitePredictionAndMeasuredTrailHaveIndependentControlsAndFrozenSaveSelection()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));

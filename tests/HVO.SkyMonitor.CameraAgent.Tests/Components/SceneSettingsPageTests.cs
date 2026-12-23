@@ -19,15 +19,26 @@ public sealed class SceneSettingsPageTests
     private static readonly string[] CustomConstellationIds = ["ORI"];
 
     [TestMethod]
-    public async Task ClearingAndEditingALoadedCustomSetKeepsItsInputMounted()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ClearingAndEditingALoadedCustomSetKeepsItsInputMounted(bool canMutate)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         await using var lifetime = context.ConfigureAwait(false);
         var module = context.JSInterop.SetupModule(ModulePath);
         module.Setup<CameraAgentSettingsGroupState>("load").SetResult(await LoadSavedDeepProfileAsync().ConfigureAwait(false));
         module.Setup<SceneContentPreview>("preview", _ => true).SetException(new JSException("Catalog unavailable"));
         var cut = context.Render<SceneSettingsPage>();
+        if (!canMutate)
+        {
+            Assert.AreEqual("Running values", cut.WaitForElement("#scene-running-heading").TextContent);
+            Assert.Contains("Pipeline constellation IDs", cut.Find(".scene-readout").TextContent);
+            Assert.IsEmpty(cut.FindAll("input, select, #scene-save"));
+            return;
+        }
+
         Assert.AreEqual("ORI", cut.WaitForElement(ConstellationInput).GetAttribute("value"));
+        Assert.HasCount(1, cut.FindAll("#scene-save"));
 
         await cut.Find(ConstellationInput).InputAsync("").ConfigureAwait(false);
         Assert.AreEqual("Custom", cut.Find("#scene-constellation-preset").GetAttribute("value"));
@@ -44,7 +55,7 @@ public sealed class SceneSettingsPageTests
     [TestMethod]
     public async Task DeepRemainsSelectedDuringFailedPreviewAndIncompleteConstellationEdit()
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         await using var lifetime = context.ConfigureAwait(false);
         var module = context.JSInterop.SetupModule(ModulePath);
         module.Setup<CameraAgentSettingsGroupState>("load").SetResult(await LoadSavedDeepProfileAsync().ConfigureAwait(false));
@@ -74,7 +85,7 @@ public sealed class SceneSettingsPageTests
     [TestMethod]
     public async Task DisposalCancelsPendingPreview()
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         await using var lifetime = context.ConfigureAwait(false);
         var module = context.JSInterop.SetupModule(ModulePath);
         module.Setup<CameraAgentSettingsGroupState>("load").SetResult(await LoadSavedDeepProfileAsync().ConfigureAwait(false));
@@ -93,7 +104,7 @@ public sealed class SceneSettingsPageTests
     [TestMethod]
     public async Task DisposalReleasesModuleWhenImportCompletesLate()
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         await using var lifetime = context.ConfigureAwait(false);
         var imported = new TaskCompletionSource<IJSObjectReference>(TaskCreationOptions.RunContinuationsAsynchronously);
         var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
