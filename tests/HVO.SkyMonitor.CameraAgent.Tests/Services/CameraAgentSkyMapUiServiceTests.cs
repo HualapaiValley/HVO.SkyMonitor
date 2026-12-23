@@ -243,7 +243,24 @@ public sealed class CameraAgentSkyMapUiServiceTests
         var store = new Mock<ISiteProfileStore>(MockBehavior.Strict);
         store.Setup(service => service.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(profile);
         store.Setup(service => service.ReadAsync(It.IsAny<CancellationToken>())).ReturnsAsync(profile);
-        var service = CreateSiteService(principal, authorization.Object, store.Object);
+        const string formerOwner = "former-owner@home.lan";
+        const string operatorName = "night-operator";
+        var locations = new RecordingDeploymentLocationStore
+        {
+            History =
+            [
+                new ManualDeploymentLocationAuditEntry(
+                    1, Now, "former-id", null, "manual-1", 3, 31.5, -110.25, 1400, "America/Phoenix"),
+                new ManualDeploymentLocationAuditEntry(
+                    2, Now, "operator-id", null, "manual-2", 4, 31.5, -110.25, 1400, "America/Phoenix")
+            ]
+        };
+        var users = new Dictionary<string, ApplicationUser>(StringComparer.Ordinal)
+        {
+            ["former-id"] = new() { Id = "former-id", Email = formerOwner, UserName = formerOwner },
+            ["operator-id"] = new() { Id = "operator-id", UserName = operatorName }
+        };
+        var service = CreateSiteService(principal, authorization.Object, store.Object, locations, users: users);
 
         var result = await service.GetSiteAsync(CancellationToken.None).ConfigureAwait(false);
 
@@ -252,6 +269,9 @@ public sealed class CameraAgentSkyMapUiServiceTests
         Assert.AreEqual(canMutate ? owner : null, result.Value.OwnerLoginEmail);
         Assert.AreEqual(canMutate ? owner : null, result.Value.Profile.Profile.OwnerContact);
         Assert.AreEqual(canMutate ? path : null, result.Value.Profile.SettingsFilePath);
+        Assert.AreEqual(canMutate ? formerOwner : null, result.Value.ActorNames.GetValueOrDefault("former-id"));
+        Assert.AreEqual(canMutate ? operatorName : null, result.Value.ActorNames.GetValueOrDefault("operator-id"));
+        Assert.HasCount(canMutate ? 2 : 0, result.Value.ActorNames);
         store.Verify(item => item.GetAsync(It.IsAny<CancellationToken>()), canMutate ? Times.Once() : Times.Never());
         store.Verify(item => item.ReadAsync(It.IsAny<CancellationToken>()), canMutate ? Times.Never() : Times.Once());
     }

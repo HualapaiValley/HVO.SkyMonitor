@@ -606,7 +606,7 @@ public sealed partial class KeycloakAuthenticationTests
         await ExpectAsync(restartedClient, OperationsRead, HttpStatusCode.OK).ConfigureAwait(false);
     }
 
-    private static async Task CompleteLoginAsync(
+    internal static async Task CompleteLoginAsync(
         HttpClient client, OfflineIdentityProvider provider, bool isAdmin, string? clearsLocalCookie = null, bool isViewer = false)
     {
         using var challenge = await client.GetAsync(Relative(OidcLogin + "?returnUrl=%2F")).ConfigureAwait(false);

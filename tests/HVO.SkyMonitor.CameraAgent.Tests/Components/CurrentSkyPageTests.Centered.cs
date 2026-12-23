@@ -537,7 +537,9 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
-    public async Task CenteredArchiveOffersSingleAndStackRevisionsSavedSelectionAndLegacyFallback()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CenteredArchiveOffersSingleAndStackRevisionsSavedSelectionAndLegacyFallback(bool canMutate)
     {
         var exp101 = CenteredExposure(101, OperatorUiTestData.Now.AddSeconds(-50));
         var exp102 = CenteredExposure(102, OperatorUiTestData.Now.AddSeconds(-40));
@@ -578,7 +580,7 @@ public sealed partial class CurrentSkyPageTests
         ];
 
         // 1. Open archive 103 -> offers Single exposure & Live stack centered on #103, and distinctly labels later archive enrichment
-        using (var context = OperatorUiTestData.CreateContext())
+        using (var context = OperatorUiTestData.CreateContext(canMutate))
         {
             var service = Configure(context);
             var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
@@ -614,11 +616,19 @@ public sealed partial class CurrentSkyPageTests
                 Assert.AreEqual("LastPublishedLive", revLinks[1].GetAttribute("data-revision-role"));
                 Assert.AreEqual("LaterArchiveEnrichment", revLinks[2].GetAttribute("data-revision-role"));
                 StringAssert.Contains(revLinks[2].TextContent, "Later archive enrichment", StringComparison.Ordinal);
-                Assert.IsFalse(cut.Find(".save-centered-selection").HasAttribute("disabled"));
+                var save = cut.FindAll(".save-centered-selection");
+                Assert.HasCount(canMutate ? 1 : 0, save);
+                if (canMutate) Assert.IsFalse(save[0].HasAttribute("disabled"));
             });
 
-            // Turn off constellations and save personal selection
-            await cut.Find("[data-layer-kind='scene-constellations'] input").ChangeAsync(false).ConfigureAwait(false);
+            await cut.Find(".sky-layer-controls [data-layer-kind='scene-constellations'] input").ChangeAsync(false).ConfigureAwait(false);
+            Assert.IsFalse(cut.Find(".sky-layer-controls [data-layer-kind='scene-constellations'] input").HasAttribute("checked"));
+            if (!canMutate)
+            {
+                Assert.IsNull(savedEnabledLayers);
+                return;
+            }
+
             await cut.Find(".save-centered-selection").ClickAsync().ConfigureAwait(false);
             cut.WaitForAssertion(() =>
             {

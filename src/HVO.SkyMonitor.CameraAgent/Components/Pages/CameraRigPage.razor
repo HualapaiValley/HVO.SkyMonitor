@@ -335,7 +335,9 @@ else
             <div class="ops-note-banner compact" role="status"><span class="status-icon @(preview.Valid ? "success" : "failure")" aria-hidden="true"></span><span>@(preview.Valid ? "Contract preview passed." : $"Preview failed: {preview.Failure}") Runtime verified: @(preview.RuntimeVerified ? "yes" : "no"). Schedule revision: @preview.ScheduleRevisionId.</span></div>
             @if (preview.Valid && !preview.RuntimeVerified)
             {
-                <label class="rig-check"><input type="checkbox" @bind="_acknowledge" /> I acknowledge this rig is unvalidated at runtime; staging requires restart and may fail camera initialization.</label>
+                <OperationsEdit>
+                    <label class="rig-check"><input type="checkbox" @bind="_acknowledge" /> I acknowledge this rig is unvalidated at runtime; staging requires restart and may fail camera initialization.</label>
+                </OperationsEdit>
             }
         }
         <OperationsEdit>
@@ -351,7 +353,9 @@ else
                 <button type="button" id="rig-stage" class="button primary" disabled="@(_busy || (_stageAttempt is { } attempt ? attempt.Revision != _revisionId || pending is not null && pending.RevisionId != attempt.Revision : pending is not null || !_acknowledge || CurrentPreview is not { Valid: true, RuntimeVerified: false } || CurrentPreview.RigRevisionId != _revisionId))" @onclick="StageAsync">@(_stageAttempt?.Revision == _revisionId ? "Retry same stage request" : "Confirm restart-only stage")</button>
             </div>
         </OperationsEdit>
-        <p class="rig-note">To roll back, select a previous immutable rig revision, preview, acknowledge, and stage it for restart. This does not apply at a capture boundary.</p>
+        <OperationsEdit>
+            <p class="rig-note">To roll back, select a previous immutable rig revision, preview, acknowledge, and stage it for restart. This does not apply at a capture boundary.</p>
+        </OperationsEdit>
     </section>
 
     <section class="ops-panel rig-section" aria-label="Rig revision history">

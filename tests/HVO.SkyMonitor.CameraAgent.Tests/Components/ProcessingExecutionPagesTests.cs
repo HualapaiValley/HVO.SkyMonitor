@@ -32,7 +32,7 @@ public sealed class ProcessingExecutionPagesTests
     public void RunExposureMeasurementDistinguishesZeroFromUnavailableAndRejected(
         ExposureMeasurementStatus status, int? validCount, string reason)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
         var raw = new ExposureMeasurementSourceV1(CaptureId, Guid.NewGuid(), new string('A', 64),
@@ -97,7 +97,7 @@ public sealed class ProcessingExecutionPagesTests
     [DataRow("The retained run evidence exceeds the manifest download limits.")]
     public void DetailPage_ManifestHasDownloadOrSpecificUnavailableReason(string? reason)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new GraphUiService
@@ -236,7 +236,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_RecentCaptureKeepsSequenceAndFullSiteTimeInSelectedLink()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         context.Services.AddSingleton<IObservingDayCalendarProvider>(new FixedObservingDayCalendarProvider(
             ObservingDayCalendar.Create("America/Phoenix")));
@@ -266,9 +266,11 @@ public sealed class ProcessingExecutionPagesTests
     }
 
     [TestMethod]
-    public void DetailPage_ShowsIdentityNodesInputsAttemptsAndOutputsWithoutLeaseOwners()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DetailPage_ShowsIdentityNodesInputsAttemptsAndOutputsWithoutLeaseOwners(bool canMutate)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         ConfigureTransientRun(context);
         var detail = new CameraAgentProcessingExecutionDetailView(
             Now,
@@ -282,7 +284,8 @@ public sealed class ProcessingExecutionPagesTests
                     [new CameraAgentProcessingNodeAttemptView(1, Now.AddSeconds(-10), Now.AddSeconds(-4), "Completed", "Succeeded", null, TimeSpan.FromSeconds(6), "InProcess")],
                     [new ProcessingGraphExecutionOutputState(0, new string('O', 64), Guid.NewGuid(), FrameArtifactRole.Preview, "display", "Available", null, true)]),
                 new CameraAgentProcessingNodeView("telemetry", false, new string('T', 64), "Failed", "sensitive-tool crashed", 2, Now.AddSeconds(-3), Now, [], [], [])
-            ]);
+            ])
+        { ManifestUnavailableReason = null };
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new GraphUiService { Detail = detail });
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
         {
@@ -293,6 +296,11 @@ public sealed class ProcessingExecutionPagesTests
 
         cut.WaitForElement(".node-list");
         StringAssert.Contains(cut.Find("h1").TextContent, "Capture #42", StringComparison.Ordinal);
+        Assert.Contains("Succeeded", cut.Find(".run-title").TextContent);
+        var replay = cut.FindAll($".heading-actions a[href='/operations/pipeline/replays/new?captureId={CaptureId}']");
+        Assert.HasCount(canMutate ? 1 : 0, replay);
+        if (canMutate) Assert.AreEqual("Reprocess", replay[0].TextContent);
+        Assert.HasCount(1, cut.FindAll($".heading-actions a[href$='/executions/{CompletedId}/manifest']"));
         Assert.HasCount(2, cut.FindAll(".run-diagram__node"));
         StringAssert.Contains(cut.Find(".run-diagram__transient").TextContent, "Local detector disabled", StringComparison.Ordinal);
         Assert.HasCount(2, cut.FindAll(".node"));
@@ -310,7 +318,7 @@ public sealed class ProcessingExecutionPagesTests
     [DataRow("old-target")]
     public void DetailPage_FailedRunDoesNotUseSuccessfulTitleGlyph(string? existingFragment)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
         var failure = CameraAgentProcessingExecutionProjection.Summarize(
@@ -336,7 +344,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_RendersJournalBeforeOptionalRecentRunsFinish()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
         var waiting = new TaskCompletionSource<OperatorUiResult<CameraAgentProcessingExecutionsView>>(
@@ -362,7 +370,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_TransientBandShowsOnlyAuthorizedRecordedMilestones()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureDiagram(context);
         context.Services.AddSingleton(Options.Create(new CameraAgentHostOptions
         {
@@ -549,7 +557,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_NotFound_ShowsInfoWithoutRetry()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new GraphUiService { DetailFailure = OperatorUiResult<CameraAgentProcessingExecutionDetailView>.Failure(OperatorUiResultKind.NotFound, "The execution was not found.") });
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
@@ -567,7 +575,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void Pages_WhenUnauthorized_NavigateToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         var unauthorized = new GraphUiService
         {
@@ -590,7 +598,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_RevokedOptionalReadClearsProtectedFactsAndStopsEnrichment()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         var reads = 0;
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
@@ -614,7 +622,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public async Task DetailPage_RapidNavigationRejectsPreviousExecutionCompletionAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         var stale = new TaskCompletionSource<OperatorUiResult<CameraAgentProcessingExecutionDetailView>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var current = new CameraAgentProcessingExecutionDetailView(Now,
@@ -643,7 +651,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_ShowsCustomOutputsActualAttemptsAndRecordedSchedule()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         var capture = OperatorUiTestData.Capture(CaptureId);
         capture = capture with { Detail = capture.Detail! with { Schedule = new("captured-schedule", "sha", "night", "WeeklyWindow", Now) } };
@@ -780,7 +788,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_ShowsRecordedRetentionSeparatelyFromAvailability()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         var capture = OperatorUiTestData.Capture(CaptureId);
         var artifactId = Guid.NewGuid();
@@ -812,7 +820,7 @@ public sealed class ProcessingExecutionPagesTests
     [TestMethod]
     public void DetailPage_StageEventsUseTheRecordedEndState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         ConfigureTransientRun(context);
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
         var failed = new CameraAgentProcessingNodeView("custom-node", true, "plan", "Failed", "recorded failure", 1, Now, Now.AddSeconds(1), [], [], []);

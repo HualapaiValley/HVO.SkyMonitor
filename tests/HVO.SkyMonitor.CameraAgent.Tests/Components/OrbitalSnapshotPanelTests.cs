@@ -247,6 +247,26 @@ public sealed class OrbitalSnapshotPanelTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void LoadedOrbitalStatusReservesSwitchLinkForAdmin(bool canMutate)
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate);
+        var service = Configure(context);
+        service.GetHandler = _ => Success(TestOrbitalUiService.View(Halted(403), canMutate: canMutate,
+            health: OrbitalElementsHealthState.Degraded));
+
+        var cut = context.Render<OrbitalSnapshotPanel>();
+
+        Assert.AreEqual("On", cut.WaitForElement("#orbital-enabled").TextContent);
+        Assert.Contains("403", cut.Find("#orbital-halt-status").TextContent);
+        Assert.IsNotNull(cut.Find("#orbital-schedule a"));
+        var switchLinks = cut.FindAll("a[href='/operations/site#orbitalElements-switch']");
+        Assert.HasCount(canMutate ? 1 : 0, switchLinks);
+        if (canMutate) Assert.AreEqual("Change orbital refresh switch", switchLinks[0].TextContent);
+    }
+
+    [TestMethod]
     public void ReadOnlyOperator_SeesTheStateButNoEnabledCommand()
     {
         using var context = OperatorUiTestData.CreateContext();

@@ -150,6 +150,7 @@ public sealed class ProcessingGraphPagesTests
         Assert.IsNotNull(cut.Find(".definition-node--disabled"));
         Assert.IsTrue(cut.Markup.Contains("depends on preview", StringComparison.Ordinal));
         Assert.IsTrue(cut.Markup.Contains("Effective graph", StringComparison.Ordinal));
+        Assert.HasCount(canMutate ? 2 : 0, cut.FindAll(".definition-node__link"));
         Assert.HasCount(canMutate ? 1 : 0, cut.FindAll("a[href='/operations/pipeline/graphs/new?from=rev-validated']"));
     }
 

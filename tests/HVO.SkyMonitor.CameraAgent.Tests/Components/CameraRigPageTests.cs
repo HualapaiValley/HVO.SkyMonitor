@@ -199,15 +199,26 @@ public sealed class CameraRigPageTests
     }
 
     [TestMethod]
-    public void Preview_RequiresExplicitAcknowledgement_BeforeStaging()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Preview_RequiresExplicitAcknowledgement_BeforeStaging(bool canMutate)
     {
         var service = new FakeRigService();
-        using var context = CreateContext(service);
+        using var context = CreateContext(service, canMutate);
         var cut = context.Render<CameraRigPage>();
         ClickPreview(cut);
         cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "Runtime verified: no", StringComparison.Ordinal));
+        var acknowledgements = cut.FindAll("[aria-label='Rig preview and selection'] input[type=checkbox]");
+        Assert.HasCount(canMutate ? 1 : 0, acknowledgements);
+        if (!canMutate)
+        {
+            Assert.IsEmpty(cut.FindAll("#rig-stage"));
+            Assert.AreEqual(0, service.StageCount);
+            return;
+        }
+
         Assert.IsTrue(cut.Find("#rig-stage").HasAttribute("disabled"));
-        cut.Find("[aria-label='Rig preview and selection'] input[type=checkbox]").Change(true);
+        acknowledgements[0].Change(true);
         cut.Find("#rig-stage").Click();
         cut.WaitForAssertion(() => Assert.AreEqual(1, service.StageCount));
         Assert.IsTrue(service.Acknowledged);

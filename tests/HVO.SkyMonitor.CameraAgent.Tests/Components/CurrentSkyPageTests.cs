@@ -431,9 +431,11 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
-    public async Task FullResolutionLayersToggleAndSaveWithoutChangingSelectedStage()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FullResolutionLayersToggleAndSaveWithoutChangingSelectedStage(bool canMutate)
     {
-        using var context = OperatorUiTestData.CreateContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         var captureId = OperatorUiTestData.CurrentImage().DisplayCapture!.CaptureId;
@@ -450,6 +452,7 @@ public sealed partial class CurrentSkyPageTests
         };
         var module = context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js");
         module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
+        module.Setup<bool>("requestFullScreen", _ => true).SetResult(true);
         module.SetupVoid("downloadUrl", _ => true).SetVoidResult();
         var cut = context.Render<CurrentSkyPage>();
         cut.WaitForElement(".sky-layer-canvas img");
@@ -475,7 +478,29 @@ public sealed partial class CurrentSkyPageTests
         Assert.HasCount(1, cut.FindAll("#current-sky-view-large"));
         await cut.Find("button[title='Show Processed image']").ClickAsync().ConfigureAwait(false);
         cut.WaitForElement(".sky-layer-canvas img");
-        cut.WaitForAssertion(() => Assert.IsFalse(cut.Find(".sky-layer-save button").HasAttribute("disabled")));
+        cut.WaitForAssertion(() =>
+        {
+            var save = cut.FindAll(".sky-layer-save button");
+            Assert.HasCount(canMutate ? 1 : 0, save);
+            if (canMutate) Assert.IsFalse(save[0].HasAttribute("disabled"));
+        });
+
+        await cut.Find("#current-sky-view-large").ClickAsync().ConfigureAwait(false);
+        var fullscreen = cut.Find(".fullscreen-controls");
+        var downloads = fullscreen.QuerySelectorAll(".overlay-actions button")
+            .Where(static button => button.TextContent.StartsWith("Download selected stack", StringComparison.Ordinal)).ToArray();
+        Assert.HasCount(canMutate ? 1 : 0, downloads);
+        if (canMutate) Assert.IsFalse(downloads[0].HasAttribute("disabled"));
+        await cut.Find(".fullscreen-controls input[data-layer-target='hvo-layer-0']").ChangeAsync(false).ConfigureAwait(false);
+        Assert.IsFalse(cut.Find(".fullscreen-controls input[data-layer-target='hvo-layer-0']").HasAttribute("checked"));
+        await cut.Find(".fullscreen-controls input[data-layer-target='hvo-layer-0']").ChangeAsync(true).ConfigureAwait(false);
+        await cut.Instance.ViewerClosedAsync().ConfigureAwait(false);
+        Assert.IsTrue(cut.Find(".sky-layer-controls input[data-layer-target='hvo-layer-0']").HasAttribute("checked"));
+        if (!canMutate)
+        {
+            Assert.IsNull(submitted);
+            return;
+        }
         await cut.Find(".sky-layer-save button").ClickAsync().ConfigureAwait(false);
         CollectionAssert.AreEqual(new[] { identity }, submitted?.ToArray());
         cut.WaitForAssertion(() => StringAssert.Contains(cut.Find(".sky-layer-result").TextContent, "new immutable artifact", StringComparison.Ordinal));

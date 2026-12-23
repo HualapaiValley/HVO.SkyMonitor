@@ -237,6 +237,8 @@ public sealed partial class AutomationsPageTests
         var cut = context.Render<AutomationsPage>();
         cut.WaitForElement(".automation-card");
         Assert.Contains("Sunrise to sunrise / dark-night sources", cut.Markup, StringComparison.Ordinal);
+        var runControls = cut.FindAll(".automation-run-control");
+        Assert.HasCount(canMutate ? 1 : 0, runControls);
         if (!canMutate)
         {
             Assert.IsEmpty(cut.FindAll(".automation-run-control, #automation-edit-sky-temperature, #automation-toggle-sky-temperature"));
@@ -244,7 +246,9 @@ public sealed partial class AutomationsPageTests
             return;
         }
 
-        Assert.IsNotNull(cut.Find(".automation-run-control"));
+        var buttons = runControls[0].QuerySelectorAll("button");
+        Assert.IsFalse(buttons.Single(static button => button.TextContent == "Preview eligible windows").HasAttribute("disabled"));
+        Assert.IsTrue(buttons.Single(static button => button.TextContent.StartsWith("Queue ", StringComparison.Ordinal)).HasAttribute("disabled"));
         Assert.IsFalse(cut.Find("#automation-create").HasAttribute("disabled"));
         Assert.IsFalse(cut.Find("#automation-edit-sky-temperature").HasAttribute("disabled"));
         Assert.AreEqual("3", cut.FindAll(".ops-status-rail > div")[2].QuerySelector("strong")!.TextContent.Trim());

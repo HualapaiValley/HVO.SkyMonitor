@@ -71,7 +71,7 @@ internal interface ICameraAgentSkyMapUiService
 /// <param name="CurrentSkyRefresh">The Current Sky minimum image refresh in the settings file, or null when this host loads none.</param>
 /// <param name="ActorNames">
 /// The sign-in name of every account that recorded a manual location change, keyed by the account identifier the
-/// audit stores, so history shows who acted without exposing the identifier.
+/// audit stores. Sign-in names are available only to administrators.
 /// </param>
 internal sealed record CameraAgentSiteView(
     SiteProfileState Profile,
@@ -276,7 +276,6 @@ internal sealed class CameraAgentSkyMapUiService(
             {
                 profile = profile with { Profile = profile.Profile with { OwnerContact = null } };
             }
-            var redactedEmail = canEdit ? null : ownerEmail;
             if (!canEdit || string.Equals(ownerEmail, LocalIdentityOptions.DefaultAdminEmail, StringComparison.OrdinalIgnoreCase))
             {
                 ownerEmail = null;
@@ -292,8 +291,9 @@ internal sealed class CameraAgentSkyMapUiService(
                 new CameraAgentSiteMapSettings(
                     map.Enabled, map.TileTemplate, map.Attribution, map.AttributionLink, map.Zoom),
                 objectLimit is null ? null : objectLimit with { Version = profile.Version },
-                await ResolveActorNamesAsync(deploymentLocationStore.Manual.History.Select(entry => entry.Actor), redactedEmail)
-                    .ConfigureAwait(false),
+                canEdit
+                    ? await ResolveActorNamesAsync(deploymentLocationStore.Manual.History.Select(entry => entry.Actor)).ConfigureAwait(false)
+                    : new Dictionary<string, string>(StringComparer.Ordinal),
                 currentSkyRefresh is null ? null : currentSkyRefresh with { Version = profile.Version }));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -500,8 +500,7 @@ internal sealed class CameraAgentSkyMapUiService(
         };
     }
 
-    private async ValueTask<IReadOnlyDictionary<string, string>> ResolveActorNamesAsync(
-        IEnumerable<string> actors, string? redactedEmail)
+    private async ValueTask<IReadOnlyDictionary<string, string>> ResolveActorNamesAsync(IEnumerable<string> actors)
     {
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         if (userManager is null)
@@ -511,8 +510,7 @@ internal sealed class CameraAgentSkyMapUiService(
         foreach (var actor in actors.Where(actor => !string.IsNullOrWhiteSpace(actor)).Distinct(StringComparer.Ordinal))
         {
             var user = await userManager.FindByIdAsync(actor).ConfigureAwait(false);
-            if ((user?.Email ?? user?.UserName) is { Length: > 0 } name &&
-                !string.Equals(name, redactedEmail, StringComparison.OrdinalIgnoreCase))
+            if ((user?.Email ?? user?.UserName) is { Length: > 0 } name)
             {
                 names[actor] = name;
             }

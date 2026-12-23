@@ -31,12 +31,14 @@ public sealed class SceneSettingsPageTests
         var cut = context.Render<SceneSettingsPage>();
         if (!canMutate)
         {
-            cut.WaitForAssertion(() => Assert.DoesNotContain("Loading scene settings", cut.Markup));
+            Assert.AreEqual("Running values", cut.WaitForElement("#scene-running-heading").TextContent);
+            Assert.Contains("Pipeline constellation IDs", cut.Find(".scene-readout").TextContent);
             Assert.IsEmpty(cut.FindAll("input, select, #scene-save"));
             return;
         }
 
         Assert.AreEqual("ORI", cut.WaitForElement(ConstellationInput).GetAttribute("value"));
+        Assert.HasCount(1, cut.FindAll("#scene-save"));
 
         await cut.Find(ConstellationInput).InputAsync("").ConfigureAwait(false);
         Assert.AreEqual("Custom", cut.Find("#scene-constellation-preset").GetAttribute("value"));

@@ -54,6 +54,41 @@ public sealed class SatelliteSetupPanelTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public void LoadedTimeDataShowsStatusToBothRolesAndReservesSetupLinksAndPathsForAdmin(bool canMutate, bool scheduled)
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate);
+        const string path = "/app/time-data/finals2000A.daily.extended";
+        var sha256 = new string('A', 64);
+        var status = new CameraAgentTimeDataStatus(CameraAgentTimeDataStatus.CurrentVersion, TestOrbitalUiService.Now,
+            true, true, scheduled, "bundled", "none", null, null, null, false, false,
+            sha256, new string('B', 64), new("never", null, null, null, null, null, null), null);
+        var service = new Service("disabled", view: new([],
+            [new("disabled", "Satellite planning is disabled.", "/operations/site#satellitePlanning-switch", "Turn on satellite planning")],
+            [new("Earth orientation", path, sha256, "Bundled and hash verified")], null, null, TimeData: status));
+        context.Services.AddSingleton<ICameraAgentSatelliteSetupUiService>(service);
+        var cut = context.Render<SatelliteSetupPanel>(parameters => parameters.Add(panel => panel.AtUtc, TestOrbitalUiService.Now));
+
+        Assert.Contains("Satellite planning is disabled.", cut.WaitForElement("#satellite-availability").TextContent);
+        Assert.Contains("No refresh has been attempted", cut.Find("#time-data-refresh").TextContent);
+        Assert.AreEqual(!scheduled, cut.Find("#time-data-refresh").TextContent.Contains("The daily automation is not set up.", StringComparison.Ordinal));
+        var timeData = cut.Find("#satellite-time-data").TextContent;
+        Assert.Contains(sha256, timeData);
+        Assert.Contains("Bundled and hash verified", timeData);
+        Assert.AreEqual(canMutate, timeData.Contains(path, StringComparison.Ordinal));
+        Assert.HasCount(canMutate ? 3 : 0, cut.FindAll("select"));
+        Assert.HasCount(canMutate ? 1 : 0, cut.FindAll("[data-reason='disabled'] a[href='/operations/site#satellitePlanning-switch']"));
+        Assert.AreEqual(canMutate, cut.Markup.Contains("Turn on satellite planning", StringComparison.Ordinal));
+        Assert.HasCount(canMutate && !scheduled ? 1 : 0, cut.FindAll("a[href='/operations/automations?setup=time-data']"));
+        Assert.AreEqual(canMutate && !scheduled, cut.Markup.Contains("Create the time-data refresh automation", StringComparison.Ordinal));
+        Assert.AreEqual(canMutate ? "Continue orbital refresh setup in Software & Catalog" : "View orbital refresh status",
+            cut.Find("a[href='/operations/software#software-orbital-heading']").TextContent);
+    }
+
+    [TestMethod]
     public void Switches_UseGroupVersionsAndShowRestartPendingAndLiveApplication()
     {
         using var context = OperatorUiTestData.CreateContext();

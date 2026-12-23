@@ -119,6 +119,9 @@ internal sealed class CameraAgentSatelliteSetupUiService(
             }
         }
         var status = timeData is null ? null : await timeData.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        if (!canMutate)
+            files = files.Select(file => file with { Path = null }).ToArray();
+
         return OperatorUiResult<SatelliteSetupView>.Success(new(groups, problems, files,
             time?.EarthOrientationCoverage, time?.LeapTableExpiresUtc,
             bundled ? "Bundled with this CameraAgent release" : refreshed ? "Refreshed pair (managed time-data refresh)" : "Configured override",

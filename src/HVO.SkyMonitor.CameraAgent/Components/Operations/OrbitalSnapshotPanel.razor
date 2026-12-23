@@ -104,7 +104,7 @@
                 <div><dt>Activated</dt><dd id="orbital-activated">@TimeWithAge(status.LastActivationUtc, view.ActivationAge, "Never")</dd></div>
                 <div><dt>Validity</dt><dd id="orbital-validity">@OrbitalOperatorText.ValidityText</dd></div>
             }
-            <div><dt>Refresh</dt><dd><span id="orbital-enabled">@(status.Enabled ? "On" : "Off")</span> <a href="/operations/site#orbitalElements-switch">Change orbital refresh switch</a></dd></div>
+            <div><dt>Refresh</dt><dd><span id="orbital-enabled">@(status.Enabled ? "On" : "Off")</span> <OperationsEdit><a href="/operations/site#orbitalElements-switch">Change orbital refresh switch</a></OperationsEdit></dd></div>
             @if (known)
             {
                 <div><dt>Schedule</dt><dd id="orbital-schedule">@ScheduleText(view.Schedule)<small>@ScheduleDetail(view.Schedule) <a href="@AutomationsDefinitionLink">Open in Automations</a></small></dd></div>

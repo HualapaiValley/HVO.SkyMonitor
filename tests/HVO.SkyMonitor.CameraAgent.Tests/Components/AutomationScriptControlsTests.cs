@@ -225,10 +225,15 @@ public sealed class AutomationScriptControlsTests
         using var fixture = new ScriptControlsFixture();
         await fixture.Store.InitializeAsync(default).ConfigureAwait(false);
         var saved = await fixture.Service.SaveAsync(ScriptControlsFixture.Save(), default).ConfigureAwait(false);
+        Assert.IsTrue(saved.IsSuccess);
+        var definition = saved.Value!.State.Definitions.Single();
         var service = new LostResponseService(fixture.Service);
         using var context = Context(service, canMutate);
         var cut = context.Render<AutomationScriptRunControls>(parameters => parameters
-            .Add(item => item.Definition, saved.Value!.State.Definitions.Single()).Add(item => item.Available, true));
+            .Add(item => item.Definition, definition).Add(item => item.Available, true));
+        var runNow = cut.FindAll("[data-script-action=run-now]");
+        Assert.HasCount(canMutate ? 1 : 0, runNow);
+        if (canMutate) Assert.IsFalse(runNow[0].HasAttribute("disabled"));
         if (!canMutate)
         {
             Assert.IsEmpty(cut.FindAll("[data-script-action]"));

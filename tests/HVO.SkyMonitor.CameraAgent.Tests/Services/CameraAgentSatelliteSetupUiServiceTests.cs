@@ -144,13 +144,15 @@ public sealed class CameraAgentSatelliteSetupUiServiceTests
     }
 
     [TestMethod]
-    public async Task Status_AnIncompleteOverrideIsShownAndTheBundledPairIsNotUsedAsync()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Status_AnIncompleteOverrideIsShownAndTheBundledPairIsNotUsedAsync(bool canMutate)
     {
         using var harness = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
         var options = new PlanningTestInputs.Settings();
         options.CurrentValue.LeapSecondsPath = "/absent/leap-seconds.list";
         using var times = new CameraAgentPinnedOrbitalTimeSource(options);
-        var service = new CameraAgentSatelliteSetupUiService(new Authentication(), Authorization(true, true),
+        var service = new CameraAgentSatelliteSetupUiService(new Authentication(), Authorization(true, canMutate),
             harness.Service, new TestOrbitalUiService(), times, options);
         var view = (await service.GetAsync(PlanningTestInputs.Start, PlanningTestInputs.Start.AddHours(6), CancellationToken.None)
             .ConfigureAwait(false)).Value!;
@@ -158,7 +160,7 @@ public sealed class CameraAgentSatelliteSetupUiServiceTests
         var problem = view.Problems.Single();
         Assert.AreEqual("no-time-data", problem.Code);
         Assert.Contains("override is incomplete", problem.Message, StringComparison.Ordinal);
-        Assert.AreEqual("/absent/leap-seconds.list", view.Files[1].Path);
+        Assert.AreEqual(canMutate ? "/absent/leap-seconds.list" : null, view.Files[1].Path);
         Assert.IsNull(view.EarthOrientationCoverage);
     }
 

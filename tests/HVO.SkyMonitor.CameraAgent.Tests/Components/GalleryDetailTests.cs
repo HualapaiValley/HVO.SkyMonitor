@@ -63,9 +63,11 @@ public sealed class GalleryDetailTests
         };
     }
     [TestMethod]
-    public void DetailReusesDashboardWithExactStageFactsAndFullscreen()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void DetailReusesDashboardWithExactStageFactsAndFullscreen(bool canMutate)
     {
-        using var context = OperatorUiTestData.CreateContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         ConfigureGraphService(context);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var capture = OperatorUiTestData.Capture();
@@ -85,6 +87,12 @@ public sealed class GalleryDetailTests
         Assert.AreEqual("true", cut.Find("#evidence-tab-Overview").GetAttribute("aria-selected"));
         Assert.IsTrue(cut.Find("#evidence-panel-Artifacts").HasAttribute("hidden"));
         Assert.AreEqual("Capture #42", cut.Find("h1").TextContent);
+        cut.Find("#evidence-tab-Replay").Click();
+        Assert.IsFalse(cut.Find("#evidence-panel-Replay").HasAttribute("hidden"));
+        var replay = cut.FindAll("#evidence-panel-Replay a[href*='/operations/pipeline/replays/new']");
+        Assert.HasCount(canMutate ? 1 : 0, replay);
+        if (canMutate) Assert.AreEqual("Replay this capture", replay[0].TextContent);
+        cut.Find("#evidence-tab-Overview").Click();
         Assert.IsEmpty(cut.FindAll(".image-heading .eyebrow"));
         Assert.IsNotNull(cut.Find(".sky-primary > #technical-evidence"));
         Assert.IsNotNull(cut.Find(".sky-primary > .operations-strip"));
