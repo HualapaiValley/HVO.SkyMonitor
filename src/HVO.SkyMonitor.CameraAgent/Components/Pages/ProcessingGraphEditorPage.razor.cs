@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json;
@@ -48,6 +49,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     private BuilderDraft.EditState? _editState;
     private string? _saveKey;
     private string? _savePayload;
+    private bool _canEdit;
     private bool _fitOnRender;
     private bool _focusOnRender;
     private Task<IJSObjectReference>? _moduleTask;
@@ -70,6 +72,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
 
     protected override async Task OnParametersSetAsync()
     {
+        _canEdit = await OperationsEdit.CanEditAsync(Services);
         var routeSource = string.IsNullOrWhiteSpace(From) ? null : From.Trim();
         var fromSection = routeSource is null && ProcessingNodeSectionRegistry.IsKnownSection(Section);
         if (!_loading && _draft is not null && _initialFrom == routeSource && _loadedFromSection == fromSection)
@@ -692,7 +695,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (_draft is not { } draft || _loading)
+        if (!_canEdit || _draft is not { } draft || _loading)
             return;
         if (_fitOnRender)
         {

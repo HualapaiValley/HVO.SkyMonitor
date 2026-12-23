@@ -108,15 +108,17 @@
             }
             else
             {
-                <div class="form-row">
-                    <label for="replay-revision">Graph revision</label>
-                    <select id="replay-revision" class="form-select" disabled="@_busy" value="@_revisionId" @onchange="RevisionChanged">
-                        @foreach (var revision in _candidate.EligibleRevisions)
-                        {
-                            <option value="@revision.RevisionId">@revision.Name / @revision.Revision / @revision.Lifecycle@(revision.IsActive ? " (active)" : string.Empty)</option>
-                        }
-                    </select>
-                </div>
+                <OperationsEdit>
+                    <div class="form-row">
+                        <label for="replay-revision">Graph revision</label>
+                        <select id="replay-revision" class="form-select" disabled="@_busy" value="@_revisionId" @onchange="RevisionChanged">
+                            @foreach (var revision in _candidate.EligibleRevisions)
+                            {
+                                <option value="@revision.RevisionId">@revision.Name / @revision.Revision / @revision.Lifecycle@(revision.IsActive ? " (active)" : string.Empty)</option>
+                            }
+                        </select>
+                    </div>
+                </OperationsEdit>
                 <ol class="revision-list">
                     @foreach (var revision in _candidate.EligibleRevisions)
                     {
@@ -128,11 +130,15 @@
                     }
                 </ol>
                 <div class="form-row">
-                    <label for="replay-reason">Reason (recorded with the durable request)</label>
-                    <textarea id="replay-reason" class="form-control" rows="2" maxlength="240" disabled="@_busy" @bind="_reason" @bind:after="ReasonChanged"></textarea>
+                    <OperationsEdit>
+                        <label for="replay-reason">Reason (recorded with the durable request)</label>
+                        <textarea id="replay-reason" class="form-control" rows="2" maxlength="240" disabled="@_busy" @bind="_reason" @bind:after="ReasonChanged"></textarea>
+                    </OperationsEdit>
                 </div>
                 <div class="form-actions">
-                    <button type="button" id="replay-submit-trigger" class="btn btn-primary" disabled="@(_busy || _revisionId is null || _submittedExecutionId is not null)" @onclick="BeginSubmit">Submit replay request</button>
+                    <OperationsEdit>
+                        <button type="button" id="replay-submit-trigger" class="btn btn-primary" disabled="@(_busy || _revisionId is null || _submittedExecutionId is not null)" @onclick="BeginSubmit">Submit replay request</button>
+                    </OperationsEdit>
                     <a class="btn btn-outline-light" href="@SourceCaptureUrl">Return to source capture</a>
                 </div>
             }

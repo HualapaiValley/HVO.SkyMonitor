@@ -10,7 +10,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void CloudAssessmentPanelEditsScalarsRetainsOpaqueReferenceAndExportsAccessibleFixture()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "CloudAssessment", """{ "GridColumns":16, "ClearReferenceManifestPath":"retained/clear.manifest.json", "future":[1e+02], "imageCircle":{"keep":17} }""");
         var source = service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText();
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=cloud-assessment#cloud-assessment");
@@ -68,7 +68,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("gridRows", "1.5")]
     public void InvalidCloudAssessmentFieldInvalidatesPreview(string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "CloudAssessment", null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-gridRows").Change("4");
@@ -84,7 +84,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void RestoredCloudAssessmentScalarsKeepAnUnchangedDraftUnsavable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "CloudAssessment", """{ "future": [1e+02], "ClearReferenceManifestPath": "retained/clear.manifest.json" }""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-gridRows").Change("1");

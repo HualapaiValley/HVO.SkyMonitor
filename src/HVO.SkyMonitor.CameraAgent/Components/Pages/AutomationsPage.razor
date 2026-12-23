@@ -9,12 +9,14 @@
 
 <PageTitle>Automations</PageTitle>
 
-@if (GuidedSetup is { } guided)
-{
-    <div id="@guided.BannerId" class="ops-note-banner" role="status">
-        <span>@guided.Banner</span>
-    </div>
-}
+<OperationsEdit>
+    @if (GuidedSetup is { } guided)
+    {
+        <div id="@guided.BannerId" class="ops-note-banner" role="status">
+            <span>@guided.Banner</span>
+        </div>
+    }
+</OperationsEdit>
 
 <OperationsPageHeading Eyebrow="Automation / typed scheduled work" Title="Automations" HeadingId="automations-heading"
                        Description="Generate observing-day products and perform bounded maintenance through registered task types, explicit triggers, and durable run history.">
@@ -22,13 +24,15 @@
         <button type="button" id="automation-refresh" class="icon-button" aria-label="Refresh" title="Refresh" disabled="@_loading" @onclick="LoadAsync">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
         </button>
-        <button type="button" id="@CreateTriggerId" class="button primary" title="@CreateUnavailableReason"
-                aria-describedby="@(CreateUnavailableReason is null ? null : "automation-create-reason")"
-                disabled="@(CreateUnavailableReason is not null || _busy || _loading)" @onclick="OpenCreate">Create automation</button>
-        @if (CreateUnavailableReason is not null)
-        {
-            <span id="automation-create-reason" class="visually-hidden">@CreateUnavailableReason</span>
-        }
+        <OperationsEdit>
+            <button type="button" id="@CreateTriggerId" class="button primary" title="@CreateUnavailableReason"
+                    aria-describedby="@(CreateUnavailableReason is null ? null : "automation-create-reason")"
+                    disabled="@(CreateUnavailableReason is not null || _busy || _loading)" @onclick="OpenCreate">Create automation</button>
+            @if (CreateUnavailableReason is not null)
+            {
+                <span id="automation-create-reason" class="visually-hidden">@CreateUnavailableReason</span>
+            }
+        </OperationsEdit>
     </Actions>
 </OperationsPageHeading>
 
@@ -368,41 +372,45 @@ else
                             }
                             <footer>
                                 <span>@Split(item.TaskKind.ToString()) / revision @definition.Version</span>
-                                <div class="automation-card-actions">
-                                    <button type="button" id="@EditTriggerId(definition)" class="button secondary small" aria-label="@($"Edit {item.DefinitionId}")" disabled="@(_busy || _loading)" @onclick="() => BeginEdit(definition)">Edit</button>
-                                    @if (RebindChoice(definition) is not null)
-                                    {
-                                        <button type="button" class="button secondary small" disabled="@(_busy || _loading)" @onclick="() => BeginRebind(definition)">Rebind preset</button>
-                                    }
-                                    <button type="button" id="@ToggleTriggerId(definition)" class="button secondary small" aria-label="@($"{(item.Enabled ? "Disable" : "Enable")} {item.DefinitionId}")" disabled="@(_busy || _loading || (unavailable && !(item.Enabled && HasPinnedProductPreset(item))))" title="@unavailableReason" @onclick="() => BeginToggle(definition)">@(item.Enabled ? "Disable" : "Enable")</button>
-                                    <button type="button" id="@RemoveTriggerId(definition)" class="button secondary small" aria-label="@($"Remove {item.DefinitionId}")" disabled="@(_busy || _loading)" @onclick="() => BeginRemove(definition)">Remove</button>
-                                </div>
+                                <OperationsEdit>
+                                    <div class="automation-card-actions">
+                                        <button type="button" id="@EditTriggerId(definition)" class="button secondary small" aria-label="@($"Edit {item.DefinitionId}")" disabled="@(_busy || _loading)" @onclick="() => BeginEdit(definition)">Edit</button>
+                                        @if (RebindChoice(definition) is not null)
+                                        {
+                                            <button type="button" class="button secondary small" disabled="@(_busy || _loading)" @onclick="() => BeginRebind(definition)">Rebind preset</button>
+                                        }
+                                        <button type="button" id="@ToggleTriggerId(definition)" class="button secondary small" aria-label="@($"{(item.Enabled ? "Disable" : "Enable")} {item.DefinitionId}")" disabled="@(_busy || _loading || (unavailable && !(item.Enabled && HasPinnedProductPreset(item))))" title="@unavailableReason" @onclick="() => BeginToggle(definition)">@(item.Enabled ? "Disable" : "Enable")</button>
+                                        <button type="button" id="@RemoveTriggerId(definition)" class="button secondary small" aria-label="@($"Remove {item.DefinitionId}")" disabled="@(_busy || _loading)" @onclick="() => BeginRemove(definition)">Remove</button>
+                                    </div>
+                                </OperationsEdit>
                             </footer>
-                            @if (item.TaskKind == LocalAutomationTaskKind.CustomScript)
-                            {
-                                <AutomationScriptRunControls Definition="definition" Run="@(DisplayRuns.FirstOrDefault(run => run.DefinitionId == item.DefinitionId && run.Outcome is LocalAutomationRunOutcome.Queued or LocalAutomationRunOutcome.Running && run.Occurrence?.Definition.TaskKind == LocalAutomationTaskKind.CustomScript))"
-                                    Available="@definition.SupportsRunNow" Pending="@(automation.ActiveRuns.Any(run => run.DefinitionId == item.DefinitionId && run.Occurrence is { } occurrence && LocalAutomationRunKeys.IsRunNow(occurrence.RunKey)))" Changed="LoadAsync" />
-                            }
-                            else if (IsDefinitionRunnable(definition))
-                            {
-                                @if (item.SourceWindow is not null || definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.TimeDataRefresh)
+                            <OperationsEdit>
+                                @if (item.TaskKind == LocalAutomationTaskKind.CustomScript)
                                 {
-                                    <PredefinedAutomationRunControls @key="definition.Version" Definition="definition"
-                                        Pending="@(item.SourceWindow is null && automation.ActiveRuns.Any(run => run.DefinitionId == item.DefinitionId))" Changed="LoadAsync" />
+                                    <AutomationScriptRunControls Definition="definition" Run="@(DisplayRuns.FirstOrDefault(run => run.DefinitionId == item.DefinitionId && run.Outcome is LocalAutomationRunOutcome.Queued or LocalAutomationRunOutcome.Running && run.Occurrence?.Definition.TaskKind == LocalAutomationTaskKind.CustomScript))"
+                                        Available="@definition.SupportsRunNow" Pending="@(automation.ActiveRuns.Any(run => run.DefinitionId == item.DefinitionId && run.Occurrence is { } occurrence && LocalAutomationRunKeys.IsRunNow(occurrence.RunKey)))" Changed="LoadAsync" />
                                 }
-                                else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.OrbitalElementsRefresh)
+                                else if (IsDefinitionRunnable(definition))
                                 {
-                                    <a href="/operations/software">Run refresh from Software &amp; Catalog</a>
+                                    @if (item.SourceWindow is not null || definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.TimeDataRefresh)
+                                    {
+                                        <PredefinedAutomationRunControls @key="definition.Version" Definition="definition"
+                                            Pending="@(item.SourceWindow is null && automation.ActiveRuns.Any(run => run.DefinitionId == item.DefinitionId))" Changed="LoadAsync" />
+                                    }
+                                    else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.OrbitalElementsRefresh)
+                                    {
+                                        <a href="/operations/software">Run refresh from Software &amp; Catalog</a>
+                                    }
+                                    else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.SmallBodyEphemerisRefresh)
+                                    {
+                                        <a class="button secondary small" href="/operations/software#small-body-snapshot-heading">Small-body refresh controls</a>
+                                    }
+                                    else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.SpaceWeatherRefresh)
+                                    {
+                                        <a href="/operations/space-weather">Run refresh from Space Weather</a>
+                                    }
                                 }
-                                else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.SmallBodyEphemerisRefresh)
-                                {
-                                    <a class="button secondary small" href="/operations/software#small-body-snapshot-heading">Small-body refresh controls</a>
-                                }
-                                else if (definition.SupportsRunNow && item.TaskKind == LocalAutomationTaskKind.SpaceWeatherRefresh)
-                                {
-                                    <a href="/operations/space-weather">Run refresh from Space Weather</a>
-                                }
-                            }
+                            </OperationsEdit>
                         </article>
                     }
                     <article class="automation-card unsupported" aria-labelledby="automation-card-restart">
@@ -419,14 +427,16 @@ else
                         </dl>
                         <footer>
                             <span>Arbitrary command execution is never allowed.</span>
-                            @if (Descriptor(LocalAutomationTaskKind.ScheduledCameraAgentRestart)?.Available == true)
-                            {
-                                <a id="automation-restart-setup" class="button secondary small" href="/operations/automations?setup=restart">Set up restart</a>
-                            }
-                            else
-                            {
-                                <button type="button" class="button secondary small" disabled>Unavailable</button>
-                            }
+                            <OperationsEdit>
+                                @if (Descriptor(LocalAutomationTaskKind.ScheduledCameraAgentRestart)?.Available == true)
+                                {
+                                    <a id="automation-restart-setup" class="button secondary small" href="/operations/automations?setup=restart">Set up restart</a>
+                                }
+                                else
+                                {
+                                    <button type="button" class="button secondary small" disabled>Unavailable</button>
+                                }
+                            </OperationsEdit>
                         </footer>
                     </article>
                 </div>

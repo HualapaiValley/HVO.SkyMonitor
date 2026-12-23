@@ -229,6 +229,34 @@ public sealed class CameraAgentSkyMapUiServiceTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SiteProjectionKeepsOwnerDetailsForAdministratorsOnlyAsync(bool canMutate)
+    {
+        const string owner = "owner@home.lan";
+        const string path = "/fixture/appsettings.local.json";
+        var authorization = CreateAuthorization(out var principal, succeeded: true);
+        authorization.Setup(service => service.AuthorizeAsync(principal, null,
+            CameraAgentAuthorizationPolicyNames.OperationsMutateV1))
+            .ReturnsAsync(canMutate ? AuthorizationResult.Success() : AuthorizationResult.Failed());
+        var profile = new SiteProfileState("version", SavedProfile, "East dome", path, null);
+        var store = new Mock<ISiteProfileStore>(MockBehavior.Strict);
+        store.Setup(service => service.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(profile);
+        store.Setup(service => service.ReadAsync(It.IsAny<CancellationToken>())).ReturnsAsync(profile);
+        var service = CreateSiteService(principal, authorization.Object, store.Object);
+
+        var result = await service.GetSiteAsync(CancellationToken.None).ConfigureAwait(false);
+
+        Assert.AreEqual(OperatorUiResultKind.Success, result.Kind);
+        Assert.AreEqual("East dome", result.Value!.Profile.EffectiveCameraName);
+        Assert.AreEqual(canMutate ? owner : null, result.Value.OwnerLoginEmail);
+        Assert.AreEqual(canMutate ? owner : null, result.Value.Profile.Profile.OwnerContact);
+        Assert.AreEqual(canMutate ? path : null, result.Value.Profile.SettingsFilePath);
+        store.Verify(item => item.GetAsync(It.IsAny<CancellationToken>()), canMutate ? Times.Once() : Times.Never());
+        store.Verify(item => item.ReadAsync(It.IsAny<CancellationToken>()), canMutate ? Times.Never() : Times.Once());
+    }
+
+    [TestMethod]
     public async Task GetSiteAsync_WhenTheOperationsReadPolicyFails_DeniesWithoutReadingTheProfileAsync()
     {
         var profiles = new RecordingSiteProfileStore();

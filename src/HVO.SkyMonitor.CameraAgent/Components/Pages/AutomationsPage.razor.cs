@@ -116,6 +116,8 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
     private bool _showDialog;
     private string? _focusTargetId;
 
+    [Inject] private IServiceProvider Services { get; set; } = default!;
+
     [Inject] internal ICameraAgentScheduleUiService ScheduleService { get; set; } = default!;
 
     [Inject] internal ICameraAgentAutomationUiService AutomationService { get; set; } = default!;
@@ -246,7 +248,8 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
         if (GuidedSetup is { } setup && !_guidedSetupOpened && !_loading && _automation is not null)
         {
             _guidedSetupOpened = true;
-            if (!_automation.Definitions.Any(item => item.Definition.DefinitionId == setup.DefinitionId) &&
+            if (await OperationsEdit.CanEditAsync(Services).ConfigureAwait(true) &&
+                !_automation.Definitions.Any(item => item.Definition.DefinitionId == setup.DefinitionId) &&
                 EditorTasks.Any(item => item.TaskKind == setup.Kind && item.Available) &&
                 CreateUnavailableReason is null)
             {

@@ -29,7 +29,7 @@ internal sealed class SiloOperatorUiService(AuthenticationStateProvider authenti
         ApplyAsync(() => retention.SetPinAsync(pin, token));
 
     internal ValueTask<OperatorUiResult<CameraAgentSiloRestorePlan>> PlanRestoreAsync(CameraAgentSiloRestoreRequest request, CancellationToken token) =>
-        ExecuteAsync(() => restore.PlanAsync(request, token));
+        ExecuteAsync(() => restore.PlanAsync(request, token), mutate: true);
 
     internal ValueTask<OperatorUiResult<CameraAgentSiloRestoreResult>> RestoreAsync(CameraAgentSiloRestoreBatch batch,
         Func<CameraAgentSiloRestoreProgress, ValueTask> reportProgress, CancellationToken token) =>

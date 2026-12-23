@@ -299,6 +299,9 @@ public sealed class CameraAgentSettingsEndpointsTests
     {
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddSingleton(harness.Service);
+        builder.Services.AddAuthorization(options => options.AddPolicy(CameraAgentAuthorizationPolicyNames.OperationsMutateV1,
+            policy => policy.RequireAuthenticatedUser().AddRequirements(CredentialRequirement.ReadWriteAccess)));
+        builder.Services.AddSingleton<IAuthorizationHandler, CredentialAuthorizationHandler>();
         if (automation is not null)
         {
             builder.Services.AddSingleton(automation);

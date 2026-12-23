@@ -381,6 +381,7 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         }
     }
 
+    /// <summary>Projects the current schedule and its decision without recording an admission evaluation.</summary>
     public async Task<CaptureScheduleOperatorState> GetOperatorStateAsync(
         CancellationToken cancellationToken)
     {
@@ -400,10 +401,6 @@ public sealed class CaptureScheduleRuntimeCoordinator(
                     ResolveSafetyState(_rawIngressState.Snapshot, _captureLaneState.Snapshot),
                     _admissionCoordinator.Snapshot.State != CaptureAdmissionState.Running,
                     overrides));
-            if (!await RecordDecisionAsync(current, decision, cancellationToken).ConfigureAwait(false))
-            {
-                continue;
-            }
             var durableState = await _store.GetOperatorStateAsync(OperatorHistoryCount, cancellationToken).ConfigureAwait(false);
             var durable = durableState.Snapshot;
             if (!string.Equals(

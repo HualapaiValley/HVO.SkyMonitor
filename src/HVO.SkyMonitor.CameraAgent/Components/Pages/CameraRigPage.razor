@@ -18,7 +18,9 @@
             <a class="button secondary" href="#rig-optical-alignment">Optical alignment</a>
         }
         <a class="button secondary" href="/operations/camera#rig-advanced-heading">Advanced</a>
-        <button type="button" id="rig-edit-active" class="button primary" disabled="@(!CanEditActive)" @onclick="OpenActiveEditDialog">Edit active rig</button>
+        <OperationsEdit>
+            <button type="button" id="rig-edit-active" class="button primary" disabled="@(!CanEditActive)" @onclick="OpenActiveEditDialog">Edit active rig</button>
+        </OperationsEdit>
     </Actions>
 </OperationsPageHeading>
 
@@ -123,15 +125,17 @@ else
                     <p role="status">Cancel request for revision @cancelAttempt.Revision has an uncertain outcome. Retry the same request, or abandon the retry and check the pending selection before making a new request.</p>
                 }
                 <div class="rig-actions">
-                    @if (pending is not null && _cancelAttempt is null)
-                    {
-                        <button type="button" class="button secondary small" disabled="@_busy" @onclick="CancelAsync">Cancel pending restart</button>
-                    }
-                    @if (_cancelAttempt is { } retry)
-                    {
-                        <button type="button" class="button secondary small" disabled="@(_busy || _catalog.Selection.PendingRevisionId != retry.Revision)" @onclick="CancelAsync">Retry same cancel request</button>
-                        <button type="button" class="button secondary small" disabled="@_busy" @onclick="AbandonCancelAttempt">Abandon cancel retry</button>
-                    }
+                    <OperationsEdit>
+                        @if (pending is not null && _cancelAttempt is null)
+                        {
+                            <button type="button" class="button secondary small" disabled="@_busy" @onclick="CancelAsync">Cancel pending restart</button>
+                        }
+                        @if (_cancelAttempt is { } retry)
+                        {
+                            <button type="button" class="button secondary small" disabled="@(_busy || _catalog.Selection.PendingRevisionId != retry.Revision)" @onclick="CancelAsync">Retry same cancel request</button>
+                            <button type="button" class="button secondary small" disabled="@_busy" @onclick="AbandonCancelAttempt">Abandon cancel retry</button>
+                        }
+                    </OperationsEdit>
                 </div>
             </div>
         </section>
@@ -219,53 +223,55 @@ else
         <p>Compose a rig from any equipment versions, compare and stage any revision, or roll back. Edit active rig covers flip, field of view, focal length, and pointing in one step.</p>
     </header>
 
-    <section class="ops-panel rig-section" aria-label="Rig composer">
-        <header class="ops-panel-heading"><div><h2 id="rig-composer-heading">Compose a rig</h2><p>Choose a named rig and one version of each building block. Every piece of equipment and every rig revision is immutable once saved, so captures keep the exact configuration they used.</p></div></header>
-        <fieldset class="rig-blocks" disabled="@_busy" @onchange="InvalidatePreview">
-            <legend class="visually-hidden">Rig building blocks</legend>
-            <div class="rig-block">
-                <label class="ops-field">Named rig
-                    <select id="rig-profile-select" @bind="_profileId" @bind:after="ProfileChangedAsync"><option value="">Select rig</option>@foreach (var profile in _inventory.Profiles) { <option value="@profile.ProfileId">@profile.DisplayName</option> }</select>
-                </label>
-                <div class="rig-block-actions">
-                    <button type="button" id="rig-profile-new" class="button secondary small" aria-label="New rig" @onclick="() => OpenProfileDialog(true)">New</button>
-                    <button type="button" id="rig-profile-rename" class="button secondary small" aria-label="Rename rig" disabled="@string.IsNullOrEmpty(_profileId)" @onclick="() => OpenProfileDialog(false)">Rename</button>
-                </div>
-            </div>
-            @foreach (var block in EquipmentBlocks)
-            {
-                var kind = block.Kind;
+    <OperationsEdit>
+        <section class="ops-panel rig-section" aria-label="Rig composer">
+            <header class="ops-panel-heading"><div><h2 id="rig-composer-heading">Compose a rig</h2><p>Choose a named rig and one version of each building block. Every piece of equipment and every rig revision is immutable once saved, so captures keep the exact configuration they used.</p></div></header>
+            <fieldset class="rig-blocks" disabled="@_busy" @onchange="InvalidatePreview">
+                <legend class="visually-hidden">Rig building blocks</legend>
                 <div class="rig-block">
-                    <label class="ops-field">@block.Label
-                        @switch (kind)
-                        {
-                            case "camera":
-                                <select id="@SelectId(kind)" @bind="_cameraId">@foreach (var item in Equipment(kind)) { <option value="@item.RevisionId">@item.DisplayName (v@(item.RevisionNumber))</option> }</select>
-                                break;
-                            case "optics":
-                                <select id="@SelectId(kind)" @bind="_opticsId">@foreach (var item in Equipment(kind)) { <option value="@item.RevisionId">@item.DisplayName (v@(item.RevisionNumber))</option> }</select>
-                                break;
-                            default:
-                                <select id="@SelectId(kind)" @bind="_mountId">@foreach (var item in Equipment(kind)) { <option value="@item.RevisionId">@item.DisplayName (v@(item.RevisionNumber))</option> }</select>
-                                break;
-                        }
+                    <label class="ops-field">Named rig
+                        <select id="rig-profile-select" @bind="_profileId" @bind:after="ProfileChangedAsync"><option value="">Select rig</option>@foreach (var profile in _inventory.Profiles) { <option value="@profile.ProfileId">@profile.DisplayName</option> }</select>
                     </label>
                     <div class="rig-block-actions">
-                        <button type="button" id="@($"rig-{kind}-new")" class="button secondary small" aria-label="@($"New {kind}")" disabled="@string.IsNullOrEmpty(ComposerId(kind))" @onclick="() => OpenEquipmentEditorAsync(kind, true)">New</button>
-                        <button type="button" id="@($"rig-{kind}-edit")" class="button secondary small" aria-label="@($"Edit {kind}")" disabled="@string.IsNullOrEmpty(ComposerId(kind))" @onclick="() => OpenEquipmentEditorAsync(kind, false)">Edit</button>
-                        @if (kind == "camera" && VirtualOnlyInventory)
-                        {
-                            <button type="button" id="rig-add-zwo" class="button secondary small" @onclick="OpenStarterDialog">Add ZWO camera</button>
-                        }
+                        <button type="button" id="rig-profile-new" class="button secondary small" aria-label="New rig" @onclick="() => OpenProfileDialog(true)">New</button>
+                        <button type="button" id="rig-profile-rename" class="button secondary small" aria-label="Rename rig" disabled="@string.IsNullOrEmpty(_profileId)" @onclick="() => OpenProfileDialog(false)">Rename</button>
                     </div>
                 </div>
-            }
-        </fieldset>
-        <footer class="rig-footer">
-            <p>Composing records a new immutable revision of the named rig. It does not change the active rig until it is previewed, staged, and the camera restarts.</p>
-            <button type="button" class="button primary" disabled="@(_busy || string.IsNullOrEmpty(_profileId) || string.IsNullOrEmpty(_cameraId) || string.IsNullOrEmpty(_opticsId) || string.IsNullOrEmpty(_mountId))" @onclick="ComposeAsync">Compose immutable revision</button>
-        </footer>
-    </section>
+                @foreach (var block in EquipmentBlocks)
+                {
+                    var kind = block.Kind;
+                    <div class="rig-block">
+                        <label class="ops-field">@block.Label
+                            @switch (kind)
+                            {
+                                case "camera":
+                                    <select id="@SelectId(kind)" @bind="_cameraId">@foreach (var item in Equipment(kind)) { <option value="@item.RevisionId">@item.DisplayName (v@(item.RevisionNumber))</option> }</select>
+                                    break;
+                                case "optics":
+                                    <select id="@SelectId(kind)" @bind="_opticsId">@foreach (var item in Equipment(kind)) { <option value="@item.RevisionId">@item.DisplayName (v@(item.RevisionNumber))</option> }</select>
+                                    break;
+                                default:
+                                    <select id="@SelectId(kind)" @bind="_mountId">@foreach (var item in Equipment(kind)) { <option value="@item.RevisionId">@item.DisplayName (v@(item.RevisionNumber))</option> }</select>
+                                    break;
+                            }
+                        </label>
+                        <div class="rig-block-actions">
+                            <button type="button" id="@($"rig-{kind}-new")" class="button secondary small" aria-label="@($"New {kind}")" disabled="@string.IsNullOrEmpty(ComposerId(kind))" @onclick="() => OpenEquipmentEditorAsync(kind, true)">New</button>
+                            <button type="button" id="@($"rig-{kind}-edit")" class="button secondary small" aria-label="@($"Edit {kind}")" disabled="@string.IsNullOrEmpty(ComposerId(kind))" @onclick="() => OpenEquipmentEditorAsync(kind, false)">Edit</button>
+                            @if (kind == "camera" && VirtualOnlyInventory)
+                            {
+                                <button type="button" id="rig-add-zwo" class="button secondary small" @onclick="OpenStarterDialog">Add ZWO camera</button>
+                            }
+                        </div>
+                    </div>
+                }
+            </fieldset>
+            <footer class="rig-footer">
+                <p>Composing records a new immutable revision of the named rig. It does not change the active rig until it is previewed, staged, and the camera restarts.</p>
+                <button type="button" class="button primary" disabled="@(_busy || string.IsNullOrEmpty(_profileId) || string.IsNullOrEmpty(_cameraId) || string.IsNullOrEmpty(_opticsId) || string.IsNullOrEmpty(_mountId))" @onclick="ComposeAsync">Compose immutable revision</button>
+            </footer>
+        </section>
+    </OperationsEdit>
 
     <section class="ops-panel rig-section" aria-label="Rig preview and selection">
         <header class="ops-panel-heading"><div><h2 id="rig-stage-heading">Compare &amp; stage</h2><p>Compare any revision of the selected rig with the active rig, preview it against the active capture schedule, then stage it for restart.</p></div></header>
@@ -332,17 +338,19 @@ else
                 <label class="rig-check"><input type="checkbox" @bind="_acknowledge" /> I acknowledge this rig is unvalidated at runtime; staging requires restart and may fail camera initialization.</label>
             }
         }
-        @if (_stageAttempt is { } stageAttempt)
-        {
-            <div class="ops-note-banner compact" role="status"><span class="status-icon warning" aria-hidden="true"></span><span>Stage request for revision @stageAttempt.Revision has an uncertain outcome. Retry the same request with its original schedule, or abandon the retry to preview and acknowledge the current schedule before a new stage request.</span></div>
-        }
-        <div class="rig-actions">
-            @if (_stageAttempt is not null)
+        <OperationsEdit>
+            @if (_stageAttempt is { } stageAttempt)
             {
-                <button type="button" class="button secondary" disabled="@_busy" @onclick="AbandonStageAttempt">Abandon stage retry</button>
+                <div class="ops-note-banner compact" role="status"><span class="status-icon warning" aria-hidden="true"></span><span>Stage request for revision @stageAttempt.Revision has an uncertain outcome. Retry the same request with its original schedule, or abandon the retry to preview and acknowledge the current schedule before a new stage request.</span></div>
             }
-            <button type="button" id="rig-stage" class="button primary" disabled="@(_busy || (_stageAttempt is { } attempt ? attempt.Revision != _revisionId || pending is not null && pending.RevisionId != attempt.Revision : pending is not null || !_acknowledge || CurrentPreview is not { Valid: true, RuntimeVerified: false } || CurrentPreview.RigRevisionId != _revisionId))" @onclick="StageAsync">@(_stageAttempt?.Revision == _revisionId ? "Retry same stage request" : "Confirm restart-only stage")</button>
-        </div>
+            <div class="rig-actions">
+                @if (_stageAttempt is not null)
+                {
+                    <button type="button" class="button secondary" disabled="@_busy" @onclick="AbandonStageAttempt">Abandon stage retry</button>
+                }
+                <button type="button" id="rig-stage" class="button primary" disabled="@(_busy || (_stageAttempt is { } attempt ? attempt.Revision != _revisionId || pending is not null && pending.RevisionId != attempt.Revision : pending is not null || !_acknowledge || CurrentPreview is not { Valid: true, RuntimeVerified: false } || CurrentPreview.RigRevisionId != _revisionId))" @onclick="StageAsync">@(_stageAttempt?.Revision == _revisionId ? "Retry same stage request" : "Confirm restart-only stage")</button>
+            </div>
+        </OperationsEdit>
         <p class="rig-note">To roll back, select a previous immutable rig revision, preview, acknowledge, and stage it for restart. This does not apply at a capture boundary.</p>
     </section>
 

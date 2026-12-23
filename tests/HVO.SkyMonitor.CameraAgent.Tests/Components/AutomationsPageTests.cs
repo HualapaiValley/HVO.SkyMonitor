@@ -19,6 +19,17 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed partial class AutomationsPageTests
 {
     [TestMethod]
+    public void ViewerCannotOpenGuidedAutomationEditor()
+    {
+        using var context = CreateContext(canMutate: false);
+        var service = Register(context, WithOrbital(Automation(definitions: [], calendar: [], runs: [])));
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/automations?setup=orbital");
+        var cut = context.Render<AutomationsPage>();
+        cut.WaitForElement(".automation-tabs");
+        Assert.IsEmpty(cut.FindAll("#automation-create, .automation-card-actions button, dialog"));
+    }
+
+    [TestMethod]
     public void GuidedOrbitalSetup_PrefillsTheExistingEditorAndSavesThroughItsNormalCommand()
     {
         using var context = CreateContext();
@@ -199,9 +210,11 @@ public sealed partial class AutomationsPageTests
     }
 
     [TestMethod]
-    public void SourceWindowDefinition_CanBeEditedAndTogglePreservesItsPolicy()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SourceWindowDefinition_CanBeEditedAndTogglePreservesItsPolicy(bool canMutate)
     {
-        using var context = CreateContext();
+        using var context = CreateContext(canMutate);
         var initial = Automation();
         var policy = new LocalAutomationSourceWindowPolicy(LocalAutomationSourceWindowPolicy.CurrentVersion,
             LocalAutomationSourceWindowKind.SunriseDay, LocalAutomationSourceSelection.DarkNightActualSources, TimeSpan.FromMinutes(15));
@@ -224,6 +237,14 @@ public sealed partial class AutomationsPageTests
         var cut = context.Render<AutomationsPage>();
         cut.WaitForElement(".automation-card");
         Assert.Contains("Sunrise to sunrise / dark-night sources", cut.Markup, StringComparison.Ordinal);
+        if (!canMutate)
+        {
+            Assert.IsEmpty(cut.FindAll(".automation-run-control, #automation-edit-sky-temperature, #automation-toggle-sky-temperature"));
+            Assert.IsEmpty(service.SaveRequests);
+            return;
+        }
+
+        Assert.IsNotNull(cut.Find(".automation-run-control"));
         Assert.IsFalse(cut.Find("#automation-create").HasAttribute("disabled"));
         Assert.IsFalse(cut.Find("#automation-edit-sky-temperature").HasAttribute("disabled"));
         Assert.AreEqual("3", cut.FindAll(".ops-status-rail > div")[2].QuerySelector("strong")!.TextContent.Trim());
@@ -1297,9 +1318,9 @@ public sealed partial class AutomationsPageTests
         return registered with { Definitions = [.. registered.Definitions, spaceWeather] };
     }
 
-    private static BunitContext CreateContext()
+    private static BunitContext CreateContext(bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         return context;
     }

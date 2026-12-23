@@ -22,7 +22,7 @@ public sealed class SatelliteSetupPanelTests
     [DataRow("coverage-expired")]
     public void Status_ShowsEveryReasonWithAnActionableLinkAndReadOnlyTimeConfiguration(string reason)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = new Service(reason);
         context.Services.AddSingleton<ICameraAgentSatelliteSetupUiService>(service);
         var cut = context.Render<SatelliteSetupPanel>(parameters => parameters.Add(panel => panel.AtUtc, TestOrbitalUiService.Now));
@@ -36,7 +36,7 @@ public sealed class SatelliteSetupPanelTests
     [TestMethod]
     public void Status_ShowsTheActiveSourceFinalAndPredictedCoverageAndProvenance()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var final = new OrbitalUtcInterval(new(1973, 1, 2, 0, 0, 0, TimeSpan.Zero), new(2026, 9, 1, 0, 0, 0, TimeSpan.Zero));
         var predicted = new OrbitalUtcInterval(new(2026, 10, 21, 0, 0, 0, TimeSpan.Zero), new(2027, 10, 27, 0, 0, 0, TimeSpan.Zero));
         var service = new Service("ready", view: new([], [],
@@ -56,7 +56,7 @@ public sealed class SatelliteSetupPanelTests
     [TestMethod]
     public void Switches_UseGroupVersionsAndShowRestartPendingAndLiveApplication()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = new Service("disabled");
         context.Services.AddSingleton<ICameraAgentSatelliteSetupUiService>(service);
         var cut = context.Render<SatelliteSetupPanel>(parameters => parameters.Add(panel => panel.AtUtc, TestOrbitalUiService.Now));
@@ -79,7 +79,7 @@ public sealed class SatelliteSetupPanelTests
     [DataRow(false, "adopted", false)]
     public void Refresh_ShowsTheLastAttemptAndTheAdoptionSeparatelyFromExpiry(bool expired, string outcome, bool coversNow)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var end = new DateTimeOffset(2027, 6, 28, 0, 0, 0, TimeSpan.Zero);
         var attempt = new DateTimeOffset(2026, 10, 22, 6, 0, 0, TimeSpan.Zero);
         var refresh = outcome == "never"
@@ -119,7 +119,7 @@ public sealed class SatelliteSetupPanelTests
     [DataRow("SecretsDirectory")]
     public void Switches_ShowHigherPrecedenceAndCannotBeEdited(string source)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = new Service("disabled", source);
         context.Services.AddSingleton<ICameraAgentSatelliteSetupUiService>(service);
         var cut = context.Render<SatelliteSetupPanel>(parameters => parameters.Add(panel => panel.AtUtc, TestOrbitalUiService.Now));

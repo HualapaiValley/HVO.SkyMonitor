@@ -184,7 +184,7 @@ public sealed class CameraAgentOperationsJwtRoutePolicyTests : IAsyncDisposable
     [DataRow("processing-lane-quarantine")]
     public async Task WriteOnlyJwt_AuthorizesMutateRoutesAndRejectsReadRoutesAsync(string group)
     {
-        var token = _provider.CreateToken(scope: "hvo:sky:write");
+        var token = _provider.CreateToken(scope: "hvo:sky:write", isViewer: true);
         foreach (var entry in CasesFor(group))
         {
             var result = await ExecuteAsync(entry, token).ConfigureAwait(false);
@@ -244,6 +244,7 @@ public sealed class CameraAgentOperationsJwtRoutePolicyTests : IAsyncDisposable
     {
         var unrelatedScope = _provider.CreateToken(scope: "hvo:other:write");
         var noScope = _provider.CreateToken();
+        var viewer = _provider.CreateToken(isViewer: true);
         var wrongAudience = _provider.CreateToken(scope: "hvo:sky:read hvo:sky:write", audience: "https://other.invalid/api");
         var expired = _provider.CreateToken(scope: "hvo:sky:read hvo:sky:write", expirationSeconds: -30);
 
@@ -255,6 +256,9 @@ public sealed class CameraAgentOperationsJwtRoutePolicyTests : IAsyncDisposable
             Assert.AreEqual(StatusCodes.Status403Forbidden,
                 (await ExecuteAsync(entry, noScope).ConfigureAwait(false)).StatusCode,
                 $"{entry.Name} with unscoped non-admin JWT");
+            Assert.AreEqual(StatusCodes.Status403Forbidden,
+                (await ExecuteAsync(entry, viewer).ConfigureAwait(false)).StatusCode,
+                $"{entry.Name} with unscoped Viewer JWT");
             Assert.AreEqual(StatusCodes.Status401Unauthorized,
                 (await ExecuteAsync(entry, bearerToken: null).ConfigureAwait(false)).StatusCode,
                 $"{entry.Name} without credentials");
@@ -316,17 +320,22 @@ public sealed class CameraAgentOperationsJwtRoutePolicyTests : IAsyncDisposable
             string? scope = null,
             bool isAdmin = false,
             string? audience = null,
-            int expirationSeconds = 180)
+            int expirationSeconds = 180,
+            bool isViewer = false)
         {
             var now = DateTime.UtcNow;
             var claims = new List<Claim>
             {
-                new("sub", "unit-service-account"),
-                new("roles", "Viewer")
+                new("sub", "unit-service-account")
             };
             if (scope is not null)
             {
                 claims.Add(new Claim("scope", scope));
+            }
+
+            if (isViewer)
+            {
+                claims.Add(new Claim("roles", "Viewer"));
             }
 
             if (isAdmin)

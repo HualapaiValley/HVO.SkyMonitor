@@ -10,7 +10,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void MaterializerPanelAnchorsAreDistinctFromSceneAndSuffixRepeatedNodes()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "SceneStylePresentationLayerV1", null);
         var source = service.RevisionDetail!.Pipeline.Steps[0];
         service.StepAliases = ["SceneStylePresentationLayerV1", "PresentationMaterializer"];
@@ -39,7 +39,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void MaterializerPanelDistinguishesManifestDefaultsAndExplicitSelectionAndSavesDraftOnly()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{ "useRichFrameFacts":true, "outputVariant":"saved", "basePreviewVariant":"base", "future":1e+02 }""";
         var service = Configure(context, "PresentationMaterializer", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -65,7 +65,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("{ \"EnabledLayerKinds\" : [ \"corner-annotations\", \"cloud-mask\" ], \"future\":1e+02 }")]
     public void MaterializerRestoredSelectionKeepsNoOpIdentity(string? source)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "PresentationMaterializer", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         const string id = "#node-options-0-enabledLayerKinds";
@@ -86,7 +86,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void MaterializerAliasCollisionInvalidatesPreviewAndDefaultActionRepairsNull()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "PresentationMaterializer", """{"enabledLayerKinds":null,"future":1e+02}""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         const string id = "#node-options-0-enabledLayerKinds";
@@ -111,7 +111,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void DeniedMaterializerSaveKeepsSourceAndActivationUnchanged()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{"enabledLayerKinds":["environment"]}""";
         var service = Configure(context, "PresentationMaterializer", source);
         service.Create = _ => OperatorUiResult<ProcessingGraphRevisionState>.Failure(OperatorUiResultKind.Unauthorized, "Denied");

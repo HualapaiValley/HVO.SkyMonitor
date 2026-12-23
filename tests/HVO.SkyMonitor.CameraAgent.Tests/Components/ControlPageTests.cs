@@ -14,9 +14,21 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed partial class ControlPageTests
 {
     [TestMethod]
+    public void ViewerCanReadControlWithoutLifecycleActions()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        var (operations, _, _) = Configure(context);
+        operations.OperationsHandler = _ => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture("Running", 7)));
+        var cut = context.Render<ControlPage>();
+        cut.WaitForElement("#control-refresh");
+        Assert.IsEmpty(cut.FindAll("#control-capture, #control-override, #control-acquire, #control-drain, #control-lifecycle-cancel"));
+    }
+
+    [TestMethod]
     public void Pause_SendsTheTrimmedReasonAndShowsTheReceipt()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         var state = "Running";
         long? sentVersion = null;
@@ -59,7 +71,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Paused_OffersResumeWithoutAReason()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture("Paused", 8)));
@@ -90,7 +102,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void FailedAttempt_KeepsTheKeyUntilTheReasonChanges()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         var keys = new List<string>();
         operations.CaptureHandler = (_, _, key, _) =>
@@ -125,7 +137,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Conflict_WhileStillRunning_RearmsWithTheNewVersionAndKey()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         var reads = 0;
         operations.OperationsHandler = _ => ValueTask.FromResult(
@@ -162,7 +174,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Conflict_WhenAlreadyPaused_ClosesWithoutSendingAgain()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         var reads = 0;
         operations.OperationsHandler = _ => ValueTask.FromResult(
@@ -193,7 +205,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void OverLongReason_IsRefusedBeforeSending()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         var cut = context.Render<ControlPage>();
         cut.WaitForAssertion(() => Assert.IsFalse(cut.Find("#control-capture").HasAttribute("disabled")));
@@ -211,7 +223,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void ClosingTheDialog_DiscardsTheIdempotencyKey()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         var keys = new List<string>();
         operations.CaptureHandler = (_, _, key, _) =>
@@ -241,7 +253,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void UnreadableState_DisablesPauseAndSaysWhy()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentOperationsView>.Failure(
             OperatorUiResultKind.Unavailable, "The operations summary is unavailable."));
@@ -262,7 +274,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void PauseRequested_ShowsPausingAndDisablesTheButton()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture("PauseRequested", 8)));
@@ -282,7 +294,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Restart_OnASupervisedHost_ConfirmsAndShowsTheRestartingBanner()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, _, rig) = Configure(context);
         rig.Setup(service => service.RequestRestartAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<CameraAgentRestartDisposition>.Success(CameraAgentRestartDisposition.Scheduled));
@@ -307,7 +319,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Restart_ThatTheHostRefuses_StaysOpenWithTheReason()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, _, rig) = Configure(context);
         rig.Setup(service => service.RequestRestartAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<CameraAgentRestartDisposition>.Success(CameraAgentRestartDisposition.Unsupervised));
@@ -327,7 +339,7 @@ public sealed partial class ControlPageTests
     [DataRow(true, false, "Restart", "Operations change rights are required to restart CameraAgent.")]
     public void Restart_Unavailable_IsDisabledWithTheReason(bool supervised, bool canRequest, string label, string reason)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, _, rig) = Configure(context);
         rig.Setup(service => service.GetRestartStatusAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<CameraAgentRestartStatus>.Success(new(supervised, canRequest, false)));
@@ -346,7 +358,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Restart_StatusUnreadable_IsDisabledWithTheReason()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, _, rig) = Configure(context);
         rig.Setup(service => service.GetRestartStatusAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<CameraAgentRestartStatus>.Failure(OperatorUiResultKind.Unavailable, "Unavailable."));
@@ -364,7 +376,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Receipts_ShowActorsReasonsAndWindowsInPlainWords()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         var limit = 0;
         var now = OperatorUiTestData.Now;
@@ -410,13 +422,13 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Receipts_EmptyAndUnavailable_SayWhichItIs()
     {
-        using var empty = new BunitContext();
+        using var empty = OperatorUiTestData.CreateContext();
         Configure(empty);
         var emptyCut = empty.Render<ControlPage>();
         emptyCut.WaitForAssertion(() => Assert.AreEqual(
             "No pause, resume or schedule override has been recorded on this agent yet.", emptyCut.Find(".control-empty").TextContent));
 
-        using var failed = new BunitContext();
+        using var failed = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(failed);
         system.ReceiptsHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<IReadOnlyList<SystemControlReceipt>>.Failure(
             OperatorUiResultKind.Unavailable, "Control receipts could not be read."));
@@ -434,7 +446,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Unauthorized_OnRefresh_ClearsTheStateAndLeaves()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         system.ReceiptsHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<IReadOnlyList<SystemControlReceipt>>.Success(
         [
@@ -460,7 +472,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Unauthorized_OnConfirm_ClosesTheDialogAndLeaves()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, _, _) = Configure(context);
         operations.CaptureHandler = (_, _, _, _) => Task.FromResult(
             OperatorUiResult<OperatorCommandReceipt>.Failure(OperatorUiResultKind.Unauthorized, "Denied."));
@@ -481,7 +493,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void OtherControls_LinkToTheirOwnPagesOrSayWhyTheyAreUnavailable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<ControlPage>();
@@ -501,7 +513,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void Refresh_ReadsTheClockAgainWithTheRestOfThePage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var time = new TestTimeSyncUiService();
         context.Services.AddSingleton<ICameraAgentTimeSyncUiService>(time);

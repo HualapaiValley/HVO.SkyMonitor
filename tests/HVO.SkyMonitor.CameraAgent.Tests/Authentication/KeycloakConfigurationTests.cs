@@ -29,6 +29,7 @@ public sealed class KeycloakConfigurationTests
     public void DisabledAndIndependentApiConfigurations()
     {
         var disabled = OidcSettings.Load(Configuration());
+        Assert.AreEqual("Viewer", disabled.ViewerRole);
         Assert.IsFalse(disabled.BrowserEnabled);
         Assert.IsFalse(disabled.ApiEnabled);
 
@@ -47,6 +48,10 @@ public sealed class KeycloakConfigurationTests
     [DataRow("Oidc:NameClaimType", "roles")]
     [DataRow("Oidc:RoleClaimType", "sub")]
     [DataRow("Oidc:ApiAudience", "hvo-skymonitor")]
+    [DataRow("Oidc:ViewerRole", "read only")]
+    [DataRow("Oidc:ViewerRole", "Viewer\u0001")]
+    [DataRow("Oidc:ViewerRole", "Admin")]
+    [DataRow("Oidc:ViewerRole", "ADMIN")]
     public void InvalidEnabledSettingsAreRejected(string key, string value)
     {
         var settings = new Dictionary<string, string?>
@@ -57,6 +62,17 @@ public sealed class KeycloakConfigurationTests
         };
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
         Assert.ThrowsExactly<InvalidOperationException>(() => OidcSettings.Load(configuration));
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow(" ")]
+    [DataRow("SkyObserver")]
+    public void ViewerRoleAcceptsBlankOrCustomIdentifier(string value)
+    {
+        var settings = OidcSettings.Load(Configuration(("Oidc:Authority", "https://example.invalid/hvo"),
+            ("Oidc:ClientId", "hvo-skymonitor"), ("Oidc:ViewerRole", value)));
+        Assert.AreEqual(value, settings.ViewerRole);
     }
 
     [TestMethod]

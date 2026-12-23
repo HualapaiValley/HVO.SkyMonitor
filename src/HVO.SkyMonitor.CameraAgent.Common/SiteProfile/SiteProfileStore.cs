@@ -15,6 +15,9 @@ public interface ISiteProfileStore
     /// <summary>The current profile and the settings file version a save must name.</summary>
     ValueTask<SiteProfileState> GetAsync(CancellationToken cancellationToken);
 
+    /// <summary>Reads the profile without migrating persisted settings.</summary>
+    ValueTask<SiteProfileState> ReadAsync(CancellationToken cancellationToken) => GetAsync(cancellationToken);
+
     /// <summary>Replaces the whole profile when <see cref="SiteProfileRequest.ExpectedVersion"/> is current.</summary>
     ValueTask<SiteProfileResult> ApplyAsync(SiteProfileRequest request, CancellationToken cancellationToken);
 }
@@ -52,6 +55,25 @@ public sealed class SettingsFileSiteProfileStore(
         }
         await EnsureMigratedAsync(settingsFile, cancellationToken).ConfigureAwait(false);
         return Project(await settingsFile.ReadAsync(cancellationToken).ConfigureAwait(false));
+    }
+
+    public async ValueTask<SiteProfileState> ReadAsync(CancellationToken cancellationToken)
+    {
+        if (settingsFile is null)
+        {
+            return Unavailable();
+        }
+
+        var snapshot = await settingsFile.ReadAsync(cancellationToken).ConfigureAwait(false);
+        var state = Project(snapshot);
+        if (!_migrated && snapshot.Problem is null && !snapshot.HasSection(SectionKey) &&
+            ReadLegacyRecord(LegacyRecordPath()) is { } legacy)
+        {
+            var name = legacy.CameraName ?? state.EffectiveCameraName;
+            return state with { Profile = legacy with { CameraName = name }, EffectiveCameraName = name };
+        }
+
+        return state;
     }
 
     public async ValueTask<SiteProfileResult> ApplyAsync(

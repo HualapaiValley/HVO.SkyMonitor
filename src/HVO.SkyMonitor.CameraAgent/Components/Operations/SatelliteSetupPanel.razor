@@ -8,12 +8,14 @@
             var definition = CameraAgentSettingsCatalogue.Find(group.Group + ".enabled")!;
             var state = group.Settings.Single(setting => setting.Key == definition.Key);
             <div id="@(group.Group + "-switch")" class="feature-switch">
-                <label class="ops-field" for="@(group.Group + "-enabled")">@definition.Title
-                    <select id="@(group.Group + "-enabled")" value="@(state.PendingValue?.GetString() ?? state.Value?.GetString())"
-                            disabled="@(_busy || !group.CanWrite || !state.CanWrite)" @onchange="args => SaveAsync(group, args.Value?.ToString() ?? string.Empty)">
-                        @foreach (var choice in definition.AllowedValues!) { <option value="@choice.Value">@choice.Label</option> }
-                    </select>
-                </label>
+                <OperationsEdit>
+                    <label class="ops-field" for="@(group.Group + "-enabled")">@definition.Title
+                        <select id="@(group.Group + "-enabled")" value="@(state.PendingValue?.GetString() ?? state.Value?.GetString())"
+                                disabled="@(_busy || !group.CanWrite || !state.CanWrite)" @onchange="args => SaveAsync(group, args.Value?.ToString() ?? string.Empty)">
+                            @foreach (var choice in definition.AllowedValues!) { <option value="@choice.Value">@choice.Label</option> }
+                        </select>
+                    </label>
+                </OperationsEdit>
                 <p>@definition.Description</p>
                 <p>In effect: @definition.LabelOf(state.Value?.GetString() ?? "false"). Source: @state.Source.
                     @(definition.AppliesAfterRestart ? "Applies after a restart." : "Applies immediately.")

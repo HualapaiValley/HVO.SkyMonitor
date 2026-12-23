@@ -642,7 +642,7 @@ public sealed class FocusPageTests
 
     private static BunitContext CreateContext(FakeFocusService service, out ManualTimeProvider time, bool focuserRegistered = false)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         context.JSInterop.SetupModule("./Components/Pages/FocusPage.razor.js").SetupVoid("bindPicker", _ => true).SetVoidResult();
         time = new ManualTimeProvider();
         context.Services.AddSingleton<ICameraAgentFocusUiService>(service);

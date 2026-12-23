@@ -44,8 +44,9 @@ internal sealed class CameraAgentNotificationsUiService(
         Justification = "UI service logs only sanitized exception type and returns fixed operator-facing errors.")]
     public async ValueTask<OperatorUiResult<NotificationsPageView>> GetAsync(CancellationToken cancellationToken)
     {
-        if (await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
-                .ConfigureAwait(false) is null)
+        var user = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
+            .ConfigureAwait(false);
+        if (user is null)
         {
             return OperatorUiResult<NotificationsPageView>.Failure(
                 OperatorUiResultKind.Unauthorized, "You are not authorized to view operator notifications.");
@@ -53,9 +54,13 @@ internal sealed class CameraAgentNotificationsUiService(
 
         try
         {
-            var canMutate = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
-                .ConfigureAwait(false) is not null;
+            var canMutate = (await authorizationService.AuthorizeAsync(user, resource: null,
+                CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false)).Succeeded;
             var configuration = await notificationService.GetConfigurationAsync(cancellationToken).ConfigureAwait(false);
+            if (!canMutate)
+            {
+                configuration = CameraAgentNotificationReadProjection.ForReader(configuration);
+            }
             var status = notificationService.GetStatus();
             return OperatorUiResult<NotificationsPageView>.Success(new NotificationsPageView(configuration, status, canMutate));
         }

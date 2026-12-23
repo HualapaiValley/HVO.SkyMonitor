@@ -19,6 +19,17 @@ public sealed class ReplayExecutionPageTests
         ["upload", "publish", "promote", "set as current", "preference"];
 
     [TestMethod]
+    public void ViewerCanReadReplayProgressWithoutCancellingIt()
+    {
+        using var context = Configure(new ReplayUiService(
+            ReplayUiTestData.Execution("Running", terminal: false, withNodes: true)), out _, canMutate: false);
+
+        var cut = Render(context);
+        cut.WaitForAssertion(() => Assert.Contains("preview-node", cut.Markup));
+        Assert.IsEmpty(cut.FindAll("#replay-cancel-trigger, dialog"));
+    }
+
+    [TestMethod]
     public void Render_ShowsProgressAttemptsNodeStateAndTheSourceCaptureLink()
     {
         using var context = Configure(new ReplayUiService(
@@ -225,9 +236,9 @@ public sealed class ReplayExecutionPageTests
         => context.Render<ReplayExecutionPage>(parameters =>
             parameters.Add(page => page.ExecutionId, ReplayUiTestData.ExecutionId));
 
-    private static BunitContext Configure(ReplayUiService service, out ReplayUiService configured)
+    private static BunitContext Configure(ReplayUiService service, out ReplayUiService configured, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentReplayUiService>(service);
         context.Services.AddSingleton(TimeProvider.System);

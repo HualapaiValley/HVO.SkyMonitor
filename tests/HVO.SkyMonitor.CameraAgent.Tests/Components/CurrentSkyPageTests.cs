@@ -17,7 +17,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void ExpiredStagesExplainPolicyOnCurrentSkySelectorAndArchiveCard()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var current = OperatorUiTestData.CurrentImage();
         var expired = new CameraAgentPresentationSlot(CameraAgentPresentationStage.Raw, "Raw",
@@ -45,7 +45,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("PreviewBoundsExceeded", "The preview exceeds safe display limits")]
     public void ArchiveCardPrioritizesUnexpectedFailuresOverPolicyExpiry(string reason, string title)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         CameraAgentPresentationSlot[] stages =
         [
@@ -63,9 +63,22 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
+    public void ViewerCanReadCurrentSkyWithoutOverlayMutations()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        Configure(context);
+        var cut = context.Render<CurrentSkyPage>();
+
+        cut.WaitForAssertion(() => Assert.Contains("Current Sky", cut.Find("h1").TextContent, StringComparison.OrdinalIgnoreCase));
+        Assert.IsEmpty(cut.FindAll("a[href*='/operations/pipeline/graphs/new'], .save-centered-selection, .sky-layer-save"));
+        Assert.DoesNotContain("Save personal view selection", cut.Markup);
+        Assert.DoesNotContain("Download selected stack", cut.Markup);
+    }
+
+    [TestMethod]
     public void ConstellationSettingsLinkTargetsTheActiveGraphOverlaySection()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var cut = context.Render<CurrentSkyPage>();
         Assert.IsNotNull(cut.Find("a[href='/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay']"));
@@ -81,7 +94,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("Unavailable", "Historical location unavailable")]
     public void SiteFactsShowCapturedCoordinatesAndVersionOrExplicitAbsence(string availability, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var capture = OperatorUiTestData.Capture();
         var location = availability == "Available"
@@ -121,7 +134,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("denied", "")]
     public void TransientCardUsesOnlyTheDisplayedCapturesRetainedOutcome(string scenario, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.TransientHandler = (id, _) =>
         {
@@ -160,7 +173,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task AnOptionalTransientReadDoesNotDelayTheImageAndDisposalDiscardsItsResult()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentCaptureTransientView>>(TaskCreationOptions.RunContinuationsAsynchronously);
         service.TransientHandler = (_, _) => new(pending.Task);
@@ -181,7 +194,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("denied")]
     public void SourceTimingUsesTheExactWindowAndAuthorizationDenialClearsTheImage(string outcome)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var (lineage, product, captures) = Gallery.CameraAgentCombinedSpanProjectorTests.CreateWindow();
         context.JSInterop.SetupModule("./Components/Presentation/RetainedPreviewImage.razor.js")
@@ -217,7 +230,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("timeout")]
     public async Task FullScreenPinsTheExactBaseUntilLateLayerReadIsAppliedOnClose(string outcome)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         var completed = new TaskCompletionSource<OperatorUiResult<CameraAgentLayeredPresentation>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -248,7 +261,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task AuthorizationRevocationDuringFullScreenIsNotDeferred()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         var completed = new TaskCompletionSource<OperatorUiResult<CameraAgentLayeredPresentation>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -270,7 +283,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task BrowserRejectingFullScreenRestoresRefreshAndReportsTheFailure()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var reads = 0;
         service.CurrentSkyHandler = _ =>
@@ -292,7 +305,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CurrentImageLeadsWithIndependentFreshnessAndSystemState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(
             OperatorUiTestData.CurrentImage(
@@ -315,7 +328,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CurrentSkyPresentsDurableFactsObservingNightAndCombinedLineage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var capture = OperatorUiTestData.Capture();
         var combinedId = Guid.Parse("00000000-0000-0000-0000-000000000103");
@@ -370,7 +383,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void AvailableStageCanBeSelectedAndUnavailableStageCannot()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var cut = context.Render<CurrentSkyPage>();
 
@@ -398,7 +411,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void RefreshFailurePreservesLastSuccessfulImage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var read = 0;
         service.CurrentImageHandler = _ => ValueTask.FromResult(Interlocked.Increment(ref read) == 1
@@ -420,7 +433,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task FullResolutionLayersToggleAndSaveWithoutChangingSelectedStage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         var captureId = OperatorUiTestData.CurrentImage().DisplayCapture!.CaptureId;
@@ -480,7 +493,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task GroupedProjectionLayersCountAndRestoreDefaultsWithoutClaimingMeasurements()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentLayeredPresentation>.Success(
@@ -512,7 +525,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void RecordedLineageUsesArtifactIdsAndDoesNotInventMissingIntegration()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var capture = OperatorUiTestData.Capture();
         var source = Guid.Parse("00000000-0000-0000-0000-000000000101");
@@ -542,7 +555,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void WithoutRetainedLayersGroupsRemainVisibleButUnselectable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var cut = context.Render<CurrentSkyPage>();
         cut.WaitForElement(".scene-panel");
@@ -560,7 +573,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task UnverifiedOrMismatchedLayerPreviewFallsBackAndRetriesOnlyOnManualRefresh()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) => ValueTask.FromResult(
@@ -599,7 +612,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task LayerPreviewLoadFailureUsesStandardImageUntilManualRefresh()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) => ValueTask.FromResult(
@@ -616,7 +629,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task OptionalLayerFailureRetriesSameCaptureOnRefreshWithoutResettingSelection()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         var reads = 0;
@@ -644,7 +657,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task PendingLayerReadIsNotDuplicatedAndAuthorizationRevocationStopsRetries()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentLayeredPresentation>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var reads = 0;
@@ -669,7 +682,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task ProcessedLayersPendingThenUnavailableThenLateSuccessNeverShowAnnotatedArtifact()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var presentation = WithStructuredBase();
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(presentation));
@@ -703,7 +716,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void ProcessedBaseMissingFailsOpenRatherThanShowingAnnotatedArtifact()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var presentation = WithStructuredBase() with
         {
@@ -747,7 +760,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow(false)]
     public async Task LiveMeanAndPendingProcessedShareRetainedDerivativeWhileDownloadStaysLinear(bool advertisedLayers)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(
             WithRetainedCombinedDerivative() with { StructuredLayersAvailable = advertisedLayers }));
@@ -787,7 +800,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow(false)]
     public async Task LoadedProcessedWithAllOverlaysOffDescribesActualDerivativeAndDownloadsLinearSource(bool advertisedLayers)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var presentation = WithRetainedCombinedDerivative() with { StructuredLayersAvailable = advertisedLayers };
         var combined = presentation.Stages.Single(static slot => slot.Stage == CameraAgentPresentationStage.Combined);
@@ -829,7 +842,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task RawComparisonUsesOwnArtifactUrlAndExplicitReferencePolicy()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var source = WithRetainedCombinedDerivative();
         var reference = source.Stages.Single(static slot => slot.Stage == CameraAgentPresentationStage.Combined).DisplayArtifactId!.Value;
@@ -860,7 +873,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("unresolved")]
     public void LayerManifestMustMatchResolvedCombinedDerivativeBeforeShowingLayers(string scenario)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var presentation = WithRetainedCombinedDerivative();
         var combined = presentation.Stages.Single(static slot => slot.Stage == CameraAgentPresentationStage.Combined);
@@ -901,7 +914,7 @@ public sealed partial class CurrentSkyPageTests
         bool advertisedLayers, bool notRetained, bool showsAnnotated)
     {
         var terminalKind = notRetained ? OperatorUiResultKind.NotFound : OperatorUiResultKind.Unavailable;
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var presentation = WithStructuredBase() with { StructuredLayersAvailable = advertisedLayers };
         var annotated = presentation.Stages.Single(static slot => slot.Stage == CameraAgentPresentationStage.Annotated);
@@ -938,7 +951,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow(true)]
     public async Task FreshProcessedWithoutQualifiedDerivativeUsesOwnCombinedUntilConfirmedLayerAbsence(bool notRetained)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var source = WithStructuredBase();
         var combined = source.Stages.Single(static slot => slot.Stage == CameraAgentPresentationStage.Combined);
@@ -996,7 +1009,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow(HVO.SkyMonitor.AgentCore.CameraPixelFormat.Rgb24, true)]
     public void EightBitStageLabelsDescribeEncodingNotNormalization(HVO.SkyMonitor.AgentCore.CameraPixelFormat format, bool comparison)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var projector = new CameraAgentCapturePresentationProjector(Microsoft.Extensions.Options.Options.Create(
             new HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions()));
@@ -1022,7 +1035,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task SameCaptureReferenceOutageRequiresNewBindAndPreservesAllLayersOff()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var original = WithStructuredBase();
         var current = original;
@@ -1082,7 +1095,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task LayerSelectionSurvivesPollingAndANewCapture()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var first = WithStructuredBase();
         var secondId = Guid.Parse("00000000-0000-0000-0000-000000000021");
@@ -1113,7 +1126,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task CaptureChangeDiscardsStaleLayerReadAndPendingSave()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var first = WithStructuredBase();
         var secondId = Guid.Parse("00000000-0000-0000-0000-000000000021");
@@ -1154,7 +1167,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task StaleJsBindCannotEnableNewCaptureControls()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var first = WithStructuredBase();
         var secondId = Guid.Parse("00000000-0000-0000-0000-000000000021");
@@ -1178,7 +1191,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task SaveExceptionsAndCancellationShowSanitizedRetryableError()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) => ValueTask.FromResult(
@@ -1208,7 +1221,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void EmptyProjectionExplainsMissingImageWhileReportingSystemState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(
             new CameraAgentCurrentImagePresentation(
@@ -1241,7 +1254,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void FullScreenControlPromotesTheSameFigureWithoutASecondViewer()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         Configure(context);
         var cut = context.Render<CurrentSkyPage>();
@@ -1257,7 +1270,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void SameSourcePreviewFailureRetriesAfterProjectionRefreshAndPreservesDetails()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var first = OperatorUiTestData.CurrentImage();
         var read = 0;
@@ -1281,7 +1294,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void LatestCaptureFactsAndDetailsRemainWhenNoImageCanBeDisplayed()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var projection = WithoutDisplayImage(OperatorUiTestData.CurrentImage());
         service.CurrentImageHandler = _ => ValueTask.FromResult(
@@ -1300,7 +1313,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void RefreshWithoutDisplayImageRemovesFullScreenControl()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var first = OperatorUiTestData.CurrentImage();
@@ -1318,7 +1331,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task DisposalCancelsPendingProjectionRead()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         service.CurrentImageHandler = async token =>
@@ -1338,7 +1351,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task DisposalDuringInitialProjection_DoesNotStartPollingAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var clock = new ManualTimeProvider(OperatorUiTestData.Now);
         context.Services.AddSingleton<TimeProvider>(clock);
@@ -1378,7 +1391,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("source")]
     public async Task LateLineageResponsesCannotStartMoreSourceReadsAfterRevocation(string pendingStage)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var (lineage, product, captures) = Gallery.CameraAgentCombinedSpanProjectorTests.CreateWindow();
         var endpoint = captures[^1];
@@ -1430,7 +1443,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void SynchronousRunLinkDenialClearsContentAndPreventsTransientDispatch()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var graph = (ProcessingExecutionPagesTests.GraphUiService)context.Services.GetRequiredService<ICameraAgentProcessingGraphUiService>();
         graph.LiveRunResult = OperatorUiResult<CameraAgentLiveRunLink>.Failure(OperatorUiResultKind.Unauthorized, "revoked");
@@ -1452,7 +1465,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task ARefreshCompletedAfterOptionalAuthorizationRevocationCannotRestoreProtectedContent()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var refreshResult = new TaskCompletionSource<OperatorUiResult<CameraAgentCurrentSkyView>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var transientResult = new TaskCompletionSource<OperatorUiResult<CameraAgentCaptureTransientView>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1488,7 +1501,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task PendingRefreshRevokesContentAndRedirectsOnlyWhileLive(bool stop)
     {
         using var stopping = new CancellationTokenSource();
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var lifetime = new Mock<IHostApplicationLifetime>();
         lifetime.SetupGet(host => host.ApplicationStopping).Returns(stopping.Token);
@@ -1516,7 +1529,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void RefreshReportsBusyStateAndNavigatesOnAuthorizationRevocation()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var reads = 0;
         service.CurrentImageHandler = _ => ValueTask.FromResult(Interlocked.Increment(ref reads) == 1

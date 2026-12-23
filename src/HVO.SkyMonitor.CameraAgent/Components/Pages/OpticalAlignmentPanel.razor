@@ -17,17 +17,19 @@
             </ul>
         </details>
     }
-    <form @onsubmit="FitAsync" @onsubmit:preventDefault>
-        <div class="optical-inputs">
-            <label>Training capture IDs<textarea rows="3" maxlength="400" @bind="_training" disabled="@Busy"></textarea><small>Three to eight IDs, separated by spaces or new lines.</small></label>
-            <label>Held-out capture IDs<textarea rows="3" maxlength="200" @bind="_validation" disabled="@Busy"></textarea><small>One to four different IDs to verify the candidate on images it did not fit.</small></label>
-        </div>
-        <label><input type="checkbox" @bind="_fitDistortion" disabled="@Busy" /> Fit radial distortion</label>
-        <div class="optical-actions">
-            <button class="button primary" type="submit" disabled="@(Busy || RigChangePending)">Fit selected captures</button>
-            @if (Busy) { <button type="button" class="button secondary" @onclick="CancelAsync">Cancel</button> }
-        </div>
-    </form>
+    <OperationsEdit>
+        <form @onsubmit="FitAsync" @onsubmit:preventDefault>
+            <div class="optical-inputs">
+                <label>Training capture IDs<textarea rows="3" maxlength="400" @bind="_training" disabled="@Busy"></textarea><small>Three to eight IDs, separated by spaces or new lines.</small></label>
+                <label>Held-out capture IDs<textarea rows="3" maxlength="200" @bind="_validation" disabled="@Busy"></textarea><small>One to four different IDs to verify the candidate on images it did not fit.</small></label>
+            </div>
+            <label><input type="checkbox" @bind="_fitDistortion" disabled="@Busy" /> Fit radial distortion</label>
+            <div class="optical-actions">
+                <button class="button primary" type="submit" disabled="@(Busy || RigChangePending)">Fit selected captures</button>
+                @if (Busy) { <button type="button" class="button secondary" @onclick="CancelAsync">Cancel</button> }
+            </div>
+        </form>
+    </OperationsEdit>
     @if (RigChangePending) { <p>Resolve the staged rig change before fitting.</p> }
     @if (_message is not null) { <p role="status">@_message</p> }
     @if (_proposal is { } proposal)
@@ -71,9 +73,11 @@
         {
             <p>@guidance</p>
         }
-        <div class="optical-actions">
-            <button class="button primary" type="button" @onclick="() => DecideAsync(true)" disabled="@(Busy || RigChangePending || !proposal.Review.CanAccept)">Accept as rig draft</button>
-            <button class="button secondary" type="button" @onclick="() => DecideAsync(false)" disabled="@Busy">Reject proposal</button>
-        </div>
+        <OperationsEdit>
+            <div class="optical-actions">
+                <button class="button primary" type="button" @onclick="() => DecideAsync(true)" disabled="@(Busy || RigChangePending || !proposal.Review.CanAccept)">Accept as rig draft</button>
+                <button class="button secondary" type="button" @onclick="() => DecideAsync(false)" disabled="@Busy">Reject proposal</button>
+            </div>
+        </OperationsEdit>
     }
 </section>

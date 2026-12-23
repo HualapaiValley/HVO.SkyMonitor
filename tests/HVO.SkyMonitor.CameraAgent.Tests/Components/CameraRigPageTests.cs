@@ -27,6 +27,16 @@ public sealed class CameraRigPageTests
     private static readonly string[] SkyLightingSubmissionFields = ["module", "sensor", "readout", "illuminationMode"];
 
     [TestMethod]
+    public void ViewerCanReadRigAndOpticsWithoutEditors()
+    {
+        var service = new FakeRigService { VirtualOnly = true };
+        using var context = CreateContext(service, canMutate: false);
+        var cut = context.Render<CameraRigPage>();
+        cut.WaitForElement("#rig-optical-alignment");
+        Assert.IsEmpty(cut.FindAll("#rig-edit-active, #rig-add-zwo, #rig-stage, #horizon-installation, #rig-optical-alignment form"));
+    }
+
+    [TestMethod]
     public void FreshVirtualSkyInventory_CreatesStarterAndOpensTypedCameraEditor()
     {
         var service = new FakeRigService { VirtualOnly = true };
@@ -1168,9 +1178,9 @@ public sealed class CameraRigPageTests
         Assert.AreEqual("mount-v1", cut.Find("#rig-mount-select").GetAttribute("value"));
     }
 
-    private static BunitContext CreateContext(FakeRigService service)
+    private static BunitContext CreateContext(FakeRigService service, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         var module = context.JSInterop.SetupModule("./Components/Pages/CameraRigPage.razor.js");
         module.SetupVoid("showModal", _ => true).SetVoidResult();
         module.SetupVoid("focusById", _ => true).SetVoidResult();

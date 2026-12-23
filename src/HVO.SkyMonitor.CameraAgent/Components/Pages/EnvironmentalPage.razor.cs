@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using System.Globalization;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
 using HVO.SkyMonitor.CameraAgent.Services;
@@ -59,6 +60,8 @@ public sealed partial class EnvironmentalPage : SiteTimeComponent, IAsyncDisposa
     private IJSObjectReference? _module;
     private ElementReference _dialogElement;
 
+    [Inject] private IServiceProvider Services { get; set; } = default!;
+
     [Inject] internal ICameraAgentEnvironmentalUiService EnvironmentalService { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
     [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
@@ -93,7 +96,8 @@ public sealed partial class EnvironmentalPage : SiteTimeComponent, IAsyncDisposa
     protected override async Task OnInitializedAsync()
     {
         await LoadAsync();
-        if (string.Equals(Action, "acquire", StringComparison.Ordinal) && !_disposed)
+        if (string.Equals(Action, "acquire", StringComparison.Ordinal) && !_disposed &&
+            await OperationsEdit.CanEditAsync(Services).ConfigureAwait(true) && !_disposed)
         {
             OpenAcquireDialog();
         }

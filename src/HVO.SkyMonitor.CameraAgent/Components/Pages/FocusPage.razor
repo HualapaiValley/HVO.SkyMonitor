@@ -14,13 +14,15 @@
 <OperationsPageHeading Eyebrow="@Section.Eyebrow" Title="@Section.Label" HeadingId="focus-heading" Description="@Section.Description">
     <Actions>
         <a class="button secondary" href="/">Current sky</a>
-        @if (CanDiscard)
-        {
-            <button type="button" id="focus-discard" class="button secondary" disabled="@Busy" @onclick="DiscardAsync">Discard</button>
-        }
-        <button type="button" id="focus-start" class="button primary" disabled="@(!PrimaryEnabled)"
-                aria-describedby="@(PrimaryEnabled ? null : "focus-unavailable-reason")" title="@(PrimaryEnabled ? null : ControlReason)"
-                @onclick="PrimaryAsync">@PrimaryLabel</button>
+        <OperationsEdit>
+            @if (CanDiscard)
+            {
+                <button type="button" id="focus-discard" class="button secondary" disabled="@Busy" @onclick="DiscardAsync">Discard</button>
+            }
+            <button type="button" id="focus-start" class="button primary" disabled="@(!PrimaryEnabled)"
+                    aria-describedby="@(PrimaryEnabled ? null : "focus-unavailable-reason")" title="@(PrimaryEnabled ? null : ControlReason)"
+                    @onclick="PrimaryAsync">@PrimaryLabel</button>
+        </OperationsEdit>
     </Actions>
 </OperationsPageHeading>
 
@@ -31,20 +33,22 @@
         <p role="status">@(motor.State.Connected ? motor.State.Stalled ? "Stalled" : motor.State.IsMoving ? $"Moving to {motor.State.TargetPosition}" : "Connected" : "Disconnected")
             · Position @motor.State.Position steps · Limits @motor.Limits.MinimumPosition–@motor.Limits.MaximumPosition
             · Backlash @motor.Limits.BacklashSteps steps · @(motor.State.TemperatureCelsius is { } temp ? $"{temp.ToString("G", Culture)} °C" : "Temperature unavailable")</p>
-        <fieldset disabled="@(!CanRunMotor)">
-            <legend>Position and sweep</legend>
-            <label>Target (steps) <input id="motor-target" type="number" min="@motor.Limits.MinimumPosition" max="@motor.Limits.MaximumPosition" @bind="_motorTarget" /></label>
-            <button type="button" class="button secondary" id="motor-move" disabled="@(_motorTarget < motor.Limits.MinimumPosition || _motorTarget > motor.Limits.MaximumPosition)"
-                    @onclick="() => StartMotorAsync(new(AbsolutePosition: _motorTarget))">Move to target</button>
-            <label>Step size <input id="motor-step-size" type="number" min="1" max="@(motor.Limits.MaximumPosition - motor.Limits.MinimumPosition)" @bind="_stepSize" /></label>
-            <button type="button" class="button secondary" id="motor-in" disabled="@(_stepSize <= 0 || (long)motor.State.Position - _stepSize < motor.Limits.MinimumPosition)"
-                    @onclick="() => StartMotorAsync(new(RelativeSteps: -_stepSize))">Step in</button>
-            <button type="button" class="button secondary" id="motor-out" disabled="@(_stepSize <= 0 || (long)motor.State.Position + _stepSize > motor.Limits.MaximumPosition)"
-                    @onclick="() => StartMotorAsync(new(RelativeSteps: _stepSize))">Step out</button>
-            <button type="button" class="button primary" id="motor-sweep"
-                    disabled="@(_stepSize <= 0 || 4L * _stepSize + motor.Limits.BacklashSteps > motor.Limits.MaximumPosition - motor.Limits.MinimumPosition)"
-                    @onclick="() => StartMotorAsync(new(SweepSpacing: _stepSize))">Run autofocus</button>
-        </fieldset>
+        <OperationsEdit>
+            <fieldset disabled="@(!CanRunMotor)">
+                <legend>Position and sweep</legend>
+                <label>Target (steps) <input id="motor-target" type="number" min="@motor.Limits.MinimumPosition" max="@motor.Limits.MaximumPosition" @bind="_motorTarget" /></label>
+                <button type="button" class="button secondary" id="motor-move" disabled="@(_motorTarget < motor.Limits.MinimumPosition || _motorTarget > motor.Limits.MaximumPosition)"
+                        @onclick="() => StartMotorAsync(new(AbsolutePosition: _motorTarget))">Move to target</button>
+                <label>Step size <input id="motor-step-size" type="number" min="1" max="@(motor.Limits.MaximumPosition - motor.Limits.MinimumPosition)" @bind="_stepSize" /></label>
+                <button type="button" class="button secondary" id="motor-in" disabled="@(_stepSize <= 0 || (long)motor.State.Position - _stepSize < motor.Limits.MinimumPosition)"
+                        @onclick="() => StartMotorAsync(new(RelativeSteps: -_stepSize))">Step in</button>
+                <button type="button" class="button secondary" id="motor-out" disabled="@(_stepSize <= 0 || (long)motor.State.Position + _stepSize > motor.Limits.MaximumPosition)"
+                        @onclick="() => StartMotorAsync(new(RelativeSteps: _stepSize))">Step out</button>
+                <button type="button" class="button primary" id="motor-sweep"
+                        disabled="@(_stepSize <= 0 || 4L * _stepSize + motor.Limits.BacklashSteps > motor.Limits.MaximumPosition - motor.Limits.MinimumPosition)"
+                        @onclick="() => StartMotorAsync(new(SweepSpacing: _stepSize))">Run autofocus</button>
+            </fieldset>
+        </OperationsEdit>
         <p>Moves, steps, and autofocus hold normal exposures until the operation finishes. Autofocus measures five positions and verifies the best HFD. Save the session to retain its evidence.</p>
         @if (Session.Motor is { } result)
         {
@@ -88,9 +92,11 @@ else if (!_focuserRegistered)
                 }
                 @foreach (var star in images.CatalogStars)
                 {
-                    <button type="button" class="focus-catalog-star" style="@FieldPosition(images, star.Pixel)"
-                            aria-label="@CatalogLabel(star)" title="@CatalogLabel(star)" disabled="@(!CanAdjust)"
-                            @onclick="() => RetargetAsync(star.Pixel)" @onclick:stopPropagation="true"></button>
+                    <OperationsEdit>
+                        <button type="button" class="focus-catalog-star" style="@FieldPosition(images, star.Pixel)"
+                                aria-label="@CatalogLabel(star)" title="@CatalogLabel(star)" disabled="@(!CanAdjust)"
+                                @onclick="() => RetargetAsync(star.Pixel)" @onclick:stopPropagation="true"></button>
+                    </OperationsEdit>
                 }
                 <span class="focus-target-label">Select a star / @images.CatalogStars.Count catalog stars in frame</span>
             </div>
@@ -115,14 +121,16 @@ else if (!_focuserRegistered)
         <footer class="focus-viewer-toolbar">
             <span>Preview is temporary and is not admitted to the normal capture pipeline.@(Session.IsRunning ? " Leaving this page ends the session within " + Seconds(Limits.ObserverTimeout) + "." : null)</span>
             <span class="focus-viewer-actions">
-                @if (_viewer == FocusViewer.Field)
-                {
-                    <button type="button" id="focus-automatic-target" class="button secondary small" disabled="@(!CanAdjust)"
-                            @onclick="AutomaticTargetAsync">Automatic target</button>
-                }
-                <button type="button" id="focus-select-region" class="button secondary small" disabled="@(Images is null || !RendererInfo.IsInteractive)"
-                        aria-pressed="@(_viewer == FocusViewer.Field ? "true" : "false")"
-                        @onclick="ToggleViewer">@(_viewer == FocusViewer.Field ? "Show target star" : "Select region")</button>
+                <OperationsEdit>
+                    @if (_viewer == FocusViewer.Field)
+                    {
+                        <button type="button" id="focus-automatic-target" class="button secondary small" disabled="@(!CanAdjust)"
+                                @onclick="AutomaticTargetAsync">Automatic target</button>
+                    }
+                    <button type="button" id="focus-select-region" class="button secondary small" disabled="@(Images is null || !RendererInfo.IsInteractive)"
+                            aria-pressed="@(_viewer == FocusViewer.Field ? "true" : "false")"
+                            @onclick="ToggleViewer">@(_viewer == FocusViewer.Field ? "Show target star" : "Select region")</button>
+                </OperationsEdit>
             </span>
         </footer>
     </div>
@@ -170,48 +178,52 @@ else if (!_focuserRegistered)
                 <p id="focus-comparison-note" class="muted">@comparisonNote</p>
             }
         </div>
-        <div class="focus-controls">
-            <label>Preview exposure<input id="focus-exposure" type="text" @ref="_exposureInput" @bind="_exposureText" @bind:event="oninput" @bind:after="MarkDirty" disabled="@(!CanEditSettings)"
-                       aria-invalid="@InvalidAttribute(SettingsField.Exposure)" inputmode="decimal"
-                       aria-describedby="@(!CanEditSettings ? "focus-unavailable-reason" : _invalidField == SettingsField.Exposure ? "focus-settings-error focus-exposure-help" : "focus-exposure-help")"></label>
-            <label>Preview gain<input id="focus-gain" type="number" min="0" max="@Limits.MaximumGain.ToString(Culture)" step="1" @ref="_gainInput" @bind="_gain" @bind:event="oninput" @bind:after="MarkDirty"
-                       disabled="@(!CanEditSettings)" aria-invalid="@InvalidAttribute(SettingsField.Gain)"
-                       aria-describedby="@(!CanEditSettings ? "focus-unavailable-reason" : _invalidField == SettingsField.Gain ? "focus-settings-error" : null)"></label>
-            <label>Safety limit<select id="focus-safety-limit" @bind="_safetyMinutes" disabled="@(!CanStartSession)"
-                        aria-describedby="@(CanStartSession ? "focus-safety-help" : "focus-unavailable-reason")">
-                @foreach (var minutes in SafetyChoices)
-                {
-                    <option value="@minutes">@minutes minutes</option>
-                }
-            </select></label>
-            <label>Metric<select id="focus-metric-kind" @bind="_metric" disabled="@(!RendererInfo.IsInteractive)">
-                <option value="@MetricHfd">Half-flux diameter</option>
-                <option value="@MetricFwhm">FWHM</option>
-            </select></label>
-        </div>
+        <OperationsEdit>
+            <div class="focus-controls">
+                <label>Preview exposure<input id="focus-exposure" type="text" @ref="_exposureInput" @bind="_exposureText" @bind:event="oninput" @bind:after="MarkDirty" disabled="@(!CanEditSettings)"
+                           aria-invalid="@InvalidAttribute(SettingsField.Exposure)" inputmode="decimal"
+                           aria-describedby="@(!CanEditSettings ? "focus-unavailable-reason" : _invalidField == SettingsField.Exposure ? "focus-settings-error focus-exposure-help" : "focus-exposure-help")"></label>
+                <label>Preview gain<input id="focus-gain" type="number" min="0" max="@Limits.MaximumGain.ToString(Culture)" step="1" @ref="_gainInput" @bind="_gain" @bind:event="oninput" @bind:after="MarkDirty"
+                           disabled="@(!CanEditSettings)" aria-invalid="@InvalidAttribute(SettingsField.Gain)"
+                           aria-describedby="@(!CanEditSettings ? "focus-unavailable-reason" : _invalidField == SettingsField.Gain ? "focus-settings-error" : null)"></label>
+                <label>Safety limit<select id="focus-safety-limit" @bind="_safetyMinutes" disabled="@(!CanStartSession)"
+                            aria-describedby="@(CanStartSession ? "focus-safety-help" : "focus-unavailable-reason")">
+                    @foreach (var minutes in SafetyChoices)
+                    {
+                        <option value="@minutes">@minutes minutes</option>
+                    }
+                </select></label>
+                <label>Metric<select id="focus-metric-kind" @bind="_metric" disabled="@(!RendererInfo.IsInteractive)">
+                    <option value="@MetricHfd">Half-flux diameter</option>
+                    <option value="@MetricFwhm">FWHM</option>
+                </select></label>
+            </div>
+        </OperationsEdit>
         @if (_settingsError is not null)
         {
             <p id="focus-settings-error" class="focus-settings-error" role="alert">@_settingsError</p>
         }
         <p id="focus-exposure-help" class="focus-help">Exposure as seconds (1.5 or 1.5s) or milliseconds (500ms), @Seconds(Limits.MinimumExposure) to @Seconds(Limits.MaximumExposure).</p>
         <p id="focus-safety-help" class="focus-help">The loop exposes back to back until you end it. The safety limit ends it even if nobody does.</p>
-        @if (SimulatedFocus is { } model)
-        {
-            <fieldset class="focus-simulated" disabled="@(!CanEditSettings)">
-                <legend>Simulated focus position <small>@model.Units, @model.MinimumPosition.ToString("0", Culture)&ndash;@model.MaximumPosition.ToString("0", Culture). Simulated in VirtualSky only; not a motor.</small></legend>
-                <div class="focus-simulated-row">
-                    <button type="button" class="button secondary small" @onclick="() => NudgeAsync(-50)" aria-label="Move simulated focus 50 steps in">&minus;50</button>
-                    <button type="button" class="button secondary small" @onclick="() => NudgeAsync(-10)" aria-label="Move simulated focus 10 steps in">&minus;10</button>
-                    <input id="focus-position" type="number" step="1" min="@model.MinimumPosition.ToString(Culture)" max="@model.MaximumPosition.ToString(Culture)"
-                           @ref="_positionInput" @bind="_position" @bind:event="oninput" @bind:after="MarkDirty" aria-label="Simulated focus position"
-                           aria-invalid="@InvalidAttribute(SettingsField.Position)" aria-describedby="@(_invalidField == SettingsField.Position ? "focus-settings-error" : null)">
-                    <button type="button" class="button secondary small" @onclick="() => NudgeAsync(10)" aria-label="Move simulated focus 10 steps out">+10</button>
-                    <button type="button" class="button secondary small" @onclick="() => NudgeAsync(50)" aria-label="Move simulated focus 50 steps out">+50</button>
-                </div>
-            </fieldset>
-        }
-        <button type="button" id="focus-sample" class="button secondary" disabled="@(!CanApply)"
-                aria-describedby="@(CanApply ? null : "focus-apply-reason")" @onclick="ApplyAsync">Apply to next exposure</button>
+        <OperationsEdit>
+            @if (SimulatedFocus is { } model)
+            {
+                <fieldset class="focus-simulated" disabled="@(!CanEditSettings)">
+                    <legend>Simulated focus position <small>@model.Units, @model.MinimumPosition.ToString("0", Culture)&ndash;@model.MaximumPosition.ToString("0", Culture). Simulated in VirtualSky only; not a motor.</small></legend>
+                    <div class="focus-simulated-row">
+                        <button type="button" class="button secondary small" @onclick="() => NudgeAsync(-50)" aria-label="Move simulated focus 50 steps in">&minus;50</button>
+                        <button type="button" class="button secondary small" @onclick="() => NudgeAsync(-10)" aria-label="Move simulated focus 10 steps in">&minus;10</button>
+                        <input id="focus-position" type="number" step="1" min="@model.MinimumPosition.ToString(Culture)" max="@model.MaximumPosition.ToString(Culture)"
+                               @ref="_positionInput" @bind="_position" @bind:event="oninput" @bind:after="MarkDirty" aria-label="Simulated focus position"
+                               aria-invalid="@InvalidAttribute(SettingsField.Position)" aria-describedby="@(_invalidField == SettingsField.Position ? "focus-settings-error" : null)">
+                        <button type="button" class="button secondary small" @onclick="() => NudgeAsync(10)" aria-label="Move simulated focus 10 steps out">+10</button>
+                        <button type="button" class="button secondary small" @onclick="() => NudgeAsync(50)" aria-label="Move simulated focus 50 steps out">+50</button>
+                    </div>
+                </fieldset>
+            }
+            <button type="button" id="focus-sample" class="button secondary" disabled="@(!CanApply)"
+                    aria-describedby="@(CanApply ? null : "focus-apply-reason")" @onclick="ApplyAsync">Apply to next exposure</button>
+        </OperationsEdit>
         <p id="focus-apply-reason" class="focus-help">@ApplyHelp</p>
     </aside>
 </section>

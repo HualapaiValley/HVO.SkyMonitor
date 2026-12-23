@@ -9,7 +9,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("SceneStylePresentationLayerV1")]
     public void RollingPanelsKeepSceneDeepLinksDistinctWithRepeatedNodes(string sceneAlias)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "RollingCombination", null);
         var source = service.RevisionDetail!.Pipeline.Steps[0];
         service.StepAliases = ["RollingCombination", sceneAlias];
@@ -42,7 +42,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void RollingPanelPreservesSourceAndEditsFractionalNullableLimits()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = "{ \"OutputVariant\":\"kept\", \"Recipe\":null, \"future\":[1e+02] }";
         var service = Configure(context, "RollingCombination", source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -81,7 +81,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void RollingInvalidEditsPreventSaving()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "RollingCombination", null);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         foreach (var invalid in new[] { "0", "-1", "NaN", "Infinity", "1e400", "null" })
@@ -98,7 +98,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.IsNotNull(HVO.SkyMonitor.CameraAgent.Services.ProcessingNodeOptionsForm.DescriptorFor("RollingCombination",
             System.Text.Json.JsonSerializer.SerializeToElement(new { Recipe = "mixed-gain-normalized-mean", normalizationPlan = new { keep = true } })));
 
-        using var centeredContext = new BunitContext();
+        using var centeredContext = OperatorUiTestData.CreateContext();
         var centeredService = Configure(centeredContext, "RollingCombination", "{\"windowKind\":\"Centered\",\"windowSize\":65}");
         var centered = PipelineBuilderTestSetup.RenderBuilder(centeredContext, centeredService);
         Assert.AreEqual("65", centered.Find("#node-options-0-windowSize").GetAttribute("value"));

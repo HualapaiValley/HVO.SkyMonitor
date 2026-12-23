@@ -11,7 +11,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     public void SatelliteLabelVisibilitySavesToADraftRevision()
     {
         const string selector = "#node-options-0-hideObjectLabels";
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "CaptureSatelliteTracks", """{ "catalogNumbers": ["25544"] }""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         Assert.IsFalse(cut.Find(selector).HasAttribute("checked"));
@@ -23,7 +23,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.IsTrue(options.GetProperty("hideObjectLabels").GetBoolean());
         Assert.AreEqual("25544", options.GetProperty("catalogNumbers")[0].GetString());
         Assert.IsEmpty(service.Commands);
-        using var reloaded = new BunitContext();
+        using var reloaded = OperatorUiTestData.CreateContext();
         Configure(reloaded, "CaptureSatelliteTracks", options.GetRawText());
         Assert.IsTrue(PipelineBuilderTestSetup.RenderBuilder(reloaded).Find(selector).HasAttribute("checked"));
     }
@@ -37,7 +37,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         string alias, string key, string edited, string invalid)
     {
         const string source = """{ "future": [1e+02] }""";
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, alias, source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         var selector = "#node-options-0-" + key;
@@ -59,7 +59,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         Assert.AreEqual("[1e+02]", saved.Pipeline.Steps[0].Options!.Value.GetProperty("future").GetRawText());
         Assert.AreEqual(source, service.RevisionDetail!.Pipeline.Steps[0].Options!.Value.GetRawText());
         Assert.IsEmpty(service.Commands, "Saving must leave activation explicit.");
-        using var reloaded = new BunitContext();
+        using var reloaded = OperatorUiTestData.CreateContext();
         var persisted = JsonSerializer.Deserialize<CapturePipelineConfig>(JsonSerializer.Serialize(saved.Pipeline))!;
         Configure(reloaded, alias, persisted.Steps[0].Options!.Value.GetRawText());
         var restored = PipelineBuilderTestSetup.RenderBuilder(reloaded);

@@ -106,7 +106,7 @@ public sealed partial class DurableCaptureProcessingTests
             Assert.IsNotNull(earlier);
 
             using var serializedReads = new SemaphoreSlim(1, 1);
-            using var uiContext = new BunitContext();
+            using var uiContext = OperatorUiTestData.CreateContext();
             var ui = CurrentSkyPageTests.Configure(uiContext);
             ui.CurrentImageHandler = _ => ValueTask.FromResult(
                 OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(CurrentSkyPageTests.AstrometryImage(selected)));

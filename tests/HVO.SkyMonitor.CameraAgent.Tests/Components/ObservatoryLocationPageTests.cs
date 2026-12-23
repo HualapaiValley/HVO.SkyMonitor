@@ -35,6 +35,19 @@ public sealed class ObservatoryLocationPageTests
     private static readonly string[] FixturePillTexts = ["Lyra", "Orion, not in the image at this instant"];
 
     [TestMethod]
+    public void ViewerSeesSiteWithoutSettingsPathOrProfileEditor()
+    {
+        using var context = CreateContext(canMutate: false);
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState()));
+        var cut = context.Render<ObservatoryLocationPage>();
+
+        cut.WaitForElement("#site-profile-heading");
+        Assert.DoesNotContain(SettingsPath, cut.Markup);
+        Assert.DoesNotContain(OwnerEmail, cut.Markup);
+        Assert.IsEmpty(cut.FindAll($"#{ObservatoryLocationPage.ProfileTriggerId}, #site-current-sky-refresh, dialog"));
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task DisposedDuringInventoryDoesNotResolveSettingsOrNavigate(bool unauthorized)
@@ -1546,9 +1559,9 @@ public sealed class ObservatoryLocationPageTests
         Assert.HasCount(1, cut.FindAll("#satellite-planner-heading"));
     }
 
-    private static BunitContext CreateContext(OperatorUiResultKind? rigFailure = null)
+    private static BunitContext CreateContext(OperatorUiResultKind? rigFailure = null, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.ComponentFactories.AddStub<MeteorShowerCard>();
         context.ComponentFactories.AddStub<SmallBodyCard>();
         context.JSInterop.Mode = JSRuntimeMode.Loose;

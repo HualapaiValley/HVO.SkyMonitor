@@ -1,0 +1,6 @@
+@using HVO.SkyMonitor.CameraAgent.Authorization
+
+<AuthorizeView Policy="@CameraAgentAuthorizationPolicyNames.OperationsMutateV1">
+    <Authorized>@ChildContent</Authorized>
+    <NotAuthorized>@ReadOnly</NotAuthorized>
+</AuthorizeView>

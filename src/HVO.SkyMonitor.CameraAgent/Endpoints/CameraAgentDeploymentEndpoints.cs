@@ -19,14 +19,14 @@ internal static class CameraAgentDeploymentEndpoints
 {
     internal static IEndpointRouteBuilder MapCameraAgentDeploymentEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        var deployment = endpoints.MapGroup("/api/internal/deployment")
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
+        var deployment = endpoints.MapGroup("/api/internal/deployment");
+        var reads = deployment.MapGroup("").RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
         deployment.MapPost("/session", static () => Results.NotFound()).AllowAnonymous();
-        deployment.MapGet("/antiforgery", GetAntiforgeryToken);
+        reads.MapGet("/antiforgery", GetAntiforgeryToken);
         deployment.MapPost("/identity", GetOrCreateIdentityAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
-        deployment.MapGet("/continuity", GetContinuityAsync);
-        deployment.MapGet("/telemetry", GetTelemetry);
+        reads.MapGet("/continuity", GetContinuityAsync);
+        reads.MapGet("/telemetry", GetTelemetry);
         deployment.MapPost("/measurement/reset", ResetMeasurementWindowAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
         return endpoints;
@@ -86,7 +86,11 @@ internal static class CameraAgentDeploymentEndpoints
         long? toCaptureSequence,
         CancellationToken cancellationToken)
     {
-        var identity = await identityStore.GetOrCreateAsync(cancellationToken).ConfigureAwait(false);
+        var identity = await identityStore.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (identity is null)
+        {
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
         var raw = rawIngressState.Snapshot;
         DurableDeploymentContinuity durable;
         try

@@ -266,7 +266,7 @@ public sealed class SpaceWeatherAttentionTests
     [TestMethod]
     public void Overview_CountsTheSameItemsAsTheSidebarAndShowsTheSummary()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         OperationsPageTests.ConfigureOverview(context);
         var spaceWeather = new TestSpaceWeatherUiService();
@@ -294,7 +294,7 @@ public sealed class SpaceWeatherAttentionTests
     [TestMethod]
     public void Overview_ShowsTheUnavailableSummaryWhenTheLayoutReadFails()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         OperationsPageTests.ConfigureOverview(context);
         var spaceWeather = new TestSpaceWeatherUiService
@@ -319,7 +319,7 @@ public sealed class SpaceWeatherAttentionTests
 
     private static BunitContext CreateLayoutContext(out TestSpaceWeatherUiService spaceWeather, bool spaceWeatherEnabled = false)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService());
         spaceWeather = new TestSpaceWeatherUiService();
         context.Services.AddSingleton<ICameraAgentSpaceWeatherUiService>(spaceWeather);

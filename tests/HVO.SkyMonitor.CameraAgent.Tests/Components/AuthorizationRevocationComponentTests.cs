@@ -18,7 +18,7 @@ public sealed class AuthorizationRevocationComponentTests
     [TestMethod]
     public void RevocationDuringFailedCenteredReadWithholdsTheWholeGallery()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var captures = GalleryPageTests.MixedPage();
         var fixture = new CameraAgentArchiveCardUiServiceTests.Fixture();
@@ -51,7 +51,7 @@ public sealed class AuthorizationRevocationComponentTests
     [TestMethod]
     public async Task LiveRefreshClearsGalleryDetailData()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         GalleryDetailTests.SetupMenuModule(context).SetVoidResult();
         var capture = OperatorUiTestData.Capture();
@@ -73,7 +73,7 @@ public sealed class AuthorizationRevocationComponentTests
 
     private static async Task AssertOperationsRevocationAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = OperationsPageTests.ConfigureOverview(context);
         var cut = context.Render<OperationsPage>();
@@ -91,7 +91,7 @@ public sealed class AuthorizationRevocationComponentTests
 
     private static async Task AssertGalleryRevocationAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GalleryHandler = (_, _) => ValueTask.FromResult(
             OperatorUiResult<CameraAgentGalleryPage>.Success(new([OperatorUiTestData.Capture()], null)));
@@ -111,7 +111,7 @@ public sealed class AuthorizationRevocationComponentTests
 
     private static async Task AssertSystemRevocationAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var system = new TestSystemUiService();
         context.Services.AddSingleton<ICameraAgentSystemUiService>(system);
@@ -130,7 +130,7 @@ public sealed class AuthorizationRevocationComponentTests
 
     private static async Task AssertQuarantineRevocationAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var cut = context.Render<QuarantinePage>();

@@ -110,7 +110,7 @@ public sealed class AutomationWindowWizardTests
             fixture.Registry.KeogramSelection = LocalAutomationSourceSelection.DarkNightActualSources;
         }
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentAutomationUiService>(fixture.Service);
         context.Services.AddSingleton<ICameraAgentScheduleUiService>(new SchedulePageTests.ScheduleUiService(SchedulePageTests.State()));
@@ -161,7 +161,7 @@ public sealed class AutomationWindowWizardTests
         Assert.AreEqual(occurrence.RunKey, state.Runs.Single().RunKey);
         Assert.IsEmpty(state.RetryableSourceWindowRunKeys);
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentAutomationUiService>(fixture.Service);
         context.Services.AddSingleton<ICameraAgentScheduleUiService>(new SchedulePageTests.ScheduleUiService(SchedulePageTests.State()));
@@ -207,7 +207,7 @@ public sealed class AutomationWindowWizardTests
     [TestMethod]
     public void Definition_WithUnavailableProducerDoesNotAdvertiseEnabledExecution()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var definition = LocalAutomationWindowTests.Definition("daily",
             LocalAutomationWindowTests.Policy(LocalAutomationSourceWindowKind.SunriseDay));
@@ -281,7 +281,7 @@ public sealed class AutomationWindowWizardTests
     {
         await WithStillProductWizardAsync(async (fixture, targets) =>
         {
-            using var context = new BunitContext();
+            using var context = OperatorUiTestData.CreateContext();
             context.JSInterop.Mode = JSRuntimeMode.Loose;
             context.Services.AddSingleton<ICameraAgentAutomationUiService>(fixture.Service);
             context.Services.AddSingleton<ICameraAgentScheduleUiService>(new SchedulePageTests.ScheduleUiService(SchedulePageTests.State()));
@@ -399,7 +399,7 @@ public sealed class AutomationWindowWizardTests
 
     private static BunitContext RetainedContext(string mismatch, out AutomationsPageTests.AutomationUiService service)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var definition = LocalAutomationWindowTests.Definition("daily",
             LocalAutomationWindowTests.Policy(LocalAutomationSourceWindowKind.SunriseDay)) with
@@ -441,7 +441,7 @@ public sealed class AutomationWindowWizardTests
 
     private static BunitContext Context(out AutomationsPageTests.AutomationUiService service, bool available = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var registry = new AutomationWizardFixture.WizardRegistry { Available = available };
         service = new(LocalAutomationOperatorState.Empty with { Registry = registry.Describe() });

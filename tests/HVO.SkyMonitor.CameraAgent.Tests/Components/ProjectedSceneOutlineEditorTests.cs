@@ -22,7 +22,7 @@ public sealed class ProjectedSceneOutlineEditorTests
     [TestMethod]
     public void AbsentContourOptionsShowCodeDefaultsWithoutCreatingADraft()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         var cut = Open(context, "rev-active");
 
@@ -39,7 +39,7 @@ public sealed class ProjectedSceneOutlineEditorTests
     [TestMethod]
     public void ResetRestoresZeroAndNullWithoutRewritingUnrelatedOptions()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{ "deepSkyMaximumOutlines": 16, "deepSkyPreferredOutlineLevel": 2, "future": [1e+02] }""";
         var service = Configure(context, source);
         var cut = Open(context, "rev-active");
@@ -66,7 +66,7 @@ public sealed class ProjectedSceneOutlineEditorTests
     [DataRow(Preferred, "2.5")]
     public void InvalidContourInputRejectsPreviewAndClearsTheSaveAction(string selector, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, null);
         var previews = 0;
         var preview = service.Preview!;
@@ -92,7 +92,7 @@ public sealed class ProjectedSceneOutlineEditorTests
     [TestMethod]
     public void ValidContourOptionsCreateAnImmutableDraftAndReopenWithSavedValues()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{ "future": [1e+02], "deepSkyEnabled": true }""";
         var service = Configure(context, source);
         var cut = Open(context, "rev-active");

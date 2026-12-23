@@ -607,11 +607,11 @@ public sealed partial class KeycloakAuthenticationTests
     }
 
     private static async Task CompleteLoginAsync(
-        HttpClient client, OfflineIdentityProvider provider, bool isAdmin, string? clearsLocalCookie = null)
+        HttpClient client, OfflineIdentityProvider provider, bool isAdmin, string? clearsLocalCookie = null, bool isViewer = false)
     {
         using var challenge = await client.GetAsync(Relative(OidcLogin + "?returnUrl=%2F")).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.Redirect, challenge.StatusCode);
-        using var callback = await client.GetAsync(provider.Authorize(challenge.Headers.Location!, isAdmin)).ConfigureAwait(false);
+        using var callback = await client.GetAsync(provider.Authorize(challenge.Headers.Location!, isAdmin, isViewer)).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.Redirect, callback.StatusCode, await callback.Content.ReadAsStringAsync().ConfigureAwait(false));
         Assert.AreEqual("/", callback.Headers.Location?.OriginalString);
         Assert.IsFalse(string.IsNullOrEmpty(CookieHeader(callback, OidcCookie + "=")));

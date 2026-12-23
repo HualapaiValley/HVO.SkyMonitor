@@ -11,7 +11,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("CombinedPreview")]
     public void FixedTransferPanelEditsNestedValuesWithAccessibleLabelsAndRestoresNoOp(string alias)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = """{ "FixedTransfer": { "BlackLevel":1e+02, "WhiteLevel":4095, "Gamma":1.20, "future":[1e+02] }, "blackPercentile":0.25, "AsinhStrength":8, "future":true }""";
         var service = Configure(context, alias, source);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -53,7 +53,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("gamma", "")]
     public void InvalidFixedTransferEditPreventsSavingPreviouslyValidDraft(string field, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, "Preview", """{"FixedTransfer":{}}""");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-gamma").Change("1");

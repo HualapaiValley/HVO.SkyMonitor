@@ -245,7 +245,8 @@ internal sealed class CameraAgentSkyMapUiService(
         Justification = "The UI service logs internal failures and returns fixed sanitized states.")]
     public async ValueTask<OperatorUiResult<CameraAgentSiteView>> GetSiteAsync(CancellationToken cancellationToken)
     {
-        if (!await IsAuthorizedAsync().ConfigureAwait(false))
+        var user = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false);
+        if (user is null)
         {
             return OperatorUiResult<CameraAgentSiteView>.Failure(
                 OperatorUiResultKind.Unauthorized, "Authorization is required.");
@@ -257,12 +258,26 @@ internal sealed class CameraAgentSkyMapUiService(
         }
         try
         {
-            var profile = await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false);
+            var canEdit = (await authorizationService.AuthorizeAsync(
+                user, resource: null, CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false)).Succeeded;
+            var profile = canEdit
+                ? await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false)
+                : await siteProfileStore.ReadAsync(cancellationToken).ConfigureAwait(false);
+            if (!canEdit)
+            {
+                profile = profile with { SettingsFilePath = null };
+            }
             var options = hostOptions?.Value ?? new CameraAgentHostOptions();
             var map = options.SiteMap;
             // The non-routable default an installation without an owner email receives is nobody's contact address.
             var ownerEmail = localIdentityOptions?.Value.AdminEmail?.Trim();
-            if (string.Equals(ownerEmail, LocalIdentityOptions.DefaultAdminEmail, StringComparison.OrdinalIgnoreCase))
+            if (!canEdit && !string.IsNullOrWhiteSpace(ownerEmail) &&
+                profile.Profile.OwnerContact?.Contains(ownerEmail, StringComparison.OrdinalIgnoreCase) == true)
+            {
+                profile = profile with { Profile = profile.Profile with { OwnerContact = null } };
+            }
+            var redactedEmail = canEdit ? null : ownerEmail;
+            if (!canEdit || string.Equals(ownerEmail, LocalIdentityOptions.DefaultAdminEmail, StringComparison.OrdinalIgnoreCase))
             {
                 ownerEmail = null;
             }
@@ -277,7 +292,7 @@ internal sealed class CameraAgentSkyMapUiService(
                 new CameraAgentSiteMapSettings(
                     map.Enabled, map.TileTemplate, map.Attribution, map.AttributionLink, map.Zoom),
                 objectLimit is null ? null : objectLimit with { Version = profile.Version },
-                await ResolveActorNamesAsync(deploymentLocationStore.Manual.History.Select(entry => entry.Actor))
+                await ResolveActorNamesAsync(deploymentLocationStore.Manual.History.Select(entry => entry.Actor), redactedEmail)
                     .ConfigureAwait(false),
                 currentSkyRefresh is null ? null : currentSkyRefresh with { Version = profile.Version }));
         }
@@ -485,7 +500,8 @@ internal sealed class CameraAgentSkyMapUiService(
         };
     }
 
-    private async ValueTask<IReadOnlyDictionary<string, string>> ResolveActorNamesAsync(IEnumerable<string> actors)
+    private async ValueTask<IReadOnlyDictionary<string, string>> ResolveActorNamesAsync(
+        IEnumerable<string> actors, string? redactedEmail)
     {
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
         if (userManager is null)
@@ -495,7 +511,8 @@ internal sealed class CameraAgentSkyMapUiService(
         foreach (var actor in actors.Where(actor => !string.IsNullOrWhiteSpace(actor)).Distinct(StringComparer.Ordinal))
         {
             var user = await userManager.FindByIdAsync(actor).ConfigureAwait(false);
-            if ((user?.Email ?? user?.UserName) is { Length: > 0 } name)
+            if ((user?.Email ?? user?.UserName) is { Length: > 0 } name &&
+                !string.Equals(name, redactedEmail, StringComparison.OrdinalIgnoreCase))
             {
                 names[actor] = name;
             }

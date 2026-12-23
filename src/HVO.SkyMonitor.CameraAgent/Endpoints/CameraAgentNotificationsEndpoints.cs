@@ -1,7 +1,11 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json.Serialization;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Configuration;
+using HVO.SkyMonitor.CameraAgent.Services;
+using Microsoft.AspNetCore.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Notifications;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Mvc;
@@ -56,12 +60,25 @@ internal static class CameraAgentNotificationsEndpoints
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Authenticated boundary returns fixed sanitized errors without exposing internal or secret details.")]
     private static async Task<IResult> GetAsync(
+        HttpContext context,
+        IAuthorizationService authorization,
+        OidcSettings oidc,
         IOperatorNotificationService service,
         CancellationToken ct)
     {
         try
         {
             var configuration = await service.GetConfigurationAsync(ct).ConfigureAwait(false);
+            var user = context.User;
+            var canViewDetails = CameraAgentOidcAuthentication.IsBearer(user)
+                ? CameraAgentOidcAuthentication.IsAdmin(user, oidc)
+                : (await authorization.AuthorizeAsync(user, context, CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+                    .ConfigureAwait(false)).Succeeded;
+            if (!canViewDetails)
+            {
+                configuration = CameraAgentNotificationReadProjection.ForReader(configuration);
+            }
+            context.Response.Headers.CacheControl = "private, no-store";
             var status = service.GetStatus();
             return Results.Ok(new NotificationsEndpointState(configuration, status));
         }
