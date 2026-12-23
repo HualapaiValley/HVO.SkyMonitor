@@ -587,6 +587,7 @@ public sealed partial class CurrentSkyPageTests
             module.Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
             module.Setup<string?>("readLayerVisibility", _ => true).SetResult(null);
             module.SetupVoid("writeLayerVisibility", _ => true).SetVoidResult();
+            module.Setup<bool>("requestFullScreen", _ => true).SetResult(true);
 
             var selectionId = Guid.Parse("19230000-0000-0000-0000-000000009999");
             IReadOnlyList<string>? savedEnabledLayers = null;
@@ -620,6 +621,25 @@ public sealed partial class CurrentSkyPageTests
                 Assert.HasCount(canMutate ? 1 : 0, save);
                 if (canMutate) Assert.IsFalse(save[0].HasAttribute("disabled"));
             });
+
+            await cut.Find("#current-sky-view-large").ClickAsync().ConfigureAwait(false);
+            var fullscreen = cut.Find(".fullscreen-controls");
+            var overlayActions = fullscreen.QuerySelector(".overlay-actions")!;
+            var fullscreenSave = overlayActions.QuerySelectorAll("button")
+                .Where(static button => button.TextContent == "Save personal view selection").ToArray();
+            Assert.HasCount(canMutate ? 1 : 0, fullscreenSave);
+            if (canMutate) Assert.IsFalse(fullscreenSave[0].HasAttribute("disabled"));
+
+            const string fullscreenLayer = ".fullscreen-controls [data-layer-kind='scene-constellations'] input";
+            Assert.IsFalse(cut.Find(fullscreenLayer).HasAttribute("disabled"));
+            await cut.Find(fullscreenLayer).ChangeAsync(false).ConfigureAwait(false);
+            Assert.IsFalse(cut.Find(fullscreenLayer).HasAttribute("checked"));
+            var restoreDefaults = cut.FindAll(".fullscreen-controls .overlay-actions button")
+                .Single(static button => button.TextContent == "Restore profile defaults");
+            Assert.IsFalse(restoreDefaults.HasAttribute("disabled"));
+            await restoreDefaults.ClickAsync().ConfigureAwait(false);
+            Assert.IsTrue(cut.Find(fullscreenLayer).HasAttribute("checked"));
+            await cut.Instance.ViewerClosedAsync().ConfigureAwait(false);
 
             await cut.Find(".sky-layer-controls [data-layer-kind='scene-constellations'] input").ChangeAsync(false).ConfigureAwait(false);
             Assert.IsFalse(cut.Find(".sky-layer-controls [data-layer-kind='scene-constellations'] input").HasAttribute("checked"));

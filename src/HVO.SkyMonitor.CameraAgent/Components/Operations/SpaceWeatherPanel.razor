@@ -63,7 +63,7 @@
         }
         @if (!projection.Enabled)
         {
-            <div id="space-weather-off" class="ops-note-banner compact" role="status"><span class="status-icon skipped" aria-hidden="true"></span><span><strong>Space weather is off.</strong> Nothing is fetched. Notices retained earlier are still listed below. <a href="@SpaceWeatherSwitchUrl">Turning it on</a></span></div>
+            <div id="space-weather-off" class="ops-note-banner compact" role="status"><span class="status-icon skipped" aria-hidden="true"></span><span><strong>Space weather is off.</strong> Nothing is fetched. Notices retained earlier are still listed below. <OperationsEdit><a href="@SpaceWeatherSwitchUrl">Turning it on</a></OperationsEdit></span></div>
         }
         else if (projection.HasData && projection.NoFirstSuccess)
         {
@@ -71,7 +71,7 @@
         }
         @if (projection is { Enabled: true, HasData: true, DefinitionExists: false })
         {
-            <div id="space-weather-setup" class="ops-note-banner compact" role="status"><span class="status-icon pending" aria-hidden="true"></span><span>Space weather is on, but no refresh schedule exists, so nothing is fetched. <a id="space-weather-setup-link" href="@AutomationsSetupLink">Set up schedule</a></span></div>
+            <div id="space-weather-setup" class="ops-note-banner compact" role="status"><span class="status-icon pending" aria-hidden="true"></span><span>Space weather is on, but no refresh schedule exists, so nothing is fetched. <OperationsEdit><a id="space-weather-setup-link" href="@AutomationsSetupLink">Set up schedule</a></OperationsEdit></span></div>
         }
         else if (projection is { Enabled: true, HasData: true, DefinitionEnabled: false })
         {

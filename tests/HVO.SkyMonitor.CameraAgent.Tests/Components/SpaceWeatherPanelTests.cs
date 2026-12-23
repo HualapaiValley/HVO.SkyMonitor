@@ -170,11 +170,13 @@ public sealed class SpaceWeatherPanelTests
     }
 
     [TestMethod]
-    [DataRow(null)]
-    [DataRow("old-target")]
-    public void Off_KeepsRetainedNoticesListedAndPointsToTheSwitch(string? existingFragment)
+    [DataRow(false, null)]
+    [DataRow(false, "old-target")]
+    [DataRow(true, null)]
+    [DataRow(true, "old-target")]
+    public void Off_KeepsRetainedNoticesListedAndReservesTheSwitchLinkForAdmin(bool canMutate, string? existingFragment)
     {
-        using var context = OperatorUiTestData.CreateContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         var service = Configure(context);
         context.Services.GetRequiredService<NavigationManager>().NavigateTo(
             $"/operations/space-weather?view=local{(existingFragment is null ? string.Empty : $"#{existingFragment}")}");
@@ -186,8 +188,16 @@ public sealed class SpaceWeatherPanelTests
         {
             Assert.AreEqual("Off", cut.Find("#space-weather-state").TextContent);
             Assert.AreEqual("Off", cut.Find("#space-weather-enabled").TextContent);
-            Assert.AreEqual("http://localhost/operations/space-weather?view=local#space-weather-switch",
-                cut.Find("#space-weather-off a").GetAttribute("href"));
+            var status = cut.Find("#space-weather-off");
+            Assert.Contains("Nothing is fetched.", status.TextContent, StringComparison.Ordinal);
+            var switchLinks = status.QuerySelectorAll("a");
+            Assert.HasCount(canMutate ? 1 : 0, switchLinks);
+            if (canMutate)
+            {
+                Assert.AreEqual("Turning it on", switchLinks[0].TextContent);
+                Assert.AreEqual("http://localhost/operations/space-weather?view=local#space-weather-switch",
+                    switchLinks[0].GetAttribute("href"));
+            }
             Assert.HasCount(2, cut.FindAll("article.space-weather-notice"));
             StringAssert.Contains(cut.Find("#space-weather-switch").TextContent, "Space weather is off.", StringComparison.Ordinal);
             Assert.IsEmpty(cut.FindAll("#space-weather-setup"));
@@ -224,11 +234,13 @@ public sealed class SpaceWeatherPanelTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void MissingOrDisabledSchedule_LinksToItsAutomation(bool exists)
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public void MissingOrDisabledSchedule_ShowsStatusAndReservesSetupForAdmin(bool canMutate, bool exists)
     {
-        using var context = OperatorUiTestData.CreateContext();
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         var service = Configure(context);
         service.GetHandler = _ => Success(View(Projection(SwData.Status(definitionExists: exists, definitionEnabled: false))));
 
@@ -247,8 +259,16 @@ public sealed class SpaceWeatherPanelTests
             }
             else
             {
-                Assert.AreEqual(SpaceWeatherPanel.AutomationsSetupLink, cut.Find("#space-weather-setup-link").GetAttribute("href"));
-                Assert.AreEqual(SpaceWeatherPanel.AutomationsSetupLink, cut.Find("#space-weather-setup-schedule").GetAttribute("href"));
+                Assert.Contains("no refresh schedule exists", cut.Find("#space-weather-setup").TextContent, StringComparison.Ordinal);
+                var setup = cut.FindAll("#space-weather-setup-link, #space-weather-setup-schedule");
+                Assert.HasCount(canMutate ? 2 : 0, setup);
+                foreach (var link in setup)
+                {
+                    Assert.AreEqual("Set up schedule", link.TextContent);
+                    Assert.AreEqual(SpaceWeatherPanel.AutomationsSetupLink, link.GetAttribute("href"));
+                }
+                Assert.AreEqual(SpaceWeatherPanel.AutomationsDefinitionLink, cut.Find("#space-weather-schedule-link").GetAttribute("href"));
+                Assert.IsNotNull(cut.Find("#space-weather-runs-link"));
             }
         });
     }

@@ -333,7 +333,12 @@ else
                             {
                                 <tr @key="entry.Sequence">
                                     <td>@Timestamp(entry.RecordedAtUtc)</td>
-                                    <td>@ActorName(entry.Actor)</td>
+                                    <td>
+                                        <OperationsEdit>
+                                            <ChildContent>@ActorName(entry.Actor, canMutate: true)</ChildContent>
+                                            <ReadOnly>@ActorName(entry.Actor, canMutate: false)</ReadOnly>
+                                        </OperationsEdit>
+                                    </td>
                                     <td>@Latitude(entry.LatitudeDegrees), @Longitude(entry.LongitudeDegrees) / @Elevation(entry.ElevationMeters)</td>
                                     <td>@entry.TimeZoneId</td>
                                     <td>@(entry.Reason ?? "Not recorded")</td>
