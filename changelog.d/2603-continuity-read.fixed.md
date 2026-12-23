@@ -1,0 +1,1 @@
+- Restore CameraAgent continuity reads for owners before device provisioning and keep Viewer continuity and schedule reads from publishing deployment markers or rollover previews. (#2603)

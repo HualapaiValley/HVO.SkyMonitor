@@ -43,7 +43,8 @@ internal static class CameraAgentPipelineOperationsEndpoints
                 return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             }
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
-            var state = await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
+            var state = await CameraAgentScheduleOperationsEndpoints.GetOperatorStateAsync(
+                context, runtime, cancellationToken).ConfigureAwait(false);
             return Results.Ok(CameraAgentPipelineOperatorProjection.CreateState(
                 state, current.Configuration, pipelineFactory, graphs));
         }
