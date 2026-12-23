@@ -525,6 +525,12 @@ starts with the work merged from 2026-10-16 onward. Pull requests record earlier
   plain-HTTP warning, and the request reached the proxy's own loopback rather than this machine's CameraAgent. Any
   other address still uses the proxy as before. (#1404)
 
+## [0.10.0-beta.11] - 2026-12-23
+
+### Added
+
+- Grant the HVO Viewer role for read-only CameraAgent browser access and reserve administrative controls and private configuration details for administrators. Silo restore planning (`POST /api/v1/operations/silo/restore/plan`) exposes exact restore target locators and requires `OperationsMutateV1`, allowing Write (`ReadWrite`) API keys and Admin or local owner browser sessions and denying Read API keys and Viewer sessions. Retention preview and dry-run remain non-destructive, read-only policy simulations. (#2603)
+
 ## [0.9.0] - 2026-10-19
 
 ### Added
@@ -732,4 +738,5 @@ starts with the work merged from 2026-10-16 onward. Pull requests record earlier
   `cgroup_enable=memory` to its single line and reboot. (#1309)
 
 [Unreleased]: https://github.com/HualapaiValley/HVO.SkyMonitor/compare/v0.9.0...development/v1
+[0.10.0-beta.11]: https://github.com/HualapaiValley/HVO.SkyMonitor/releases/tag/v0.10.0-beta.11
 [0.9.0]: https://github.com/HualapaiValley/HVO.SkyMonitor/releases/tag/v0.9.0
