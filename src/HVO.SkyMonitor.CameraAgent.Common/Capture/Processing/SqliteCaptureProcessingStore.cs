@@ -2687,7 +2687,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         }
     }
 
-    /// <summary>A read-only, unpooled connection for schema inspection. It never checkpoints.</summary>
+    /// <summary>A read-only, unpooled connection for inspection of existing state. It never checkpoints.</summary>
     private async ValueTask<SqliteConnection> OpenReadOnlyWithoutCheckpointAsync(CancellationToken cancellationToken)
     {
         EnsureDatabaseFilesArePhysical();

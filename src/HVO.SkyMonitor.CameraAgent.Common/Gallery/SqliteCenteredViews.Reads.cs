@@ -1,3 +1,4 @@
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Processing;
@@ -134,7 +135,7 @@ internal sealed partial class SqliteCenteredViews
         var values = new List<CenteredViewArchiveBase>();
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            var viewBase = ReadBase(reader);
+            var viewBase = ReadArchiveBase(reader, referenceCaptureId);
             if (ReadNullableText(reader, 3) is not { } initial) continue;
             string? latest = reader.GetString(4);
             var live = ReadNullableText(reader, 5);
@@ -164,6 +165,78 @@ internal sealed partial class SqliteCenteredViews
             values.Add(new(viewBase, initial, latest, live) { InitialRevisionVisible = initialVisible });
         }
         return values.AsReadOnly();
+    }
+
+    // Microsoft.Data.Sqlite binds GUID columns as uppercase text. Transform the
+    // requested values so the comparison still seeks the reference index.
+    internal const string ArchiveBatchSql = """
+        SELECT b.base_id, b.definition, b.registered_utc,
+            (SELECT revision_id FROM processing_centered_view_revisions r
+             WHERE r.base_id = b.base_id ORDER BY change_order LIMIT 1),
+            (SELECT revision_id FROM processing_centered_view_revisions r
+             WHERE r.base_id = b.base_id ORDER BY change_order DESC LIMIT 1),
+            (SELECT revision_id FROM processing_centered_view_changes c
+             WHERE c.base_id = b.base_id AND c.selected_live = 1 ORDER BY change_order DESC LIMIT 1),
+            CASE WHEN $silo THEN (SELECT json_group_array(revision_id ORDER BY change_order DESC)
+                FROM processing_centered_view_revisions r WHERE r.base_id = b.base_id) END,
+            b.reference_id
+        FROM processing_centered_view_bases b
+        WHERE b.reference_id IN (SELECT upper(value) FROM json_each($references))
+        ORDER BY b.reference_id, b.kind, b.recomputed_from IS NOT NULL, b.registered_utc, b.base_id;
+        """;
+
+    internal async ValueTask<ILookup<Guid, CenteredViewArchiveBase>> ReadArchiveBatchAsync(
+        IReadOnlyList<Guid> referenceCaptureIds, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(referenceCaptureIds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(referenceCaptureIds.Count, SqliteCameraAgentGallery.MaximumPageSize);
+        if (referenceCaptureIds.Contains(Guid.Empty))
+            throw new ArgumentOutOfRangeException(nameof(referenceCaptureIds), "Archive reference capture IDs must be nonempty.");
+        cancellationToken.ThrowIfCancellationRequested();
+        var values = new List<(Guid Reference, CenteredViewArchiveBase Archive)>();
+        if (referenceCaptureIds.Count == 0) return values.ToLookup(static item => item.Reference, static item => item.Archive);
+
+        // Join raw-ingress startup before taking the Silo read operation, as on the single-reference path.
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var operation = silo is null ? null : TryEnterSiloRead(cancellationToken);
+        var rows = new List<(Guid Reference, CenteredViewBase Base, string Initial, string Latest, string? Live, string[]? Revisions)>();
+        if (silo is null || operation is not null)
+        {
+            using var command = CreateCommand(connection, null, ArchiveBatchSql,
+                ("$references", JsonSerializer.Serialize(referenceCaptureIds)), ("$silo", silo is not null));
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (ReadNullableText(reader, 3) is not { } initial) continue;
+                var reference = reader.GetGuid(7);
+                rows.Add((reference, ReadArchiveBase(reader, reference), initial, reader.GetString(4), ReadNullableText(reader, 5),
+                    silo is null ? null : Parse<string[]>(reader.GetString(6))));
+            }
+        }
+
+        if (silo is null)
+        {
+            foreach (var row in rows)
+                values.Add((row.Reference, new(row.Base, row.Initial, row.Latest, row.Live)));
+        }
+        else if (rows.Count > 0 && silo.AuthorityVerified)
+        {
+            var visible = await silo.Index.ReadVisibleArchiveRevisionsAsync(
+                rows.Select(static row => row.Base.BaseId), cancellationToken).ConfigureAwait(false);
+            foreach (var row in rows)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!visible.TryGetValue(row.Base.BaseId, out var revisions) ||
+                    row.Revisions!.FirstOrDefault(revisions.Visible.Contains) is not { } latest)
+                    continue;
+                values.Add((row.Reference, new(row.Base, row.Initial, latest, revisions.LastLive)
+                {
+                    InitialRevisionVisible = revisions.Visible.Contains(row.Initial)
+                }));
+            }
+            if (!silo.AuthorityVerified) values.Clear();
+        }
+        return values.ToLookup(static item => item.Reference, static item => item.Archive);
     }
 
     public async ValueTask<CenteredView?> ReadRevisionAsync(string baseId, string revisionId, CancellationToken cancellationToken = default)
@@ -418,6 +491,14 @@ internal sealed partial class SqliteCenteredViews
             ? new(selectionId, reader.GetString(0), reader.GetString(1), Array.AsReadOnly(Parse<string[]>(reader.GetString(3))),
                 ReadTime(reader, 2))
             : null;
+    }
+
+    private static CenteredViewBase ReadArchiveBase(SqliteDataReader reader, Guid reference)
+    {
+        var view = ReadBase(reader);
+        if (view.Definition.Reference?.Input?.Raw?.Capture?.CaptureId != reference)
+            throw new InvalidDataException("A centered archive base has an invalid reference capture identity.");
+        return view;
     }
 
     private static CenteredViewBase ReadBase(SqliteDataReader reader)

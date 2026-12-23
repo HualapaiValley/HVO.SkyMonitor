@@ -65,6 +65,7 @@ public sealed class CaptureScheduleRuntimeCoordinator(
     ICameraModuleConfigurationValidator? moduleConfigurationValidator = null,
     IProcessingGraphOperations? graphOperations = null) : IDisposable
 {
+    internal const int OperatorHistoryCount = 20;
     private static readonly TimeSpan MaximumClosedPoll = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MinimumPoll = TimeSpan.FromMilliseconds(1);
     [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
@@ -403,7 +404,7 @@ public sealed class CaptureScheduleRuntimeCoordinator(
             {
                 continue;
             }
-            var durableState = await _store.GetOperatorStateAsync(20, cancellationToken).ConfigureAwait(false);
+            var durableState = await _store.GetOperatorStateAsync(OperatorHistoryCount, cancellationToken).ConfigureAwait(false);
             var durable = durableState.Snapshot;
             if (!string.Equals(
                     durable.ActiveRevision.RevisionId,

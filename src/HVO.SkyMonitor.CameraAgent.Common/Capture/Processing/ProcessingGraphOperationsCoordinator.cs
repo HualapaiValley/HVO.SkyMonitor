@@ -388,6 +388,28 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         return preview;
     }
 
+    internal async ValueTask<(string? IncompatibleRevisionId, string? CatalogMismatchRevisionId)> ReadRegisteredStackGraphStatusAsync(
+        CameraModuleConfig configuration, MeasuredAstrometryCatalogSelection? installedPin, CancellationToken cancellationToken)
+    {
+        var revision = await _store.ReadActiveCustomRevisionAsync(cancellationToken).ConfigureAwait(false);
+        if (revision is null) return default;
+
+        var id = revision.State.RevisionId;
+        try
+        {
+            EnsureMeasurementProfile(revision.Pipeline, configuration);
+        }
+        catch (ProcessingGraphStoreConflictException)
+        {
+            return (id, null);
+        }
+
+        var mismatch = installedPin is not null &&
+            !await CenteredStackPreset.MatchesCatalogAsync(CenteredStackPreset.ReadCatalogPins(revision.Pipeline.Steps), installedPin,
+                _astrometricCatalog?.Invoke(), cancellationToken).ConfigureAwait(false);
+        return (null, mismatch ? id : null);
+    }
+
     internal async ValueTask<string?> FindActiveStoragePolicyMismatchAsync(CancellationToken cancellationToken)
     {
         var profile = await ReadCurrentProfileAsync(null, cancellationToken).ConfigureAwait(false);

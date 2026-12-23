@@ -117,6 +117,9 @@ public sealed class SqliteCaptureScheduleStore(
     private readonly TimeProvider _timeProvider = timeProvider;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private string _fileConfigurationProfileSha256 = string.Empty;
+    private LocalCaptureProfileDefinition? _fileConfigurationProfile;
+
+    internal LocalCaptureProfileDefinition? FileConfigurationProfile => Volatile.Read(ref _fileConfigurationProfile);
 
     public Task<CaptureScheduleStoreSnapshot> InitializeAsync(
         CameraModuleConfig fileConfiguration,
@@ -255,6 +258,7 @@ public sealed class SqliteCaptureScheduleStore(
             await RetirePreviewsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             _fileConfigurationProfileSha256 = fileSha256;
+            Volatile.Write(ref _fileConfigurationProfile, fileProfile);
             return snapshot;
         }
         finally
@@ -397,11 +401,39 @@ public sealed class SqliteCaptureScheduleStore(
         _ = await _rawCaptureIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var transaction = BeginRead(connection);
-        var snapshot = await ReadSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidOperationException("Capture schedule state has not been initialized.");
+        var snapshot = await ReadRequiredSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return snapshot;
     }
+
+    // The owner initializes this journal before publishing the schedule runtime. A health probe must
+    // never join operational initialization, acquire a lifecycle lease, or checkpoint the journal.
+    internal async Task<(CaptureScheduleStoreSnapshot Snapshot, bool PendingEquipmentCompatible,
+        IReadOnlyList<CaptureScheduleRevisionSnapshot> History)>
+        ReadCatalogRecoveryStateAsync(CancellationToken cancellationToken)
+    {
+        var settings = new SqliteConnectionStringBuilder(_connectionString) { Mode = SqliteOpenMode.ReadOnly };
+        using var connection = new SqliteConnection(settings.ToString());
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginRead(connection);
+        var snapshot = await ReadRequiredSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        var rig = await ReadSelectedNamedRigEquipmentAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        bool HasCompatibleEquipment(CaptureScheduleRevisionSnapshot revision)
+            => rig is null || SameEquipment(revision.Profile, rig.Module, rig.Rig);
+        var history = snapshot.PendingRevision is null
+            ? await ReadHistoryAsync(connection, transaction, CaptureScheduleRuntimeCoordinator.OperatorHistoryCount,
+                cancellationToken).ConfigureAwait(false)
+            : [];
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        // Apply the operator window before filtering, so an older compatible row cannot surface here.
+        return (snapshot, snapshot.PendingRevision is { } pending && HasCompatibleEquipment(pending),
+            rig is null ? history : history.Where(HasCompatibleEquipment).ToArray());
+    }
+
+    private static async Task<CaptureScheduleStoreSnapshot> ReadRequiredSnapshotAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+        => await ReadSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("Capture schedule state has not been initialized.");
 
     /// <summary>The original action and target of a revision command; payload matching remains the mutation's job.</summary>
     internal async Task<(bool Rollback, string RevisionId)?> FindRevisionCommandAsync(
@@ -502,8 +534,7 @@ public sealed class SqliteCaptureScheduleStore(
         {
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = BeginRead(connection);
-            var snapshot = await ReadSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("Capture schedule state has not been initialized.");
+            var snapshot = await ReadRequiredSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             var history = await ReadHistoryAsync(
                 connection, transaction, historyCount, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -1494,6 +1525,14 @@ public sealed class SqliteCaptureScheduleStore(
     private static async Task VerifyNamedRigAsync(SqliteConnection connection, SqliteTransaction transaction,
         LocalCaptureProfileDefinition profile, CancellationToken token)
     {
+        var rig = await ReadSelectedNamedRigEquipmentAsync(connection, transaction, token).ConfigureAwait(false);
+        if (rig is not null && !SameEquipment(profile, rig.Module, rig.Rig))
+            throw new CaptureScheduleStoreConflictException("The schedule equipment differs from the selected named rig.");
+    }
+
+    private static async Task<NamedRigEquipment?> ReadSelectedNamedRigEquipmentAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken token)
+    {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
@@ -1501,14 +1540,12 @@ public sealed class SqliteCaptureScheduleStore(
             JOIN named_rig_revisions r ON r.revision_id = s.active_revision_id WHERE s.state_key = 1;
             """;
         using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
-        if (!await reader.ReadAsync(token).ConfigureAwait(false)) return;
+        if (!await reader.ReadAsync(token).ConfigureAwait(false)) return null;
         var bytes = await reader.GetFieldValueAsync<byte[]>(0, token).ConfigureAwait(false);
         if (!string.Equals(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)),
             reader.GetString(1), StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Named rig checksum mismatch.");
-        var rig = JsonSerializer.Deserialize<NamedRigEquipment>(bytes)
+        return JsonSerializer.Deserialize<NamedRigEquipment>(bytes)
             ?? throw new InvalidDataException("Named rig content is invalid.");
-        if (!SameEquipment(profile, rig.Module, rig.Rig))
-            throw new CaptureScheduleStoreConflictException("The schedule equipment differs from the selected named rig.");
     }
 
     internal static bool SameEquipment(LocalCaptureProfileDefinition profile, CameraModuleDescriptor module, CameraRigConfig rig)

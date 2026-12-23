@@ -162,6 +162,49 @@ internal sealed partial class SiloCatalogIndex
         return revisions;
     }
 
+    // Correlate the last-live lookup to each requested group. Ranking a join with the entire
+    // interval table lets SQLite choose an unbounded scan of unrelated closed history.
+    internal const string VisibleArchiveRevisionsSql = """
+        WITH requested(group_id) AS MATERIALIZED (SELECT DISTINCT value FROM json_each($bases)),
+        visible AS MATERIALIZED (
+            SELECT p.group_id, p.revision_id FROM requested
+            CROSS JOIN publications p ON p.group_id = requested.group_id
+            JOIN roles r ON r.kind = 'manifest' AND r.id = p.group_id AND r.revision = p.revision_id
+            WHERE p.state = 'visible' AND COALESCE(r.journaled, '') <> 'policy-expired'
+        ), last_live AS MATERIALIZED (
+            SELECT requested.group_id, (
+                SELECT i.revision_id FROM live_intervals i INDEXED BY live_intervals_group
+                WHERE i.group_id = requested.group_id AND EXISTS (
+                    SELECT 1 FROM visible v WHERE v.group_id = i.group_id AND v.revision_id = i.revision_id)
+                ORDER BY i.change_order DESC LIMIT 1
+            ) AS revision_id
+            FROM requested
+        )
+        SELECT v.group_id, v.revision_id, l.revision_id
+        FROM visible v JOIN last_live l ON l.group_id = v.group_id;
+        """;
+
+    internal async ValueTask<Dictionary<string, (HashSet<string> Visible, string? LastLive)>> ReadVisibleArchiveRevisionsAsync(
+        IEnumerable<string> baseIds, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, VisibleArchiveRevisionsSql,
+            ("$bases", System.Text.Json.JsonSerializer.Serialize(baseIds)));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var values = new Dictionary<string, (HashSet<string> Visible, string? LastLive)>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var group = reader.GetString(0);
+            if (!values.TryGetValue(group, out var entry))
+            {
+                entry = (new(StringComparer.Ordinal), NullableString(reader, 2));
+                values.Add(group, entry);
+            }
+            entry.Visible.Add(reader.GetString(1));
+        }
+        return values;
+    }
+
     /// <summary>Every committed revision of a group in publish order, original revisions included.</summary>
     public async ValueTask<IReadOnlyList<SiloIndexedPublication>> ReadRevisionsAsync(string groupId, CancellationToken cancellationToken)
     {

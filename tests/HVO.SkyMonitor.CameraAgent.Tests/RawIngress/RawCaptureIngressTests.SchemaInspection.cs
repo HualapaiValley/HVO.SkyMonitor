@@ -93,6 +93,7 @@ public sealed partial class RawCaptureIngressTests
     [DataRow("centered-revision")]
     [DataRow("centered-base")]
     [DataRow("centered-archive")]
+    [DataRow("centered-archive-batch")]
     public async Task EarlyGalleryAndArtifactReadsJoinRawStartupBeforeBuildingIndexes(string firstReader)
     {
         var root = CreateRoot();
@@ -230,6 +231,9 @@ public sealed partial class RawCaptureIngressTests
                         break;
                     case "centered-archive":
                         Assert.IsEmpty(await centered.ReadArchiveAsync(captureId, token).ConfigureAwait(false));
+                        break;
+                    case "centered-archive-batch":
+                        Assert.IsEmpty(await centered.ReadArchiveBatchAsync([captureId], token).ConfigureAwait(false));
                         break;
                     default:
                         Assert.Fail($"Unknown startup reader {firstReader}.");

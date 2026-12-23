@@ -101,6 +101,10 @@ else
                                 {
                                     <span>Switched off by configuration</span>
                                 }
+                                else if (check.Detail is { } detail)
+                                {
+                                    <span>@detail</span>
+                                }
                                 else if (check.Href is not null)
                                 {
                                     <a href="@check.Href">@(check.State == SystemCheckState.Healthy ? "View" : "Investigate")</a>
