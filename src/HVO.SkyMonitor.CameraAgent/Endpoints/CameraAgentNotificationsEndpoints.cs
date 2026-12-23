@@ -1,9 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json.Serialization;
-using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
-using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Notifications;
@@ -62,19 +60,16 @@ internal static class CameraAgentNotificationsEndpoints
     private static async Task<IResult> GetAsync(
         HttpContext context,
         IAuthorizationService authorization,
-        OidcSettings oidc,
         IOperatorNotificationService service,
         CancellationToken ct)
     {
         try
         {
             var configuration = await service.GetConfigurationAsync(ct).ConfigureAwait(false);
-            var user = context.User;
-            var canViewDetails = CameraAgentOidcAuthentication.IsBearer(user)
-                ? CameraAgentOidcAuthentication.IsAdmin(user, oidc)
-                : (await authorization.AuthorizeAsync(user, context, CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
-                    .ConfigureAwait(false)).Succeeded;
-            if (!canViewDetails)
+            // Authorized editors need the same non-secret options in the read and save responses.
+            var canEdit = await authorization.AuthorizeAsync(
+                context.User, context, CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false);
+            if (!canEdit.Succeeded)
             {
                 configuration = CameraAgentNotificationReadProjection.ForReader(configuration);
             }
