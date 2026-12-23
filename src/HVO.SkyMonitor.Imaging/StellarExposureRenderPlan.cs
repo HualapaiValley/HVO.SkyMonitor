@@ -189,6 +189,7 @@ public sealed class StellarExposureRenderPlan
         var projector = options.Cloud?.RequiresEvaluation == true ? ProjectorFactory.Create(projection) : null;
         var displayWeights = DisplayWeights(options);
         var maximumDisplayWeight = displayWeights.Max();
+        var rasterWorkspace = new TemporalPointSpreadRaster.Workspace();
         foreach (var source in geometry.Sources)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -197,7 +198,7 @@ public sealed class StellarExposureRenderPlan
                     ? options.Cloud.Field.Evaluate(sample.Horizontal,
                         options.Cloud.IntegrationStartUtc + (sample.Utc - geometry.StartUtc)).Transmission : 1)).ToArray();
             sampleCount += samples.Length;
-            var raster = TemporalPointSpreadRaster.Rasterize(samples, projection, options.PsfSigmaPixels,
+            var raster = rasterWorkspace.Rasterize(samples, projection, options.PsfSigmaPixels,
                 options.PsfRadiusPixels, Remaining(settings, visits), settings.MaximumSparsePixels, cancellationToken);
             visits += raster.KernelCellVisits;
             var sourceRate = Mono16SceneRenderer.RelativeFlux(source.Source.Magnitude) * options.MagnitudeZeroElectronsPerSecond;

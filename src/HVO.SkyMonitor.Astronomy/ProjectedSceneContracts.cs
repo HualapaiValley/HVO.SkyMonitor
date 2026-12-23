@@ -2,7 +2,6 @@ using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.Json.Serialization.Metadata;
 using HVO.SkyMonitor.AgentCore;
 
 namespace HVO.SkyMonitor.Astronomy;
@@ -183,7 +182,7 @@ public static class ProjectedSceneJson
     /// <summary>Recommendation for durable storage; identity always covers uncompressed canonical JSON.</summary>
     public const string PersistenceRecommendation = "canonical-json-utf8-compress-at-rest-v1";
     private static readonly JsonSerializerOptions SerializerOptions = CreateSerializerOptions();
-    private static readonly JsonSerializerOptions CanonicalSerializerOptions = CreateCanonicalSerializerOptions();
+    private static readonly JsonSerializerOptions CanonicalSerializerOptions = CanonicalRecordJson.CreateOptions(SerializerOptions);
 
     /// <summary>Snapshots a visible scene with separately identified calibration and projection algorithm facts.</summary>
     public static ProjectedSceneV1 Create(
@@ -301,8 +300,8 @@ public static class ProjectedSceneJson
                 .ThenBy(static item => item.PartIndex)),
             footprints.Length == 0 ? null : Freeze(footprints),
             deepSky);
+        ValidateContent(scene);
         scene = scene with { SceneIdentitySha256 = ComputeIdentity(scene, out var payloadBytes) };
-        Validate(scene);
         return (scene, payloadBytes);
     }
 
@@ -398,6 +397,21 @@ public static class ProjectedSceneJson
     }
 
     public static void Validate(ProjectedSceneV1 scene)
+    {
+        ValidateContent(scene);
+        ValidateSha256(scene.SceneIdentitySha256, nameof(scene.SceneIdentitySha256));
+        if (!string.Equals(scene.SceneIdentitySha256, ComputeIdentity(scene), StringComparison.Ordinal))
+            throw new ArgumentException("Scene identity does not match its canonical content.", nameof(scene));
+    }
+
+    /// <summary>Validates scene content and assigns its canonical identity for publication by a producer.</summary>
+    public static ProjectedSceneV1 WithComputedIdentity(ProjectedSceneV1 scene)
+    {
+        ValidateContent(scene);
+        return scene with { SceneIdentitySha256 = ComputeIdentity(scene) };
+    }
+
+    private static void ValidateContent(ProjectedSceneV1 scene)
     {
         ArgumentNullException.ThrowIfNull(scene);
         var hasDeepSky = string.Equals(scene.SchemaVersion, ProjectedSceneV1.DeepSkySchemaVersion, StringComparison.Ordinal);
@@ -539,9 +553,6 @@ public static class ProjectedSceneJson
             ValidateFootprints(scene, projector);
         if (scene.DeepSky is not null)
             ValidateDeepSky(scene, projector);
-        ValidateSha256(scene.SceneIdentitySha256, nameof(scene.SceneIdentitySha256));
-        if (!string.Equals(scene.SceneIdentitySha256, ComputeIdentity(scene), StringComparison.Ordinal))
-            throw new ArgumentException("Scene identity does not match its canonical content.", nameof(scene));
     }
 
     private static void ValidateFootprints(ProjectedSceneV1 scene, IImageProjector projector)
@@ -933,22 +944,31 @@ public static class ProjectedSceneJson
 
     private static bool HasDuplicateProperties(JsonElement value)
     {
-        if (value.ValueKind == JsonValueKind.Object)
+        var namesByDepth = new List<HashSet<string>>();
+        return Visit(value, 0);
+
+        bool Visit(JsonElement element, int objectDepth)
         {
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var property in value.EnumerateObject())
+            if (element.ValueKind == JsonValueKind.Object)
             {
-                if (!names.Add(property.Name) || HasDuplicateProperties(property.Value)) return true;
+                if (objectDepth == namesByDepth.Count)
+                    namesByDepth.Add(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                var names = namesByDepth[objectDepth];
+                names.Clear();
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (!names.Add(property.Name) || Visit(property.Value, objectDepth + 1)) return true;
+                }
             }
-        }
-        else if (value.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in value.EnumerateArray())
+            else if (element.ValueKind == JsonValueKind.Array)
             {
-                if (HasDuplicateProperties(item)) return true;
+                foreach (var item in element.EnumerateArray())
+                {
+                    if (Visit(item, objectDepth)) return true;
+                }
             }
+            return false;
         }
-        return false;
     }
 
     private static bool HasRequiredShape(JsonElement root)
@@ -1043,7 +1063,7 @@ public static class ProjectedSceneJson
         }
         return true;
 
-        static bool Point(JsonElement parent, string name, params string[] properties) =>
+        static bool Point(JsonElement parent, string name, params ReadOnlySpan<string> properties) =>
             Object(parent, name, out var point) && HasProperties(point, properties);
 
         static bool HasParts(JsonElement parts)
@@ -1057,11 +1077,14 @@ public static class ProjectedSceneJson
         }
     }
 
-    private static bool HasProperties(JsonElement value, params string[] names)
+    private static bool HasProperties(JsonElement value, params ReadOnlySpan<string> names)
     {
         if (value.ValueKind != JsonValueKind.Object) return false;
-        var properties = value.EnumerateObject().Select(static property => property.Name).ToHashSet(StringComparer.Ordinal);
-        return names.All(properties.Contains);
+        foreach (var name in names)
+        {
+            if (!value.TryGetProperty(name, out _)) return false;
+        }
+        return true;
     }
 
     private static bool Object(JsonElement parent, string name, out JsonElement value) =>
@@ -1289,35 +1312,4 @@ public static class ProjectedSceneJson
         return options;
     }
 
-    private static JsonSerializerOptions CreateCanonicalSerializerOptions()
-    {
-        // This closed scene graph contains sealed records, scalar converters and ordered lists, with no
-        // arbitrary JSON or dictionaries. Cache only immutable property metadata, never scene content.
-        // Ordering the existing JSON names produces the original DOM pipeline's bytes without its copies
-        // and per-instance object sorting. Parsing still uses the original strict options above.
-        var resolver = new DefaultJsonTypeInfoResolver();
-        resolver.Modifiers.Add(static typeInfo =>
-        {
-            if (typeInfo.Kind != JsonTypeInfoKind.Object) return;
-            var order = 0;
-            foreach (var property in typeInfo.Properties.OrderBy(static property => property.Name, StringComparer.Ordinal))
-                property.Order = order++;
-        });
-        var options = new JsonSerializerOptions(SerializerOptions) { TypeInfoResolver = resolver };
-        options.Converters.Insert(0, new CanonicalSceneUtcConverter());
-        options.MakeReadOnly();
-        return options;
-    }
-
-    private sealed class CanonicalSceneUtcConverter : JsonConverter<DateTimeOffset>
-    {
-        public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-            reader.GetDateTimeOffset();
-
-        public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
-            // The typed date writer bypasses string escaping. The old DOM pipeline re-encoded its formatted
-            // string (including '+' in the offset). Preserve that exact scalar formatting and encoding;
-            // only this one UTC value uses the old primitive path, never the complete scene graph.
-            JsonSerializer.SerializeToElement(value, SerializerOptions).WriteTo(writer);
-    }
 }

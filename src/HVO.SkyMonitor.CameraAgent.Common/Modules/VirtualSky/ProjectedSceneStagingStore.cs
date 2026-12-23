@@ -59,9 +59,7 @@ internal sealed record StagedProjectedSceneDocument(
             Projection, ImageTransform, ProjectedSceneCoordinateConvention.ContinuousTopLeftPixelEdge,
             HorizonPolicy, Refraction, AstronomyAlgorithmVersion, ConstellationTopology, EphemerisModelVersion,
             source, Objects, Segments, ResolvedFootprints, DeepSky);
-        scene = scene with { SceneIdentitySha256 = ProjectedSceneJson.ComputeIdentity(scene) };
-        ProjectedSceneJson.Validate(scene);
-        return scene;
+        return ProjectedSceneJson.WithComputedIdentity(scene);
     }
 }
 
@@ -131,6 +129,7 @@ internal sealed class ProjectedSceneStagingStore :
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
     };
+    private static readonly JsonSerializerOptions CanonicalSerializerOptions = CanonicalRecordJson.CreateOptions(SerializerOptions);
     private static readonly ProjectedSceneSource ValidationSource = new(
         new Guid("11111111-1111-1111-1111-111111111111"),
         new Guid("22222222-2222-2222-2222-222222222222"),
@@ -743,8 +742,7 @@ internal sealed class ProjectedSceneStagingStore :
         var outcome = CameraAgentWorkloadTelemetry.Outcome.Failure;
         try
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(
-                CaptureContractJson.Canonicalize(JsonSerializer.SerializeToElement(document, SerializerOptions)));
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(document, CanonicalSerializerOptions);
             CameraAgentWorkloadTelemetry.RecordSceneBytes(bytes.Length);
             outcome = CameraAgentWorkloadTelemetry.Outcome.Success;
             return bytes;
@@ -756,8 +754,8 @@ internal sealed class ProjectedSceneStagingStore :
     }
 
     private static string ComputeIdentity(StagedProjectedSceneDocument document) =>
-        CaptureContractJson.ComputeCanonicalJsonSha256(JsonSerializer.SerializeToElement(
-            document with { StageIdentitySha256 = string.Empty }, SerializerOptions));
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            document with { StageIdentitySha256 = string.Empty }, CanonicalSerializerOptions)));
 
     private static void ValidateSemanticIdentity(StagedProjectedSceneDocument document)
     {

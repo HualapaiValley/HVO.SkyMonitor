@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Runtime.InteropServices;
 using HVO.SkyMonitor.Astronomy;
 
 namespace HVO.SkyMonitor.Imaging;
@@ -61,6 +62,45 @@ public static class TemporalPointSpreadRaster
         long maximumKernelCellVisits = 100000000, int maximumSparsePixels = 65536,
         CancellationToken cancellationToken = default)
     {
+        return new Workspace().Rasterize(samples, projection, sigmaPixels, radiusPixels,
+            maximumKernelCellVisits, maximumSparsePixels, cancellationToken);
+    }
+
+    // A caller owns this workspace for its serial star loop. Published rasters own their pixel snapshots.
+    internal sealed class Workspace
+    {
+        private readonly Dictionary<int, (double Before, double After)> _pixels = [];
+
+        internal PointSpreadRaster Rasterize(IReadOnlyList<WeightedPointSpreadSample> samples,
+            ProjectionContext projection, double sigmaPixels, double radiusPixels, long maximumKernelCellVisits,
+            int maximumSparsePixels, CancellationToken cancellationToken)
+        {
+            var (visits, energy) = RasterizeCore(samples, projection, sigmaPixels, radiusPixels,
+                maximumKernelCellVisits, maximumSparsePixels, _pixels, cancellationToken);
+            return new(_pixels.OrderBy(static pixel => pixel.Key)
+                .Select(static pixel => new PointSpreadRasterPixel(pixel.Key, pixel.Value.Before, pixel.Value.After))
+                .ToList(), visits, energy);
+        }
+
+        internal long AddRates(IReadOnlyList<WeightedPointSpreadSample> samples,
+            ProjectionContext projection, double sigmaPixels, double radiusPixels, long maximumKernelCellVisits,
+            int maximumSparsePixels, double flux, double[] rates, CancellationToken cancellationToken)
+        {
+            var (visits, _) = RasterizeCore(samples, projection, sigmaPixels, radiusPixels,
+                maximumKernelCellVisits, maximumSparsePixels, _pixels, cancellationToken);
+
+            // Each star updates a photosite once. Relative order across stars remains the caller's source order.
+            foreach (var (index, weight) in _pixels)
+                rates[index] += flux * weight.After;
+            return visits;
+        }
+    }
+
+    private static (long Visits, double OriginalEnergy) RasterizeCore(
+        IReadOnlyList<WeightedPointSpreadSample> samples, ProjectionContext projection,
+        double sigmaPixels, double radiusPixels, long maximumKernelCellVisits, int maximumSparsePixels,
+        Dictionary<int, (double Before, double After)> pixels, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(samples);
         projection.Validate();
         if (samples.Count > 64 || (long)projection.WidthPixels * projection.HeightPixels > 16777216 ||
@@ -68,11 +108,13 @@ public static class TemporalPointSpreadRaster
             !double.IsFinite(radiusPixels) || radiusPixels is < .75 or > 64 ||
             maximumKernelCellVisits is < 1 or > 1000000000 || maximumSparsePixels is < 1 or > 65536)
             throw new ArgumentOutOfRangeException(nameof(samples));
-        var pixels = new Dictionary<int, (double Before, double After)>();
+        pixels.Clear();
         var visits = 0L;
         var originalEnergy = 0d;
         var radiusSquared = radiusPixels * radiusPixels;
         var variance = 2 * sigmaPixels * sigmaPixels;
+        // Reuse the small-kernel weights between normalization and deposition.
+        Span<double> weightBuffer = stackalloc double[256];
         foreach (var sample in samples)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -88,6 +130,9 @@ public static class TemporalPointSpreadRaster
             var right = (int)Math.Floor(sample.Pixel.X + radiusPixels - .5);
             var top = (int)Math.Ceiling(sample.Pixel.Y - radiusPixels - .5);
             var bottom = (int)Math.Floor(sample.Pixel.Y + radiusPixels - .5);
+            var width = right - left + 1;
+            var cells = width * (bottom - top + 1);
+            var weights = cells <= weightBuffer.Length ? weightBuffer[..cells] : Span<double>.Empty;
             var normalization = 0d;
             for (var y = top; y <= bottom; y++)
             {
@@ -96,7 +141,14 @@ public static class TemporalPointSpreadRaster
                 {
                     Visit();
                     var squared = SquaredDistance(x, y, sample.Pixel);
-                    if (squared <= radiusSquared) normalization += Math.Exp(-squared / variance);
+                    // A computed weight can underflow to zero while still inside the support.
+                    var weight = -1d;
+                    if (squared <= radiusSquared)
+                    {
+                        weight = Math.Exp(-squared / variance);
+                        normalization += weight;
+                    }
+                    if (!weights.IsEmpty) weights[(y - top) * width + x - left] = weight;
                 }
             }
             if (normalization <= 0 || !double.IsFinite(normalization))
@@ -107,19 +159,30 @@ public static class TemporalPointSpreadRaster
                 for (var x = Math.Max(0, left); x <= Math.Min(projection.WidthPixels - 1, right); x++)
                 {
                     Visit();
-                    var squared = SquaredDistance(x, y, sample.Pixel);
-                    if (squared > radiusSquared || !projection.ContainsSample(x + .5, y + .5)) continue;
-                    var value = sample.ExposureFraction * Math.Exp(-squared / variance) / normalization;
+                    if (!projection.ContainsSample(x + .5, y + .5)) continue;
+                    double weight;
+                    if (weights.IsEmpty)
+                    {
+                        var squared = SquaredDistance(x, y, sample.Pixel);
+                        if (squared > radiusSquared) continue;
+                        weight = Math.Exp(-squared / variance);
+                    }
+                    else
+                    {
+                        weight = weights[(y - top) * width + x - left];
+                        if (weight < 0) continue;
+                    }
+
+                    var value = sample.ExposureFraction * weight / normalization;
                     var index = y * projection.WidthPixels + x;
-                    var prior = pixels.GetValueOrDefault(index);
-                    if (prior == default && !pixels.ContainsKey(index) && pixels.Count >= maximumSparsePixels)
+                    ref var prior = ref CollectionsMarshal.GetValueRefOrAddDefault(pixels, index, out var exists);
+                    if (!exists && pixels.Count > maximumSparsePixels)
                         throw new InvalidOperationException("point-spread-sparse-budget-exceeded");
-                    pixels[index] = (prior.Before + value, prior.After + value * sample.Transmission);
+                    prior = (prior.Before + value, prior.After + value * sample.Transmission);
                 }
             }
         }
-        return new(pixels.OrderBy(static pixel => pixel.Key)
-            .Select(static pixel => new PointSpreadRasterPixel(pixel.Key, pixel.Value.Before, pixel.Value.After)).ToList(), visits, originalEnergy);
+        return (visits, originalEnergy);
 
         void Visit()
         {
