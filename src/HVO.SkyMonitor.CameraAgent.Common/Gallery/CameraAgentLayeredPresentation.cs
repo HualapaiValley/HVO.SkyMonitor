@@ -12,6 +12,7 @@ using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Gallery;
 
@@ -81,7 +82,8 @@ internal sealed class CameraAgentLayeredPresentationService(
     ICameraAgentTransientOperatorProjection? trails = null,
     CaptureProcessingPersistence? persistence = null,
     IOptions<CameraAgentHostOptions>? options = null,
-    ICameraAgentRetainedAstrometryService? astrometry = null) : ICameraAgentLayeredPresentationService
+    ICameraAgentRetainedAstrometryService? astrometry = null,
+    IRawCaptureIngress? rawIngress = null) : ICameraAgentLayeredPresentationService
 {
     internal const int MaximumSvgBytes = GroupedSvgPresentationRenderer.MaximumSvgBytes;
     internal const int MaximumSvgElements = GroupedSvgPresentationRenderer.MaximumSvgElements;
@@ -137,6 +139,7 @@ internal sealed class CameraAgentLayeredPresentationService(
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            await rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
             var manifests = await processingStore.ReadCaptureProductsAsync(
                 captureId, OverlayManifestV1.CurrentSchemaVersion, 2, cancellationToken).ConfigureAwait(false);
             if (manifests.Count == 0)

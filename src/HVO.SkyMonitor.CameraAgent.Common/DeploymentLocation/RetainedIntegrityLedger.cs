@@ -25,7 +25,9 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     private static readonly AsyncLocal<Mutation?> Current = new();
     internal static Action? BeforeNestedMutationForTest { get; set; }
     internal static Action? RegistrationBlockedForTest { get; set; }
+    internal static Action<string>? PendingPathDiscoveredForTest { get; set; }
     internal static Action<string>? BeforePendingDirectorySyncForTest { get; set; }
+    internal static Action<string>? BeforePendingFileSyncForTest { get; set; }
     internal static Action<string>? BeforeAuthorityScanEntryForTest { get; set; }
     private readonly string _root;
     private readonly string _directory;
@@ -62,6 +64,14 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     {
         internal FileStamp? Stamp { get; set; }
         internal bool Observed { get; set; }
+
+        /// <summary>
+        /// Whether a FIFO, socket or device occupies the name, or the name cannot be opened safely. It has no
+        /// content to verify.
+        /// </summary>
+        internal bool NonRegular { get; init; }
+
+        internal static Entry ForNonRegular(string key) => new(key, [], 3) { NonRegular = true };
     }
     private sealed record Intent(string Key, bool Tree, long Generation, string? Planned = null, string? Source = null, bool Denied = false,
         string? ReclaimedStagingSha256 = null);
@@ -254,6 +264,12 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         internal void Record(Entry entry, bool replace = false, RetainedManifestValidationIndex? index = null)
         {
             if (expectedEntries.TryGetValue(entry.Key, out var original)) original.Observed = true;
+            if (entry.NonRegular)
+            {
+                // Never publish an entry without content as the expected evidence.
+                Drift();
+                return;
+            }
             var expected = _changed.Contains(entry.Key) ? owner.ReadEntry(entry.Key) : expectedEntries.GetValueOrDefault(entry.Key);
             if (owner._established && !owner.AllowedPending(entry.Key, entry.Digest) &&
                 (expected is null || expected.Kind == 0 || !expected.Digest.AsSpan().SequenceEqual(entry.Digest)))
@@ -296,6 +312,20 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
                 using var reader = query.ExecuteReader();
                 while (reader.Read()) changed.Add(reader.GetString(0));
             }
+            // An unfinished write updates no entry, and it can follow the scan of its name. Publication clears its
+            // intent, so read what it left on disk instead of trusting the scan.
+            foreach (var intent in owner._pending)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try { changed.AddRange(owner.PendingKeys(intent, cancellationToken)); }
+                catch (FileSystemFaultException)
+                {
+                    // A linked tree cannot be reconciled. Keep its intent, and keep nonstrict startup available.
+                    owner.Invalidate();
+                    if (strict) throw;
+                    Drift();
+                }
+            }
             foreach (var key in changed.Distinct(StringComparer.Ordinal))
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -323,7 +353,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         {
             if (!_locked) throw new InvalidOperationException("A scrub must finish before publication.");
             if (_drift) return; // Startup/recovery stays available, but unexplained changes never replace expected evidence.
-            owner.SyncPendingIntents();
+            owner.SyncIntents(owner._pending);
             using var transaction = owner._database.BeginTransaction();
             var verified = owner.ComputeEntriesRoot("scan_entries", transaction);
             if (!verified.AsSpan().SequenceEqual(_scanChain))
@@ -356,7 +386,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
     }
 
     internal static IDisposable BeginPublication(string source, string destination)
-        => BeginPublication(source, destination, Tracked(destination) ? File.ReadAllBytes(source) : []);
+        => BeginPublication(source, destination, Tracked(destination) ? ReadPublicationSource(source) : []);
 
     internal static IDisposable BeginPublication(string source, string destination, ReadOnlyMemory<byte> bytes)
     {
@@ -366,8 +396,13 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         return plans.Count == 0 ? Empty.Instance : Begin(plans);
     }
 
+    private static byte[] ReadPublicationSource(string source)
+        => RetainedEvidenceFile.Read(source, out var regular) ?? throw (regular
+            ? new FileNotFoundException("The managed publication source is missing.", source)
+            : new InvalidDataException("The managed publication source is not a regular file with a supported name."));
+
     internal static IDisposable? TryBeginPublication(string source, string destination)
-        => TryBeginPublication(source, destination, Tracked(destination) ? File.ReadAllBytes(source) : []);
+        => TryBeginPublication(source, destination, Tracked(destination) ? ReadPublicationSource(source) : []);
 
     internal static IDisposable? TryBeginPublication(string source, string destination, ReadOnlyMemory<byte> bytes)
     {
@@ -674,10 +709,12 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
                 foreach (var intent in plans)
                 {
                     if (_intents.TryGetValue(intent.Key, out var previous) && previous == intent) continue;
+                    var denied = owner.UnexpectedBefore(intent);
+                    var confirmed = denied ? null : owner.ConfirmPredecessor(intent);
                     _intents[intent.Key] = intent;
                     owner._generation++;
-                    var pending = intent with { Generation = owner._generation, Denied = owner.UnexpectedBefore(intent) };
-                    owner.SaveIntent(pending);
+                    var pending = intent with { Generation = owner._generation, Denied = denied };
+                    owner.SaveIntent(pending, confirmed);
                     owner._pending.RemoveAll(existing => existing.Key == pending.Key);
                     owner._pending.Add(pending);
                     if (pending.Denied && !preservesQuarantine)
@@ -733,9 +770,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         {
             var actual = _readCurrent(intent.Key);
             var previous = ReadEntry(intent.Key, transaction);
-            var unchanged = actual is null ? previous is null or { Kind: 0 }
-                : previous is { Kind: not 0 } && previous.Digest.AsSpan().SequenceEqual(actual.Digest);
-            if (!unchanged && !AllowedPending(intent.Key, actual?.Digest, transaction))
+            if (!MatchesExpected(actual, previous) && !AllowedPending(intent.Key, actual?.Digest, transaction))
                 throw new InvalidDataException("A managed update did not publish its declared integrity result.");
             SaveChanged(actual ?? new Entry(intent.Key, [], 0), transaction);
             return;
@@ -809,16 +844,94 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         return false;
     }
 
+    private List<string> PendingKeys(Intent intent, CancellationToken cancellationToken)
+    {
+        if (!intent.Tree) return [intent.Key];
+        var keys = new List<string>();
+        using (var query = _database.CreateCommand())
+        {
+            query.CommandText = """
+                SELECT key FROM entries WHERE kind<>0 AND key >= $prefix AND key < $end
+                UNION SELECT key FROM scan_entries WHERE key >= $prefix AND key < $end;
+                """;
+            query.Parameters.AddWithValue("$prefix", intent.Key);
+            query.Parameters.AddWithValue("$end", PrefixEnd(intent.Key));
+            using var rows = query.ExecuteReader();
+            while (rows.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                keys.Add(rows.GetString(0));
+            }
+        }
+        if (!intent.Key.StartsWith("F|", StringComparison.Ordinal)) return keys;
+        var directory = Path.Combine(_root, intent.Key[2..].TrimEnd(Path.DirectorySeparatorChar));
+        foreach (var (path, isDirectory) in WalkPendingTree(directory, cancellationToken))
+        {
+            PendingPathDiscoveredForTest?.Invoke(path);
+            if (!isDirectory && Tracked(path)) keys.Add(FileKey(_root, path));
+        }
+        return keys;
+    }
+
+    // Yields one directory at a time and checks each path before it reads below it. A link is refused, not followed.
+    private IEnumerable<(string Path, bool IsDirectory)> WalkPendingTree(
+        string treeDirectory, CancellationToken cancellationToken)
+    {
+        var fullTree = Path.TrimEndingDirectorySeparator(Path.GetFullPath(treeDirectory));
+        if (!IsRootOrDescendant(fullTree))
+            throw new InvalidDataException("Pending integrity tree path escaped the retained root.");
+        RawIngressFileStore.EnsureNoSymbolicLinks(_root, fullTree);
+        if (!Directory.Exists(fullTree)) yield break;
+        var stack = new Stack<string>();
+        stack.Push(fullTree);
+        while (stack.TryPop(out var current))
+        {
+            yield return (current, true);
+            cancellationToken.ThrowIfCancellationRequested();
+            RawIngressFileStore.EnsureNoSymbolicLinks(_root, current);
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RawIngressFileStore.EnsureNoSymbolicLinks(_root, entry);
+                if (Directory.Exists(entry))
+                    stack.Push(Path.TrimEndingDirectorySeparator(Path.GetFullPath(entry)));
+                else
+                    yield return (entry, false);
+            }
+        }
+    }
+
+    // An unfinished mutation can leave the only authenticated explanation of a file in its pending row.
+    // Before a new intent replaces that row, make the visible state durable. Return it when the entries
+    // do not expect it yet, so that the caller records it in the transaction that replaces the row.
+    private Entry? ConfirmPredecessor(Intent intent)
+    {
+        // Journal rows are durable through their own SQLite transaction, and trees need a complete scrub.
+        if (intent.Tree || !intent.Key.StartsWith("F|", StringComparison.Ordinal) ||
+            _pending.Find(pending => pending.Key == intent.Key && !pending.Denied) is not { } predecessor)
+            return null;
+        var current = _readCurrent(intent.Key);
+        var expected = ReadEntry(intent.Key);
+        var unchanged = MatchesExpected(current, expected);
+        if (!unchanged && predecessor.Planned != (current is null ? null : Convert.ToHexString(current.Digest))) return null;
+        SyncIntents([predecessor]);
+        return unchanged ? null : current ?? new Entry(intent.Key, [], 0);
+    }
+
+    private static bool MatchesExpected(Entry? actual, Entry? expected)
+        => actual is null ? expected is null or { Kind: 0 }
+            : expected is { Kind: not 0 } && expected.Digest.AsSpan().SequenceEqual(actual.Digest);
+
     // Reconciling an interrupted managed mutation commits the observed filesystem outcome and clears
     // its pending intent. Durably sync any present target file and every existing parent/ancestor
     // directory first so power loss after clearing the pending row cannot revert directory entries.
-    private void SyncPendingIntents()
+    private void SyncIntents(List<Intent> intents)
     {
-        if (_pending.Count == 0) return;
+        if (intents.Count == 0) return;
         var directories = new List<string>();
         var seenDirectories = new HashSet<string>(StringComparer.Ordinal);
         var syncedFiles = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var intent in _pending)
+        foreach (var intent in intents)
         {
             CollectPendingSyncTargets(intent, syncedFiles, directories, seenDirectories);
         }
@@ -890,35 +1003,16 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         HashSet<string> seenDirectories)
     {
         var fullTree = Path.TrimEndingDirectorySeparator(Path.GetFullPath(treeDirectory));
-        if (!IsRootOrDescendant(fullTree))
-            throw new InvalidDataException("Pending integrity tree path escaped the retained root.");
-        RawIngressFileStore.EnsureNoSymbolicLinks(_root, fullTree);
-        if (Directory.Exists(fullTree))
+        var subdirectories = new List<string>();
+        foreach (var (path, isDirectory) in WalkPendingTree(fullTree, CancellationToken.None))
         {
-            var subdirectories = new List<string>();
-            var stack = new Stack<string>();
-            stack.Push(fullTree);
-            while (stack.TryPop(out var current))
-            {
-                subdirectories.Add(current);
-                foreach (var entry in Directory.EnumerateFileSystemEntries(current))
-                {
-                    RawIngressFileStore.EnsureNoSymbolicLinks(_root, entry);
-                    if (Directory.Exists(entry))
-                    {
-                        stack.Push(Path.TrimEndingDirectorySeparator(Path.GetFullPath(entry)));
-                    }
-                    else if (Tracked(entry))
-                    {
-                        SyncPendingFileIfPresent(entry, syncedFiles);
-                    }
-                }
-            }
-            for (var index = subdirectories.Count - 1; index >= 0; index--)
-            {
-                if (seenDirectories.Add(subdirectories[index]))
-                    directories.Add(subdirectories[index]);
-            }
+            if (isDirectory) subdirectories.Add(path);
+            else if (Tracked(path)) SyncPendingFileIfPresent(path, syncedFiles);
+        }
+        for (var index = subdirectories.Count - 1; index >= 0; index--)
+        {
+            if (seenDirectories.Add(subdirectories[index]))
+                directories.Add(subdirectories[index]);
         }
         if (!IsRootDirectory(fullTree))
             AddPendingDirectoryHierarchy(Path.GetDirectoryName(fullTree), directories, seenDirectories);
@@ -931,7 +1025,8 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             throw new InvalidDataException("Pending integrity path escaped the retained root.");
         RawIngressFileStore.EnsureNoSymbolicLinks(_root, fullPath);
         if (!File.Exists(fullPath) || !syncedFiles.Add(fullPath)) return;
-        DurableSync.File(fullPath);
+        BeforePendingFileSyncForTest?.Invoke(fullPath);
+        RetainedEvidenceFile.Sync(fullPath);
     }
 
     private void AddPendingDirectoryHierarchy(
@@ -993,10 +1088,17 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
                 string.Equals(reclaimed, Convert.ToHexString(staging.Digest), StringComparison.Ordinal)))
             return false;
         var current = _readCurrent(intent.Key);
+        if (current is { NonRegular: true })
+        {
+            Invalidate();
+            return true;
+        }
         var expected = ReadEntry(intent.Key);
         // A nested prune may delete the file just published by its still-open
         // outer write. Its declared, authenticated intent is the expected state.
-        if (current is not null && AllowedPending(intent.Key, current.Digest)) return false;
+        // A managed deletion whose directory sync failed also stays declared, so
+        // its retry finds the file already absent.
+        if (AllowedPending(intent.Key, current?.Digest)) return false;
         var changed = current is null ? expected is { Kind: not 0 }
             : expected is null or { Kind: 0 } || !expected.Digest.AsSpan().SequenceEqual(current.Digest);
         if (changed && expected is not null && intent.Planned == Convert.ToHexString(expected.Digest)) return false;

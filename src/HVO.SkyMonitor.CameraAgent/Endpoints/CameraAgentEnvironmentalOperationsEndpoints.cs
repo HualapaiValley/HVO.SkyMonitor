@@ -16,17 +16,19 @@ internal static class CameraAgentEnvironmentalOperationsEndpoints
         this IEndpointRouteBuilder endpoints)
     {
         var group = endpoints.MapGroup("/api/v1/operations/environmental")
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1)
             .WithTags("CameraAgent Environmental Operations");
-        group.MapGet("/sources", GetSourcesAsync).WithName("GetCameraAgentEnvironmentalSources");
-        group.MapGet("/attempts", GetAttemptsAsync).WithName("GetCameraAgentEnvironmentalAttempts");
-        group.MapGet("/history", GetHistoryAsync).WithName("GetCameraAgentEnvironmentalHistory");
-        group.MapGet("/history/{reference}", GetHistoryDetailAsync)
+        var reads = group.MapGroup("")
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
+        var mutations = group.MapGroup("")
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
+        reads.MapGet("/sources", GetSourcesAsync).WithName("GetCameraAgentEnvironmentalSources");
+        reads.MapGet("/attempts", GetAttemptsAsync).WithName("GetCameraAgentEnvironmentalAttempts");
+        reads.MapGet("/history", GetHistoryAsync).WithName("GetCameraAgentEnvironmentalHistory");
+        reads.MapGet("/history/{reference}", GetHistoryDetailAsync)
             .WithName("GetCameraAgentEnvironmentalHistoryDetail");
-        group.MapGet("/captures/{captureId:guid}/associations", GetAssociationsAsync)
+        reads.MapGet("/captures/{captureId:guid}/associations", GetAssociationsAsync)
             .WithName("GetCameraAgentEnvironmentalAssociations");
-        group.MapPost("/sources/{sourceId}/acquisitions", AcquireAsync)
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+        mutations.MapPost("/sources/{sourceId}/acquisitions", AcquireAsync)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance)
             .WithName("AcquireCameraAgentEnvironmentalSource");
         return endpoints;

@@ -121,6 +121,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private readonly ILogger<ProtectedDeploymentLocationStore> _logger = logger;
     internal Action<string>? BeforeStateDirectorySyncForTest { get; set; }
     internal Action? BeforeRetainedManifestValidationForTest { get; set; }
+    internal Func<Task>? BeforeRetainedIntegrityFinishForTest { get; set; }
     internal Action<string>? BeforeRetainedProofCommitForTest { get; set; }
     private DeploymentLocationHistory? _history;
     private DeploymentLocationHistory? _bootstrapHistory;
@@ -362,6 +363,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
             }
             if (fullScrub && !AuthorityStamp(path, markerPath, manualPath).AsSpan().SequenceEqual(initialAuthority))
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
+            if (BeforeRetainedIntegrityFinishForTest is { } beforeFinish) await beforeFinish().ConfigureAwait(false);
             integrityScrub?.Finish(cancellationToken);
             if (configurationStillCurrent is not null && !configurationStillCurrent())
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
@@ -1159,7 +1161,9 @@ public sealed partial class ProtectedDeploymentLocationStore(
             if (IsRetiredCaptureRoot(relative)) return null;
             RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, path);
             if (!File.Exists(path)) return null;
-            bytes = File.ReadAllBytes(path);
+            bytes = RetainedEvidenceFile.Read(path, out var regular);
+            if (!regular) return RetainedIntegrityLedger.Entry.ForNonRegular(key);
+            if (bytes is null) return null;
             frame = IsRawAdmissionSidecar(_options.RawIngressRoot, path);
         }
         else
@@ -1277,10 +1281,18 @@ public sealed partial class ProtectedDeploymentLocationStore(
                     var file = new FileInfo(path!);
                     var stamp = new RetainedIntegrityLedger.FileStamp(file.Length, file.LastWriteTimeUtc.Ticks);
                     if (scrub?.Reuse(key, stamp) is not null) continue;
-                    byte[] manifestJson;
+                    byte[]? manifestJson;
                     using (attribution?.Measure(ReadStage.Read))
                     {
-                        manifestJson = File.ReadAllBytes(path!);
+                        manifestJson = RetainedEvidenceFile.Read(path!, out var regular);
+                        if (!regular)
+                        {
+                            // Startup stays available without qualification. Strict verification refuses the entry.
+                            if (strict) throw new InvalidDataException("Retained evidence is not a regular file with a supported name.");
+                            scrub?.Record(RetainedIntegrityLedger.Entry.ForNonRegular(key));
+                            continue;
+                        }
+                        if (manifestJson is null) throw new FileNotFoundException("Retained evidence disappeared while being verified.", path);
                         attribution?.AddBytes(ReadStage.Read, manifestJson.LongLength);
                     }
                     BeforeRetainedManifestValidationForTest?.Invoke();

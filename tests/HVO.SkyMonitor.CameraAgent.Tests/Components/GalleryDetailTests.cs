@@ -8,6 +8,9 @@ using HVO.SkyMonitor.Imaging;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.JSInterop;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -22,7 +25,19 @@ public sealed class GalleryDetailTests
     {
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(new ProcessingExecutionPagesTests.GraphUiService());
         context.Services.AddSingleton<TimeProvider>(new FixedTimeProvider(OperatorUiTestData.Now));
+        SetupMenuModule(context).SetVoidResult();
     }
+
+    internal static JSRuntimeInvocationHandler SetupMenuModule(BunitContext context)
+    {
+        var module = context.JSInterop.SetupModule("./Components/Pages/GalleryDetail.razor.js");
+        module.SetupVoid("unwatchOutsideClicks", _ => true).SetVoidResult();
+        return module.SetupVoid("watchOutsideClicks", _ => true);
+    }
+
+    /// <summary>Delivers the call the browser makes for a click outside the open menu.</summary>
+    private static void Dismiss(IRenderedComponent<GalleryDetail> cut, Guid artifactId) =>
+        cut.InvokeAsync(() => cut.Instance.DismissDownloadMenu(artifactId)).GetAwaiter().GetResult();
 
     private static BunitJSModuleInterop SetupViewerModule(BunitContext context)
     {
@@ -568,7 +583,7 @@ public sealed class GalleryDetailTests
         Toggle().Click();
         Assert.AreEqual("true", Toggle().GetAttribute("aria-expanded"));
         Assert.IsFalse(cut.FindAll(".download-menu ul")[0].HasAttribute("hidden"));
-        cut.Find(".detail-page").Click();
+        Dismiss(cut, capture.Artifacts[0].ArtifactId);
         AssertClosed();
 
         Toggle().Click();
@@ -590,6 +605,240 @@ public sealed class GalleryDetailTests
         cut.Find("#evidence-tab-Processing").Click();
         cut.Find("#evidence-tab-Artifacts").Click();
         Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+    }
+
+    [TestMethod]
+    public void OutsideClicksReachTheServerOnlyFromTheBrowserListener()
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        var watch = SetupMenuModule(context);
+        watch.SetVoidResult();
+        var capture = OperatorUiTestData.Capture();
+        var (first, second) = (capture.Artifacts[0].ArtifactId, capture.Artifacts[1].ArtifactId);
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
+        {
+            DetailHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(capture))
+        });
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        cut.WaitForElement("#evidence-tab-Artifacts").Click();
+        cut.WaitForAssertion(() => Assert.HasCount(1, watch.Invocations));
+
+        // The page itself has no server click handler, so a click with every menu closed costs nothing.
+        Assert.Throws<MissingEventHandlerException>(() => cut.Find(".detail-page").Click());
+
+        // The listener reads the open menu's artifact from its markup.
+        cut.FindAll(".download-menu__toggle")[0].Click();
+        Assert.AreEqual(first.ToString(), cut.Find(".download-menu--open").GetAttribute("data-artifact-id"));
+        Dismiss(cut, first);
+        Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+
+        // A late dismissal of the previous menu leaves the one opened since alone.
+        cut.FindAll(".download-menu__toggle")[1].Click();
+        var renders = cut.RenderCount;
+        Dismiss(cut, first);
+        Assert.AreEqual(second.ToString(), cut.Find(".download-menu--open").GetAttribute("data-artifact-id"));
+        Assert.AreEqual(renders, cut.RenderCount);
+
+        cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask()).GetAwaiter().GetResult();
+        Dismiss(cut, second);
+        Assert.AreEqual(renders, cut.RenderCount);
+        Assert.HasCount(1, watch.Invocations);
+    }
+
+    [TestMethod]
+    [DataRow("import", false)]
+    [DataRow("import", true)]
+    [DataRow("watchOutsideClicks", false)]
+    [DataRow("watchOutsideClicks", true)]
+    public async Task FailedOutsideClickSetupRecoversWhenAMenuOpens(string failingCall, bool timesOut)
+    {
+        using var context = new BunitContext();
+        var (js, capture) = ConfigureMenuJs(context);
+        js.Intercept = call => call != failingCall ? Task.CompletedTask : Task.FromException(
+            timesOut ? new TaskCanceledException("The JS call timed out.") : new JSException("The JS call failed."));
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        await cut.Find("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+        var artifactId = capture.Artifacts[0].ArtifactId;
+        Task ToggleAsync() => cut.FindAll(".download-menu__toggle")[0].ClickAsync();
+
+        // Nothing retries, and no click reaches the server, while every menu is closed.
+        Assert.HasCount(1, js.Imports);
+        await Assert.ThrowsAsync<MissingEventHandlerException>(() => cut.Find(".detail-page").ClickAsync()).ConfigureAwait(false);
+
+        // While setup keeps failing, a click inside the page still closes the menu.
+        await ToggleAsync().ConfigureAwait(false);
+        Assert.HasCount(2, js.Imports);
+        await cut.Find(".detail-page").ClickAsync().ConfigureAwait(false);
+        Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+        await Assert.ThrowsAsync<MissingEventHandlerException>(() => cut.Find(".detail-page").ClickAsync()).ConfigureAwait(false);
+
+        // The next open succeeds with one live receiver, which dismisses the menu.
+        js.Intercept = null;
+        await ToggleAsync().ConfigureAwait(false);
+        Assert.HasCount(3, js.Imports);
+        // A failed import is not asked for again at an address the browser may remember as failed.
+        Assert.HasCount(failingCall == "import" ? 3 : 1, js.Imports.Distinct(StringComparer.Ordinal));
+        var receiver = js.LiveReceivers.Single();
+        await cut.InvokeAsync(() => receiver.Value.DismissDownloadMenu(artifactId)).ConfigureAwait(false);
+        Assert.IsEmpty(cut.FindAll(".download-menu--open"));
+
+        // The browser listener takes over from the page handler and is not installed again.
+        await ToggleAsync().ConfigureAwait(false);
+        await Assert.ThrowsAsync<MissingEventHandlerException>(() => cut.Find(".detail-page").ClickAsync()).ConfigureAwait(false);
+        Assert.HasCount(3, js.Imports);
+
+        await cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        Assert.IsEmpty(js.LiveReceivers);
+        Assert.AreEqual(js.Watches, js.Unwatches);
+        Assert.AreEqual(js.LoadedModules, js.ModuleDisposals);
+    }
+
+    [TestMethod]
+    public async Task MenuOpenedDuringAFailingSetupIsWatchedWithoutAnotherRender()
+    {
+        using var context = new BunitContext();
+        var (js, capture) = ConfigureMenuJs(context);
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        js.Intercept = _ => js.Imports.Count == 1 ? first.Task : Task.CompletedTask;
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        await cut.Find("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+        await cut.FindAll(".download-menu__toggle")[0].ClickAsync().ConfigureAwait(false);
+        Assert.HasCount(1, js.Imports);
+
+        first.SetException(new JSException("The first import failed."));
+
+        // No render follows the failure, so wait for the call itself rather than for markup.
+        await js.Watched.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        await cut.InvokeAsync(static () => { }).ConfigureAwait(false);
+        Assert.HasCount(1, js.LiveReceivers);
+        Assert.HasCount(2, js.Imports);
+        Assert.HasCount(1, cut.FindAll(".download-menu--open"));
+    }
+
+    [TestMethod]
+    [DataRow("import")]
+    [DataRow("watchOutsideClicks")]
+    public async Task DisposalDuringOutsideClickSetupReleasesItWhenItCompletes(string delayedCall)
+    {
+        using var context = new BunitContext();
+        var (js, capture) = ConfigureMenuJs(context);
+        var delay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        js.Intercept = call => call == delayedCall ? delay.Task : Task.CompletedTask;
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+
+        await cut.InvokeAsync(() => cut.Instance.DisposeAsync().AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(0, js.ModuleDisposals, "The pending setup owns its resources until it completes.");
+        var watches = delayedCall == "import" ? 0 : 1;
+        Assert.HasCount(watches, js.LiveReceivers, "A pending call must not receive a disposed callback reference.");
+        delay.SetResult();
+
+        await js.Released.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        await cut.InvokeAsync(static () => { }).ConfigureAwait(false);
+        Assert.AreEqual(1, js.ModuleDisposals);
+        Assert.IsEmpty(js.LiveReceivers);
+        Assert.HasCount(1, js.Imports);
+        Assert.AreEqual(watches, js.Watches, "Nothing registers after disposal.");
+        Assert.AreEqual(watches, js.Unwatches);
+    }
+
+    private static (MenuJs Js, CameraAgentGalleryCapture Capture) ConfigureMenuJs(BunitContext context)
+    {
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        var js = new MenuJs(context.JSInterop.JSRuntime);
+        context.Services.AddSingleton<IJSRuntime>(js);
+        var capture = OperatorUiTestData.Capture();
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
+        {
+            DetailHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(capture))
+        });
+        return (js, capture);
+    }
+
+    /// <summary>Serves the page's own module, with calls a test can fail or delay, and leaves the rest to bUnit.</summary>
+    private sealed class MenuJs(IJSRuntime inner) : IJSRuntime, IJSObjectReference
+    {
+        private readonly List<DotNetObjectReference<GalleryDetail>> _receivers = [];
+
+        internal Func<string, Task>? Intercept { get; set; }
+        internal TaskCompletionSource Watched { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal List<string> Imports { get; } = [];
+        internal int LoadedModules { get; private set; }
+        internal int Watches => _receivers.Count;
+        internal int Unwatches { get; private set; }
+        internal int ModuleDisposals { get; private set; }
+        internal IReadOnlyList<DotNetObjectReference<GalleryDetail>> LiveReceivers => _receivers.Where(static receiver =>
+        {
+            try { return receiver.Value is not null; }
+            catch (ObjectDisposedException) { return false; }
+        }).ToArray();
+
+        public async ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
+        {
+            if (identifier == "import" && args?[0] is string url && url.Contains("/GalleryDetail.razor.js", StringComparison.Ordinal))
+                Imports.Add(url);
+            else if (identifier == "watchOutsideClicks")
+            {
+                _receivers.Add((DotNetObjectReference<GalleryDetail>)args![1]!);
+                Watched.TrySetResult();
+            }
+            else if (identifier == "unwatchOutsideClicks")
+                Unwatches++;
+            else
+                return await inner.InvokeAsync<TValue>(identifier, args).ConfigureAwait(false);
+            if (Intercept is { } intercept) await intercept(identifier).ConfigureAwait(false);
+            if (identifier != "import") return default!;
+            LoadedModules++;
+            return (TValue)(object)this;
+        }
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+            => InvokeAsync<TValue>(identifier, args);
+
+        public ValueTask DisposeAsync()
+        {
+            ModuleDisposals++;
+            Released.TrySetResult();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [TestMethod]
+    public void StagedRawDownloadsReportPendingPublication()
+    {
+        const string pending = "The raw capture is waiting to be published.";
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        var sample = OperatorUiTestData.Capture();
+        var capture = sample with
+        {
+            Artifacts =
+            [
+                sample.Artifacts[0] with { Availability = "Unavailable", AvailabilityReason = "raw-evidence-not-visible" },
+                sample.Artifacts[1]
+            ]
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(new TestOperatorUiService
+        {
+            DetailHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(capture))
+        });
+        var cut = context.Render<GalleryDetail>(parameters => parameters.Add(page => page.CaptureId, capture.CaptureId));
+        cut.WaitForElement("#evidence-tab-Artifacts").Click();
+
+        var menus = cut.FindAll(".download-menu");
+        Assert.IsEmpty(menus[0].QuerySelectorAll("a[download]"));
+        foreach (var format in ScientificFormats.Append("original").Append("jpeg"))
+        {
+            var option = menus[0].QuerySelector($"[data-format='{format}'][aria-disabled='true']");
+            Assert.AreEqual(pending, option?.QuerySelector("small")?.TextContent, format);
+        }
+        // The published derivative keeps its own bytes; only the exports that need the raw capture wait.
+        Assert.IsNotNull(menus[1].QuerySelector("a[download][data-format='original']"));
+        foreach (var format in ScientificFormats)
+            Assert.AreEqual(pending, menus[1].QuerySelector($"[data-format='{format}'] small")?.TextContent, format);
+        Assert.IsFalse(cut.Markup.Contains("layout could not be verified", StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -1003,6 +1252,214 @@ public sealed class GalleryDetailTests
             StringAssert.Contains(cut.Find(".centered-selection-error").TextContent, "saved personal selection is invalid", StringComparison.Ordinal);
             Assert.IsEmpty(cut.FindAll(".sky-layer-workspace"));
         });
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task GalleryDetailSkipsAndCancelsArchiveLoadWhenHostApplicationIsStopping(bool alreadyStopping)
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        if (alreadyStopping) await stopping.CancelAsync().ConfigureAwait(false);
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var capture = OperatorUiTestData.Capture();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var service = new TestOperatorUiService
+        {
+            CenteredDetailViewHandler = async (_, _, token) =>
+            {
+                Interlocked.Increment(ref calls);
+                started.TrySetResult();
+                using var _ = token.Register(() => canceled.TrySetResult());
+                await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(false);
+                return OperatorUiResult<CameraAgentCaptureDetailView>.Failure(OperatorUiResultKind.Unauthorized, "Denied");
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{capture.CaptureId:D}?base={new string('a', 64)}&revision={new string('b', 64)}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, capture.CaptureId));
+
+        if (alreadyStopping)
+        {
+            Assert.AreEqual(0, Volatile.Read(ref calls));
+            StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal);
+        }
+        else
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await stopping.CancelAsync().ConfigureAwait(false);
+            await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.AreEqual(1, Volatile.Read(ref calls));
+            cut.WaitForAssertion(() =>
+                StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal));
+        }
+
+        Assert.AreEqual(navigation.ToAbsoluteUri(initialUri).ToString(), navigation.Uri);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.IsEmpty(cut.FindAll("[role='alert']"));
+        Assert.IsEmpty(cut.FindAll(".centered-selection-error"));
+        Assert.IsEmpty(cut.FindComponents<CurrentSkyPage>());
+        Assert.IsEmpty(cut.FindAll("#technical-evidence"));
+        Assert.IsEmpty(cut.FindAll("a[href*='/operations/pipeline/replays/new']"));
+    }
+
+    [TestMethod]
+    public async Task GalleryDetailClearsStaleCaptureAndSuppressesActionsWhenParametersChangeAfterHostStop()
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var captureA = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000a1")) with { CaptureSequence = 42 };
+        var captureB = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000b2")) with { CaptureSequence = 99 };
+        var calls = 0;
+        var service = new TestOperatorUiService
+        {
+            DetailHandler = (id, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                Assert.AreEqual(captureA.CaptureId, id);
+                return ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(captureA));
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{captureA.CaptureId:D}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, captureA.CaptureId));
+        cut.WaitForElement("#technical-evidence");
+        Assert.AreEqual("Capture #42", cut.Find("h1").TextContent);
+        Assert.AreEqual(1, Volatile.Read(ref calls));
+
+        await stopping.CancelAsync().ConfigureAwait(false);
+        var updatedUri = $"/gallery/{captureB.CaptureId:D}?base={new string('c', 64)}&revision={new string('d', 64)}";
+        navigation.NavigateTo(updatedUri);
+        cut.Render(parameters => parameters.Add(page => page.CaptureId, captureB.CaptureId));
+
+        Assert.AreEqual(1, Volatile.Read(ref calls));
+        StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.IsEmpty(cut.FindAll("[role='alert']"));
+        Assert.IsEmpty(cut.FindComponents<CurrentSkyPage>());
+        Assert.IsEmpty(cut.FindAll("#technical-evidence"));
+        Assert.IsEmpty(cut.FindAll("a[href*='/operations/pipeline/replays/new']"));
+        Assert.IsFalse(cut.Markup.Contains("Capture #42", StringComparison.Ordinal));
+        Assert.IsFalse(cut.Markup.Contains(captureA.CaptureId.ToString("D"), StringComparison.Ordinal));
+        Assert.IsFalse(cut.Markup.Contains(captureB.CaptureId.ToString("D"), StringComparison.Ordinal));
+        Assert.AreEqual(navigation.ToAbsoluteUri(updatedUri).ToString(), navigation.Uri);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task GalleryDetailIgnoresLateUncanceledResultOnHostStop(bool returnUnauthorized)
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var capture = OperatorUiTestData.Capture();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<OperatorUiResult<CameraAgentCaptureDetailView>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new TestOperatorUiService
+        {
+            CenteredDetailViewHandler = (_, _, _) =>
+            {
+                started.TrySetResult();
+                return new ValueTask<OperatorUiResult<CameraAgentCaptureDetailView>>(completion.Task);
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{capture.CaptureId:D}?base={new string('a', 64)}&revision={new string('b', 64)}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, capture.CaptureId));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        await stopping.CancelAsync().ConfigureAwait(false);
+
+        completion.SetResult(returnUnauthorized
+            ? OperatorUiResult<CameraAgentCaptureDetailView>.Failure(OperatorUiResultKind.Unauthorized, "Denied")
+            : OperatorUiResult<CameraAgentCaptureDetailView>.Success(
+                new(capture, new TestOperatorUiService().Project(capture))));
+
+        cut.WaitForAssertion(() =>
+            StringAssert.Contains(cut.Find(".detail-state[role='status']").TextContent, "CameraAgent is stopping", StringComparison.Ordinal));
+        Assert.AreEqual(navigation.ToAbsoluteUri(initialUri).ToString(), navigation.Uri);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.IsEmpty(cut.FindAll("[role='alert']"));
+        Assert.IsEmpty(cut.FindComponents<CurrentSkyPage>());
+        Assert.IsEmpty(cut.FindAll("#technical-evidence"));
+    }
+
+    [TestMethod]
+    public async Task GalleryDetailSupersededGenerationNeverClearsNewerCaptureState()
+    {
+        using var context = new BunitContext();
+        ConfigureGraphService(context);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        using var stopping = new CancellationTokenSource();
+        var lifetime = new Mock<IHostApplicationLifetime>();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        context.Services.AddSingleton(lifetime.Object);
+
+        var captureA = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000c1")) with { CaptureSequence = 42 };
+        var captureB = OperatorUiTestData.Capture(Guid.Parse("00000000-0000-0000-0000-0000000000d2")) with { CaptureSequence = 99 };
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCompletion = new TaskCompletionSource<OperatorUiResult<CameraAgentGalleryCapture>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new TestOperatorUiService
+        {
+            DetailHandler = (id, _) =>
+            {
+                if (id == captureA.CaptureId)
+                {
+                    firstStarted.TrySetResult();
+                    return new ValueTask<OperatorUiResult<CameraAgentGalleryCapture>>(firstCompletion.Task);
+                }
+                return ValueTask.FromResult(OperatorUiResult<CameraAgentGalleryCapture>.Success(captureB));
+            }
+        };
+        context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = $"/gallery/{captureA.CaptureId:D}";
+        navigation.NavigateTo(initialUri);
+
+        var cut = context.Render<GalleryDetail>(parameters =>
+            parameters.Add(page => page.CaptureId, captureA.CaptureId));
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        cut.Render(parameters => parameters.Add(page => page.CaptureId, captureB.CaptureId));
+        cut.WaitForAssertion(() => Assert.AreEqual("Capture #99", cut.Find("h1").TextContent));
+
+        firstCompletion.SetResult(OperatorUiResult<CameraAgentGalleryCapture>.Failure(OperatorUiResultKind.Unauthorized, "Denied"));
+        await Task.Delay(50).ConfigureAwait(false);
+
+        Assert.AreEqual("Capture #99", cut.Find("h1").TextContent);
+        Assert.IsEmpty(cut.FindAll(".detail-state--error"));
+        Assert.AreEqual(navigation.ToAbsoluteUri(initialUri).ToString(), navigation.Uri);
     }
 
     private sealed class NoPollingTimeProvider : TimeProvider

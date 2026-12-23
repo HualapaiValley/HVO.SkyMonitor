@@ -404,6 +404,11 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddHostedService(provider => provider.GetRequiredService<CenteredMeasuredDeepSkyScheduler>());
         services.AddSingleton<ICenteredViewLayerProducer, CenteredViewLayerProducer>();
         services.AddSingleton<ICenteredViewPresentationReader, CenteredViewPresentationReader>();
+        services.AddSingleton(provider => new RegisteredStackStatusReader(
+            provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>(),
+            provider.GetRequiredService<SqliteCaptureScheduleStore>(),
+            provider.GetRequiredService<ProcessingGraphOperationsCoordinator>(),
+            () => provider.GetService<IAstrometricCatalogSource>()));
         services.AddSingleton<ICenteredViewLookup, CenteredViewLookup>();
         services.AddSingleton<ICenteredViewLayerProgressReader, CenteredViewLayerProgressReader>();
         services.AddSingleton<CenteredViewSourceLayers>();
@@ -416,7 +421,8 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton<ICameraAgentRetainedAstrometryService>(provider => new CameraAgentRetainedAstrometryService(
             provider.GetRequiredService<SqliteCaptureProcessingStore>(),
             provider.GetRequiredService<ICameraAgentArtifactService>(),
-            provider.GetRequiredService<CameraAgentArtifactService>().BeginRetainedHistoryRead));
+            provider.GetRequiredService<CameraAgentArtifactService>().BeginRetainedHistoryRead,
+            rawIngress: provider.GetRequiredService<IRawCaptureIngress>()));
         services.AddSingleton<CaptureProcessingPersistence>();
         services.AddExposureMeasurement();
         services.AddSingleton<NightlyProductSourceCatalogue>();

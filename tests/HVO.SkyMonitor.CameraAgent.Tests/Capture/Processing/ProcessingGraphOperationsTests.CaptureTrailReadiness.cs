@@ -45,25 +45,30 @@ public sealed partial class ProcessingGraphOperationsTests
             schedule.Arm();
             var operations = Task.Run(async () =>
                 await ingress.InitializeForOperationsAsync(CancellationToken.None).ConfigureAwait(false));
-            Task<InvalidDataException>? trailRead = null;
+            Task<CameraAgentCaptureTrails>? trailRead = null;
             bool ready;
+            using var readDeadline = new CancellationTokenSource();
             try
             {
                 await schedule.OperationsEntered.Task.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-                trailRead = Task.Run(async () => await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-                    projection.GetCaptureTrailsAsync(captureId, CancellationToken.None).AsTask()).ConfigureAwait(false));
-                await schedule.ResetEntered.Task.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                var resetCount = schedule.ResetCount;
+                trailRead = Task.Run(() => projection.GetCaptureTrailsAsync(captureId, readDeadline.Token).AsTask());
+                var unavailable = await trailRead.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                Assert.AreEqual("Unavailable", unavailable.State);
+                Assert.IsTrue(unavailable.Incomplete);
+                Assert.IsEmpty(unavailable.Trails);
+                Assert.AreEqual(resetCount, schedule.ResetCount);
                 schedule.OperationsContinue.Set();
                 ready = await operations.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             }
             finally
             {
+                await readDeadline.CancelAsync().ConfigureAwait(false);
                 schedule.OperationsContinue.Set();
                 schedule.ResetContinue.Set();
                 await operations.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-                if (trailRead is not null) await trailRead.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                if (trailRead is { IsCompleted: false }) await trailRead.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
             }
-            Assert.IsNotNull(await trailRead!.ConfigureAwait(false));
             Assert.IsFalse(ready, "A concurrent real trail query must not make missing evidence ready.");
             Assert.AreEqual(RawIngressAvailability.Unhealthy, state.Snapshot.Availability);
             await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>

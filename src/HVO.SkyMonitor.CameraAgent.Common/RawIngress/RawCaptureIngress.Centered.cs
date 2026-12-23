@@ -70,7 +70,7 @@ internal sealed partial class RawCaptureIngress : ICenteredExposureRuntimeReader
         {
             try
             {
-                if (await InitializeCoreAsync(allowEvidenceUnavailable: true, cancellationToken).ConfigureAwait(false))
+                if (await InitializeCoreAsync(allowEvidenceUnavailable: true, readStartupOnly: false, cancellationToken).ConfigureAwait(false))
                     return;
             }
             catch (Exception exception) when (exception is IOException or InvalidDataException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)

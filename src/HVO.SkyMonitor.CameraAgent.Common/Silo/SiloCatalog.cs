@@ -582,6 +582,7 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     public async ValueTask<SiloWalkEnd> CatchUpAsync(SiloWriterEvidence writer, SiloFreshEvidence? fresh, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(writer);
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new SiloCatalogIndex.Operation(index);
         await operation.CatchUpGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -666,12 +667,14 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     public ValueTask<int> VerifyRolesAsync(int limit, CancellationToken cancellationToken, bool includeAvailable = false) =>
         index.VerifyRolesAsync(stores, limit, cancellationToken, includeAvailable);
 
-    public ValueTask<SiloReopenResult> ReopenAsync(string groupId, string revisionId, CancellationToken cancellationToken) =>
-        index.ReopenAsync(stores, groupId, revisionId, cancellationToken);
+    public ValueTask<SiloReopenResult> ReopenAsync(
+        string groupId, string revisionId, CancellationToken cancellationToken, SiloCatalogIndex.Operation? parent = null) =>
+        index.ReopenAsync(stores, groupId, revisionId, cancellationToken, parent);
 
     public ValueTask<SiloReopenResult> ReopenViewAsync(
-        string streamId, string referenceCaptureId, string baseId, string revisionId, CancellationToken cancellationToken) =>
-        index.ReopenViewAsync(stores, streamId, referenceCaptureId, baseId, revisionId, cancellationToken);
+        string streamId, string referenceCaptureId, string baseId, string revisionId, CancellationToken cancellationToken,
+        SiloCatalogIndex.Operation? parent = null) =>
+        index.ReopenViewAsync(stores, streamId, referenceCaptureId, baseId, revisionId, cancellationToken, parent);
 
     /// <summary>
     /// Rebuild an index from durable records (#1965 5.3, 7.5). Validate all existing catalog images,

@@ -1,5 +1,6 @@
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 
@@ -14,7 +15,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection
         {
             return TrailUnavailable(captureId);
         }
-        await _rawIngress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await _rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         if (!await TableExistsAsync(connection, "raw_captures", cancellationToken).ConfigureAwait(false))
         {

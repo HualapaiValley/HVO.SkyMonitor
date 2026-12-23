@@ -24,6 +24,10 @@ public interface ICenteredViewLookup
     /// <summary>Returns all retained bases for this reference, including bases in prior runs and generations.</summary>
     ValueTask<IReadOnlyList<CenteredViewArchiveBase>> ReadArchiveAsync(
         Guid referenceCaptureId, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads retained archive bases for the requested references in one page lookup.</summary>
+    ValueTask<ILookup<Guid, CenteredViewArchiveBase>> ReadArchiveBatchAsync(
+        IReadOnlyList<Guid> referenceCaptureIds, CancellationToken cancellationToken = default);
 }
 
 internal sealed class CenteredViewLookup(
@@ -94,4 +98,8 @@ internal sealed class CenteredViewLookup(
     public ValueTask<IReadOnlyList<CenteredViewArchiveBase>> ReadArchiveAsync(
         Guid referenceCaptureId, CancellationToken cancellationToken = default) =>
         views.ReadArchiveAsync(referenceCaptureId, cancellationToken);
+
+    public ValueTask<ILookup<Guid, CenteredViewArchiveBase>> ReadArchiveBatchAsync(
+        IReadOnlyList<Guid> referenceCaptureIds, CancellationToken cancellationToken = default) =>
+        views.ReadArchiveBatchAsync(referenceCaptureIds, cancellationToken);
 }

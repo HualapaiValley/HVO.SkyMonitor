@@ -288,12 +288,13 @@ public sealed class ProcessingRecipeExecutor : IProcessingRecipeExecutor
                 try
                 {
                     using var document = JsonDocument.Parse(input.Payload);
-                    if (HasDuplicateProperties(document.RootElement))
+                    if (!HasCanonicalPropertyOrder(document.RootElement))
                     {
                         return false;
                     }
-                    var canonical = JsonSerializer.SerializeToUtf8Bytes(
-                        CaptureContractJson.Canonicalize(document.RootElement));
+                    // Once objects are in ordinal order, the DOM writer produces the canonical
+                    // bytes directly, including normal JSON escaping and compact formatting.
+                    var canonical = JsonSerializer.SerializeToUtf8Bytes(document.RootElement);
                     if (!canonical.AsSpan().SequenceEqual(input.Payload.Span))
                     {
                         return false;
@@ -312,29 +313,33 @@ public sealed class ProcessingRecipeExecutor : IProcessingRecipeExecutor
         return true;
     }
 
-    private static bool HasDuplicateProperties(JsonElement element)
+    private static bool HasCanonicalPropertyOrder(JsonElement element)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string? previous = null;
             foreach (var property in element.EnumerateObject())
             {
-                if (!names.Add(property.Name) || HasDuplicateProperties(property.Value))
+                var name = property.Name;
+                if (StringComparer.Ordinal.Compare(previous, name) >= 0 ||
+                    !names.Add(name) || !HasCanonicalPropertyOrder(property.Value))
                 {
-                    return true;
+                    return false;
                 }
+                previous = name;
             }
         }
         else if (element.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in element.EnumerateArray())
             {
-                if (HasDuplicateProperties(item))
+                if (!HasCanonicalPropertyOrder(item))
                 {
-                    return true;
+                    return false;
                 }
             }
         }
-        return false;
+        return true;
     }
 }

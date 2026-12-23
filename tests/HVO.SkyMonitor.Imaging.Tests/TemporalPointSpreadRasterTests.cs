@@ -46,6 +46,46 @@ public sealed class TemporalPointSpreadRasterTests
     }
 
     [TestMethod]
+    [DataRow(4, 29, 252)]
+    [DataRow(12, 233, 1900)]
+    public void ClippedSupportRetainsUnderflowedSamplesAndVisitCounts(int radius, int pixels, int visits)
+    {
+        WeightedPointSpreadSample[] sources = [new(new(.5, 16.5), .25, .2), new(new(.5, 16.5), .75, .8)];
+        var raster = TemporalPointSpreadRaster.Rasterize(sources, Projection, .02, radius,
+            maximumKernelCellVisits: visits, maximumSparsePixels: pixels);
+
+        Assert.HasCount(pixels, raster.Pixels);
+        Assert.AreEqual((long)visits, raster.KernelCellVisits);
+        var retained = raster.Pixels.Single(pixel => pixel.BeforeTransmission != 0);
+        Assert.AreEqual(16 * Projection.WidthPixels, retained.Index);
+        Assert.AreEqual(1d, retained.BeforeTransmission);
+        Assert.AreEqual(.25 * .2 + .75 * .8, retained.AfterTransmission);
+    }
+
+    [TestMethod]
+    public void ReusedWorkspaceAccumulatesOverlappingStarsInSourceOrder()
+    {
+        var workspace = new TemporalPointSpreadRaster.Workspace();
+        var expected = new double[Projection.WidthPixels * Projection.HeightPixels];
+        var actual = new double[expected.Length];
+        for (var star = 0; star < 3; star++)
+        {
+            WeightedPointSpreadSample[] samples =
+                [new(new(16.25 + star, 14.75), .25, .4), new(new(17.75 + star, 15.25), .75, .8)];
+            var flux = 11.3 + star;
+            var reference = TemporalPointSpreadRaster.Rasterize(samples, Projection, .8, 4);
+            foreach (var pixel in reference.Pixels)
+                expected[pixel.Index] += flux * pixel.AfterTransmission;
+
+            var visits = workspace.AddRates(samples, Projection, .8, 4, reference.KernelCellVisits,
+                reference.Pixels.Count, flux, actual, CancellationToken.None);
+            Assert.AreEqual(reference.KernelCellVisits, visits);
+        }
+
+        CollectionAssert.AreEqual(expected, actual);
+    }
+
+    [TestMethod]
     public void ExactAndOneOverRasterAndSparseBudgetsAreObservable()
     {
         WeightedPointSpreadSample[] source = [new(new(16.5, 16.5), 1)];

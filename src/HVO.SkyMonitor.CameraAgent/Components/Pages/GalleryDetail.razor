@@ -9,8 +9,13 @@
 
 <PageTitle>Capture detail</PageTitle>
 
-<div class="detail-page" @onclick="CloseDownloadMenu">
-    @if (_isLoading)
+<div class="detail-page" @ref="_page" @onclick="PageClick">
+    @if (_stopping.IsCancellationRequested)
+    {
+        <PageHeader Title="Capture detail" />
+        <section class="detail-state" role="status"><strong>CameraAgent is stopping</strong><p>Capture detail is paused while the host shuts down.</p></section>
+    }
+    else if (_isLoading)
     {
         <PageHeader Title="Capture detail" />
         <section class="detail-state" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><strong>Loading exact capture facts</strong></section>
@@ -89,7 +94,7 @@
                                             <div class="evidence-row__actions">
                                                 @if (IsProjectedArtifact(artifact.ArtifactId)) { <a href="@GalleryPage.PreviewUrl(artifact.ArtifactId)" target="_blank" rel="noopener" aria-label="Open @name preview">Preview</a> }
                                                 @{ var menuOpen = _openDownloadMenu == artifact.ArtifactId; var menuId = $"download-menu-{artifact.ArtifactId:N}"; }
-                                                <div class="download-menu @(menuOpen ? "download-menu--open" : "")" @onclick:stopPropagation @onkeydown="args => CloseDownloadMenuOnEscapeAsync(args, artifact.ArtifactId)">
+                                                <div class="download-menu @(menuOpen ? "download-menu--open" : "")" data-artifact-id="@artifact.ArtifactId" @onclick:stopPropagation @onkeydown="args => CloseDownloadMenuOnEscapeAsync(args, artifact.ArtifactId)">
                                                     <button type="button" class="download-menu__toggle" aria-label="Download @name" aria-haspopup="true" aria-expanded="@(menuOpen ? "true" : "false")" aria-controls="@menuId" @ref="_downloadMenuButtons[artifact.ArtifactId]" @onclick="() => ToggleDownloadMenu(artifact.ArtifactId)">Download <i class="bi bi-chevron-down" aria-hidden="true"></i></button>
                                                     <ul id="@menuId" hidden="@(!menuOpen)" aria-label="@name download formats">
                                                         @foreach (var option in DownloadOptions(artifact))

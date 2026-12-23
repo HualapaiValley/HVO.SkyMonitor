@@ -463,6 +463,179 @@ public sealed class SmtpNotificationTransportTests
         Assert.AreEqual(NotificationReasonCodes.MailpitProhibited, result.ReasonCode);
     }
 
+    [TestMethod]
+    public async Task CaptureServerDisposeAsync_RepeatedTeardownWhileAccepting_NeverThrowsAsync()
+    {
+        // Varies how far the accept loop has progressed when disposal starts.
+        for (var i = 0; i < 2000; i++)
+        {
+            var server = await InProcessSmtpCaptureServer.StartAsync(new SmtpServerBehavior()).ConfigureAwait(false);
+            if (i % 2 == 1) await Task.Yield();
+            if (i % 5 == 0) Thread.SpinWait(i);
+            await server.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
+    [DataRow("invalid-argument")]
+    [DataRow("disposed")]
+    public async Task CaptureServerDisposeAsync_ErrorCausedByShutdown_IsIgnoredAsync(string kind)
+    {
+        var accepting = new TaskCompletionSource<(Socket Socket, CancellationToken Token)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = await InProcessSmtpCaptureServer.StartAsync(new SmtpServerBehavior(), async (listener, token) =>
+        {
+            accepting.SetResult((listener.Server, token));
+            await Task.Delay(Timeout.Infinite, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw CreateAcceptFailure(kind);
+        }).ConfigureAwait(false);
+        var (socket, token) = await accepting.Task.ConfigureAwait(false);
+
+        await server.DisposeAsync().ConfigureAwait(false);
+
+        AssertReleased(socket, token);
+    }
+
+    [TestMethod]
+    [DataRow("connection-reset")]
+    [DataRow("invalid-argument")]
+    [DataRow("disposed")]
+    [DataRow("canceled")]
+    public async Task CaptureServerDisposeAsync_AcceptFailedBeforeShutdownButObservedAfter_IsSurfacedAsync(string kind)
+    {
+        var accepting = new TaskCompletionSource<(Socket Socket, CancellationToken Token)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accept = new TaskCompletionSource<TcpClient>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = await InProcessSmtpCaptureServer.StartAsync(
+            new SmtpServerBehavior(),
+            (listener, token) =>
+            {
+                accepting.SetResult((listener.Server, token));
+                return accept.Task;
+            },
+            beforeObservingAccept: () => resume.Task).ConfigureAwait(false);
+        var (socket, token) = await accepting.Task.ConfigureAwait(false);
+        var failure = CreateAcceptFailure(kind);
+        accept.SetException(failure);
+        Assert.IsFalse(token.IsCancellationRequested);
+
+        var disposal = server.DisposeAsync().AsTask();
+        // The loop is held until cancellation has been requested.
+        Assert.IsTrue(token.IsCancellationRequested);
+        resume.SetResult();
+
+        var error = await Assert.ThrowsAsync<Exception>(() => disposal).ConfigureAwait(false);
+        Assert.AreSame(failure, error);
+        AssertReleased(socket, token);
+    }
+
+    [TestMethod]
+    public async Task CaptureServerDisposeAsync_SocketErrorBeforeShutdown_IsSurfacedAsync()
+    {
+        Socket? socket = null;
+        CancellationToken acceptToken = default;
+        var server = await InProcessSmtpCaptureServer.StartAsync(
+            new SmtpServerBehavior(),
+            (listener, token) =>
+            {
+                (socket, acceptToken) = (listener.Server, token);
+                throw new SocketException((int)SocketError.InvalidArgument);
+            }).ConfigureAwait(false);
+        // Let the loop fail before disposal requests cancellation.
+        await server.AcceptLoop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        var error = await Assert.ThrowsExactlyAsync<SocketException>(() => server.DisposeAsync().AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(SocketError.InvalidArgument, error.SocketErrorCode);
+        AssertReleased(socket!, acceptToken);
+    }
+
+    [TestMethod]
+    public async Task CaptureServerDisposeAsync_CancellationCallbackThrows_ReleasesListenerAsync()
+    {
+        var accepting = new TaskCompletionSource<(Socket Socket, CancellationToken Token)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = await InProcessSmtpCaptureServer.StartAsync(new SmtpServerBehavior(), (listener, token) =>
+        {
+            token.Register(static () => throw new InvalidOperationException("callback"));
+            accepting.SetResult((listener.Server, token));
+            return listener.AcceptTcpClientAsync(token).AsTask();
+        }).ConfigureAwait(false);
+        var (socket, token) = await accepting.Task.ConfigureAwait(false);
+
+        var error = await Assert.ThrowsExactlyAsync<AggregateException>(() => server.DisposeAsync().AsTask()).ConfigureAwait(false);
+
+        Assert.IsInstanceOfType<InvalidOperationException>(error.InnerException);
+        AssertReleased(socket, token);
+    }
+
+    [TestMethod]
+    [DataRow("connection-reset")]
+    [DataRow("invalid-argument")]
+    [DataRow("disposed")]
+    [DataRow("canceled")]
+    public async Task CaptureServerDisposeAsync_AcceptFailureAndCancellationCallbackThrows_SurfacesAcceptFailureAsync(string kind)
+    {
+        var accepting = new TaskCompletionSource<(Socket Socket, CancellationToken Token)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accept = new TaskCompletionSource<TcpClient>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = await InProcessSmtpCaptureServer.StartAsync(
+            new SmtpServerBehavior(),
+            (listener, token) =>
+            {
+                token.Register(static () => throw new InvalidOperationException("callback"));
+                accepting.SetResult((listener.Server, token));
+                return accept.Task;
+            },
+            beforeObservingAccept: () => resume.Task).ConfigureAwait(false);
+        var (socket, token) = await accepting.Task.ConfigureAwait(false);
+        var failure = CreateAcceptFailure(kind);
+        accept.SetException(failure);
+
+        var disposal = server.DisposeAsync().AsTask();
+        // The callback failure completes while the loop is still held.
+        await server.Cancellation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Assert.IsTrue(server.Cancellation.IsFaulted);
+        resume.SetResult();
+
+        var error = await Assert.ThrowsAsync<Exception>(() => disposal).ConfigureAwait(false);
+        Assert.AreSame(failure, error);
+        AssertReleased(socket, token);
+    }
+
+    [TestMethod]
+    public async Task CaptureServerDisposeAsync_AcceptIgnoresCancellation_TimesOutAndReleasesListenerAsync()
+    {
+        var accepting = new TaskCompletionSource<(Socket Socket, CancellationToken Token)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = await InProcessSmtpCaptureServer.StartAsync(
+            new SmtpServerBehavior(),
+            (listener, token) =>
+            {
+                accepting.SetResult((listener.Server, token));
+                return listener.AcceptTcpClientAsync(CancellationToken.None).AsTask();
+            },
+            shutdownTimeout: TimeSpan.FromMilliseconds(200)).ConfigureAwait(false);
+        var (socket, token) = await accepting.Task.ConfigureAwait(false);
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(
+            () => server.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30))).ConfigureAwait(false);
+
+        AssertReleased(socket, token);
+        await server.AcceptLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+    }
+
+    private static Exception CreateAcceptFailure(string kind) => kind switch
+    {
+        "connection-reset" => new SocketException((int)SocketError.ConnectionReset),
+        "invalid-argument" => new SocketException((int)SocketError.InvalidArgument),
+        "disposed" => new ObjectDisposedException(nameof(TcpListener)),
+        "canceled" => new OperationCanceledException(),
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null)
+    };
+
+    private static void AssertReleased(Socket listenerSocket, CancellationToken serverToken)
+    {
+        Assert.IsTrue(listenerSocket.SafeHandle.IsClosed, "Listener socket must be closed.");
+        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = serverToken.WaitHandle);
+    }
+
     private static X509Certificate2 CreateEphemeralLoopbackCertificate()
     {
         using var rsa = RSA.Create(2048);
@@ -500,47 +673,78 @@ public sealed class SmtpNotificationTransportTests
         private readonly TcpListener _listener;
         private readonly SmtpServerBehavior _behavior;
         private readonly CancellationTokenSource _cts = new();
+        private readonly Func<TcpListener, CancellationToken, Task<TcpClient>> _acceptAsync;
+        private readonly Func<Task> _beforeObservingAccept;
+        private readonly TimeSpan _shutdownTimeout;
         private readonly Task _acceptLoop;
+        private Task<TcpClient>? _pendingAccept;
+        private Task<TcpClient>? _failedBeforeShutdown;
+        private bool _shutdownStarted;
         private readonly List<CapturedSmtpMessage> _messages = [];
         private readonly object _gate = new();
 
         public int Port { get; }
         public bool ReceivedAnyAuthCommand { get; private set; }
+        public Task AcceptLoop => _acceptLoop;
+        public Task Cancellation { get; private set; } = Task.CompletedTask;
 
         public IReadOnlyList<CapturedSmtpMessage> CapturedMessages
         {
             get { lock (_gate) return [.. _messages]; }
         }
 
-        private InProcessSmtpCaptureServer(TcpListener listener, SmtpServerBehavior behavior)
+        private InProcessSmtpCaptureServer(
+            TcpListener listener,
+            SmtpServerBehavior behavior,
+            Func<TcpListener, CancellationToken, Task<TcpClient>> acceptAsync,
+            Func<Task> beforeObservingAccept,
+            TimeSpan shutdownTimeout)
         {
+            _acceptAsync = acceptAsync;
+            _beforeObservingAccept = beforeObservingAccept;
+            _shutdownTimeout = shutdownTimeout;
             _listener = listener;
             _behavior = behavior;
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             _acceptLoop = Task.Run(AcceptLoopAsync);
         }
 
-        public static Task<InProcessSmtpCaptureServer> StartAsync(SmtpServerBehavior behavior)
+        public static Task<InProcessSmtpCaptureServer> StartAsync(
+            SmtpServerBehavior behavior,
+            Func<TcpListener, CancellationToken, Task<TcpClient>>? acceptAsync = null,
+            Func<Task>? beforeObservingAccept = null,
+            TimeSpan? shutdownTimeout = null)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            return Task.FromResult(new InProcessSmtpCaptureServer(listener, behavior));
+            return Task.FromResult(new InProcessSmtpCaptureServer(
+                listener,
+                behavior,
+                acceptAsync ?? (static (l, token) => l.AcceptTcpClientAsync(token).AsTask()),
+                beforeObservingAccept ?? (static () => Task.CompletedTask),
+                shutdownTimeout ?? TimeSpan.FromSeconds(5)));
         }
 
         private async Task AcceptLoopAsync()
         {
-            while (!_cts.IsCancellationRequested)
+            while (true)
             {
+                Task<TcpClient> accept;
+                lock (_gate)
+                {
+                    if (_shutdownStarted) break;
+                    accept = StartAccept();
+                    _pendingAccept = accept;
+                }
+
                 TcpClient client;
                 try
                 {
-                    client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                    await ((Task)accept).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    await _beforeObservingAccept().ConfigureAwait(false);
+                    client = await accept.ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
+                catch (Exception ex) when (IsCausedByShutdown(accept, ex))
                 {
                     break;
                 }
@@ -548,6 +752,25 @@ public sealed class SmtpNotificationTransportTests
                 _ = Task.Run(() => HandleClientAsync(client));
             }
         }
+
+        private Task<TcpClient> StartAccept()
+        {
+            try
+            {
+                // No adapter: this task must already be faulted when the accept is.
+                return _acceptAsync(_listener, _cts.Token);
+            }
+            catch (Exception ex) when (ex is SocketException or InvalidOperationException or OperationCanceledException)
+            {
+                return Task.FromException<TcpClient>(ex);
+            }
+        }
+
+        // The token alone cannot tell: the loop may resume after cancellation for an accept that failed before it.
+        private bool IsCausedByShutdown(Task<TcpClient> accept, Exception ex) =>
+            _cts.IsCancellationRequested
+            && accept != _failedBeforeShutdown
+            && ex is SocketException or ObjectDisposedException or OperationCanceledException;
 
         private async Task HandleClientAsync(TcpClient client)
         {
@@ -703,17 +926,56 @@ public sealed class SmtpNotificationTransportTests
 
         public async ValueTask DisposeAsync()
         {
-            await _cts.CancelAsync().ConfigureAwait(false);
-            _listener.Stop();
+            lock (_gate)
+            {
+                _shutdownStarted = true;
+                if (_pendingAccept is { IsCompleted: true, IsCompletedSuccessfully: false })
+                {
+                    _failedBeforeShutdown = _pendingAccept;
+                }
+            }
+
+            var cancellation = _cts.CancelAsync();
+            Cancellation = cancellation;
+            var shutdown = Task.WhenAll(_acceptLoop, cancellation);
             try
             {
-                await _acceptLoop.ConfigureAwait(false);
+                // Cancellation ends the pending accept. Stopping the listener before the loop
+                // exits races it (EINVAL, OperationAborted or "Not listening" on Linux).
+                var bounded = shutdown.WaitAsync(_shutdownTimeout);
+                await bounded.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                // WhenAll reports whichever failed first. The accept failure (faulted, or
+                // canceled) outranks a cancellation callback's.
+                if (_acceptLoop is { IsCompleted: true, IsCompletedSuccessfully: false })
+                {
+                    _ = cancellation.Exception;
+                    await _acceptLoop.ConfigureAwait(false);
+                }
+
+                await bounded.ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            finally
             {
-                // Expected.
+                try
+                {
+                    // Also the fallback that releases an accept which ignored cancellation.
+                    _listener.Stop();
+                }
+                catch (SocketException) when (!shutdown.IsCompletedSuccessfully)
+                {
+                    // Keep the original failure or timeout.
+                }
+                finally
+                {
+                    _cts.Dispose();
+                    _ = shutdown.ContinueWith(
+                        static task => _ = task.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted,
+                        TaskScheduler.Default);
+                    await shutdown.WaitAsync(_shutdownTimeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
             }
-            _cts.Dispose();
         }
     }
 }

@@ -1,7 +1,9 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using HVO.SkyMonitor.CameraAgent.Data;
@@ -155,6 +157,8 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
         EnsureInitialized();
         var parent = _agentFactory!;
         var installedStorage = parent.Services.GetRequiredService<SiloInstalledStorage>();
+        var rawIngress = parent.Services.GetRequiredService<RawCaptureIngress>();
+        var processingStore = parent.Services.GetRequiredService<SqliteCaptureProcessingStore>();
         return parent.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
             foreach (var hostedService in services
@@ -163,12 +167,18 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
             {
                 services.Remove(hostedService);
             }
-            // Endpoint-only hosts share the parent's state root and its installed Silo owner.
-            // Register both aliases as instances so the endpoint host does not dispose the shared owner.
+            // Endpoint-only hosts share the parent's state root and startup owners.
+            // Register instances so the parent retains ownership of their disposal.
             services.RemoveAll<SiloInstalledStorage>();
             services.AddSingleton(installedStorage);
             services.RemoveAll<ICameraAgentSiloVerification>();
             services.AddSingleton<ICameraAgentSiloVerification>(installedStorage);
+            services.RemoveAll<RawCaptureIngress>();
+            services.AddSingleton(rawIngress);
+            services.RemoveAll<IRawCaptureIngress>();
+            services.AddSingleton<IRawCaptureIngress>(rawIngress);
+            services.RemoveAll<SqliteCaptureProcessingStore>();
+            services.AddSingleton(processingStore);
             configureServices(services);
         }));
     }

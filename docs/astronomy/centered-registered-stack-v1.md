@@ -24,6 +24,41 @@ Missing or incomplete catalogs prevent activation. A rejected solution can still
 allow relative registration. The normal measurement and geometric verification
 criteria below apply to both paths.
 
+On an installed site, a star catalog select or rollback changes the mounted
+catalog. CameraAgent can stage a schedule draft with the new pin while the
+active schedule and retained captures keep their original pins. In
+**Operations → Health & diagnostics**, check **Registered stack**. In
+**Operations → Schedule**, choose **Review apply** for a pending draft that pins
+the installed catalog and preserves the selected rig equipment, or
+**Review rollback** if it predates the active revision. With no pending draft,
+the signed-in health view identifies a compatible revision among the newest 20
+shown in **Revision history** and gives the corresponding action.
+
+If the pending draft already pins the installed catalog but its equipment
+differs from the selected rig, complete any pending named-rig restart and
+check **Registered stack** again. If the equipment can be matched in
+**Operations → Schedule**, edit that pending draft to match the selected rig
+and save it. The editor preserves the pending draft's opaque options,
+including its catalog pin. Use **Review apply** on the saved draft, or
+**Review rollback** if it predates the active revision.
+
+If no compatible revision is available and no pending draft pins the installed
+catalog, restore the catalog pinned by the active schedule with
+`hvo-sky-install catalog select`. Use that same action if the pending draft's
+equipment cannot be matched in the editor. The Schedule editor and API restore
+opaque options for the existing solver step from the pending basis, or from
+the active basis when no draft is pending. Editing that step keeps the basis's pin.
+CameraAgent skips re-staging unchanged file profiles, even if the matching
+revision has fallen outside the newest 20 rows.
+
+A named graph can retain its own immutable astrometry pin, including a
+`configured-basic` revision selected by rollback. After applying the schedule
+revision, check **Registered stack** again. If the graph warning persists,
+select the refreshed **configured-basic** revision in **Operations → Pipeline**
+or activate a matching named graph. Per-exposure astrometry can fall back to
+relative registration or a single exposure while a pin differs. See the
+[catalog lifecycle runbook](../runbooks/deployment-installer.md#catalog-lifecycle).
+
 For the preset the dispatch calendar allows shutter jitter of at most one
 fifth of the interval, capped at one second. Each slot still needs its own
 attempt and measured timing. The calendar reserves 15 seconds after forecast

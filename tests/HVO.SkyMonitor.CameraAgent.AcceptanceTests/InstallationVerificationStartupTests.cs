@@ -25,7 +25,7 @@ public sealed partial class InstallationVerificationStartupTests
             // Keep every production hosted service. A service waiting inline for
             // deferred configuration must not prevent ApplicationStarted.
             services.Configure<HostOptions>(options => options.StartupTimeout = TimeSpan.FromSeconds(10));
-        }, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        }).ConfigureAwait(false);
         using var client = new HttpClient { BaseAddress = host.BaseAddress };
         using var alive = await client.GetAsync(new Uri("/alive", UriKind.Relative)).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.OK, alive.StatusCode);
@@ -72,7 +72,7 @@ public sealed partial class InstallationVerificationStartupTests
             var path = Path.Combine(root, relative);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllTextAsync(path, json).ConfigureAwait(false);
-        }, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        }).ConfigureAwait(false);
         Assert.IsTrue(host.Services.GetRequiredService<ConfigurationStartupProbe>().Loaded);
         using var owner = await host.CreateOwnerClientAsync().ConfigureAwait(false);
         using var page = await owner.GetAsync(new Uri("/operations/quarantine", UriKind.Relative)).ConfigureAwait(false);
@@ -105,7 +105,7 @@ public sealed partial class InstallationVerificationStartupTests
             // A directory at the disposable DB name is an injected cache-open/write failure.
             Directory.CreateDirectory(Path.Combine(root, ".location", "retained-validation.v2.db"));
             return Task.CompletedTask;
-        }, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        }).ConfigureAwait(false);
         Assert.IsTrue(host.Services.GetRequiredService<ConfigurationStartupProbe>().Loaded);
         using var owner = await host.CreateOwnerClientAsync().ConfigureAwait(false);
         using var page = await owner.GetAsync(new Uri("/operations/quarantine", UriKind.Relative)).ConfigureAwait(false);

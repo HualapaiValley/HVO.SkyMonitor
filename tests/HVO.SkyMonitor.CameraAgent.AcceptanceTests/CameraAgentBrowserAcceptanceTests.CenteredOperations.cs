@@ -24,7 +24,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
 
         var fixture = new CenteredOperationsFixture();
         await using var host = await CameraAgentKestrelFixture.CreateAsync(fixture.Register,
-            prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+            prepareRoot: CenteredOperationsFixture.PrepareAsync).ConfigureAwait(false);
         var accessor = host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>();
         var configuration = await accessor.WaitForConfigurationAsync(token).ConfigureAwait(false);
         Assert.IsTrue(accessor.IsConfigured);
@@ -132,7 +132,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
     {
         using var playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         await playwright.EnsureLaunchableOrInconclusiveAsync().ConfigureAwait(false);
-        await using var host = await CameraAgentKestrelFixture.CreateAsync(scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
+        await using var host = await CameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false);
         await using var browser = await playwright.LaunchOrInconclusiveAsync().ConfigureAwait(false);
         await using var context = await browser.NewContextAsync(new() { BaseURL = host.BaseAddress.AbsoluteUri }).ConfigureAwait(false);
         var page = await context.NewPageAsync().ConfigureAwait(false);
@@ -165,7 +165,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
             {
                 fixture.Register(services);
                 configureServices?.Invoke(services);
-            }, prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: scratchRoot ?? Path.GetTempPath(),
+            }, prepareRoot: CenteredOperationsFixture.PrepareAsync, scratchRoot: scratchRoot,
                 startupCancellation: deadline).ConfigureAwait(false))
             {
                 phase = "first acquisition";

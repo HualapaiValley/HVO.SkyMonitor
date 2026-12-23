@@ -27,7 +27,8 @@ internal sealed class SqliteCaptureLaneStore(
     CenteredExposureProductChanges? centeredProductChanges = null,
     Action<Guid>? liveAstrometryPublished = null,
     SiloArtifactStorage? silo = null,
-    Action? stageOwnershipChanged = null)
+    Action? stageOwnershipChanged = null,
+    Func<string, bool>? stageAlreadyRemoved = null)
 {
     private static readonly JsonSerializerOptions EnvelopeJsonOptions = new(JsonSerializerDefaults.Web);
     private readonly string _root = Path.GetFullPath(root);
@@ -568,7 +569,7 @@ internal sealed class SqliteCaptureLaneStore(
             }
             await RecomputeRetentionHoldAsync(connection, transaction, current.RawRowId, cancellationToken).ConfigureAwait(false);
             await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken,
-                stagesReleased || lease.Lane == "standard" && lease.Context.RawCapture.Manifest.Scene?.ProjectedSceneStageKey is not null)
+                stagesReleased || SettlementLeavesStage(lease))
                 .ConfigureAwait(false);
             if (lease.Context.Execution is { AllowAutomaticPublication: true })
                 liveAstrometryPublished?.Invoke(lease.Context.RawCapture.Manifest.Descriptor.Capture.CaptureId);
@@ -688,7 +689,7 @@ internal sealed class SqliteCaptureLaneStore(
                 await RecomputeRequiredPressureAsync(connection, transaction, _options, now, cancellationToken).ConfigureAwait(false);
             }
             await CommitWithCenteredWakeAsync(connection, transaction, revisionBefore, cancellationToken,
-                stagesReleased || !retry && lease.Lane == "standard" && lease.Context.RawCapture.Manifest.Scene?.ProjectedSceneStageKey is not null)
+                stagesReleased || !retry && SettlementLeavesStage(lease))
                 .ConfigureAwait(false);
             if (siloRestored)
                 return (lease.Lane == "standard" ? CaptureLaneHandlerOutcome.Abandoned : CaptureLaneHandlerOutcome.RetryableFailure, true);
@@ -1221,6 +1222,13 @@ LIMIT 1;
         command.CommandText = "SELECT COALESCE(MAX(revision), 0) FROM centered_exposure_products;";
         return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
     }
+
+    // The post-commit cleanup usually removes the stage before its lane settles. Another pass would only repeat the
+    // ownership read, directory scan and cursor write.
+    private bool SettlementLeavesStage(CaptureLaneLease lease)
+        => lease.Lane == "standard" &&
+           lease.Context.RawCapture.Manifest.Scene?.ProjectedSceneStageKey is { } stageKey &&
+           stageAlreadyRemoved?.Invoke(stageKey) != true;
 
     private async Task CommitWithCenteredWakeAsync(
         SqliteConnection connection, SqliteTransaction transaction, long? revisionBefore, CancellationToken cancellationToken,

@@ -277,10 +277,12 @@ jobs:
           path: TestResults/package-audit/*.json
           if-no-files-found: error
           retention-days: 30
+  # Check the caller event on each self-hosted job, including advisory workflow calls.
+  # A missing/deleted head repository cannot match github.repository.
   deployment-contracts:
     name: Deployment Contracts
     needs: [changes, catalog-contracts]
-    if: needs.changes.outputs.deployment == 'true' || needs.changes.outputs.advisory_installer == 'true'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.deployment == 'true' || needs.changes.outputs.advisory_installer == 'true')
     runs-on: ${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64", "hvo-skymonitor", "hvo-qualification"]') }}
     timeout-minutes: 45
     steps:
@@ -357,7 +359,7 @@ jobs:
   build:
     name: Build
     needs: changes
-    if: needs.changes.outputs.mode == 'full'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.mode == 'full')
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 20
     steps:
@@ -480,7 +482,7 @@ jobs:
 
   integration-shards:
     needs: changes
-    if: needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true')
     runs-on: ${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64", "hvo-skymonitor", "hvo-qualification"]') }}
     timeout-minutes: 35
     strategy:
@@ -579,7 +581,7 @@ jobs:
   architecture:
     name: Architecture & Publish
     needs: changes
-    if: needs.changes.outputs.mode == 'full' || needs.changes.outputs.advisory_shards == 'true'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.mode == 'full' || needs.changes.outputs.advisory_shards == 'true')
     runs-on: ${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64", "hvo-skymonitor", "hvo-qualification"]') }}
     timeout-minutes: 20
     steps:
@@ -688,7 +690,7 @@ jobs:
   migrations-cameraagent:
     name: CameraAgent Migrations
     needs: changes
-    if: needs.changes.outputs.mode == 'full'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.mode == 'full')
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 15
     steps:
@@ -731,7 +733,7 @@ jobs:
   shared-libraries:
     name: Shared Libraries
     needs: changes
-    if: needs.changes.outputs.complete == 'false' && needs.changes.outputs.shared == 'true'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.complete == 'false' && needs.changes.outputs.shared == 'true')
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 45
     env:
@@ -789,7 +791,7 @@ jobs:
   cameraagent-component:
     name: CameraAgent Component
     needs: changes
-    if: needs.changes.outputs.complete == 'false' && needs.changes.outputs.cameraagent == 'true'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.complete == 'false' && needs.changes.outputs.cameraagent == 'true')
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 90
     env:
@@ -858,7 +860,7 @@ jobs:
   delivery-component:
     name: Delivery Component
     needs: [changes, catalog-contracts]
-    if: needs.changes.outputs.complete == 'false' && needs.changes.outputs.delivery == 'true'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.complete == 'false' && needs.changes.outputs.delivery == 'true')
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 30
     env:
@@ -922,7 +924,7 @@ jobs:
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 10
     needs: [changes, unit, integration, architecture]
-    if: needs.changes.outputs.complete == 'true'
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.complete == 'true')
     outputs:
       line: ${{ steps.coverage-metrics.outputs.line }}
       branch: ${{ steps.coverage-metrics.outputs.branch }}
@@ -979,7 +981,7 @@ jobs:
 
   badges:
     name: Coverage Badges
-    if: ${{ !inputs.advisory && github.ref == 'refs/heads/main' }}
+    if: (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && (!inputs.advisory && github.ref == 'refs/heads/main')
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 5
     needs: coverage
@@ -1081,6 +1083,12 @@ jobs:
     timeout-minutes: 5
     needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, unit-shards, unit, integration-shards, integration, coverage, shared-libraries, cameraagent-component, delivery-component]
     steps:
+      - name: Refuse pull requests from outside this repository
+        if: startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo '::error::CI requires a pull request from this repository. Self-hosted jobs are disabled.'
+          exit 1
+
       - name: Block merge while review is in progress
         if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
         run: |
@@ -1131,6 +1139,12 @@ jobs:
     permissions: {}
     needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, unit-shards, unit, integration-shards, integration, coverage, shared-libraries, cameraagent-component, delivery-component]
     steps:
+      - name: Refuse pull requests from outside this repository
+        if: startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo '::error::CI requires a pull request from this repository. Self-hosted jobs are disabled.'
+          exit 1
+
       - name: Report advisory qualification results
         shell: bash
         env:

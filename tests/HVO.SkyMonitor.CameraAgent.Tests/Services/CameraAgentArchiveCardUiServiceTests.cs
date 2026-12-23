@@ -4,6 +4,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -43,6 +44,50 @@ public sealed class CameraAgentArchiveCardUiServiceTests
         Assert.IsTrue(result.Value[ids[1]].CandidateLinksAvailable);
         fixture.Processing.Verify(service => service.ReadLiveExecutionIdsAsync(ids, CancellationToken.None), Times.Once);
         fixture.Transients.Verify(service => service.ReadCaptureCandidateIdsAsync(ids, CancellationToken.None), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task RegisteredFiftyCardPageUsesOneCenteredLookupWithinModeledLatencyBudgetAsync()
+    {
+        var fixture = new Fixture();
+        const int pageSize = 50;
+        var archives = Enumerable.Range(0, pageSize).Select(index =>
+        {
+            var definition = SiloTypedViews.Stack($"registered-card-{index}").Definition;
+            return new CenteredViewArchiveBase(new(SqliteCenteredViews.BaseIdentity(definition), definition, SiloTypedViews.Registered),
+                "initial", "latest", "live");
+        }).ToLookup(static view => view.Base.Definition.Reference.Capture.CaptureId);
+        var ids = archives.Select(static group => group.Key).ToArray();
+        fixture.SetupBatches(ids);
+        // Charge each lookup a deterministic 125 ms of modeled I/O. Fifty serialized
+        // reads exceed the existing five-second page budget even with a free render.
+        var ioLatency = TimeSpan.Zero;
+        var modeledLookupLatency = TimeSpan.FromMilliseconds(125);
+        fixture.Centered.Setup(service => service.ReadArchiveAsync(It.IsAny<Guid>(), CancellationToken.None))
+            .ReturnsAsync((Guid id, CancellationToken _) =>
+            {
+                ioLatency += modeledLookupLatency;
+                return archives[id].ToArray();
+            });
+        fixture.Centered.Setup(service => service.ReadArchiveBatchAsync(ids, CancellationToken.None))
+            .ReturnsAsync(() =>
+            {
+                ioLatency += modeledLookupLatency;
+                return archives;
+            });
+
+        var result = await fixture.Service.GetLinksAsync(ids, ids.ToHashSet(), CancellationToken.None).ConfigureAwait(false);
+
+        Assert.IsNotNull(result.Value);
+        Assert.HasCount(pageSize, result.Value);
+        foreach (var id in ids)
+        {
+            Assert.AreSame(archives[id].Single(), result.Value[id].Centered);
+            Assert.IsFalse(result.Value[id].CenteredUnavailable);
+        }
+        Assert.IsLessThanOrEqualTo(TimeSpan.FromSeconds(5), ioLatency);
+        fixture.Centered.Verify(service => service.ReadArchiveBatchAsync(ids, CancellationToken.None), Times.Once);
+        fixture.Centered.VerifyNoOtherCalls();
     }
 
     [TestMethod]
@@ -96,7 +141,7 @@ public sealed class CameraAgentArchiveCardUiServiceTests
         var fixture = new Fixture();
         var ids = new[] { Guid.NewGuid() };
         fixture.SetupBatches(ids);
-        fixture.Centered.Setup(service => service.ReadArchiveAsync(ids[0], cancellation.Token))
+        fixture.Centered.Setup(service => service.ReadArchiveBatchAsync(ids, cancellation.Token))
             .Callback(cancellation.Cancel).ThrowsAsync(new OperationCanceledException(cancellation.Token));
 
         var error = await Assert.ThrowsAsync<OperationCanceledException>(async () =>

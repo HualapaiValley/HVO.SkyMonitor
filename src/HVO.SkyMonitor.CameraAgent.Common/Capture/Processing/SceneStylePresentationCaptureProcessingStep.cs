@@ -63,8 +63,7 @@ internal sealed class SceneStylePresentationCaptureProcessingStep(
         cancellationToken.ThrowIfCancellationRequested();
         var dependencyProducts = context.GetDependencyProducts();
         var sceneProduct = dependencyProducts.Single(product => ProjectedSceneV1.IsSupportedSchemaVersion(product.SchemaVersion));
-        var scene = ProjectedSceneJson.Parse(sceneProduct.Payload).Scene
-            ?? throw new InvalidDataException("The projected-scene dependency is invalid.");
+        var scene = context.ReadPresentationScene(sceneProduct);
         var source = CameraAgentRecipeExecutionAdapter.CreateArtifact(context, sceneProduct);
         var measuredProduct = dependencyProducts.SingleOrDefault(static product =>
             MeasuredStellarAssociationsV1.IsSupportedSchemaVersion(product.SchemaVersion));

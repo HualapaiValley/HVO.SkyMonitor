@@ -22,7 +22,7 @@ public sealed partial class InstallationVerificationReadTests
     {
         var now = new DateTimeOffset(2026, 11, 11, 12, 0, 0, TimeSpan.Zero);
         await using var fixture = await InstallationReadAttributionFixture.CreateAsync(
-            Environment.GetEnvironmentVariable("HVO_INSTALLATION_READ_EVIDENCE_DIR") ?? Path.GetTempPath(), solar: false,
+            Environment.GetEnvironmentVariable("HVO_INSTALLATION_READ_EVIDENCE_DIR"), solar: false,
             completeOwner: true, startupServices: true, clock: new StartupClock(now)).ConfigureAwait(false);
         _ = await fixture.SeedProductionStartupAsync(1, now, stageRawAdmission: true).ConfigureAwait(false);
         await fixture.Host.RunWithHostStoppedAsync(async stoppedRoot =>

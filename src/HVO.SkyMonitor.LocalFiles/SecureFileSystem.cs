@@ -19,7 +19,7 @@ public enum PathEntryKind
 
 /// <summary>
 /// Classification of attempting to open an existing regular file via
-/// <see cref="SecureFileSystem.OpenRegularFileReadOnlyNoFollow(string, string, int)"/> (descriptor-relative on POSIX;
+/// <see cref="SecureFileSystem.OpenRegularFileReadOnlyNoFollow(string, string, long)"/> (descriptor-relative on POSIX;
 /// managed reparse-attribute check before open on non-POSIX platforms).
 /// </summary>
 public enum RegularFileOpenStatus
@@ -39,7 +39,7 @@ public enum RegularFileOpenStatus
 
 /// <summary>
 /// Result of opening an existing regular file via
-/// <see cref="SecureFileSystem.OpenRegularFileReadOnlyNoFollow(string, string, int)"/> (relative to a pinned parent
+/// <see cref="SecureFileSystem.OpenRegularFileReadOnlyNoFollow(string, string, long)"/> (relative to a pinned parent
 /// directory descriptor on POSIX; managed reparse-attribute check before pathname open on non-POSIX platforms).
 /// </summary>
 public sealed class RegularFileOpenResult : IDisposable
@@ -628,7 +628,7 @@ public static class SecureFileSystem
     public static RegularFileOpenResult OpenRegularFileReadOnlyNoFollow(
         string directoryPath,
         string fileName,
-        int maxBytes)
+        long maxBytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
@@ -659,7 +659,7 @@ public static class SecureFileSystem
     private static RegularFileOpenResult OpenRegularFileReadOnlyNoFollowUnix(
         string normalizedDir,
         string fileName,
-        int maxBytes,
+        long maxBytes,
         bool isMacOs)
     {
         var loopErrno = isMacOs ? MacOsErrnoLoop : LinuxErrnoLoop;
@@ -805,7 +805,7 @@ public static class SecureFileSystem
     private static RegularFileOpenResult OpenRegularFileReadOnlyNoFollowManaged(
         string normalizedDir,
         string fileName,
-        int maxBytes)
+        long maxBytes)
     {
         switch (InspectPathManaged(normalizedDir, followSymlinks: false))
         {

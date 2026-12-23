@@ -39,12 +39,19 @@ internal sealed class CameraAgentArchiveCardUiService(
         var runs = await ReadAsync(processing.ReadLiveExecutionIdsAsync, captureIds, cancellationToken).ConfigureAwait(false);
         if (!await IsAuthorizedAsync().ConfigureAwait(false)) return Denied();
         var candidates = await ReadAsync(transients.ReadCaptureCandidateIdsAsync, captureIds, cancellationToken).ConfigureAwait(false);
+        var eligible = centered is null ? [] : captureIds.Where(centeredCaptureIds.Contains).Distinct().ToArray();
+        var archives = eligible.Length == 0 ? null :
+            await ReadAsync(centered!.ReadArchiveBatchAsync, eligible, cancellationToken).ConfigureAwait(false);
         var links = new Dictionary<Guid, CameraAgentArchiveCardLinks>();
         foreach (var captureId in captureIds)
         {
-            var (view, unavailable) = centered is not null && centeredCaptureIds.Contains(captureId)
-                ? await ReadCenteredAsync(centered, captureId, cancellationToken).ConfigureAwait(false)
-                : (null, false);
+            var (view, unavailable) = ((CenteredViewArchiveBase?)null, false);
+            if (centered is not null && centeredCaptureIds.Contains(captureId))
+            {
+                // A failed batch may contain one bad row. Preserve other cards via the isolated read path.
+                (view, unavailable) = await ReadCenteredAsync(centered, archives, captureId, cancellationToken)
+                    .ConfigureAwait(false);
+            }
             var run = runs?.GetValueOrDefault(captureId);
             links[captureId] = new(
                 run == Guid.Empty ? null : run,
@@ -64,17 +71,15 @@ internal sealed class CameraAgentArchiveCardUiService(
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "A failed archive lookup withholds only this capture's product. The page still checks authorization.")]
     private async ValueTask<(CenteredViewArchiveBase? View, bool Unavailable)> ReadCenteredAsync(
-        ICenteredViewLookup lookup, Guid captureId, CancellationToken cancellationToken)
+        ICenteredViewLookup lookup, ILookup<Guid, CenteredViewArchiveBase>? archives, Guid captureId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var retained = await lookup.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false);
-            var view = retained.Where(entry => entry.Base.Definition.Reference.Capture.CaptureId == captureId &&
-                    entry.Base.Definition.RecomputedFromBaseId is null)
-                .OrderByDescending(static entry => entry.Base.Definition.Kind == CenteredViewKind.Stack)
-                .FirstOrDefault();
-            return (view, false);
+            var retained = archives is null
+                ? await lookup.ReadArchiveAsync(captureId, cancellationToken).ConfigureAwait(false)
+                : archives[captureId];
+            return (SelectCentered(retained, captureId), false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -86,6 +91,12 @@ internal sealed class CameraAgentArchiveCardUiService(
             return (null, true);
         }
     }
+
+    private static CenteredViewArchiveBase? SelectCentered(IEnumerable<CenteredViewArchiveBase> retained, Guid captureId) =>
+        retained.Where(entry => entry.Base.Definition.Reference.Capture.CaptureId == captureId &&
+                entry.Base.Definition.RecomputedFromBaseId is null)
+            .OrderByDescending(static entry => entry.Base.Definition.Kind == CenteredViewKind.Stack)
+            .FirstOrDefault();
 
     private async Task<bool> IsAuthorizedAsync()
     {

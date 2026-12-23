@@ -1,11 +1,16 @@
+using AngleSharp.Html.Parser;
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.Presentation;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 using HVO.SkyMonitor.CameraAgent.Tests.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.HtmlRendering.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
@@ -39,6 +44,9 @@ public sealed class GalleryPageTests
         var ids = captures.Select(static capture => capture.CaptureId).ToArray();
         var fixture = new CameraAgentArchiveCardUiServiceTests.Fixture();
         fixture.SetupBatches(ids);
+        fixture.Centered.Setup(service => service.ReadArchiveBatchAsync(
+            It.Is<IReadOnlyList<Guid>>(requested => requested.Count == 1 && requested[0] == ids[24]), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("archive batch unavailable"));
         fixture.Centered.Setup(service => service.ReadArchiveAsync(ids[24], It.IsAny<CancellationToken>()))
             .ThrowsAsync(new IOException("archive unavailable"));
         context.Services.AddSingleton(fixture.Service);
@@ -61,8 +69,84 @@ public sealed class GalleryPageTests
         Assert.AreEqual(3, fixture.AuthorizationReads);
         fixture.Processing.Verify(service => service.ReadLiveExecutionIdsAsync(ids, It.IsAny<CancellationToken>()), Times.Once);
         fixture.Transients.Verify(service => service.ReadCaptureCandidateIdsAsync(ids, It.IsAny<CancellationToken>()), Times.Once);
+        fixture.Centered.Verify(service => service.ReadArchiveBatchAsync(
+            It.Is<IReadOnlyList<Guid>>(requested => requested.Count == 1 && requested[0] == ids[24]), It.IsAny<CancellationToken>()), Times.Once);
         fixture.Centered.Verify(service => service.ReadArchiveAsync(ids[24], It.IsAny<CancellationToken>()), Times.Once);
         fixture.Centered.VerifyNoOtherCalls();
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task GalleryWithMalformedCenteredEntryKeepsValidRegisteredSiblingCards(bool useJournal)
+    {
+        var token = CancellationToken.None;
+        using var context = new BunitContext();
+        using var artifacts = await CameraAgentArtifactServiceTests.ArtifactFixture.CreateAsync().ConfigureAwait(false);
+        var views = new SqliteCenteredViews(artifacts.ProcessingStore, TimeProvider.System, NullLogger<SqliteCenteredViews>.Instance);
+        var service = Configure(context);
+        var definitions = Enumerable.Range(0, 3).Select(index => SiloTypedViews.Stack($"malformed-page-{index}").Definition).ToArray();
+        var ids = definitions.Select(static definition => definition.Reference.Capture.CaptureId).ToArray();
+        var captures = ids.Select(id =>
+        {
+            var capture = OperatorUiTestData.Capture(id);
+            return capture with
+            {
+                ProcessingNodes = [.. capture.ProcessingNodes, capture.ProcessingNodes[0] with
+                    { NodeId = Processing.ExposureMeasurementProducts.StepAlias }]
+            };
+        }).ToArray();
+        var fixture = new CameraAgentArchiveCardUiServiceTests.Fixture();
+        fixture.SetupBatches(ids);
+        var request = fixture.Centered.Setup(lookup => lookup.ReadArchiveBatchAsync(
+            It.IsAny<IReadOnlyList<Guid>>(), It.IsAny<CancellationToken>()));
+        if (useJournal)
+        {
+            foreach (var definition in definitions)
+                await views.RegisterBaseAsync(definition, [], token).ConfigureAwait(false);
+            using var connection = await artifacts.ProcessingStore.OpenCenteredViewsAsync(token).ConfigureAwait(false);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE processing_centered_view_bases SET definition = json_set(definition, '$.reference', NULL)
+                WHERE reference_id = $reference;
+                """;
+            command.Parameters.AddWithValue("$reference", ids[1]);
+            Assert.AreEqual(1, await command.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => views.ReadArchiveBatchAsync(ids, token).AsTask())
+                .ConfigureAwait(false);
+            request.Returns((IReadOnlyList<Guid> requested, CancellationToken ct) => views.ReadArchiveBatchAsync(requested, ct));
+            fixture.Centered.Setup(lookup => lookup.ReadArchiveAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+                .Returns((Guid id, CancellationToken ct) => views.ReadArchiveAsync(id, ct));
+        }
+        else
+        {
+            // The service boundary also isolates malformed data supplied by another lookup implementation.
+            var archives = definitions.Select((definition, index) =>
+            {
+                var viewBase = new CenteredViewBase(SqliteCenteredViews.BaseIdentity(definition),
+                    index == 1 ? definition with { Reference = null! } : definition, SiloTypedViews.Registered);
+                return (Id: ids[index], Archive: new CenteredViewArchiveBase(viewBase, "first", "last", null));
+            }).ToLookup(static entry => entry.Id, static entry => entry.Archive);
+            request.ReturnsAsync(archives);
+        }
+        context.Services.AddSingleton(fixture.Service);
+        service.GalleryHandler = (_, _) => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentGalleryPage>.Success(new(captures, null)));
+
+        var cut = context.Render<GalleryPage>();
+        cut.WaitForAssertion(() =>
+        {
+            var cards = cut.FindAll(".capture-card");
+            Assert.HasCount(3, cards);
+            for (var index = 0; index < cards.Count; index += 2)
+            {
+                StringAssert.Contains(cards[index].TextContent, "Centered registered stack", StringComparison.Ordinal);
+                Assert.IsNotNull(cards[index].QuerySelector("img"));
+            }
+            StringAssert.Contains(cards[1].TextContent, "Centered view unavailable", StringComparison.Ordinal);
+            Assert.IsNull(cards[1].QuerySelector("img"));
+            Assert.AreEqual(3, fixture.AuthorizationReads);
+        });
     }
 
     [TestMethod]
@@ -750,6 +834,43 @@ public sealed class GalleryPageTests
         cut.Find("form.gallery-toolbar").Submit();
         Assert.AreEqual(before, navigation.Uri);
         StringAssert.Contains(cut.Markup, reason, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task FiltersStayDisabledInPrerenderedMarkupUntilThePageIsInteractive()
+    {
+        using var context = new BunitContext();
+        Configure(context).GalleryHandler = (_, _) => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentGalleryPage>.Success(new([OperatorUiTestData.Capture()], null)));
+
+        // Static rendering never reaches OnAfterRender, exactly like the prerendered response.
+        var renderer = new PrerenderRenderer(context.Services);
+        await using var _ = renderer.ConfigureAwait(false);
+        var html = await renderer.Dispatcher.InvokeAsync(async () =>
+        {
+            var root = renderer.BeginRenderingComponent(typeof(GalleryPage), ParameterView.Empty);
+            await root.QuiescenceTask.ConfigureAwait(true);
+            return root.ToHtmlString();
+        }).ConfigureAwait(false);
+        var prerendered = await new HtmlParser().ParseDocumentAsync(html).ConfigureAwait(false);
+        Assert.HasCount(1, prerendered.QuerySelectorAll(".capture-card"));
+        Assert.IsTrue(prerendered.QuerySelector("button[type='submit']")!.HasAttribute("disabled"));
+        Assert.IsTrue(prerendered.QuerySelector("fieldset.advanced-filters__grid")!.HasAttribute("disabled"));
+
+        var cut = context.Render<GalleryPage>();
+        cut.WaitForAssertion(() =>
+        {
+            Assert.IsFalse(cut.Find("button[type='submit']").HasAttribute("disabled"));
+            Assert.IsFalse(cut.Find("fieldset.advanced-filters__grid").HasAttribute("disabled"));
+        });
+    }
+
+    /// <summary>Renders the page statically where the stock renderer refuses its interactive render mode.</summary>
+    private sealed class PrerenderRenderer(IServiceProvider services) : StaticHtmlRenderer(services, NullLoggerFactory.Instance)
+    {
+        protected override IComponent ResolveComponentForRenderMode(
+            Type componentType, int? parentComponentId, IComponentActivator componentActivator, IComponentRenderMode renderMode)
+            => componentActivator.CreateInstance(componentType);
     }
 
     private static TestOperatorUiService Configure(BunitContext context, bool configureGrid = true)

@@ -7,7 +7,13 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
+using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
@@ -77,15 +83,330 @@ public sealed partial class RawCaptureIngressTests
         finally { DeleteRoot(root); }
     }
 
+    [TestMethod]
+    [DataRow("page")]
+    [DataRow("artifact")]
+    [DataRow("presentation")]
+    [DataRow("astrometry")]
+    [DataRow("materializer")]
+    [DataRow("completion")]
+    [DataRow("centered-revision")]
+    [DataRow("centered-base")]
+    [DataRow("centered-archive")]
+    [DataRow("centered-archive-batch")]
+    public async Task EarlyGalleryAndArtifactReadsJoinRawStartupBeforeBuildingIndexes(string firstReader)
+    {
+        var root = CreateRoot();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        using var resumeIndex = new ManualResetEventSlim();
+        try
+        {
+            RawCaptureReceipt receipt;
+            using (var baseline = CreateIngress(root, new RawIngressState(TimeProvider.System)))
+                receipt = (await baseline.AcceptAsync(CreateConfiguration(), CreateSubmission(Timestamp(1), [1, 2, 3, 4]), token)
+                    .ConfigureAwait(false))!;
+            var options = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root, RawIngressReserveBytes = 0 });
+            using (var baseline = new SqliteCaptureProcessingStore(options))
+                await baseline.InitializeAsync(token).ConfigureAwait(false);
+            using (var connection = await OpenJournalAsync(root).ConfigureAwait(false))
+                await RawIngressBaselineSchema.ReverseReadPerformanceIndexesAsync(connection, token).ConfigureAwait(false);
+
+            var injector = new PausedReadIndexCreation(resumeIndex, token) { RequireStartupOwner = true };
+            var state = new RawIngressState(TimeProvider.System);
+            using var processing = new SqliteCaptureProcessingStore(options, faultInjector: injector);
+            var rawLifecycle = RawIngressLifecycleLock.ForRoot(root);
+            using var ingress = new RawCaptureIngress(options, new FixedCapacityProvider(long.MaxValue), state,
+                TimeProvider.System, new RawIngressTelemetry(state), NullLogger<RawCaptureIngress>.Instance,
+                new NullRawIngressFaultInjector(), processingStore: processing);
+            var gallery = new SqliteCameraAgentGallery(options, processing, rawIngress: ingress);
+            using var artifacts = new CameraAgentArtifactService(options, processing, new CameraAgentPreviewEncoder(), rawIngress: ingress);
+            var missingArtifact = Guid.NewGuid();
+            var captureId = receipt.Manifest.Descriptor.Capture.CaptureId;
+
+            using var astrometry = new CameraAgentRetainedAstrometryService(processing, artifacts,
+                artifacts.BeginRetainedHistoryRead, rawIngress: ingress);
+            var presentations = new CameraAgentLayeredPresentationService(processing, artifacts, rawIngress: ingress);
+            using var telemetry = new CaptureProcessingTelemetry();
+            var persistence = new CaptureProcessingPersistence(options, processing, telemetry,
+                NullLogger<CaptureProcessingPersistence>.Instance, SiloInfrastructureFixture.ProductStorage(root));
+            var materializer = new CameraAgentPresentationMaterializer(processing, persistence, presentations, ingress);
+            var completion = new CameraAgentProcessingCompletionReader(processing, ingress);
+            var centered = new SqliteCenteredViews(processing, TimeProvider.System, NullLogger<SqliteCenteredViews>.Instance, ingress);
+            var baseId = new string('A', 64);
+            var revisionId = new string('B', 64);
+
+            Task first;
+            Task<CameraAgentArtifactContentResult> artifact;
+            Task<CameraAgentGalleryPage> page;
+            await rawLifecycle.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                first = ReadFirstAsync();
+                Assert.IsFalse(first.IsCompleted, $"{firstReader} must queue at the raw startup barrier.");
+                Assert.AreEqual(0, injector.Transactions);
+                page = gallery.GetPageAsync(new(), token).AsTask();
+                artifact = artifacts.OpenContentAsync(missingArtifact, token).AsTask();
+                Assert.IsFalse(page.IsCompleted, "Gallery must queue at the raw startup barrier.");
+                Assert.IsFalse(artifact.IsCompleted, "Artifact reads must queue at the raw startup barrier.");
+                var storage = StorageLifecycleLock.ForRoot(root);
+                var ownsStorage = await storage.WaitAsync(0, token).ConfigureAwait(false);
+                if (ownsStorage) storage.Release();
+                Assert.IsTrue(ownsStorage, "An artifact waiter must not hold a storage lease while waiting for raw startup.");
+                injector.AllowStartupIndexCreation = true;
+            }
+            finally
+            {
+                // Release the DDL seam on an early assertion failure so in-flight startup can unwind.
+                if (!injector.AllowStartupIndexCreation) resumeIndex.Set();
+                rawLifecycle.Release();
+            }
+
+            try
+            {
+                await injector.Entered.Task.WaitAsync(token).ConfigureAwait(false);
+                Assert.AreEqual(0, rawLifecycle.CurrentCount);
+                Assert.IsFalse(page.IsCompleted);
+                Assert.IsFalse(artifact.IsCompleted);
+                var source = gallery.GetSourceCaptureAsync(captureId, token).AsTask();
+                var detail = gallery.GetCaptureAsync(captureId, token).AsTask();
+                Assert.IsFalse(source.IsCompleted);
+                Assert.IsFalse(detail.IsCompleted);
+
+                using var canceled = new CancellationTokenSource();
+                using var disposedReader = new CameraAgentArtifactService(options, processing, new CameraAgentPreviewEncoder(), rawIngress: ingress);
+                var canceledRead = disposedReader.GetPreviewAsync(missingArtifact, canceled.Token).AsTask();
+                Assert.IsFalse(canceledRead.IsCompleted);
+                disposedReader.Dispose();
+                await canceled.CancelAsync().ConfigureAwait(false);
+                await Assert.ThrowsAsync<OperationCanceledException>(() => canceledRead).ConfigureAwait(false);
+
+                resumeIndex.Set();
+                Assert.AreEqual(captureId, (await page.ConfigureAwait(false)).Items.Single().CaptureId);
+                Assert.AreEqual(captureId, (await source.ConfigureAwait(false))!.CaptureId);
+                Assert.AreEqual(captureId, (await detail.ConfigureAwait(false))!.CaptureId);
+                Assert.AreEqual(CameraAgentArtifactReadStatus.NotFound, (await artifact.ConfigureAwait(false)).Status);
+                Assert.AreEqual(0L, disposedReader.JournalConnectionOpens);
+                Assert.AreEqual(RawIngressAvailability.Accepting, state.Snapshot.Availability);
+                Assert.AreEqual(7, injector.Transactions);
+                using var connection = await OpenJournalAsync(root).ConfigureAwait(false);
+                Assert.AreEqual("ok", await ScalarStringAsync(connection, "PRAGMA integrity_check;").ConfigureAwait(false));
+            }
+            finally
+            {
+                resumeIndex.Set();
+                await Task.WhenAll(first, page, artifact).WaitAsync(token).ConfigureAwait(false);
+            }
+
+            async Task ReadFirstAsync()
+            {
+                switch (firstReader)
+                {
+                    case "page":
+                        Assert.AreEqual(captureId, (await gallery.GetPageAsync(new(), token).ConfigureAwait(false)).Items.Single().CaptureId);
+                        break;
+                    case "artifact":
+                        Assert.AreEqual(CameraAgentArtifactReadStatus.NotFound,
+                            (await artifacts.OpenContentAsync(missingArtifact, token).ConfigureAwait(false)).Status);
+                        break;
+                    case "presentation":
+                        Assert.AreEqual(CameraAgentLayeredPresentationStatus.NotRetained,
+                            (await presentations.GetAsync(captureId, token).ConfigureAwait(false)).Status);
+                        break;
+                    case "astrometry":
+                        Assert.AreEqual("NotRetained", (await astrometry.GetAsync(captureId, token).ConfigureAwait(false)).Availability);
+                        break;
+                    case "materializer":
+                        var save = await materializer.SaveAsync(captureId, [], "operator-test", token).ConfigureAwait(false);
+                        Assert.AreEqual("Structured layers were not retained for this capture.", save.Reason);
+                        break;
+                    case "completion":
+                        Assert.IsEmpty((await completion.ReadAsync(captureId, 1, token).ConfigureAwait(false)).NewestFinishedCaptureIds);
+                        break;
+                    case "centered-revision":
+                        Assert.IsNull(await centered.ReadRevisionAsync(baseId, revisionId, token).ConfigureAwait(false));
+                        break;
+                    case "centered-base":
+                        Assert.IsNull(await centered.ReadBaseAsync(baseId, token).ConfigureAwait(false));
+                        break;
+                    case "centered-archive":
+                        Assert.IsEmpty(await centered.ReadArchiveAsync(captureId, token).ConfigureAwait(false));
+                        break;
+                    case "centered-archive-batch":
+                        Assert.IsEmpty(await centered.ReadArchiveBatchAsync([captureId], token).ConfigureAwait(false));
+                        break;
+                    default:
+                        Assert.Fail($"Unknown startup reader {firstReader}.");
+                        break;
+                }
+            }
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task GalleryAndArtifactReadsStayAvailableAfterRawStartup(bool diskFull)
+    {
+        var root = CreateRoot();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        try
+        {
+            var options = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root, RawIngressReserveBytes = 0 });
+            var capacity = new MutableCapacityProvider(long.MaxValue);
+            var state = new RawIngressState(TimeProvider.System);
+            using var processing = new SqliteCaptureProcessingStore(options);
+            using var ingress = new RawCaptureIngress(options, capacity, state,
+                TimeProvider.System, new RawIngressTelemetry(state), NullLogger<RawCaptureIngress>.Instance,
+                new NullRawIngressFaultInjector(), processingStore: processing);
+            byte[] payload = [1, 2, 3, 4];
+            var config = CreateConfiguration();
+            var submission = CreateSubmission(Timestamp(1), payload);
+            var receipt = await ingress.AcceptAsync(config, submission, token).ConfigureAwait(false);
+            Assert.IsNotNull(receipt);
+            var journal = new SqliteRawCaptureJournal(Path.Combine(root, "journal", "raw-ingress.db"), 5);
+            var entry = (await journal.ReadAllAsync(token).ConfigureAwait(false)).Single();
+            var silo = SiloInfrastructureFixture.ProductStorage(root);
+            await SiloInfrastructureFixture.PublishRawFixtureAsync(silo, entry, receipt.Manifest, payload, token)
+                .ConfigureAwait(false);
+            using var telemetry = new CaptureProcessingTelemetry();
+            var persistence = new CaptureProcessingPersistence(options, processing, telemetry,
+                NullLogger<CaptureProcessingPersistence>.Instance, silo);
+            await DurableCaptureProcessingTests.PublishLayeredGalleryFixtureAsync(options, receipt, config, submission,
+                processing, persistence, telemetry, token).ConfigureAwait(false);
+            var centered = new SqliteCenteredViews(processing, TimeProvider.System, NullLogger<SqliteCenteredViews>.Instance, ingress);
+            // These are the first requests from these instances. Read startup was completed by capture admission.
+            var gallery = new SqliteCameraAgentGallery(options, processing, silo: silo, rawIngress: ingress);
+            using var artifacts = new CameraAgentArtifactService(options, processing, new CameraAgentPreviewEncoder(), silo: silo, rawIngress: ingress);
+            var presentations = new CameraAgentLayeredPresentationService(processing, artifacts,
+                new SqliteCameraAgentTransientOperatorProjection(options, ingress), persistence, options, rawIngress: ingress);
+            if (diskFull)
+            {
+                capacity.AvailableBytes = 0;
+                await Assert.ThrowsExactlyAsync<IOException>(() =>
+                    ingress.AcceptAsync(config, CreateSubmission(Timestamp(2), payload), token).AsTask()).ConfigureAwait(false);
+                await ReadRetainedAsync(token).ConfigureAwait(false);
+                Assert.AreEqual("capacity-exhausted", state.Snapshot.Reason);
+            }
+            else
+            {
+                ingress.InvalidateEvidence();
+                var lifecycle = RawIngressLifecycleLock.ForRoot(root);
+                await lifecycle.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    readDeadline.CancelAfter(TimeSpan.FromSeconds(3));
+                    await ReadRetainedAsync(readDeadline.Token).ConfigureAwait(false);
+                    Assert.AreEqual("committed-evidence-unavailable", state.Snapshot.Reason);
+                }
+                finally { lifecycle.Release(); }
+            }
+
+            async Task ReadRetainedAsync(CancellationToken readToken)
+            {
+                Assert.AreEqual(entry.CaptureId, (await gallery.GetPageAsync(new(), readToken).ConfigureAwait(false)).Items.Single().CaptureId);
+                Assert.AreEqual(entry.CaptureId, (await gallery.GetCaptureAsync(entry.CaptureId, readToken).ConfigureAwait(false))!.CaptureId);
+                var result = await artifacts.OpenContentAsync(entry.ArtifactId, readToken).ConfigureAwait(false);
+                Assert.AreEqual(CameraAgentArtifactReadStatus.Found, result.Status);
+                var content = result.Content!;
+                await using var contentLease = content.ConfigureAwait(false);
+                using var bytes = new MemoryStream();
+                await content.CopyToAsync(bytes, readToken).ConfigureAwait(false);
+                CollectionAssert.AreEqual(payload, bytes.ToArray());
+
+                var presentation = await presentations.GetCurrentAsync(entry.CaptureId, readToken).ConfigureAwait(false);
+                Assert.AreEqual(CameraAgentLayeredPresentationStatus.Found, presentation.Status, presentation.Reason);
+                Assert.AreEqual("NoRecordedCandidate", presentation.Presentation!.TrailEvidence!.State);
+                Assert.IsGreaterThan(0, presentation.Presentation.Svg.Length);
+                var baseId = new string('A', 64);
+                Assert.IsNull(await centered.ReadBaseAsync(baseId, readToken).ConfigureAwait(false));
+                Assert.IsNull(await centered.ReadRevisionAsync(baseId, new string('B', 64), readToken).ConfigureAwait(false));
+                Assert.IsEmpty(await centered.ReadArchiveAsync(entry.CaptureId, readToken).ConfigureAwait(false));
+            }
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ObservingDayReadsRetainedMeasurementAfterRawStartup(bool diskFull)
+    {
+        var root = CreateRoot();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var token = deadline.Token;
+        try
+        {
+            var capacity = new GalleryRawCapacity(root);
+            var (provider, capture, admitNext) = await CenteredPipelineQualificationTests.CreateMeasuredGalleryFixtureAsync(root, token, capacity)
+                .ConfigureAwait(false);
+            using var lifetime = provider;
+            var ingress = provider.GetRequiredService<RawCaptureIngress>();
+            var state = provider.GetRequiredService<RawIngressState>();
+            var archive = provider.GetRequiredService<ICameraAgentArchive>();
+            var exposure = capture.Manifest.Descriptor.Timing.ExposureStartedUtc;
+            var day = archive.ObservingDays.SelectVersion(ObservingDayCalendar.LegacyNoonVersion).Resolve(exposure);
+
+            if (diskFull)
+            {
+                capacity.Exhausted = true;
+                await Assert.ThrowsExactlyAsync<IOException>(() => admitNext(token)).ConfigureAwait(false);
+                Assert.AreEqual("capacity-exhausted", state.Snapshot.Reason);
+                await ReadAsync(token).ConfigureAwait(false);
+                Assert.AreEqual("capacity-exhausted", state.Snapshot.Reason);
+            }
+            else
+            {
+                ingress.InvalidateEvidence();
+                var lifecycle = RawIngressLifecycleLock.ForRoot(root);
+                await lifecycle.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    readDeadline.CancelAfter(TimeSpan.FromSeconds(3));
+                    await ReadAsync(readDeadline.Token).ConfigureAwait(false);
+                    Assert.AreEqual("committed-evidence-unavailable", state.Snapshot.Reason);
+                }
+                finally { lifecycle.Release(); }
+            }
+
+            async Task ReadAsync(CancellationToken readToken)
+            {
+                var facts = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, readToken).ConfigureAwait(false);
+                Assert.IsNotNull(facts);
+                var sample = facts.QualitySamples.Single(value => value.Usable.HasValue);
+                Assert.AreEqual(exposure.ToUnixTimeMilliseconds(), sample.ExposureUtc.ToUnixTimeMilliseconds());
+                Assert.IsTrue(sample.Usable);
+            }
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    private sealed class GalleryRawCapacity(string rawRoot) : IStorageCapacityProvider
+    {
+        internal bool Exhausted { get; set; }
+
+        public StorageCapacity GetCapacity(string storageRoot) => Exhausted && StorageRootIdentity.AreEqual(rawRoot, storageRoot)
+            ? new(SiloInfrastructureFixture.InMemoryCapacity.GetCapacity(storageRoot).TotalBytes, 0)
+            : SiloInfrastructureFixture.InMemoryCapacity.GetCapacity(storageRoot);
+    }
+
     private sealed class PausedReadIndexCreation(ManualResetEventSlim resumeIndex, CancellationToken token)
         : ICaptureProcessingFaultInjector
     {
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Transactions { get; private set; }
+        internal bool RequireStartupOwner { get; init; }
+        internal bool AllowStartupIndexCreation { get; set; }
 
         public void Inject(CaptureProcessingFaultPoint point, string nodeId)
         {
             if (point != CaptureProcessingFaultPoint.BeforeReadIndexCreation) return;
+            if (RequireStartupOwner && !AllowStartupIndexCreation)
+                throw new InvalidOperationException("An early read attempted to create an index outside raw startup.");
             if (++Transactions != 1) return;
             Entered.SetResult();
             resumeIndex.Wait(token);

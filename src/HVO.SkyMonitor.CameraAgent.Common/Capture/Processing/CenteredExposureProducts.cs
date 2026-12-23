@@ -24,13 +24,18 @@ internal sealed record CenteredProductSettlement(
 }
 
 internal sealed class CenteredExposureProductReader(
-    RawCaptureIngress ingress, SqliteCaptureProcessingStore store) : IExposureProductReader
+    RawCaptureIngress ingress, SqliteCaptureProcessingStore store, bool readStartupOnly = false) : IExposureProductReader
 {
     internal const string LinearSchemaVersion = "exposure-linear-v1";
 
+    internal CenteredExposureProductReader ForRetainedReads() => new(ingress, store, readStartupOnly: true);
+
+    private ValueTask InitializeAsync(CancellationToken cancellationToken) => readStartupOnly
+        ? ingress.JoinReadStartupAsync(cancellationToken) : ingress.InitializeAsync(cancellationToken);
+
     public async ValueTask<ExposureInputV1?> ReadExposureAsync(ExposureKey key, CancellationToken cancellationToken)
     {
-        await ingress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         return await ReadExposureCoreAsync(key, cancellationToken).ConfigureAwait(false);
     }
 
@@ -73,7 +78,7 @@ internal sealed class CenteredExposureProductReader(
 
     public async ValueTask<LinearExposureLookup?> ReadLinearAsync(ExposureKey key, CancellationToken cancellationToken)
     {
-        await ingress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         return await ReadLinearCoreAsync(key, cancellationToken).ConfigureAwait(false);
     }
 
@@ -102,7 +107,7 @@ internal sealed class CenteredExposureProductReader(
     public async ValueTask<ExposureProductLookup?> ReadProductAsync(
         ExposureKey key, ExposureProductSlot slot, CancellationToken cancellationToken)
     {
-        await ingress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         var product = await store.ReadCenteredProductAsync(key, slot, cancellationToken).ConfigureAwait(false);
         return product is null ? null : await ApplyRetentionAsync(product, cancellationToken).ConfigureAwait(false);
     }
@@ -110,7 +115,7 @@ internal sealed class CenteredExposureProductReader(
     public async ValueTask<IReadOnlyList<ExposureProductLookup>> ReadProductsAfterAsync(
         CameraKey camera, long afterRevision, int maximumCount, CancellationToken cancellationToken)
     {
-        await ingress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         var products = await store.ReadCenteredProductsAfterAsync(camera, afterRevision, maximumCount, cancellationToken)
             .ConfigureAwait(false);
         var projected = new List<ExposureProductLookup>(products.Count);

@@ -503,7 +503,9 @@ For an installed Silo site such as `cameraagent01`, use the instance UUID
 from `hvo-sky-install status`. Keep the installed catalog available, finish or
 discard pending schedule and rig edits, and clear temporary overrides. Use
 configured-basic or the unmodified Reference astrometry preset. For a custom
-named graph, save the revision ID and select configured-basic first. Record the
+named graph, save the revision ID and select configured-basic first. After the
+switch, **Operations → Health & diagnostics** reports an incompatible selection
+under **Registered stack** and points to **Operations → Pipeline** for recovery. Record the
 active graph revision and take a [backup](#backup-and-restore) before starting.
 
 1. Upgrade the runtime normally to a release supporting this preset (beta.9
@@ -2706,6 +2708,44 @@ revision of that lineage and refuses if none exists. Both transitions refuse
 while capture-processing work is pending or awaiting retry. This is the
 catalog rollback baseline for later releases. The previous revision stays
 pinned for retained captures. See the [HYG 4.4 catalog snapshot](../catalog/hyg-v44.md) for package details.
+
+After a star catalog select or rollback, check **Registered stack** under
+**Operations → Health & diagnostics**. The file configuration can stage a
+pending draft while the active schedule keeps its existing pin. In
+**Operations → Schedule**, review a pending draft that pins the installed
+catalog and preserves the selected rig equipment. Use **Review apply**, or
+**Review rollback** if the draft predates the active revision. Confirm the
+capture settings before activating it. If no draft is pending, the signed-in
+**Registered stack** check identifies a compatible revision among the newest
+20 shown in **Revision history** and gives the corresponding action.
+
+If the pending draft already pins the installed catalog but its equipment
+differs from the selected rig, complete any pending named-rig restart and
+check **Registered stack** again. If the equipment can be matched in
+**Operations → Schedule**, edit that pending draft to match the selected rig
+and save it. The editor preserves the pending draft's opaque options,
+including its catalog pin. Use **Review apply** on the saved draft, or
+**Review rollback** if it predates the active revision.
+
+If no compatible revision is available and no pending draft pins the installed
+catalog, restore the catalog version pinned by the active schedule with
+`hvo-sky-install catalog select --instance-id <uuid> --catalog-version <version>`.
+Use that same action if the pending draft's equipment cannot be matched in
+the editor.
+The Schedule editor and API restore opaque options for the existing solver
+step from the pending basis, or from the active basis when no draft is pending.
+Editing that step keeps the basis's pin. CameraAgent skips re-staging unchanged
+file profiles, even if the matching revision has fallen outside the newest 20
+rows. Restoring the pinned catalog takes effect without a schedule activation.
+
+A named processing graph can retain a separate astrometry pin, including a
+`configured-basic` revision selected by rollback. After resolving the schedule
+warning, check **Registered stack** again. If it still reports a graph pin
+mismatch, open **Operations → Pipeline** and select the refreshed
+**configured-basic** revision or activate a matching named graph. Per-exposure
+astrometry can fall back to relative registration or a single exposure until
+the schedule and graph use the installed catalog. Retained evidence keeps its
+stored pins throughout.
 
 Standalone OpenNGC has an independent selection, previous selection and
 read-only mount. Install its bundle with `catalog install`, select a version

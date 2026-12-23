@@ -1,7 +1,6 @@
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
@@ -297,12 +296,57 @@ public sealed class BayerRggb16RendererTests
     private static double[] RenderRates(VisibleScene scene, ImageLayout layout, BayerRggb16RenderOptions options,
         int channel, double[]? scratch = null)
     {
-        var renderCore = typeof(Mono16SceneRenderer).GetMethod("RenderCore", BindingFlags.Static | BindingFlags.NonPublic);
-        Assert.IsNotNull(renderCore);
-        Func<ProjectedCelestialObject, double> objectScale = static _ => 1d;
-        return (double[])renderCore.Invoke(null, BindingFlags.DoNotWrapExceptions, binder: null,
-            [scene, layout, options, objectScale, null, 0L, null, null, channel, 1d, null, scratch, CancellationToken.None],
-            culture: null)!;
+        return Mono16SceneRenderer.RenderCore(scene, layout, options, static _ => 1d,
+            out _, out _, transientChannel: channel, rates: scratch);
+    }
+
+    [TestMethod]
+    [DataRow(6.25, 4.75, 3.1)]
+    [DataRow(6.5, 4.5, 3)]
+    [DataRow(6, 4, .1)]
+    [DataRow(-.3, 5.5, 2)]
+    [DataRow(14, 5.5, 2.9)]
+    public void ActiveColumnsMatchSampleCenterAperture(double centerX, double centerY, double radius)
+    {
+        const int width = 13, height = 11;
+        var projection = new ProjectionContext(ProjectionModel.EquidistantFisheye, centerX, centerY, 10, 10,
+            width, height, ProjectionAperture.Circular, radius);
+        for (var y = 0; y < height; y++)
+        {
+            var (first, end) = Mono16SceneRenderer.ActiveColumns(y, width, projection);
+            for (var x = 0; x < width; x++)
+                Assert.AreEqual(projection.ContainsSample(x + .5, y + .5), x >= first && x < end, $"({x}, {y})");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(0d)]
+    [DataRow(0.32)]
+    [DataRow(29.99)]
+    [DataRow(30d)]
+    [DataRow(890d)]
+    public void DiscardedNoiseDrawsLeaveTheSeededSequenceUnchanged(double mean)
+    {
+        var reference = new StableRandom(2025);
+        var optimized = new StableRandom(2025);
+        for (var pixel = 0; pixel < 63; pixel++)
+        {
+            var expectedShot = reference.Poisson(mean);
+            var expectedDark = reference.Poisson(.2);
+            var expectedRead = reference.Gaussian();
+            if (pixel % 4 == 1)
+            {
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(expectedShot), BitConverter.DoubleToInt64Bits(optimized.Poisson(mean)));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(expectedDark), BitConverter.DoubleToInt64Bits(optimized.Poisson(.2)));
+                Assert.AreEqual(BitConverter.DoubleToInt64Bits(expectedRead), BitConverter.DoubleToInt64Bits(optimized.Gaussian()));
+            }
+            else
+            {
+                optimized.SkipPoisson(mean);
+                optimized.SkipPoisson(.2);
+                optimized.SkipGaussian();
+            }
+        }
     }
 
     [TestMethod]

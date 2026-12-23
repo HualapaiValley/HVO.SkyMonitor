@@ -598,6 +598,21 @@ internal sealed partial class SqliteCaptureProcessingStore
         return await ReadRevisionAsync(connection, null, state.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
     }
 
+    internal async ValueTask<ProcessingGraphRevisionSnapshot?> ReadActiveCustomRevisionAsync(CancellationToken cancellationToken)
+    {
+        using var connection = await OpenReadOnlyWithoutCheckpointAsync(cancellationToken).ConfigureAwait(false);
+#pragma warning disable CA1849 // SQLite exposes the deferred read transaction only through the synchronous overload.
+        using var transaction = connection.BeginTransaction(deferred: true);
+#pragma warning restore CA1849
+        var state = await ReadRegistryRowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (state is not { Mode: ProcessingGraphRegistryMode.Named } ||
+            await WasCreatedByReferenceAstrometryPresetAsync(connection, transaction, state.ActiveRevisionId, cancellationToken)
+                .ConfigureAwait(false))
+            return null;
+
+        return await ReadRevisionAsync(connection, transaction, state.ActiveRevisionId, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Returns the revision ID currently occupying the unique <c>(graph_name, revision_name)</c> pair, or
     /// <see langword="null"/> when the name is free. Used to detect a persisted revision whose immutable content was
@@ -761,7 +776,7 @@ internal sealed partial class SqliteCaptureProcessingStore
         foreach (var input in selected)
         {
             await EnsureFrozenOutputMembersExistAsync(
-                connection, null, input.OutputIdentitySha256, cancellationToken).ConfigureAwait(false);
+                connection, input.OutputIdentitySha256, cancellationToken).ConfigureAwait(false);
         }
 #pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
         using var transaction = connection.BeginTransaction(deferred: false);
@@ -780,8 +795,7 @@ internal sealed partial class SqliteCaptureProcessingStore
             await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         await InsertFrozenOutputPinsAsync(
-            connection, transaction, execution.ExecutionId, nodeId, selected, cancellationToken,
-            validateRetainedMembers: false).ConfigureAwait(false);
+            connection, transaction, execution.ExecutionId, nodeId, selected, cancellationToken).ConfigureAwait(false);
         var outputs = await ReadPinnedOutputsAsync(
             connection, transaction, execution.ExecutionId, nodeId, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -1412,7 +1426,7 @@ internal sealed partial class SqliteCaptureProcessingStore
     }
 
     private static async ValueTask<bool> WasCreatedByReferenceAstrometryPresetAsync(
-        SqliteConnection connection, SqliteTransaction transaction, string revisionId, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction? transaction, string revisionId, CancellationToken cancellationToken)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;

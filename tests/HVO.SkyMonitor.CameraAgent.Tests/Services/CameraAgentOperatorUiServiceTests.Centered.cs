@@ -6,16 +6,21 @@ using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Components;
 using HVO.SkyMonitor.CameraAgent.Tests.Gallery;
+using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using HVO.SkyMonitor.Common.Security;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 using HVO.SkyMonitor.TestSupport;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -886,6 +891,91 @@ public sealed partial class CameraAgentOperatorUiServiceTests
             }
             Assert.IsFalse(joined.Contains("SCAN", StringComparison.Ordinal), $"Unexpected full table scan in query plan: {joined}");
         }
+    }
+
+    [TestMethod]
+    public async Task ReadCenteredArchiveDuringSiloShutdownLogsNoWarningAndPreservesLiveCorruptionErrorsAsync()
+    {
+        var token = CancellationToken.None;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var settings = SiloInstalledSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .Build().GetSection("CameraAgent:Silo"));
+        var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = Path.Combine(silo.RootPath, "ui-shutdown") });
+        using var storage = new SiloInstalledStorage(settings, hostOptions, silo.Clock, faults: null,
+            decorateReadStore: null,
+            new SiloInstalledStore(settings, bucket.Store, _ => ValueTask.FromResult(true)),
+            silo.Payloads, capacity: SiloInfrastructureFixture.InMemoryCapacity);
+        using var processing = new SqliteCaptureProcessingStore(hostOptions);
+        var views = new SqliteCenteredViews(processing, silo.Clock, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+        var published = await SiloCatalogIndexLifetimeTests.PublishCenteredViewAsync(
+            storage, hostOptions.Value.RawIngressRoot, views, silo.Payloads, silo.Clock.GetUtcNow(), "ui-shutdown", token).ConfigureAwait(false);
+        var captureId = published.Base.Definition.Reference.Capture.CaptureId;
+        var capture = OperatorUiTestData.Capture(captureId);
+        var principal = CanonicalOwnerPrincipal("owner-2578");
+        var authorization = new Mock<IAuthorizationService>(MockBehavior.Strict);
+        authorization.Setup(a => a.AuthorizeAsync(principal, null, CameraAgentAuthorizationPolicyNames.OperationsReadV1))
+            .ReturnsAsync(AuthorizationResult.Success());
+        var gallery = new Mock<ICameraAgentGallery>(MockBehavior.Strict);
+        gallery.Setup(g => g.GetCaptureAsync(captureId, It.IsAny<CancellationToken>())).ReturnsAsync(capture);
+        var presentations = new Mock<ICameraAgentCurrentImagePresentationService>(MockBehavior.Strict);
+        presentations.Setup(p => p.ProjectCaptureAsync(capture, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CameraAgentCapturePresentation(CameraAgentPresentationStage.Raw, OperatorUiTestData.CurrentImage().Stages));
+        var lookup = new Mock<ICenteredViewLookup>(MockBehavior.Strict);
+        lookup.Setup(l => l.ReadArchiveAsync(captureId, It.IsAny<CancellationToken>()))
+            .Returns((Guid id, CancellationToken ct) => views.ReadArchiveAsync(id, ct));
+        var logs = new List<(LogLevel Level, Exception? Exception, string Message)>();
+        var logger = new CapturingLogger<CameraAgentOperatorUiService>(logs);
+        var service = CreateService(
+            new CountingAuthenticationStateProvider(principal),
+            authorization.Object,
+            gallery: gallery.Object,
+            presentations: presentations.Object,
+            centeredViewLookup: lookup.Object,
+            centeredViewIndex: views,
+            centeredViewPublisher: views,
+            centeredViewPresentation: Mock.Of<ICenteredViewPresentationReader>(),
+            logger: logger);
+
+        var request = new CameraAgentCenteredArchiveRequest(published.Base.BaseId, published.Revision.RevisionId);
+
+        // Live read succeeds with zero warnings.
+        var liveResult = await service.GetCaptureDetailViewAsync(captureId, request, token).ConfigureAwait(false);
+        Assert.IsTrue(liveResult.IsSuccess);
+        Assert.AreEqual(published.Revision.RevisionId, liveResult.Value?.CenteredArchive?.SelectedView?.Revision.RevisionId);
+        Assert.IsEmpty(logs);
+
+        // Live corruption on an active Silo still surfaces as Unavailable and logs CenteredViewReopenException (Conflict).
+        var role = await storage.Index.ReadRoleAsync(
+            new SiloRoleKey(SiloIdentityKind.Manifest, published.Base.BaseId, published.Revision.RevisionId), token)
+            .ConfigureAwait(false);
+        Assert.IsNotNull(role?.AvailableAt);
+        bucket.Store.Damage(role.AvailableAt);
+        var damagedResult = await service.GetCaptureDetailViewAsync(captureId, request, token).ConfigureAwait(false);
+        Assert.IsTrue(damagedResult.IsSuccess);
+        Assert.AreEqual(CameraAgentLayeredPresentationStatus.Unavailable, damagedResult.Value?.CenteredArchive?.PresentationStatus);
+        var corruptionWarning = Assert.ContainsSingle(logs.Where(static entry => entry.Level == LogLevel.Warning));
+        var reopenException = Assert.IsInstanceOfType<CenteredViewReopenException>(corruptionWarning.Exception);
+        Assert.AreEqual(CameraAgentArtifactReadStatus.Conflict, reopenException.Status);
+        logs.Clear();
+
+        // Orderly Silo shutdown followed by a late explicit archive read logs zero warnings and raises no ObjectDisposedException.
+        storage.Dispose();
+        var shutdownResult = await service.GetCaptureDetailViewAsync(captureId, request, token).ConfigureAwait(false);
+        Assert.IsTrue(shutdownResult.IsSuccess);
+        Assert.IsNull(shutdownResult.Value?.CenteredArchive?.SelectedView);
+        Assert.IsEmpty(logs.Where(static entry => entry.Level >= LogLevel.Warning),
+            $"Unexpected warnings during Silo shutdown: {string.Join("; ", logs.Select(static e => $"{e.Level}: {e.Exception?.GetType().Name} {e.Message}"))}");
+    }
+
+    private sealed class CapturingLogger<T>(List<(LogLevel Level, Exception? Exception, string Message)> entries) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => entries.Add((logLevel, exception, formatter(state, exception)));
     }
 
     private static ClaimsPrincipal CanonicalOwnerPrincipal(string ownerId) =>

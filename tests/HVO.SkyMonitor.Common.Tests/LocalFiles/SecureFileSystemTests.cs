@@ -395,6 +395,15 @@ public sealed class SecureFileSystemTests
             Assert.ThrowsExactly<InvalidOperationException>(() => oversized.DetachHandle());
         }
 
+        // A caller that only flushes the file can accept one beyond the 2 GiB array range.
+        using (var sparse = new FileStream(Path.Combine(dir, "sparse.db"), FileMode.CreateNew))
+            sparse.SetLength(int.MaxValue + 1L);
+        using (var large = SecureFileSystem.OpenRegularFileReadOnlyNoFollow(dir, "sparse.db", maxBytes: long.MaxValue))
+        {
+            Assert.AreEqual(RegularFileOpenStatus.Opened, large.Status);
+            Assert.AreEqual(int.MaxValue + 1L, large.SizeBytes);
+        }
+
         // 4. Directory at file name is rejected as FileIsDirectory.
         var subDirName = "subdir";
         Directory.CreateDirectory(Path.Combine(dir, subDirName));

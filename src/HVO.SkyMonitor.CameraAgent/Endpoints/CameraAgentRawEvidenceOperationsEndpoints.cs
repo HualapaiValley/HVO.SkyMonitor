@@ -10,11 +10,14 @@ internal static class CameraAgentRawEvidenceOperationsEndpoints
 {
     internal static IEndpointRouteBuilder MapCameraAgentRawEvidenceOperationsEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        var group = endpoints.MapGroup("/api/v1/operations/raw-evidence")
+        var group = endpoints.MapGroup("/api/v1/operations/raw-evidence");
+        var reads = group.MapGroup("")
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
-        group.MapGet("", ReadAsync).WithName("ReadCameraAgentRawEvidence");
-        MapMutation(group, "/revalidate", RawEvidenceReleaseAction.Revalidate, "RevalidateCameraAgentRawEvidence");
-        MapMutation(group, "/write-off", RawEvidenceReleaseAction.WriteOff, "WriteOffCameraAgentRawEvidence");
+        var mutations = group.MapGroup("")
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
+        reads.MapGet("", ReadAsync).WithName("ReadCameraAgentRawEvidence");
+        MapMutation(mutations, "/revalidate", RawEvidenceReleaseAction.Revalidate, "RevalidateCameraAgentRawEvidence");
+        MapMutation(mutations, "/write-off", RawEvidenceReleaseAction.WriteOff, "WriteOffCameraAgentRawEvidence");
         return endpoints;
     }
 
@@ -22,7 +25,7 @@ internal static class CameraAgentRawEvidenceOperationsEndpoints
         => group.MapPost(path, (HttpContext context, [FromBody] ReleaseRequest request,
                 [FromServices] IRawEvidenceOperations operations, [FromServices] LocalOperationsTokenService tokens, CancellationToken cancellationToken)
                 => ReleaseAsync(context, request, action, operations, tokens, cancellationToken))
-            .WithName(name).RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+            .WithName(name)
             .WithMetadata(RequiredAntiforgeryMetadata.Instance);
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Operator reads must not expose durable storage details.")]

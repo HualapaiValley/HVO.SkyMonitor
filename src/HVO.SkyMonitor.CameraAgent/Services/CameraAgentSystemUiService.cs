@@ -23,8 +23,8 @@ namespace HVO.SkyMonitor.CameraAgent.Services;
 
 /// <summary>
 /// Read projections for the System pages: registered health checks, host process facts, the running software and
-/// installed catalog, and the durable control receipts. Every value is mapped to a fixed label or a number; no
-/// health-check description or data, filesystem path, actor identifier or idempotency key leaves this service.
+/// installed catalog, and the durable control receipts. The registered-stack check can supply bounded
+/// operator guidance and the schedule revision number it refers to.
 /// </summary>
 internal interface ICameraAgentSystemUiService
 {
@@ -61,7 +61,8 @@ internal sealed record SystemHealthCheck(
     string Scope,
     SystemCheckState State,
     TimeSpan Duration,
-    string? Href);
+    string? Href,
+    string? Detail = null);
 
 internal sealed record SystemHostFacts(
     DateTimeOffset StartedUtc,
@@ -188,6 +189,7 @@ internal sealed class CameraAgentSystemUiService(
             ["capture-lanes"] = ("Capture lanes", "Acquisition", "/operations/storage"),
             ["environmental-acquisition"] = ("Environmental acquisition", "Acquisition", "/operations/environment"),
             ["capture-processing"] = ("Capture processing", "Processing", "/operations/pipeline"),
+            ["registered-stack"] = ("Registered stack", "Processing", null),
             ["calibration-library"] = ("Calibration library", "Processing", "/operations/calibration"),
             ["transient-worker"] = ("Transient worker", "Processing", "/operations/transients"),
         };
@@ -476,7 +478,15 @@ internal sealed class CameraAgentSystemUiService(
                 HealthStatus.Degraded => SystemCheckState.Degraded,
                 _ => SystemCheckState.Unhealthy
             };
-        return new SystemHealthCheck(name, label, scope, state, entry.Duration, href);
+        var detail = name == "registered-stack" && state == SystemCheckState.Degraded && entry.Exception is null
+            ? entry.Description : null;
+        if (detail is not null &&
+            entry.Data.TryGetValue(HealthChecks.RegisteredStackHealthCheck.HistoryRevisionNumberKey, out var value) &&
+            value is long revisionNumber)
+        {
+            detail = $"{detail} The matching row is revision {revisionNumber}.";
+        }
+        return new SystemHealthCheck(name, label, scope, state, entry.Duration, href, detail);
     }
 
     private SystemClockFact? ClockFact()

@@ -201,6 +201,11 @@ internal static class CameraConfiguration
             var json = JsonObject.Create(CaptureContractJson.SerializeToElement(expected))!;
             if (generation.Number < 4) json["dependencyPolicy"] = HistoricalDependencyPolicy.Value;
             if (JsonNode.DeepEquals(json, pipeline)) return true;
+            // Migrate the shipped graph for comparison so the historical policy and all
+            // non-presentation steps still have to match.
+            if (generation.Number < 3 &&
+                JsonNode.DeepEquals(CameraAgentLifecycleManager.MigratePresentationPipeline(json, Guid.Empty), pipeline))
+                return true;
         }
         return false;
     }

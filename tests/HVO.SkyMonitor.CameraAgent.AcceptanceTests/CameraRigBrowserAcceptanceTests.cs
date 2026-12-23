@@ -82,6 +82,8 @@ public sealed class CameraRigBrowserAcceptanceTests
         Assert.AreEqual("Revision 1", await SelectionFactAsync(selection, "Pending restart").ConfigureAwait(false));
 
         await CaptureAsync(page, "staged-1440x900").ConfigureAwait(false);
+        await CameraAgentBrowserAcceptanceTests.AssertTableLabelsContainedAsync(
+            page, "section[aria-label='Rig revision history']", "Camera & rig", TestContext).ConfigureAwait(false);
 
         // Resizing a page or taking a full-page screenshot drops Chromium's touch emulation, so each touch viewport
         // gets its own device context and measures its touch targets before any screenshot.

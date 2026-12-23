@@ -386,21 +386,39 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
     private bool _closing;
     private Action? _onDrained;
 
-    // Count before waiting and through Release. Catch-up may need several writer turns after
-    // admission closes, so its nested calls explicitly carry the still-live outer operation.
+    // Count before waiting and through Release. Catch-up and multi-step readers may need several
+    // turns after admission closes, so nested calls explicitly carry the still-live outer operation.
     internal sealed class Operation : IDisposable
     {
         private SiloCatalogIndex? _owner;
+
+        private Operation(SiloCatalogIndex owner, bool alreadyEntered)
+        {
+            _owner = alreadyEntered ? owner : null;
+        }
 
         internal Operation(SiloCatalogIndex owner, Operation? parent = null)
         {
             lock (owner._lifetime)
             {
-                ObjectDisposedException.ThrowIf(owner._closing && parent?._owner != owner, owner);
+                ObjectDisposedException.ThrowIf(owner._closing && !HasLiveParent(owner, parent), owner);
                 owner._active++;
                 _owner = owner;
             }
         }
+
+        internal static Operation? TryEnter(SiloCatalogIndex owner, Operation? parent = null)
+        {
+            lock (owner._lifetime)
+            {
+                if (owner._closing && !HasLiveParent(owner, parent)) return null;
+                owner._active++;
+                return new Operation(owner, alreadyEntered: true);
+            }
+        }
+
+        private static bool HasLiveParent(SiloCatalogIndex owner, Operation? parent) =>
+            parent is not null && Volatile.Read(ref parent._owner) == owner;
 
         internal SemaphoreSlim CatchUpGate => _owner!._catchUp;
 
@@ -409,12 +427,32 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
 
     private void Leave()
     {
+        Action? onDrained;
         lock (_lifetime)
         {
             if (--_active != 0 || !_closing) return;
+            onDrained = _onDrained;
+            _onDrained = null;
         }
-        DisposeResources();
-        _onDrained?.Invoke();
+        try
+        {
+            DisposeResources();
+        }
+        finally
+        {
+            onDrained?.Invoke();
+        }
+    }
+
+    internal int ActiveOperations
+    {
+        get
+        {
+            lock (_lifetime)
+            {
+                return _active;
+            }
+        }
     }
 
     public void Dispose() => Close(null);
@@ -520,6 +558,7 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
         CancellationToken cancellationToken, Operation? catchUp = null)
     {
         ArgumentNullException.ThrowIfNull(unproven);
+        cancellationToken.ThrowIfCancellationRequested();
         using var operation = new Operation(this, catchUp);
         await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
         try

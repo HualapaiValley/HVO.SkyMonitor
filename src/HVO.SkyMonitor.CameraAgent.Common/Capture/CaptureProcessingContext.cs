@@ -1,9 +1,11 @@
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Telemetry;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.Processing;
@@ -31,6 +33,7 @@ public sealed class CaptureProcessingContext
     private readonly List<DurableProcessingNodeInput> _currentInputs = [];
     private readonly Func<CancellationToken, ValueTask<CaptureResult>>? _rawFrameLoader;
     private bool _rawFrameLoaded;
+    private (ProcessingProduct Product, byte[] PayloadSha256, ProjectedSceneV1 Scene)? _presentationScene;
 
     public CaptureProcessingContext(
         CameraModuleConfig config,
@@ -76,6 +79,29 @@ public sealed class CaptureProcessingContext
     public ProcessingExecutionContext? ProcessingExecution { get; }
 
     public ReconstructionDescriptor? ReconstructionDescriptor => RawCapture?.Manifest.Descriptor;
+
+    internal ProjectedSceneV1 ReadPresentationScene(ProcessingProduct product)
+    {
+        const string invalidDependency = "The projected-scene dependency is invalid.";
+        var payload = product.Payload;
+        if (payload.Length > ProjectedSceneJson.MaximumPayloadBytes)
+            throw new InvalidDataException(invalidDependency);
+
+        var bytes = payload.Span;
+        if (_presentationScene is { } cached && ReferenceEquals(cached.Product, product))
+        {
+            Span<byte> currentSha256 = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(bytes, currentSha256);
+            if (currentSha256.SequenceEqual(cached.PayloadSha256))
+                return cached.Scene;
+        }
+
+        // Bind both the parsed scene and its cache key to the same owned bytes.
+        var snapshot = bytes.ToArray();
+        var scene = ProjectedSceneJson.Parse(snapshot).Scene ?? throw new InvalidDataException(invalidDependency);
+        _presentationScene = (product, SHA256.HashData(snapshot), scene);
+        return scene;
+    }
 
     internal async ValueTask EnsureRawFrameAsync(CancellationToken cancellationToken)
     {

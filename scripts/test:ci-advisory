@@ -44,6 +44,7 @@ INSTALLER = "needs.changes.outputs.advisory_installer == 'true'"
 CATALOG = "needs.changes.outputs.advisory_catalog == 'true'"
 SHARDS = "needs.changes.outputs.advisory_shards == 'true'"
 PROTECTED_OR_NIGHTLY = "${{ !inputs.advisory || github.event_name != 'pull_request' }}"
+SAME_REPO = "(!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository)"
 ADVISORY_RUNNER = (
     "${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '[\"ubuntu-24.04\"]' || "
     "'[\"self-hosted\", \"linux\", \"x64\", \"hvo-skymonitor\", \"hvo-qualification\"]') }}"
@@ -130,10 +131,13 @@ class AdvisoryContracts(unittest.TestCase):
             "shared-libraries": "needs.changes.outputs.complete == 'false' && needs.changes.outputs.shared == 'true'",
             "cameraagent-component": "needs.changes.outputs.complete == 'false' && needs.changes.outputs.cameraagent == 'true'",
             "delivery-component": "needs.changes.outputs.complete == 'false' && needs.changes.outputs.delivery == 'true'",
-            "badges": "${{ !inputs.advisory && github.ref == 'refs/heads/main' }}",
+            "badges": "!inputs.advisory && github.ref == 'refs/heads/main'",
             "required": "always() && !inputs.advisory",
             "advisory-summary": "always() && inputs.advisory",
         }
+        for key in ("deployment-contracts", "build", "integration-shards", "architecture", "migrations-cameraagent",
+                    "shared-libraries", "cameraagent-component", "delivery-component", "coverage", "badges"):
+            conditions[key] = f"{SAME_REPO} && ({conditions[key]})"
         self.assertEqual({key: job["if"] for key, job in jobs.items() if key != "changes"}, conditions)
         installer_steps = steps(jobs["deployment-contracts"])
         for suite, name in (("catalog", "Run production catalog lifecycle contracts"),

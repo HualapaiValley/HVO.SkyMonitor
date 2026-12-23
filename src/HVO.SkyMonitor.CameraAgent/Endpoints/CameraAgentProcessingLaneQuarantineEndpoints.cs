@@ -10,11 +10,13 @@ internal static class CameraAgentProcessingLaneQuarantineEndpoints
 {
     internal static IEndpointRouteBuilder MapCameraAgentProcessingLaneQuarantineEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        var group = endpoints.MapGroup("/api/v1/operations/processing-lane-quarantine")
+        var group = endpoints.MapGroup("/api/v1/operations/processing-lane-quarantine");
+        var reads = group.MapGroup("")
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
-        group.MapGet("", ReadAsync).WithName("ReadCameraAgentProcessingLaneQuarantine");
-        group.MapPost("/acknowledge", AcknowledgeAsync).WithName("AcknowledgeCameraAgentProcessingLaneQuarantine")
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1)
+        var mutations = group.MapGroup("")
+            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
+        reads.MapGet("", ReadAsync).WithName("ReadCameraAgentProcessingLaneQuarantine");
+        mutations.MapPost("/acknowledge", AcknowledgeAsync).WithName("AcknowledgeCameraAgentProcessingLaneQuarantine")
             .WithMetadata(RequiredAntiforgeryMetadata.Instance);
         return endpoints;
     }

@@ -1772,6 +1772,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await VisibleAsync(page.Locator("#evidence-panel-Technical").GetByText(capture.CaptureId.ToString("D"), new() { Exact = true }))
             .ConfigureAwait(false);
         await page.Locator("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+        await AssertDownloadMenuOutsideClicksAsync(page).ConfigureAwait(false);
         await page.Locator("#evidence-panel-Artifacts .download-menu__toggle").First.ClickAsync().ConfigureAwait(false);
         await VisibleAsync(page.Locator("#evidence-panel-Artifacts a[download][data-format='original']").First).ConfigureAwait(false);
         var backLink = page.GetByRole(AriaRole.Link, new() { Name = "Back to gallery results", Exact = true });
@@ -1782,6 +1783,15 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == archivedPathAndQuery).ConfigureAwait(false);
         await VisibleAsync(page.GetByRole(AriaRole.Heading, new() { Name = $"Capture #{capture.CaptureSequence}", Level = 1, Exact = true }))
             .ConfigureAwait(false);
+
+        // History navigation removes the page without a click, and its document listener goes with it.
+        await page.WaitForFunctionAsync(OutsideClicksWatchedScript).ConfigureAwait(false);
+        await page.EvaluateAsync("() => { window.leftPage = document.querySelector('.detail-page'); }").ConfigureAwait(false);
+        await page.GoForwardAsync().ConfigureAwait(false);
+        await page.WaitForFunctionAsync("() => !window.leftPage.isConnected").ConfigureAwait(false);
+        Assert.IsFalse(await page.EvaluateAsync<bool>("() => Symbol.for('hvo.outsideClicks') in window.leftPage").ConfigureAwait(false));
+        await page.GoBackAsync().ConfigureAwait(false);
+        await page.WaitForURLAsync(url => new Uri(url).PathAndQuery == archivedPathAndQuery).ConfigureAwait(false);
         TestContext.WriteLine($"Keyboard followed the return link to {returnUrl}; browser history restored {archivedPathAndQuery}.");
         await page.GotoAsync($"/gallery/{Guid.NewGuid():D}").ConfigureAwait(false);
         await VisibleAsync(page.GetByText("Capture unavailable", new() { Exact = true })).ConfigureAwait(false);
@@ -1873,6 +1883,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await VisibleAsync(page.GetByText(first.BundleId!, new() { Exact = true }).First).ConfigureAwait(false);
         var activeBundle = page.Locator("#calibration-active-bundle");
         Assert.AreEqual(first.BundleId, (await activeBundle.InnerTextAsync().ConfigureAwait(false)).Trim());
+        await AssertTableLabelsContainedAsync(page, ".operations-content", "Calibration", TestContext).ConfigureAwait(false);
         var acquireDialog = page.Locator("dialog:has(#calibration-acquire-heading)");
         await OpenDialogAsync(page.Locator("#start-calibration-acquisition"), acquireDialog).ConfigureAwait(false);
         Assert.IsEmpty(browserErrors, string.Join(Environment.NewLine, browserErrors));
@@ -2659,6 +2670,84 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         return detailUrl;
     }
 
+    private static async Task AssertDownloadMenuOutsideClicksAsync(IPage page)
+    {
+        var toggle = page.Locator("#evidence-panel-Artifacts .download-menu__toggle").First;
+        var open = page.Locator("#evidence-panel-Artifacts .download-menu--open");
+        async Task OpenAsync()
+        {
+            await toggle.ClickAsync().ConfigureAwait(false);
+            await Assertions.Expect(open).ToHaveCountAsync(1).ConfigureAwait(false);
+        }
+
+        // At this width the open menu leaves the first row's identifiers uncovered.
+        await page.SetViewportSizeAsync(1440, 900).ConfigureAwait(false);
+
+        // The shell footer and the page gutter are both outside .detail-page.
+        await OpenAsync().ConfigureAwait(false);
+        await page.Locator(".app-frame > footer").ClickAsync(new() { Position = new() { X = 2, Y = 2 } }).ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await OpenAsync().ConfigureAwait(false);
+        Assert.IsTrue(await page.EvaluateAsync<bool>(
+            "() => !document.elementFromPoint(3, innerHeight / 2).closest('.detail-page')").ConfigureAwait(false));
+        await page.Mouse.ClickAsync(3, page.ViewportSize!.Height / 2f).ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+
+        // One click both closes the open menu and reaches its own target.
+        await OpenAsync().ConfigureAwait(false);
+        var identifiers = page.Locator("#evidence-panel-Artifacts .evidence-identifiers").First;
+        await identifiers.Locator("summary").ClickAsync().ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await Assertions.Expect(identifiers).ToHaveAttributeAsync("open", "").ConfigureAwait(false);
+        await OpenAsync().ConfigureAwait(false);
+        await page.Locator("#evidence-tab-Overview").ClickAsync().ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await page.Locator("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+
+        // Repeating the installation, from a second copy of the module, leaves only the newest receiver.
+        await page.EvaluateAsync("""
+            async () => {
+                window.menuReports = [0, 0];
+                for (const copy of [0, 1]) {
+                    const url = new URL(`Components/Pages/GalleryDetail.razor.js?copy=${copy}`, document.baseURI).href;
+                    (await import(url)).watchOutsideClicks(document.querySelector('.detail-page'),
+                        { invokeMethodAsync: async () => { window.menuReports[copy]++; } });
+                }
+            }
+            """).ConfigureAwait(false);
+        await page.Locator("#capture-evidence-heading").ClickAsync().ConfigureAwait(false);
+        Assert.AreEqual("0,0", await page.EvaluateAsync<string>("() => window.menuReports.join()").ConfigureAwait(false));
+        await OpenAsync().ConfigureAwait(false);
+        await page.Locator(".app-frame > footer").ClickAsync(new() { Position = new() { X = 2, Y = 2 } }).ConfigureAwait(false);
+        Assert.AreEqual("0,1", await page.EvaluateAsync<string>("() => window.menuReports.join()").ConfigureAwait(false));
+
+        // The first import fails on a new page instance; opening a menu on that same instance sets the listener up.
+        const string moduleRequests = "**/Components/Pages/GalleryDetail*.js*";
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await page.RouteAsync(moduleRequests, async route =>
+        {
+            await route.AbortAsync().ConfigureAwait(false);
+            failed.TrySetResult();
+        }).ConfigureAwait(false);
+        await page.ReloadAsync().ConfigureAwait(false);
+        await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
+        await failed.Task.WaitAsync(TimeSpan.FromMilliseconds(DefaultTimeoutMilliseconds)).ConfigureAwait(false);
+        await page.UnrouteAsync(moduleRequests).ConfigureAwait(false);
+        await page.Locator("#evidence-tab-Artifacts").ClickAsync().ConfigureAwait(false);
+        Assert.IsFalse(await page.EvaluateAsync<bool>(OutsideClicksWatchedScript).ConfigureAwait(false));
+        await OpenAsync().ConfigureAwait(false);
+        await page.WaitForFunctionAsync(OutsideClicksWatchedScript).ConfigureAwait(false);
+        await page.Locator(".app-frame > footer").ClickAsync(new() { Position = new() { X = 2, Y = 2 } }).ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await OpenAsync().ConfigureAwait(false);
+        await identifiers.Locator("summary").ClickAsync().ConfigureAwait(false);
+        await Assertions.Expect(open).ToHaveCountAsync(0).ConfigureAwait(false);
+        await Assertions.Expect(identifiers).ToHaveAttributeAsync("open", "").ConfigureAwait(false);
+    }
+
+    private const string OutsideClicksWatchedScript =
+        "() => Symbol.for('hvo.outsideClicks') in document.querySelector('.detail-page')";
+
     private static async Task AssertKeyboardDownloadMenuAsync(IPage page, ILocator toggle, ILocator download)
     {
         // PressAsync can target the button while its Artifacts panel is still hidden.
@@ -2773,6 +2862,33 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         {
             await response.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// A hidden header label must be positioned by its table scroller, or it widens a narrow page. Leaves the page at
+    /// 1440x900.
+    /// </summary>
+    internal static async Task AssertTableLabelsContainedAsync(IPage page, string section, string name, TestContext output)
+    {
+        foreach (var viewport in ResponsiveViewports)
+        {
+            await page.SetViewportSizeAsync(viewport.Width, viewport.Height).ConfigureAwait(false);
+            await VisibleAsync(page.Locator($"{section} .ops-table-wrap tbody tr").First).ConfigureAwait(false);
+            var measured = await page.EvaluateAsync<int[]>("""
+                section => {
+                  const labels = [...document.querySelectorAll(`${section} .ops-table-wrap th .visually-hidden`)];
+                  const escaped = labels.filter(label => !label.closest('.ops-table-wrap').contains(label.offsetParent));
+                  return [labels.length, escaped.length,
+                    document.documentElement.scrollWidth - document.documentElement.clientWidth];
+                }
+                """, section).ConfigureAwait(false);
+            var description = $"{name} {viewport.Width}x{viewport.Height}";
+            output.WriteLine($"{description} labels={measured[0]} escaped={measured[1]} overflow={measured[2]}px");
+            Assert.IsGreaterThan(0, measured[0], $"{description} has no hidden table label to check.");
+            Assert.AreEqual(0, measured[1], $"{description} has a hidden label outside its table scroller.");
+            Assert.AreEqual(0, measured[2], $"{description} overflow");
+        }
+        await page.SetViewportSizeAsync(1440, 900).ConfigureAwait(false);
     }
 
     private static async Task AssertSystemNavigationAsync(IPage page)

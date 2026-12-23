@@ -14,7 +14,9 @@ internal enum CaptureProcessingFaultPoint
     AfterArchiveCopyStaged,
     AfterArchiveCopyCommittedBeforeReceipt,
     BeforeDatabaseValidation,
-    AfterCenteredViewPruneBatchCommit
+    AfterCenteredViewPruneBatchCommit,
+    BeforePresentationComposition,
+    BeforePresentationPublicationLease
 }
 
 internal interface ICaptureProcessingFaultInjector

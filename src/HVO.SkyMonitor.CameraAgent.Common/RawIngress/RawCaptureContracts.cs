@@ -33,6 +33,9 @@ public interface IRawCaptureIngress
         return true;
     }
 
+    internal async ValueTask InitializeForReadAsync(CancellationToken cancellationToken)
+        => _ = await InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
+
     ValueTask<RawCaptureReceipt?> AcceptAsync(
         CameraModuleConfig configuration,
         CaptureLoopSubmission submission,
@@ -61,6 +64,12 @@ public interface IRawCaptureIngress
         CameraModuleConfig configuration,
         CancellationToken cancellationToken)
         => ValueTask.CompletedTask;
+}
+
+internal static class RawIngressReadStartup
+{
+    internal static ValueTask JoinReadStartupAsync(this IRawCaptureIngress? ingress, CancellationToken cancellationToken)
+        => ingress?.InitializeForReadAsync(cancellationToken) ?? ValueTask.CompletedTask;
 }
 
 internal sealed record RawCaptureGraphBinding(ProcessingGraphRevisionSnapshot Revision, bool AlreadyPublished);

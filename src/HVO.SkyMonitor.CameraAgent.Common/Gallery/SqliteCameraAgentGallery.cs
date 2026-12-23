@@ -43,6 +43,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     private readonly string _databasePath;
     private readonly int _busyTimeoutSeconds;
     private readonly SqliteCaptureProcessingStore _processingStore;
+    private readonly IRawCaptureIngress? _rawIngress;
     private readonly IObservingDayCalendarProvider _observingDays;
     private readonly IDeploymentLocationStore? _deploymentLocation;
     private readonly SiloArtifactStorage? _silo;
@@ -55,10 +56,12 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         IDeploymentLocationStore? deploymentLocation = null,
         Microsoft.Extensions.Logging.ILogger<SqliteCameraAgentGallery>? logger = null,
         SiloArtifactStorage? silo = null,
-        IExposureMeasurementRunReader? measurements = null)
+        IExposureMeasurementRunReader? measurements = null,
+        IRawCaptureIngress? rawIngress = null)
     {
         _silo = silo;
         _measurements = measurements;
+        _rawIngress = rawIngress;
         _logger = logger;
         ArgumentNullException.ThrowIfNull(options);
         _processingStore = processingStore ?? throw new ArgumentNullException(nameof(processingStore));
@@ -75,7 +78,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     {
         var normalized = Normalize(query);
         var cursor = DecodeCursor(normalized.Cursor, normalized.FilterHash);
-        await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         var candidates = await ReadPageRowsAsync(connection, normalized, cursor, cancellationToken).ConfigureAwait(false);
         var hasMore = candidates.Count > normalized.PageSize;
@@ -98,7 +101,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         {
             return null;
         }
-        await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = $"""
@@ -125,6 +128,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         if (captureId == Guid.Empty) return null;
         cancellationToken.ThrowIfCancellationRequested();
 
+        await _rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
         RawGalleryRow row;
         using (var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -476,7 +480,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         // The calendar owns the time range; other filters apply within each day.
         var filters = (query.Filters ?? new CameraAgentGalleryQuery()) with { FromUtc = null, ToUtc = null, Cursor = null, PageSize = null };
         var normalized = Normalize(filters);
-        await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         // One deferred read transaction gives every day the same WAL snapshot.
 #pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes deferred transactions only through the synchronous overload.
@@ -720,7 +724,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
             return null;
         }
         var normalized = Normalize(filters with { Cursor = null, PageSize = null });
-        await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         long sequence;
         long rowId;
@@ -818,7 +822,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     {
         var normalized = NormalizeProducts(query);
         var cursor = DecodeProductCursor(normalized.Cursor, normalized.FilterHash);
-        await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         var keys = new List<ProductKey>(normalized.PageSize + 1);
         using (var command = connection.CreateCommand())
@@ -872,7 +876,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         {
             return null;
         }
-        await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         ProductKey? key = null;
         using (var command = connection.CreateCommand())
@@ -1645,6 +1649,12 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         {
             throw new CameraAgentGalleryQueryException("The cursor is invalid.");
         }
+    }
+
+    private async ValueTask InitializeAsync(CancellationToken cancellationToken)
+    {
+        await _rawIngress.JoinReadStartupAsync(cancellationToken).ConfigureAwait(false);
+        await _processingStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The interpolated value is a validated integer host option used only for SQLite PRAGMA configuration.")]

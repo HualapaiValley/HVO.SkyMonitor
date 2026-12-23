@@ -62,7 +62,7 @@ internal sealed class TelemetryWorkload : IAsyncDisposable
                 var path = Path.Combine(root, "cameraagent.browser.json");
                 var small = await File.ReadAllTextAsync(path).ConfigureAwait(false);
                 await File.WriteAllTextAsync(path, Profile(workload, small)).ConfigureAwait(false);
-            }, scratchRoot: Path.GetTempPath(), reloadConfigurationOnChange: false).ConfigureAwait(false);
+            }, reloadConfigurationOnChange: false).ConfigureAwait(false);
             scope = fixture.Services.CreateScope();
             if (mode != "Disabled")
             {
