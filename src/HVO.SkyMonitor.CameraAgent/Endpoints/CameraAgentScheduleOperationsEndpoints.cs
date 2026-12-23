@@ -1,7 +1,9 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Claims;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
@@ -64,7 +66,7 @@ internal static class CameraAgentScheduleOperationsEndpoints
                 return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             }
             return Results.Ok(CameraAgentScheduleOperatorProjection.Sanitize(
-                await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false)));
+                await GetOperatorStateAsync(context, runtime, cancellationToken).ConfigureAwait(false)));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -312,6 +314,16 @@ internal static class CameraAgentScheduleOperationsEndpoints
                 statusCode: StatusCodes.Status500InternalServerError,
                 title: "The schedule command could not be completed.");
         }
+    }
+
+    internal static Task<CaptureScheduleOperatorState> GetOperatorStateAsync(
+        HttpContext context, CaptureScheduleRuntimeCoordinator runtime, CancellationToken cancellationToken)
+    {
+        var viewer = CameraAgentOidcAuthentication.IsBrowser(context.User) &&
+            CameraAgentOidcAuthentication.IsViewer(context.User, context.RequestServices.GetRequiredService<OidcSettings>());
+        return viewer
+            ? runtime.ReadOperatorStateAsync(cancellationToken)
+            : runtime.GetOperatorStateAsync(cancellationToken);
     }
 
     internal static async Task<bool> EnsureReadInitializedAsync(

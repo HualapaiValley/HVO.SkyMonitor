@@ -191,8 +191,7 @@ public sealed class FileCameraAgentConfigurationLoader(
             using var snapshot = JsonDocument.Parse(snapshotBytes);
             configurationSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(snapshot.RootElement);
             _lastConfigurationSha256 = configurationSha256;
-            document = snapshot.RootElement.Deserialize<CameraModuleDocument>(SerializerOptions);
-            RejectExplicitNullStorageOptions(snapshot.RootElement, document?.Pipeline?.Steps);
+            document = DeserializeDocument(snapshot.RootElement);
         }
 
         if (document is null)
@@ -265,6 +264,24 @@ public sealed class FileCameraAgentConfigurationLoader(
         _lastConfigurationSha256 = configurationSha256;
         _logger.ConfigurationLoaded(path);
         return new InstallationConfigurationSnapshot(config, configurationSha256);
+    }
+
+    /// <summary>Reads the configured rig and file identity without running startup reconciliation.</summary>
+    public static async Task<(CameraRigConfig Rig, string ConfigurationSha256)> ReadContinuityConfigurationAsync(
+        string path, CancellationToken cancellationToken)
+    {
+        var bytes = await File.ReadAllBytesAsync(Path.GetFullPath(path), cancellationToken).ConfigureAwait(false);
+        using var snapshot = JsonDocument.Parse(bytes);
+        var document = DeserializeDocument(snapshot.RootElement);
+        return (document?.Rig ?? throw new InvalidDataException("Camera agent configuration has no rig."),
+            CaptureContractJson.ComputeCanonicalJsonSha256(snapshot.RootElement));
+    }
+
+    private static CameraModuleDocument? DeserializeDocument(JsonElement snapshot)
+    {
+        var document = snapshot.Deserialize<CameraModuleDocument>(SerializerOptions);
+        RejectExplicitNullStorageOptions(snapshot, document?.Pipeline?.Steps);
+        return document;
     }
 
     private static void RejectExplicitNullStorageOptions(JsonElement configuration, IReadOnlyList<CaptureProcessingStepConfig>? steps)

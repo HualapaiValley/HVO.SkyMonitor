@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Security.Claims;
+using System.Text.Json;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Configuration;
@@ -44,8 +46,45 @@ public sealed partial class KeycloakAuthenticationTests
         await CompleteLoginAsync(admin, identity, isAdmin: true, isViewer: true).ConfigureAwait(false);
         await ExpectAsync(admin, Bootstrap, HttpStatusCode.OK).ConfigureAwait(false);
         await ExpectAsync(admin, ManageKeys, HttpStatusCode.OK).ConfigureAwait(false);
+        const string schedule = "/api/v1/operations/schedule";
+        await ExpectAsync(admin, schedule, HttpStatusCode.OK).ConfigureAwait(false);
+        await ExpectAsync(viewer, schedule, HttpStatusCode.OK).ConfigureAwait(false);
+        await ExpectAsync(viewer, "/api/v1/operations/pipeline", HttpStatusCode.OK).ConfigureAwait(false);
 
         await AssertViewerRoutePoliciesAsync(fixture).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task ViewerContinuityProjectsConfigurationWithoutRepairingDeploymentMarkerAsync()
+    {
+        const string continuity = "/api/internal/deployment/continuity";
+        using var identity = new OfflineIdentityProvider();
+        using var fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync(identity.Install, OfflineIdentityProvider.Settings(), useRealAuthentication: true).ConfigureAwait(false);
+        using var viewer = fixture.CreateCameraAgentClient(Https);
+        await CompleteLoginAsync(viewer, identity, isAdmin: false, isViewer: true).ConfigureAwait(false);
+        using var admin = fixture.CreateCameraAgentClient(Https);
+        await CompleteLoginAsync(admin, identity, isAdmin: true, isViewer: true).ConfigureAwait(false);
+
+        // An established deployment can still have a missing marker. An ordinary
+        // owner load repairs it, whereas a Viewer read only projects file metadata.
+        using var before = JsonDocument.Parse(await ReadBodyAsync(admin, continuity).ConfigureAwait(false));
+        var marker = Path.Combine(fixture.StorageRoot, RetainedIntegrityLedger.IdentityMarkerName);
+        Assert.IsTrue(File.Exists(marker));
+        File.Delete(marker);
+        using var response = JsonDocument.Parse(await ReadBodyAsync(viewer, continuity).ConfigureAwait(false));
+        Assert.IsFalse(File.Exists(marker), "Viewer continuity must not republish deployment authority.");
+        var result = response.RootElement;
+        Assert.AreEqual(fixture.DeviceId, result.GetProperty("deviceId").GetString());
+        foreach (var property in new[] { "expectedRigProfileVersion", "expectedRigProfileHash", "activeConfigurationSha256" })
+        {
+            Assert.AreEqual(before.RootElement.GetProperty(property).GetString(), result.GetProperty(property).GetString());
+        }
+
+        await ExpectAsync(viewer, continuity + "?fromCaptureSequence=1", HttpStatusCode.BadRequest).ConfigureAwait(false);
+        Assert.IsFalse(File.Exists(marker));
+        await ExpectAsync(admin, continuity, HttpStatusCode.OK).ConfigureAwait(false);
+        Assert.IsTrue(File.Exists(marker), "Admin continuity retains ordinary configure-and-repair behavior.");
     }
 
     [TestMethod]
