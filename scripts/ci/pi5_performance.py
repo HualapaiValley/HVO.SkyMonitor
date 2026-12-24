@@ -34,9 +34,10 @@ PROJECT_NAME = re.compile(r"[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+")
 
 
 class RunStopped(ValueError):
-    def __init__(self, status, message):
+    def __init__(self, status, message, requested_seconds):
         super().__init__(message)
         self.status = status
+        self.requested_seconds = requested_seconds
 
 
 class Run:
@@ -48,8 +49,7 @@ class Run:
         self.limit = None if job_start is None else JOB_SECONDS - JOB_RESERVE_SECONDS
         self.phase = "starting"
         self.phase_starts = {self.phase: self.elapsed()}
-        self.received_signal = None
-        self.stop_requested = None
+        self.signal_stop = None
         self.cleanup_seconds = 0.0
         self.revision = None
         self.projects = {}
@@ -58,7 +58,7 @@ class Run:
     def elapsed(self):
         return round(self.clock() - self.started, 3)
 
-    def report_data(self, status, *, complete=False, **data):
+    def report_data(self, status, *, complete=False, stop=None, **data):
         expected_trials = len(self.projects) * SAMPLES_PER_RUN if self.projects else None
         return dict(
             version=1, baselineCache={
@@ -70,7 +70,7 @@ class Run:
             expectedTrials=expected_trials, completedTrials=len(self.trials),
             phase=self.phase, phaseStartsSeconds=self.phase_starts,
             elapsedSeconds=self.elapsed(), cutoffSeconds=self.limit,
-            stopRequestedSeconds=self.stop_requested,
+            stopRequestedSeconds=stop.requested_seconds if stop is not None else None,
             processCleanupSeconds=round(self.cleanup_seconds, 3), **data,
         )
 
@@ -78,17 +78,16 @@ class Run:
         write_json(self.report, self.report_data(status, **data))
 
     def request_stop(self, signum, _frame):
-        if self.received_signal is None:
-            self.received_signal = signal.Signals(signum).name
-            self.stop_requested = self.elapsed()
+        if self.signal_stop is None:
+            name = signal.Signals(signum).name
+            self.signal_stop = RunStopped("external_termination", f"Received {name} during {self.phase}", self.elapsed())
 
     def check(self, *, check_deadline=True):
         elapsed = self.clock() - self.started
-        if self.received_signal:
-            raise RunStopped("external_termination", f"Received {self.received_signal} during {self.phase}")
+        if self.signal_stop is not None:
+            raise self.signal_stop
         if check_deadline and self.limit is not None and elapsed >= self.limit:
-            self.stop_requested = round(elapsed, 3)
-            raise RunStopped("deadline", f"Controlled stop at the Pi job cutoff during {self.phase}")
+            raise RunStopped("deadline", f"Controlled stop at the Pi job cutoff during {self.phase}", round(elapsed, 3))
 
     def start_phase(self, phase):
         self.phase = phase
@@ -135,9 +134,11 @@ class Run:
             if status.si_code == os.CLD_EXITED and status.si_status == 0:
                 self.check()
                 return process.wait()
-        except BaseException:
+        except BaseException as error:
             self.stop(process)
-            self.check(check_deadline=False)
+            # The stop that started cleanup already carries its timestamp.
+            if not isinstance(error, RunStopped):
+                self.check(check_deadline=False)
             raise
         self.stop(process)
         self.check(check_deadline=False)
@@ -477,8 +478,8 @@ def main(argv=None):
         if run.projects:
             print(f"Pi performance: checkpointed {len(run.trials)} of {len(run.projects) * SAMPLES_PER_RUN} trials")
         try:
-            status = error.status if isinstance(error, RunStopped) else "failed"
-            run.write(status, error=message)
+            stop = error if isinstance(error, RunStopped) else None
+            run.write(stop.status if stop is not None else "failed", stop=stop, error=message)
         except OSError:
             print("Pi performance: could not record failure evidence")
         return 1

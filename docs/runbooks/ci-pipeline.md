@@ -1179,15 +1179,16 @@ identities, the planned case counts, revision,
 current phase, charged time, and the comparison or failure reason for 30 days.
 A controlled cutoff has status `deadline` and records when the stop was
 requested and how much time had elapsed after process cleanup. A handled
-external signal records `external_termination` instead. The collector stages
-the updated baseline and complete report before its final cancellation and
-deadline decision. A stop observed by that decision leaves the prior baseline
-in place. Once accepted, the collector finishes publishing the local files
-and GitHub's success gate still controls the cache save. GitHub may skip the
-upload when it cancels a job. When the TRX identifies a failed case, the
-summary includes its class, method, test ID, and outcome. Raw TRX files and
-full test logs, including build and discovery evidence, are written under
-`$RUNNER_TEMP`.
+external signal that initiates shutdown records `external_termination`. A
+signal received during shutdown leaves the initiating reason and time in the
+report. The collector stages the updated baseline and complete report before
+its final cancellation and deadline decision. A stop observed by that decision
+leaves the prior baseline in place. Once accepted, the collector finishes
+publishing the local files and GitHub's success gate still controls the cache
+save. GitHub may skip the upload when it cancels a job. If the TRX identifies
+a failed case, the summary includes its class, method, test ID, and outcome.
+Raw TRX files and full test logs, including build and discovery evidence, are
+written under `$RUNNER_TEMP`.
 
 New Pi performance runs cancel older runs on the same ref under
 `skymonitor-perf-${{ github.ref }}`. Native CameraAgent Evidence uses its own

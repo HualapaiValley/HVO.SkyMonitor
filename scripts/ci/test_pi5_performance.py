@@ -335,7 +335,7 @@ else:
         subprocess.run(["git", "update-ref", "HEAD", os.environ["FIXTURE_PREVIOUS"]], check=True)
     if name == "sample-2.trx" and mode.startswith("launcher-"):
         leave_child()
-    if name == "sample-3.trx" and mode == "hang":
+    if name == "sample-3.trx" and mode in ("hang", "deadline-then-signal"):
         hang()
 """)
         dotnet.chmod(0o700)
@@ -353,20 +353,23 @@ else:
         # Only the budget clock advances on a fixture event. Child waits,
         # shutdown grace and the test watchdog continue to use real time.
         wrapper = """
-import ctypes, os, signal, sys, time
+import ctypes, os, select, signal, sys, time
 from contextlib import suppress
 from pathlib import Path
 import pi5_performance as pi
 
 mode = os.environ["FIXTURE_MODE"]
 offset = None
+shutdown_started = Path("shutdown-started")
 def budget_clock():
     global offset
     now = time.monotonic()
     if offset is None and Path("cutoff").exists():
         cutoff = float(sys.argv[5]) + pi.JOB_SECONDS - pi.JOB_RESERVE_SECONDS
         offset = max(0, cutoff - now)
-    return now + (offset or 0)
+    # Separate the two stop timestamps without waiting for the clock.
+    later_signal_offset = 2 if mode == "deadline-then-signal" and shutdown_started.exists() else 0
+    return now + (offset or 0) + later_signal_offset
 pi.Run.clock = staticmethod(budget_clock)
 if mode.startswith("launcher-"):
     # Reap the deliberately orphaned fixture child inside this disposable
@@ -394,6 +397,23 @@ if mode.startswith("launcher-"):
                 signal.raise_signal(signal.SIGINT)
             return status
         os.waitid = signal_at_exit
+elif mode == "deadline-then-signal":
+    ready, notified = os.pipe()
+    request_stop = pi.Run.request_stop
+    wait_for_group = pi.wait_for_group
+    def notify_after_signal(run, signum, frame):
+        request_stop(run, signum, frame)
+        Path("later-signal-time").write_text(str(run.elapsed()))
+        os.write(notified, b"1")
+    def wait_after_term(process, seconds):
+        # The real stop helper has sent TERM to the process group. Keep
+        # cleanup open until the parent test has sent SIGINT to this collector.
+        if not shutdown_started.exists():
+            shutdown_started.touch()
+            assert select.select([ready], [], [], 6)[0], "Collector did not receive the later signal"
+        return wait_for_group(process, seconds)
+    pi.Run.request_stop = notify_after_signal
+    pi.wait_for_group = wait_after_term
 elif mode == "revision-at-cutoff":
     verify = pi.Run.verify_revision
     def cutoff_at_verification(run):
@@ -444,8 +464,8 @@ sys.exit(pi.main())
             time.sleep(0.02)
         self.assertTrue(marker.exists(), f"Fixture did not reach {marker.name}")
 
-    def finish(self, process, status, code):
-        output, _ = process.communicate(timeout=6)
+    def finish(self, process, status, code, *, timeout=6):
+        output, _ = process.communicate(timeout=timeout)
         self.assertEqual(process.returncode, code, output)
         report = json.loads(self.report.read_text())
         self.assertEqual(report["status"], status, report)
@@ -498,7 +518,32 @@ sys.exit(pi.main())
         self.assert_trials(live_report, 2)
         self.assert_trials(report, 2)
         self.assertIn("Received SIGINT", report["error"])
+        self.assertGreaterEqual(report["stopRequestedSeconds"], report["phaseStartsSeconds"][report["phase"]])
+        self.assertLessEqual(report["stopRequestedSeconds"], report["elapsedSeconds"])
         self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
+        self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+    def test_later_signal_keeps_the_cutoff_time_and_reason_during_cleanup(self):
+        with self.launch("deadline-then-signal") as process:
+            self.wait_for(process, self.root / "trial-ready")
+            (self.root / "cutoff").touch()
+            self.wait_for(process, self.root / "shutdown-started")
+            with self.lock.open("rb") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            process.send_signal(signal.SIGINT)
+            report = self.finish(process, "deadline", 1)
+        self.assert_trials(report, 2)
+        self.assertIn("Controlled stop", report["error"])
+        self.assertEqual(report["stopRequestedSeconds"], self.cutoff)
+        signal_time = float((self.root / "later-signal-time").read_text())
+        self.assertGreaterEqual(signal_time, self.cutoff + 2)
+        self.assertGreaterEqual(report["elapsedSeconds"], signal_time)
+        self.assertLess(report["elapsedSeconds"], JOB_SECONDS)
+        self.assertLess(report["processCleanupSeconds"], 4.5)
+        self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
+        with self.lock.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(self.baseline.read_bytes(), self.prior)
 
     def test_setup_and_lock_wait_spend_the_same_budget(self):
@@ -557,7 +602,7 @@ sys.exit(pi.main())
                 for name in ("child-ready", "child-exit", "child-status"):
                     (self.root / name).unlink(missing_ok=True)
                 with self.launch(mode) as process:
-                    report = self.finish(process, status, 1)
+                    report = self.finish(process, status, 1, timeout=15 if mode == "launcher-stubborn" else 6)
                 self.assert_trials(report, 1)
                 self.assertIn("SIGINT" if mode == "launcher-signaled" else "exit 9", report["error"])
                 self.assertEqual((self.root / "child-exit").read_text(), "terminated with collector lock held")
