@@ -1076,11 +1076,18 @@ The hosted x64 job builds the approved HYG 4.4 and standalone OpenNGC bundles
 from pinned public inputs. Before archiving the catalog for native transfer, it
 replays the native restore with synthetic fixtures and copies of the approved
 bundles. The replay checks same-run retry and refusal of changed database bytes
-with a regenerated transfer ledger. The job also requires 12 focused passing
-OpenNGC results with Docker disabled, one catalog reader case and eleven
-installer and lifecycle cases. The
+with a regenerated transfer ledger. **Canonical Catalog Contract** also requires
+13 focused passing OpenNGC results with Docker disabled, one catalog reader case,
+eleven installer and lifecycle cases, and one standalone Distribution case. The
+Distribution step uses the same verified bundles and checkout, with its own
+two-minute limit inside the ten-minute job. The
 `hosted-openngc-contracts-<run-id>-<attempt>` artifact retains the restore replay
-log, TRX files, producer metadata and checksum ledger for 30 days.
+log, TRX files, producer metadata and checksum ledger for 30 days. In
+`deployment-distribution.trx`, match the sole result by `testId` to the
+`Deployment.Distribution.Tests` definition for
+`ReleaseCatalogBoundaryTests.StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices`
+and check `outcome="Passed"`. The broader hosted ARM64 Unit selection continues
+to cover the four OpenNGC rollback/uninstall rows.
 
 The native job checks the restored artifact's run ID and commit. The bundled
 SHA-256 ledger checks transfer integrity. Before exporting the test bundle

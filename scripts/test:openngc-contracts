@@ -5,8 +5,9 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/trx-evidence.sh
 source "$script_dir/lib/trx-evidence.sh"
 
-if [[ $# != 1 || -z "$1" ]]; then
-    printf 'Usage: %s RESULTS_DIRECTORY\n' "${0##*/}" >&2
+selection="${2-all}"
+if [[ $# -lt 1 || $# -gt 2 || -z "$1" || ! "$selection" =~ ^(all|catalog-and-installer|distribution)$ ]]; then
+    printf 'Usage: %s RESULTS_DIRECTORY [all|catalog-and-installer|distribution]\n' "${0##*/}" >&2
     exit 2
 fi
 for variable in HVO_PRODUCTION_CATALOG_BUNDLE HVO_OPENNGC_CATALOG_BUNDLE; do
@@ -90,13 +91,19 @@ for method, display in sorted(expected):
 PY
 }
 
-run_contracts HVO.SkyMonitor.Catalog.Sqlite.Tests catalog-sqlite.trx \
-    IndependentOpenNgcCatalogTests.PublicOpenNgcArtifactMatchesTheApprovedIndependentSpecification
-run_contracts HVO.SkyMonitor.Deployment.Cli.Tests deployment-cli.trx \
-    InstallerFlowTests.InstallAsync_OpenNgcExplicitDisableAfterTwoVersionsAllowsResetRecovery:False,True \
-    InstallerFlowTests.InstallAsync_OpenNgcCrossImageResetRefusesWithoutChangingState:False,True \
-    InstallerFlowTests.InstallAsync_OpenNgcPendingPlanAndRunRefuseTheSameInvalidSelection:False,True \
-    InstallerFlowTests.InstallAsync_OpenNgcPendingPlanReportsTheRetainedSelectionWithoutWriting \
-    InstallerFlowTests.InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite:False,True \
-    InstallerFlowTests.InstallAsync_OpenNgcLimitsReRunKeepsTheStartedMountAndRemainsIdempotent \
-    LifecycleContractTests.PublicOpenNgcBundleInstallsAndSelectsThroughTheCatalogCommands
+if [[ "$selection" == all || "$selection" == catalog-and-installer ]]; then
+    run_contracts HVO.SkyMonitor.Catalog.Sqlite.Tests catalog-sqlite.trx \
+        IndependentOpenNgcCatalogTests.PublicOpenNgcArtifactMatchesTheApprovedIndependentSpecification
+    run_contracts HVO.SkyMonitor.Deployment.Cli.Tests deployment-cli.trx \
+        InstallerFlowTests.InstallAsync_OpenNgcExplicitDisableAfterTwoVersionsAllowsResetRecovery:False,True \
+        InstallerFlowTests.InstallAsync_OpenNgcCrossImageResetRefusesWithoutChangingState:False,True \
+        InstallerFlowTests.InstallAsync_OpenNgcPendingPlanAndRunRefuseTheSameInvalidSelection:False,True \
+        InstallerFlowTests.InstallAsync_OpenNgcPendingPlanReportsTheRetainedSelectionWithoutWriting \
+        InstallerFlowTests.InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite:False,True \
+        InstallerFlowTests.InstallAsync_OpenNgcLimitsReRunKeepsTheStartedMountAndRemainsIdempotent \
+        LifecycleContractTests.PublicOpenNgcBundleInstallsAndSelectsThroughTheCatalogCommands
+fi
+if [[ "$selection" == all || "$selection" == distribution ]]; then
+    run_contracts HVO.SkyMonitor.Deployment.Distribution.Tests deployment-distribution.trx \
+        ReleaseCatalogBoundaryTests.StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices
+fi

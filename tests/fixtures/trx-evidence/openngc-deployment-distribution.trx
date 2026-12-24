@@ -1,0 +1,15 @@
+<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <!-- Trimmed from MSTest's OpenNGC Release output. Retained test IDs, display names and execution IDs. -->
+  <Results>
+    <UnitTestResult executionId="cb2f0bb8-bae5-40de-b393-860d138f84e8" testId="1c3a2b89-4983-8d34-8e00-55305425651f" testName="StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices" outcome="Passed" />
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices" id="1c3a2b89-4983-8d34-8e00-55305425651f">
+      <Execution id="cb2f0bb8-bae5-40de-b393-860d138f84e8" />
+      <TestMethod className="HVO.SkyMonitor.Deployment.Distribution.Tests.ReleaseCatalogBoundaryTests" name="StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices" />
+    </UnitTest>
+  </TestDefinitions>
+  <ResultSummary outcome="Completed">
+    <Counters total="1" executed="1" passed="1" failed="0" notExecuted="0" />
+  </ResultSummary>
+</TestRun>
