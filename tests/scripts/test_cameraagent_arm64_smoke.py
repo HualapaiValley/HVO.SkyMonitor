@@ -224,6 +224,7 @@ run_workload() {
 }
 AGENT_ROOT="$RESULTS"
 health_origin=100.00
+unset SECONDS  # Use a manual clock rather than Bash's running timer.
 SECONDS=0
 """
         for ready_at, sample_times in ((0, []), (10, [0, 4]), (116, [0, 4, 12, 30, 50, 70, 90, 110])):
@@ -307,6 +308,7 @@ capture_docker_logs() {
 CONTAINER=fixture
 AGENT_ROOT="$TEMP_ROOT"
 read -r health_origin _ </proc/uptime
+unset SECONDS  # Use a manual clock rather than Bash's running timer.
 SECONDS=0
 """
         for scenario, state, read_exit, expected in (
