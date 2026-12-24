@@ -215,9 +215,9 @@ run_workload() {
         # Timeout during the write, with no complete replacement for this attempt.
         printf '{' > "${10%.json}.tmp"
     else
-        # Run the real bounded command with an already elapsed fixture timestamp,
-        # then model a timeout in the remaining wait after the atomic write.
-        command "$@" || fail "fixture helper did not finish"
+        # Share the poll's clock with the helper, independently of host uptime.
+        # Model a timeout after the atomic write and spend this wait only once.
+        JOURNAL_FIXTURE_UPTIME="$((102 + SECONDS)).25" command "$@" || fail "fixture helper did not finish"
     fi
     sleep 2
     return 124
@@ -227,16 +227,27 @@ health_origin=100.00
 unset SECONDS  # Use a manual clock rather than Bash's running timer.
 SECONDS=0
 """
-        for ready_at, sample_times in ((0, []), (10, [0, 4]), (116, [0, 4, 12, 30, 50, 70, 90, 110])):
+        tail_samples = [0, 4, 12, 30, 50, 70, 90, 110]
+        for ready_at, sample_times, exit_code in ((0, [], 0), (10, [0, 4], 0),
+                                                  (116, tail_samples, 0), (120, tail_samples, 1)):
             with self.subTest(ready_at=ready_at), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "container-samples.jsonl").write_text("{}\n{}\n{}\n")
+                helper = root / "journal_fixture.py"
+                helper.write_text(
+                    "import os\nimport sys\n"
+                    f"sys.path.insert(0, {str(ROOT / 'scripts/lib')!r})\n"
+                    "import cameraagent_arm64_health as health\n"
+                    "health.uptime = lambda: float(os.environ['JOURNAL_FIXTURE_UPTIME'])\n"
+                    "raise SystemExit(health.main())\n"
+                )
                 run = subprocess.run(["bash", "-eu", "-c", setup + HARNESS[start:end]],
                                      env={**os.environ, "RESULTS": str(root), "ready_at": str(ready_at),
-                                          "TEMP_ROOT": str(root),
-                                          "SMOKE_HEALTH": str(ROOT / "scripts/lib/cameraagent_arm64_health.py")},
+                                          "TEMP_ROOT": str(root), "SMOKE_HEALTH": str(helper)},
                                      text=True, capture_output=True, timeout=5)
-                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.returncode, exit_code, run.stderr)
+                if exit_code:
+                    self.assertIn("fewer than three committed raw captures", run.stderr)
                 times = root / "sample-times"
                 self.assertEqual(times.read_text().splitlines() if times.exists() else [], list(map(str, sample_times)))
                 rows = []
