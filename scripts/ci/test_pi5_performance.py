@@ -381,8 +381,10 @@ def budget_clock():
 class FixtureRun(pi.Run):
     clock = staticmethod(budget_clock)
 
-    def __init__(self, report, _job_start):
-        # The CLI validates the real marker. Measurement uses the test origin.
+    def __init__(self, report, job_start):
+        if job_start != real_start:
+            raise AssertionError(f"main forwarded job-start {job_start!r}, expected CLI marker {real_start!r}")
+        # Rebase only after verifying the production marker handoff.
         super().__init__(report, clock_start)
 
 pi.Run = FixtureRun
