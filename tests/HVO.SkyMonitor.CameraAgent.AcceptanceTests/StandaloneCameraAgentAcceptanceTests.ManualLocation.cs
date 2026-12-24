@@ -70,11 +70,14 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
 
         var accessor = fixture.Services.GetRequiredService<ICameraAgentConfigurationAccessor>();
         await WaitForConditionAsync(() => accessor.IsConfigured, "capture startup to adopt the staged observer").ConfigureAwait(false);
-        var successor = ReadActiveLocation(fixture.Services);
+        var restarted = fixture.Services.GetRequiredService<IDeploymentLocationStore>();
+        var successor = restarted.Active;
+        Assert.IsNotNull(successor);
+        Assert.IsTrue(successor.Validate().IsValid);
         Assert.AreEqual(original.Version + 1, successor.Version);
+        Assert.AreEqual("hualapai-cameraagent", successor.LocationId);
         var after = await WaitForCompleteCaptureAsync(fixture.Services, fixture.Root,
             subsequent.CaptureSequence, successor.EffectiveFromUtc).ConfigureAwait(false);
-        var restarted = fixture.Services.GetRequiredService<IDeploymentLocationStore>();
         Assert.IsFalse(restarted.Manual.Override!.PendingRestart);
         Assert.AreEqual(original, restarted.Resolve(original.ToProvenance(), successor.EffectiveFromUtc.AddMilliseconds(-1)));
         Assert.ThrowsExactly<InvalidDataException>(() => restarted.Resolve(original.ToProvenance(), successor.EffectiveFromUtc));
