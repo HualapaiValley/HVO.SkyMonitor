@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Data;
 using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using HVO.SkyMonitor.TestSupport;
@@ -280,7 +281,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
         ?? throw new InvalidOperationException("The standalone fixture has no controllable lane fault injector."))
         .Disarm();
 
-    internal Task StartStoppedHostAsync() => StartHostAsync();
+    internal Task StartStoppedHostAsync(Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector = null)
+        => StartHostAsync(rawIngressFaultInjector);
 
     private static async Task WriteEnvironmentalSettingsAsync(string path)
     {
@@ -455,7 +457,7 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "The created factory is transferred to HostInstance ownership or disposed by the failure path.")]
-    private async Task StartHostAsync()
+    private async Task StartHostAsync(Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector = null)
     {
         if (_host is not null)
         {
@@ -469,7 +471,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
             _environmentalSettingsPath,
             _outboundAttempts,
             _timeProvider,
-            _laneFaultInjector);
+            _laneFaultInjector,
+            rawIngressFaultInjector);
         factory.UseKestrel(0);
         try
         {
@@ -643,7 +646,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
         string? environmentalSettingsPath,
         ConcurrentQueue<OutboundHttpAttempt> outboundAttempts,
         TimeProvider? timeProvider,
-        ControllableLaneFaultInjector? laneFaultInjector) : WebApplicationFactory<Program>
+        ControllableLaneFaultInjector? laneFaultInjector,
+        Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -673,6 +677,11 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
                 {
                     services.RemoveAll<ICaptureLaneFaultInjector>();
                     services.AddSingleton<ICaptureLaneFaultInjector>(laneFaultInjector);
+                }
+                if (rawIngressFaultInjector is not null)
+                {
+                    services.RemoveAll<IRawIngressFaultInjector>();
+                    services.AddSingleton(rawIngressFaultInjector);
                 }
                 services.AddDataProtection()
                     .SetApplicationName("HVO.SkyMonitor.CameraAgent.StandaloneAcceptanceTests")

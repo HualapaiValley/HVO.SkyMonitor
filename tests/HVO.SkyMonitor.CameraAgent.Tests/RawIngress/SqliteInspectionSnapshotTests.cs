@@ -73,6 +73,58 @@ public sealed class SqliteInspectionSnapshotTests
         }
     }
 
+    [TestMethod]
+    public async Task StartupInspectionPreservesOrphanedRecoveryFiles()
+    {
+        var root = Directory.CreateTempSubdirectory("hvo-inspection-test-");
+        try
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(root.FullName, "journal"));
+            var path = Path.Combine(directory.FullName, "raw-ingress.db");
+            var orphan = path + "-wal";
+            const string unknownEvidence = "unknown recovery evidence";
+            await File.WriteAllTextAsync(orphan, unknownEvidence).ConfigureAwait(false);
+
+            var journal = new SqliteRawCaptureJournal(path, 1);
+            var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                journal.ValidateSchemaForStartupAsync(CancellationToken.None)).ConfigureAwait(false);
+            Assert.AreEqual("Raw ingress SQLite recovery files exist without the journal.", error.Message);
+            Assert.IsFalse(File.Exists(path));
+            Assert.AreEqual(unknownEvidence, await File.ReadAllTextAsync(orphan).ConfigureAwait(false));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task StartupInspectionRefusesPersistentContentionAndCanRetryAfterRelease()
+    {
+        var root = Directory.CreateTempSubdirectory("hvo-inspection-test-");
+        try
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(root.FullName, "journal"));
+            var path = Path.Combine(directory.FullName, "raw-ingress.db");
+            using var writer = new SqliteConnection($"Data Source={path};Pooling=False");
+            await writer.OpenAsync().ConfigureAwait(false);
+            await ExecuteAsync(writer, "PRAGMA user_version=0; BEGIN EXCLUSIVE;").ConfigureAwait(false);
+            var journal = new SqliteRawCaptureJournal(path, 1);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var error = await Assert.ThrowsExactlyAsync<SqliteException>(() =>
+                journal.ValidateSchemaForStartupAsync(deadline.Token)).ConfigureAwait(false);
+            Assert.AreEqual(SQLitePCL.raw.SQLITE_BUSY, error.SqliteErrorCode);
+
+            await ExecuteAsync(writer, "ROLLBACK;").ConfigureAwait(false);
+            await journal.ValidateSchemaForStartupAsync(deadline.Token).ConfigureAwait(false);
+            Assert.AreEqual(0L, await ScalarAsync(writer, "PRAGMA user_version;", deadline.Token).ConfigureAwait(false));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "SQL is fixed test input.")]
     private static async Task ExecuteAsync(SqliteConnection connection, string sql)
     {

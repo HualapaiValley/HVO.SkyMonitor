@@ -420,8 +420,14 @@ public sealed partial class RawCaptureIngressTests
         try
         {
             var path = Path.Combine(root, "journal", "raw-ingress.db");
+            var inspection = new SqliteRawCaptureJournal(path, 1);
+            await inspection.ValidateSchemaForStartupAsync(TestContext.CancellationToken).ConfigureAwait(false);
+            Assert.IsFalse(Directory.Exists(Path.GetDirectoryName(path)));
+
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllBytesAsync(path, []).ConfigureAwait(false);
+            await inspection.ValidateSchemaForStartupAsync(TestContext.CancellationToken).ConfigureAwait(false);
+            Assert.AreEqual(0L, new FileInfo(path).Length);
             var creations = new List<bool>();
             for (var attempt = 0; attempt < 2; attempt++)
             {
@@ -534,6 +540,16 @@ public sealed partial class RawCaptureIngressTests
             if (shape == "stray-shm")
                 Assert.AreEqual("stray", await File.ReadAllTextAsync(path + "-shm", token).ConfigureAwait(false));
             WriteSchemaEvidence("after preflight", path, before);
+
+            var inspection = new SqliteRawCaptureJournal(path, 1);
+            if (foreignTable is null)
+                await inspection.ValidateSchemaForStartupAsync(token).ConfigureAwait(false);
+            else if (version == 0)
+                await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => inspection.ValidateSchemaForStartupAsync(token)).ConfigureAwait(false);
+            else
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(() => inspection.ValidateSchemaForStartupAsync(token)).ConfigureAwait(false);
+            AssertDatabaseFilesUnchanged(durableFiles, ReadDatabaseFiles(path));
+            Assert.AreEqual(before, InspectSchemaCopy(path, probePath));
 
             var transactions = new List<(string Name, bool Committed)>();
             for (var attempt = 1; attempt <= 2; attempt++)

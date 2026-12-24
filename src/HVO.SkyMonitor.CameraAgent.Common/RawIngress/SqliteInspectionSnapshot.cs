@@ -24,7 +24,8 @@ internal static class SqliteInspectionSnapshot
         Action ensureDatabaseFilesArePhysical,
         Func<SqliteConnection, CancellationToken, ValueTask<TResult>> inspectAsync,
         Action? sourceOpenedSeam,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<SqliteConnection, CancellationToken, ValueTask>? beforeReadAsync = null)
     {
         ArgumentNullException.ThrowIfNull(ensureDatabaseFilesArePhysical);
         ArgumentNullException.ThrowIfNull(inspectAsync);
@@ -39,7 +40,12 @@ internal static class SqliteInspectionSnapshot
                     ensureDatabaseFilesArePhysical,
                     inspectAsync,
                     sourceOpenedSeam,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    beforeReadAsync).ConfigureAwait(false);
+            }
+            catch (SqliteException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
             }
             catch (SqliteException exception) when (attempt < MaxAttempts && IsContention(exception))
             {
@@ -60,7 +66,8 @@ internal static class SqliteInspectionSnapshot
         Action ensureDatabaseFilesArePhysical,
         Func<SqliteConnection, CancellationToken, ValueTask<TResult>> inspectAsync,
         Action? sourceOpenedSeam,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<SqliteConnection, CancellationToken, ValueTask>? beforeReadAsync)
     {
         ensureDatabaseFilesArePhysical();
         using var source = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -95,22 +102,20 @@ internal static class SqliteInspectionSnapshot
         cancellationToken.ThrowIfCancellationRequested();
         using var cancellation = cancellationToken.Register(
             static handle => SQLitePCL.raw.sqlite3_interrupt((SQLitePCL.sqlite3)handle!), source.Handle);
-        try
+        if (beforeReadAsync is not null)
         {
-            // Use SQL transaction control so existing inspectors can issue commands without passing a managed
-            // SqliteTransaction. The first read pins one committed image for every subsequent schema query.
-            using var begin = source.CreateCommand();
-            begin.CommandText = "PRAGMA query_only = ON; PRAGMA cache_size = -2048; PRAGMA mmap_size = 0; BEGIN DEFERRED;";
-            await begin.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            var result = await inspectAsync(source, cancellationToken).ConfigureAwait(false);
+            await beforeReadAsync(source, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            ensureDatabaseFilesArePhysical();
-            return result;
         }
-        catch (SqliteException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException(cancellationToken);
-        }
+        // Use SQL transaction control so existing inspectors can issue commands without passing a managed
+        // SqliteTransaction. The first read pins one committed image for every subsequent schema query.
+        using var begin = source.CreateCommand();
+        begin.CommandText = "PRAGMA query_only = ON; PRAGMA cache_size = -2048; PRAGMA mmap_size = 0; BEGIN DEFERRED;";
+        await begin.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        var result = await inspectAsync(source, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        ensureDatabaseFilesArePhysical();
+        return result;
         // Disposing the non-pooled read-only connection rolls back and releases the read lock on every exit.
     }
 
