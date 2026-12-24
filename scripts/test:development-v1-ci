@@ -874,7 +874,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
                     "shell": "bash",
                     "run": "\n".join(coverage_suites) + "\n",
                 }, coverage_suites_error)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, yaml.YAMLError):
         require(False, coverage_suites_error)
     require(unit.splitlines().count(
         '            ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"'
