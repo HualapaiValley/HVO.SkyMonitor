@@ -167,6 +167,13 @@ companion_jobs = {
 full_history_jobs = ("wave4-contracts", "secret-history", "secret-scan-contract", "preflight")
 aggregate_step = "Require companion validation"
 plan_step = "Classify PR validation inputs"
+coverage_policy_step = "Check coverage policy"
+coverage_suites_step = "Test coverage policy and line inventory"
+coverage_suites = (
+    "./scripts/test:coverage-policy-enforce",
+    "./scripts/test:coverage-line-inventory",
+)
+coverage_suites_error = "Preflight runs both coverage suites in one fail-fast step after coverage policy"
 
 
 def classified_companion(flag):
@@ -851,11 +858,24 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     require("if: ${{ steps.workload.outcome != 'success' || (steps.workload.outputs.run_full != 'false' && "
             "(github.event_name != 'pull_request' || steps.workload.outputs.distribution_unit_only != 'true')) }}" in coverage,
             "canonical floors skip only on a verified PR pilot or existing no-build path")
-    policy = step(preflight, "Check coverage policy")
+    policy = step(preflight, coverage_policy_step)
     require('        run: ./scripts/coverage:policy "$EVENT_NAME" "$BASE_REF"' in policy and
             'EVENT_NAME: ${{ github.event_name }}' in policy and
             'BASE_REF: ${{ github.base_ref }}' in policy and '        if:' not in policy and
             'continue-on-error:' not in policy, "coverage policy runs on every v1 event")
+    try:
+        steps = [step_settings(unique_mapping(node, "step"))
+                 for node in job_fields(short, "preflight")["steps"][1].value]
+        titles = [settings.get("name") for settings in steps]
+        index = titles.index(coverage_suites_step)
+        require(index > 0 and titles.count(coverage_suites_step) == 1 and
+                titles[index - 1] == coverage_policy_step and steps[index] == {
+                    "name": coverage_suites_step,
+                    "shell": "bash",
+                    "run": "\n".join(coverage_suites) + "\n",
+                }, coverage_suites_error)
+    except (KeyError, ValueError):
+        require(False, coverage_suites_error)
     require(unit.splitlines().count(
         '            ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"'
     ) == 1, "Unit coverage settings generation")
@@ -1140,6 +1160,24 @@ if not any("reusable caller can compose" in error for error in violations(short,
 errors = violations(short, full)
 if errors:
     raise SystemExit("Development v1 CI contracts failed:\n- " + "\n- ".join(errors))
+
+coverage_suites_body = step(job(short, "preflight"), coverage_suites_step)
+coverage_suites_header = f"      - name: {coverage_suites_step}\n"
+for label, replacement in (
+    ("missing step", ""),
+    ("conditional step", coverage_suites_header + "        if: false\n" + coverage_suites_body),
+    ("tolerated failure", coverage_suites_header + "        continue-on-error: true\n" + coverage_suites_body),
+    ("nonstandard shell", coverage_suites_header + coverage_suites_body.replace("shell: bash", "shell: bash {0}")),
+    *((f"missing {suite}", coverage_suites_header + coverage_suites_body.replace(f"          {suite}\n", ""))
+      for suite in coverage_suites),
+    *((f"masked {suite}", coverage_suites_header + coverage_suites_body.replace(suite, suite + " || true"))
+      for suite in coverage_suites),
+):
+    if coverage_suites_error not in violations(
+        short.replace(coverage_suites_header + coverage_suites_body, replacement), full
+    ):
+        raise SystemExit(f"Preflight coverage suite mutation survived: {label}")
+    print(f"Preflight coverage suite mutation rejected: {label}")
 
 # A single CRLF leaves the parsed YAML and gate commands intact. Only the
 # whole-file pin should detect it, through the same file reader as Preflight.
@@ -1651,6 +1689,28 @@ def workflow_shell(job_id, title, fields, output, cwd=root):
                             env=dict(os.environ, GITHUB_OUTPUT=str(output), **fields), cwd=cwd,
                             capture_output=True, text=True, timeout=10)
     return result, output.read_text()
+
+
+with tempfile.TemporaryDirectory(prefix="hvo-v1-coverage-suites-") as directory:
+    fixture = pathlib.Path(directory)
+    (fixture / "scripts").mkdir()
+    calls = fixture / "calls"
+    for suite, status_variable in zip(coverage_suites, ("POLICY_STATUS", "INVENTORY_STATUS"), strict=True):
+        command = fixture / suite
+        command.write_text(f'#!/bin/bash\nprintf "%s\\n" "{suite}" >> "$CALLS"\nexit "${status_variable}"\n')
+        command.chmod(0o700)
+    for policy_status, inventory_status, expected, expected_calls in (
+        (0, 0, 0, coverage_suites),
+        (23, 0, 23, coverage_suites[:1]),
+        (0, 24, 24, coverage_suites),
+    ):
+        calls.write_text("")
+        result, _ = workflow_shell("preflight", coverage_suites_step, {
+            "POLICY_STATUS": str(policy_status), "INVENTORY_STATUS": str(inventory_status), "CALLS": str(calls),
+        }, fixture / "output", cwd=fixture)
+        if result.returncode != expected or tuple(calls.read_text().splitlines()) != expected_calls:
+            raise SystemExit(f"Preflight coverage suites did not propagate the expected exit {expected}: {result}")
+        print(f"Preflight coverage suites propagated exit {expected} with expected calls.")
 
 
 with tempfile.TemporaryDirectory(prefix="hvo-v1-companions-") as directory:
