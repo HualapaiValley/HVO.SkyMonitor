@@ -132,6 +132,14 @@ def launch(command, cancel):
     return pid
 
 
+def report_fault(message):
+    try:
+        # Keep failed writes out of Python's shutdown-time stream flush.
+        os.write(2, (message + "\n").encode("ascii"))
+    except OSError:
+        pass
+
+
 def supervise(harness, cancel, completion, published_stop, command):
     interrupted = False
 
@@ -158,7 +166,7 @@ def supervise(harness, cancel, completion, published_stop, command):
     try:
         set(children())
     except (OSError, ValueError):
-        print("ARM64 process child inventory unavailable before launch", file=sys.stderr)
+        report_fault("ARM64 process child inventory unavailable before launch")
         return 1
     leader = launch(command, cancel)
     failed = False
@@ -182,9 +190,9 @@ def supervise(harness, cancel, completion, published_stop, command):
             orphans = set(inventory()) - {leader}
         except (OSError, ValueError):
             if inventory is children:
-                print("ARM64 process child inventory failed during work", file=sys.stderr)
                 inventory = scan_children
                 failed = interrupted = True
+                report_fault("ARM64 process child inventory failed during work")
                 continue
             # Still stop and reap the known leader. ECHILD is required before
             # calling the cleanup complete when even the fallback is lost.
@@ -225,8 +233,8 @@ def supervise(harness, cancel, completion, published_stop, command):
             try:
                 stopping_publish = published_stop.is_file()
             except OSError:
-                print("ARM64 publish stop marker could not be checked", file=sys.stderr)
                 failed = stopping = True
+                report_fault("ARM64 publish stop marker could not be checked")
         now = time.monotonic()
         if kill_at is None and (exited or stopping or stopping_publish):
             if leader is not None:

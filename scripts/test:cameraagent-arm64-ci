@@ -61,6 +61,7 @@ WATCHDOG_START=""
 PUBLISH_START=""
 CANCEL_FD=""
 PUBLISH_TERMINAL_POLLS=""
+PUBLISH_EMERGENCY=false
 CLEANUP_STATUS=""
 STARTING_BACKGROUND_JOB=false
 DEFERRED_SIGNAL=""
@@ -144,8 +145,15 @@ child_is_running() {
 }
 
 publish_supervisor_stopped() {
-    [[ -n "$PUBLISH_START" ]] && child_is_running "$PUBLISH_PID" "$SCRIPT_PID" "$PUBLISH_START" &&
+    [[ -n "$PUBLISH_PID" && -n "$PUBLISH_START" ]] && child_is_running "$PUBLISH_PID" "$SCRIPT_PID" "$PUBLISH_START" &&
         [[ "${PROCESS_STAT[0]}" == T || "${PROCESS_STAT[0]}" == t ]]
+}
+
+stop_published_apphost() {
+    PUBLISH_EMERGENCY=true
+    if [[ -n "$PUBLISH_START" ]]; then
+        python3 -B "$PROCESS_HELPER" stop-publish "$SCRIPT_PID" "$PUBLISH_PID" "$PUBLISH_START" "$PUBLISH_STATUS.pid"
+    fi
 }
 
 check_watchdog() {
@@ -166,6 +174,9 @@ wait_for_child() {
     while true; do
         if [[ "$monitor" == true ]]; then
             check_watchdog
+        elif [[ "$monitor" == cleanup && "$PUBLISH_EMERGENCY" == false ]] && publish_supervisor_stopped; then
+            # Act on a stall as soon as it is observed, within the same poll budget.
+            stop_published_apphost
         fi
         for pid; do
             if [[ -n "$pid" ]] && child_is_running "$pid"; then
@@ -344,31 +355,26 @@ cleanup() {
         [[ "${PROCESS_STAT[0]}" == T || "${PROCESS_STAT[0]}" == t ]]; then
         python3 -B "$PROCESS_HELPER" stop-watchdog "$SCRIPT_PID" "$WATCHDOG_PID" "$WATCHDOG_START"
     fi
-    local publish_wait="$PUBLISH_PID" publish_emergency=false cleanup_polls=40
+    local publish_wait="$PUBLISH_PID" cleanup_polls=40
     if [[ "$PUBLISH_TERMINAL_POLLS" == 0 && -f "$PUBLISH_STATUS" ]] &&
         ! child_is_running "$PUBLISH_PID" "$SCRIPT_PID" "$PUBLISH_START"; then
         # A healthy supervisor may finish as the terminal wait expires.
         publish_wait=""
-    elif [[ -n "$PUBLISH_TERMINAL_POLLS" ]] || publish_supervisor_stopped; then
-        publish_emergency=true
-        if [[ -n "$PUBLISH_START" ]]; then
-            python3 -B "$PROCESS_HELPER" stop-publish "$SCRIPT_PID" "$PUBLISH_PID" "$PUBLISH_START" "$PUBLISH_STATUS.pid"
+    elif [[ -n "$PUBLISH_TERMINAL_POLLS" ]]; then
+        stop_published_apphost
+        if (( PUBLISH_TERMINAL_POLLS )); then
+            wait_for_child "$PUBLISH_TERMINAL_POLLS" false "$PUBLISH_PID" || cleanup_failed=1
+            cleanup_polls=$((cleanup_polls - PUBLISH_TERMINAL_POLLS))
         fi
-        if [[ -n "$PUBLISH_TERMINAL_POLLS" ]]; then
-            if (( PUBLISH_TERMINAL_POLLS )); then
-                wait_for_child "$PUBLISH_TERMINAL_POLLS" false "$PUBLISH_PID" || cleanup_failed=1
-                cleanup_polls=$((cleanup_polls - PUBLISH_TERMINAL_POLLS))
-            fi
-            publish_wait=""
-        fi
+        publish_wait=""
     fi
-    wait_for_child "$cleanup_polls" false "$WORKLOAD_PID" "$publish_wait" "$SAMPLER_PID" "$CONTAINER_SAMPLER_PID" "$WATCHDOG_PID" || cleanup_failed=1
+    wait_for_child "$cleanup_polls" cleanup "$WORKLOAD_PID" "$publish_wait" "$SAMPLER_PID" "$CONTAINER_SAMPLER_PID" "$WATCHDOG_PID" || cleanup_failed=1
     if [[ -n "$WORKLOAD_PID" && ! -f "$WORKLOAD_STATUS" ]]; then
         printf 'workload-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
         processes_stopped=0
     fi
-    if [[ -n "$PUBLISH_PID" && ( "$publish_emergency" == true || ! -f "$PUBLISH_STATUS" ) ]]; then
+    if [[ -n "$PUBLISH_PID" && ( "$PUBLISH_EMERGENCY" == true || ! -f "$PUBLISH_STATUS" ) ]]; then
         printf 'published-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
         processes_stopped=0
