@@ -1,0 +1,1 @@
+- Cancelling the native ARM64 smoke job stops its workload and preserves sanitized failure evidence within the existing cleanup deadlines. (#2630)

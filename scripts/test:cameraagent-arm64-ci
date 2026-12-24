@@ -22,6 +22,10 @@ readonly TEMP_ROOT="$TEMP_BASE/hvo-arm64-$RUN_KEY"
 readonly RESULTS="$TEMP_ROOT/evidence"
 readonly UPLOAD_RESULTS="${HVO_ARM64_RESULTS_ROOT:-$REPO_ROOT/TestResults/issue-381/$RUN_KEY}"
 readonly UPLOAD_STAGING="$TEMP_ROOT/upload-staging"
+readonly PROCESS_HELPER="$SCRIPT_DIR/lib/cameraagent_arm64_process.py"
+readonly CANCEL_PROCESSES="$TEMP_ROOT/cancel-processes"
+readonly STOP_PUBLISH="$TEMP_ROOT/stop-publish"
+readonly PUBLISH_STATUS="$TEMP_ROOT/publish-status"
 readonly HOST_SAMPLES="$UPLOAD_RESULTS/host-samples.csv"
 readonly PHASE_DURATIONS="$UPLOAD_RESULTS/phase-durations.csv"
 # Only harness-generated error labels are written directly to this file.
@@ -50,6 +54,8 @@ SAMPLER_PID=""
 CONTAINER_SAMPLER_PID=""
 PUBLISH_PID=""
 WORKLOAD_PID=""
+WORKLOAD_STATUS=""
+WORKLOAD_SEQUENCE=0
 WATCHDOG_PID=""
 STARTING_BACKGROUND_JOB=false
 DEFERRED_SIGNAL=""
@@ -90,7 +96,7 @@ interrupt() {
 }
 
 # Defer cancellation across the fork and PID assignment so cleanup can always
-# find the job, including a setsid workload that has already started children.
+# find the job, including a workload that has already started children.
 start_background() {
     local pid_variable="$1"
     shift
@@ -104,81 +110,59 @@ start_background() {
 }
 
 watch_parent() {
-    # The runner can terminate the step shell alone. Detect reparenting even
-    # if the original parent's PID still exists or has already been reused.
-    # Use a single process so stopping the watchdog also stops its polling.
-    exec python3 -c '
-import os
-from pathlib import Path
-import signal
-import sys
-import time
-
-script_pid, initial_parent = map(int, sys.argv[1:])
-script_stat = Path(f"/proc/{script_pid}/stat")
-while os.getppid() == script_pid:
-    try:
-        # The command name is parenthesized and can contain spaces or ")".
-        current_parent = int(script_stat.read_bytes().rsplit(b")", 1)[1].split()[1])
-    except FileNotFoundError:
-        break
-    if current_parent != initial_parent:
-        break
-    try:
-        os.kill(initial_parent, 0)
-    except ProcessLookupError:
-        break
-    except PermissionError:
-        pass  # The parent still exists.
-    time.sleep(0.2)
-
-if os.getppid() == script_pid:
-    try:
-        os.kill(script_pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-' "$SCRIPT_PID" "$INITIAL_PPID"
+    trap '' INT TERM
+    exec python3 -B "$PROCESS_HELPER" watch "$SCRIPT_PID" "$CANCEL_PROCESSES" "$INITIAL_PPID"
 }
 
-# Bash runs its traps while waiting for a background command. Give long-running
-# workloads their own process group so cleanup can signal their descendants.
+supervise() {
+    trap '' INT TERM
+    exec python3 -B "$PROCESS_HELPER" run "$SCRIPT_PID" "$CANCEL_PROCESSES" "$@"
+}
+
+child_is_running() {
+    local stat state parent
+    { IFS= read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+    read -r state parent _ <<< "${stat##*) }"
+    [[ "$parent" == "${2:-$SCRIPT_PID}" && "$state" != Z && "$state" != X ]]
+}
+
+# Let Bash reap completed jobs itself. A signal trap must never nest a
+# blocking Bash wait, and a zombie is already terminal.
+wait_for_child() {
+    local polls="$1" pid attempt=0
+    shift
+    while true; do
+        for pid; do
+            if [[ -n "$pid" ]] && child_is_running "$pid"; then
+                break
+            fi
+            pid=""
+        done
+        [[ -n "$pid" ]] || return 0
+        (( polls == 0 || attempt < polls )) || return 1
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+}
+
 run_workload() {
-    local status=0
-    start_background WORKLOAD_PID setsid -- "$@"
-    wait "$WORKLOAD_PID" || status=$?
-    if kill -0 -- "-$WORKLOAD_PID" 2>/dev/null; then
-        stop_process_group "$WORKLOAD_PID" 3 || fail "workload process group did not stop"
-    fi
+    local status
+    WORKLOAD_STATUS="$TEMP_ROOT/workload-$((++WORKLOAD_SEQUENCE))-status"
+    start_background WORKLOAD_PID supervise "$WORKLOAD_STATUS" "" "$@"
+    wait_for_child 0 "$WORKLOAD_PID"
+    [[ -f "$WORKLOAD_STATUS" ]] || fail "workload process group did not stop"
+    IFS= read -r status < "$WORKLOAD_STATUS"
     WORKLOAD_PID=""
     return "$status"
 }
 
-wait_for_process_group() {
-    local pid="$1" polls="$2" attempt
-    for ((attempt = 0; attempt < polls; attempt++)); do
-        if ! kill -0 -- "-$pid" 2>/dev/null && ! kill -0 -- "$pid" 2>/dev/null; then
-            return 0
-        fi
-        sleep 0.1
-    done
-    return 1
-}
-
-stop_process_group() {
-    local pid="$1" grace_seconds="$2" live
-    # The leader can exit while descendants are still writing evidence. The
-    # PID fallback covers cancellation before setsid establishes the group.
-    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM -- "$pid" 2>/dev/null || true
-    if wait_for_process_group "$pid" "$((grace_seconds * 10))"; then
-        return 0
-    fi
-    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL -- "$pid" 2>/dev/null || true
-    if wait_for_process_group "$pid" 10; then
-        return 0
-    fi
-    # A killed orphan can still appear in kill -0 until its new parent reaps it.
-    live="$(ps -e -o pid=,pgid=,stat= | awk -v pid="$pid" '($1 == pid || $2 == pid) && $3 !~ /^Z/ { print $1 }')" || return 1
-    [[ -z "$live" ]]
+start_sampler() {
+    local pid_variable="$1" sampler="$2" status="$3" functions
+    functions="$(declare -f "$sampler" read_throttle read_temperature_millic)"
+    start_background "$pid_variable" supervise "$status" "" bash -euo pipefail -c \
+        "$functions"'
+TEMP_BASE=$1 DOCKER_ROOT=$2 CONTAINER=$3
+'"$sampler" sampler "$TEMP_BASE" "$DOCKER_ROOT" "$CONTAINER"
 }
 
 copy_missing_evidence() {
@@ -309,39 +293,29 @@ cleanup() {
     local secret_patterns="$TEMP_ROOT/secret-patterns" secret_matches="$TEMP_ROOT/secret-matches"
     local -a secrets=("${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}")
     set +e
-    if [[ -n "$WATCHDOG_PID" ]]; then
-        kill "$WATCHDOG_PID" 2>/dev/null || true
-        wait "$WATCHDOG_PID" 2>/dev/null || true
+    # Request shutdown before checking any child or copying the evidence.
+    # Each supervisor holds its group identity through TERM and KILL.
+    : > "$CANCEL_PROCESSES" || cleanup_failed=1
+    wait_for_child 40 "$WORKLOAD_PID" "$PUBLISH_PID" "$SAMPLER_PID" "$CONTAINER_SAMPLER_PID" "$WATCHDOG_PID" || cleanup_failed=1
+    if [[ -n "$WORKLOAD_PID" && ! -f "$WORKLOAD_STATUS" ]]; then
+        printf 'workload-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
+        cleanup_failed=1
+        processes_stopped=0
+    fi
+    if [[ -n "$PUBLISH_PID" && ! -f "$PUBLISH_STATUS" ]]; then
+        printf 'published-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
+        cleanup_failed=1
+        processes_stopped=0
+    fi
+    if [[ -n "$SAMPLER_PID" && ! -f "$TEMP_ROOT/host-sampler-status" ]]; then
+        cleanup_failed=1
+        processes_stopped=0
+    fi
+    if [[ -n "$CONTAINER_SAMPLER_PID" && ! -f "$TEMP_ROOT/container-sampler-status" ]]; then
+        cleanup_failed=1
+        processes_stopped=0
     fi
     mkdir -m 700 -- "$UPLOAD_STAGING" || { cleanup_failed=1; evidence_safe=0; }
-    # Direct signals and SIGTERM from the wrapper-death watchdog use the same
-    # path. Bound the workload grace period to leave time for evidence and Docker cleanup.
-    if [[ -n "$WORKLOAD_PID" ]]; then
-        if stop_process_group "$WORKLOAD_PID" 3; then
-            wait "$WORKLOAD_PID" 2>/dev/null || true
-        else
-            printf 'workload-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
-            cleanup_failed=1
-            processes_stopped=0
-        fi
-    fi
-    if [[ -n "$SAMPLER_PID" ]]; then
-        kill "$SAMPLER_PID" >/dev/null 2>&1 || true
-        wait "$SAMPLER_PID" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$CONTAINER_SAMPLER_PID" ]]; then
-        kill "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
-        wait "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$PUBLISH_PID" ]]; then
-        if stop_process_group "$PUBLISH_PID" 3; then
-            wait "$PUBLISH_PID" 2>/dev/null || true
-        else
-            printf 'published-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
-            cleanup_failed=1
-            processes_stopped=0
-        fi
-    fi
     final_throttle="$(read_throttle)"
     jq -n \
         --arg finalThrottle "$final_throttle" \
@@ -442,7 +416,7 @@ if [[ $# -ne 3 || ! -f "$ARTIFACT" || -L "$ARTIFACT" ]]; then
     exit 2
 fi
 
-for command in curl date df docker dotnet du find findmnt git grep id ip jq lsblk mktemp nproc ps python3 readelf readlink setsid sha256sum sqlite3 tar tee timeout wc; do
+for command in curl date df docker dotnet du find findmnt git grep id ip jq lsblk mktemp nproc python3 readelf readlink sha256sum sqlite3 tar tee timeout wc; do
     require_command "$command"
 done
 
@@ -517,7 +491,7 @@ readonly NETWORK_TRANSPORT
 DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}')"
 readonly DOCKER_ROOT
 [[ -n "$DOCKER_ROOT" && -d "$DOCKER_ROOT" ]] || fail "Docker root is unavailable"
-start_background SAMPLER_PID sample_host >> "$HOST_SAMPLES"
+start_sampler SAMPLER_PID sample_host "$TEMP_ROOT/host-sampler-status" >> "$HOST_SAMPLES"
 DOCKER_SOURCE="$(findmnt -no SOURCE --target "$DOCKER_ROOT")"
 TEMP_SOURCE="$(findmnt -no SOURCE --target "$TEMP_BASE")"
 WORKSPACE_SOURCE="$(findmnt -no SOURCE --target "$REPO_ROOT")"
@@ -702,7 +676,6 @@ readonly INSTALL_TOKEN
 start_phase publish-smoke
 run_published_apphost() {
     cd "$PAYLOAD/publish"
-    exec setsid -- env \
         ASPNETCORE_ENVIRONMENT=Production \
         ASPNETCORE_URLS=http://127.0.0.1:0 \
         HOME="$PUBLISH_SMOKE_ROOT/home" \
@@ -723,7 +696,7 @@ run_published_apphost() {
         LocalIdentity__AdminPasswordFile="$PASSWORD_PATH" \
         DeviceProvisioning__StateDirectory="$PUBLISH_SMOKE_ROOT/provisioning" \
         InstallationVerification__Token="$INSTALL_TOKEN" \
-        ./HVO.SkyMonitor.CameraAgent
+        supervise "$PUBLISH_STATUS" "$STOP_PUBLISH" ./HVO.SkyMonitor.CameraAgent
 }
 start_background PUBLISH_PID run_published_apphost > "$RESULTS/publish-smoke.log" 2>&1
 # CameraCaptureService emits this only after ApplicationStarted and module initialization.
@@ -731,7 +704,10 @@ readonly PUBLISH_READY_SIGNAL='Camera module Virtual Sky Camera initialized'
 readonly SILO_READY_SIGNAL='CameraAgent Silo storage state silo-ready'
 deadline=$((SECONDS + 120))
 while (( SECONDS < deadline )); do
-    kill -0 "$PUBLISH_PID" >/dev/null 2>&1 || fail "published CameraAgent exited before startup completed"
+    child_is_running "$PUBLISH_PID" || fail "published CameraAgent exited before startup completed"
+    if [[ -f "$PUBLISH_STATUS.pid" ]] && IFS= read -r publish_leader < "$PUBLISH_STATUS.pid"; then
+        child_is_running "$publish_leader" "$PUBLISH_PID" || fail "published CameraAgent exited before startup completed"
+    fi
     if grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" &&
         grep -Fq "$SILO_READY_SIGNAL" "$RESULTS/publish-smoke.log"; then
         break
@@ -740,9 +716,10 @@ while (( SECONDS < deadline )); do
 done
 grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not report application readiness"
 grep -Fq "$SILO_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not verify its Silo binding"
-stop_process_group "$PUBLISH_PID" 45 || fail "published CameraAgent process group did not stop"
-publish_exit=0
-wait "$PUBLISH_PID" || publish_exit=$?
+: > "$STOP_PUBLISH"
+wait_for_child 0 "$PUBLISH_PID"
+[[ -f "$PUBLISH_STATUS" ]] || fail "published CameraAgent process group did not stop"
+IFS= read -r publish_exit < "$PUBLISH_STATUS"
 PUBLISH_PID=""
 (( publish_exit == 0 )) || fail "published CameraAgent did not stop cleanly"
 if grep -Eq '\[[^]]+ (ERR|FTL)\]|Unhandled exception' "$RESULTS/publish-smoke.log"; then
@@ -804,13 +781,13 @@ done
 [[ "$(docker inspect --format '{{.Image}}' "$CONTAINER")" == "$IMAGE_ID" ]] || fail "container did not start from the retained image ID"
 docker stats --no-stream --format '{{json .}}' "$CONTAINER" > "$RESULTS/container-stats.json"
 sample_container() {
-    while timeout 30 docker container inspect "$CONTAINER" >/dev/null 2>&1; do
-        timeout 30 docker stats --no-stream --format '{{json .}}' "$CONTAINER" |
+    while timeout --foreground 30 docker container inspect "$CONTAINER" >/dev/null 2>&1; do
+        timeout --foreground 30 docker stats --no-stream --format '{{json .}}' "$CONTAINER" |
             jq -c --arg sampledUtc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '. + {sampledUtc:$sampledUtc}' || true
         sleep 5
     done
 }
-start_background CONTAINER_SAMPLER_PID sample_container > "$RESULTS/container-samples.jsonl"
+start_sampler CONTAINER_SAMPLER_PID sample_container "$TEMP_ROOT/container-sampler-status" > "$RESULTS/container-samples.jsonl"
 
 run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     -H "X-HVO-Installation-Token: $INSTALL_TOKEN" \

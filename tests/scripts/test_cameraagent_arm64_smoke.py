@@ -265,7 +265,7 @@ if [[ "$SCENARIO" == stubborn ]]; then
     DOCKER_RESOURCES_ACTIVE=true
 fi
 DOCKER_ROOT="$TEMP_BASE"
-start_background SAMPLER_PID sample_host >> "$HOST_SAMPLES"
+start_sampler SAMPLER_PID sample_host "$TEMP_ROOT/host-sampler-status" >> "$HOST_SAMPLES"
 mkdir -p "$SILO_ROOT/store-secrets"
 printf '%s\n' "$SILO_TEST_SECRET" > "$SILO_ROOT/store-secrets/root-password"
 if [[ "$SCENARIO" != stubborn && "$SCENARIO" != success ]]; then
@@ -454,13 +454,19 @@ source "$SCRIPT_DIR/lib/trx-evidence.sh"
                                 os.killpg(group, signal.SIGKILL)
 
     def test_wrapper_sigterm_triggers_cleanup_and_retains_sanitized_evidence(self):
+        self.check_wrapper_cancellation()
+
+    def test_wrapper_sigterm_after_workload_leader_exit(self):
+        self.check_wrapper_cancellation(leader_exits=True)
+
+    def check_wrapper_cancellation(self, *, leader_exits=False):
         workload_file = self.root / "workload-pids"
         term_seen = self.root / "term-seen"
         second = self.upload / "unit-cameraagent-acceptance"
         activity = second / "case-activity.log"
         output_path = self.root / "wrapper.log"
         with output_path.open("w") as output, self.launch("stubborn", output, wrapped=True) as wrapper:
-            group = None
+            group = supervisor = None
             try:
                 deadline = time.monotonic() + 10
                 while wrapper.poll() is None and time.monotonic() < deadline:
@@ -474,9 +480,29 @@ source "$SCRIPT_DIR/lib/trx-evidence.sh"
                 self.assertEqual(self.process_stat(harness)[1], str(wrapper.pid))
                 self.assertIsNotNone(self.process_stat(watchdog))
                 group, *pids = map(int, workload_file.read_text().split())
+                if leader_exits:
+                    supervisor = int(self.process_stat(group)[1])
+                    self.assertEqual(int(self.process_stat(supervisor)[1]), harness)
+                    deadline = time.monotonic() + 2
+                    os.kill(supervisor, signal.SIGSTOP)
+                    while self.process_stat(supervisor)[0] != "T" and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertEqual(self.process_stat(supervisor)[0], "T")
+                    os.kill(group, signal.SIGKILL)
+                    while self.process_stat(group)[0] != "Z" and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertEqual(self.process_stat(group)[0], "Z")
+                    self.assertIsNotNone(self.process_stat(pids[-1]))
                 started = time.monotonic()
                 wrapper.send_signal(signal.SIGTERM)
                 self.assertEqual(wrapper.wait(timeout=2), -signal.SIGTERM)
+                if supervisor is not None:
+                    cancelled = self.runner_temp / "hvo-arm64-artifact-test-2" / "cancel-processes"
+                    while not cancelled.exists() and time.monotonic() - started < 2:
+                        time.sleep(0.02)
+                    self.assertTrue(cancelled.exists(), output_path.read_text())
+                    os.kill(supervisor, signal.SIGCONT)
+                    supervisor = None
                 while not term_seen.exists() and time.monotonic() - started < 2:
                     time.sleep(0.02)
                 self.assertTrue(term_seen.exists(), output_path.read_text())
@@ -485,9 +511,14 @@ source "$SCRIPT_DIR/lib/trx-evidence.sh"
                 self.assertTrue(stat is None or stat[0] == "Z", output_path.read_text())
                 self.assertIsNone(self.process_stat(watchdog), "watchdog was not reaped")
                 for pid in (group, *pids):
-                    if stat := self.process_stat(pid):
+                    if leader_exits:
+                        self.assertIsNone(self.process_stat(pid), f"process {pid} was not reaped")
+                    elif stat := self.process_stat(pid):
                         self.assertEqual(stat[0], "Z", f"process {pid} survived cleanup")
             finally:
+                if supervisor is not None:
+                    with suppress(ProcessLookupError):
+                        os.kill(supervisor, signal.SIGCONT)
                 with suppress(ProcessLookupError):
                     os.killpg(wrapper.pid, signal.SIGKILL)
                 if group is None and workload_file.exists():
@@ -645,7 +676,7 @@ class SiloStartupTests(unittest.TestCase):
         setup, publish = HARNESS.split('start_phase publish-smoke\n', 1)
         publish, container = publish.split('timeout 60 docker run --detach', 1)
         self.assertIn('prepare "$RUN_KEY" "$SILO_NETWORK"', setup)
-        self.assertIn('exec setsid -- env', publish)
+        self.assertIn('supervise "$PUBLISH_STATUS" "$STOP_PUBLISH" ./HVO.SkyMonitor.CameraAgent', publish)
         self.assertIn('HVO_KEY_PER_FILE_DIRECTORY="$PUBLISH_SILO_SETTINGS"', publish)
         self.assertIn('ASPNETCORE_URLS=http://127.0.0.1:0', publish)
         self.assertIn('grep -Fq "$SILO_READY_SIGNAL"', publish)
@@ -718,12 +749,12 @@ if [[ "$SCENARIO" == secret ]]; then
 fi
 printf 'header\n1,2,3,4,5,6,7,8,9\n' > "$HOST_SAMPLES"
 if [[ "$SCENARIO" == process-cleanup-error ]]; then
-    stop_process_group() { return 1; }
     WORKLOAD_PID=$$
     PI_MODEL='Raspberry Pi fixture'
     read_throttle() { printf 'throttled=0x1'; }
     printf 'header\n' > "$HOST_SAMPLES"
 fi
+printf '0\n' > "$TEMP_ROOT/host-sampler-status"
 (:) &
 SAMPLER_PID=$!
 trap cleanup EXIT
