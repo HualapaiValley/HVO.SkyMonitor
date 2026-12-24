@@ -145,6 +145,7 @@ time.sleep(30)
 class EvidencePersistenceTests(unittest.TestCase):
     PROCESS_FIXTURE = r"""
 from pathlib import Path
+import errno
 import os
 import signal
 
@@ -174,8 +175,36 @@ elif fault.startswith("inventory-") and mode == "run":
             if workload.exists() and int(workload.read_text().split()[-1]) in children:
                 (root / "inventory-orphan").touch()
                 raise PermissionError("fixture denied adopted-child inventory")
+        if fault == "inventory-known" and completion == "workload-2-status" and (root / "term-seen").exists():
+            (root / "lost-after-term").touch()
+            raise OSError(errno.EIO, "fixture denied inventory after adopted TERM")
         return children
     process.children = check_inventory
+    if fault == "inventory-known" and completion == "workload-2-status":
+        def deny_fallback():
+            (root / "fallback-denied").touch()
+            raise OSError(errno.EIO, "fixture denied fallback inventory")
+        process.scan_children = deny_fallback
+elif fault in ("marker-stat", "marker-cancel", "publish-clock") and mode == "run" and sys.argv[4].endswith("publish-status"):
+    root = Path(os.environ["FIXTURE"])
+    if fault == "publish-clock" and os.environ.get("ARM64_FIXTURE_REAL_PUBLISH_STOP") != "1":
+        monotonic = process.time.monotonic
+        process.time.monotonic = lambda: monotonic() + (45 if (root / "advance-publish").exists() else 0)
+    elif fault != "publish-clock":
+        original_is_file = Path.is_file
+        original_cancelled = process.cancelled
+        cancelled = False
+        def observe_cancel(reader):
+            global cancelled
+            cancelled = original_cancelled(reader)
+            return cancelled
+        def check_marker(path):
+            if path.name == "stop-publish" and (cancelled or (fault == "marker-stat" and path.exists())):
+                (root / "marker-stat-failed").touch()
+                raise OSError(errno.EIO, "fixture denied marker stat")
+            return original_is_file(path)
+        Path.is_file = check_marker
+        process.cancelled = observe_cancel
 elif fault in ("before-setsid", "before-exec") and mode == "run" and sys.argv[4].endswith("workload-2-status"):
     def stop_child():
         marker = Path(os.environ["FIXTURE"], "pre-exec-pid")
@@ -210,6 +239,8 @@ scenario = os.environ["SCENARIO"]
 
 def record_term(_signum, _frame):
     (root / "apphost-term").touch()
+    if scenario == "publish-ignore-term":
+        return
     sys.exit(23 if scenario == "publish-bad-exit" else 0)
 
 signal.signal(signal.SIGTERM, record_term)
@@ -217,7 +248,7 @@ if scenario == "publish-early-exit":
     sys.exit(0)
 if scenario == "publish-marker-error":
     (Path(os.environ["RUNNER_TEMP"]) / "hvo-arm64-artifact-test-2" / "stop-publish").mkdir()
-if scenario in ("publish-stall", "publish-adopted"):
+if scenario in ("publish-stall", "publish-adopted", "publish-cancel-marker"):
     (root / "apphost-ready").touch()
     deadline = time.monotonic() + 10
     while not (root / "apphost-release").exists():
@@ -418,24 +449,7 @@ if [[ "$FIXTURE_FAULT" == status-controls ]]; then
     while [[ $(wc -l < "$HOST_SAMPLES") == 1 ]]; do command sleep 0.02; done
     exit 0
 fi
-if [[ "$SCENARIO" == publish-* ]]; then
-    PAYLOAD="$FIXTURE/payload"
-    INSTALL_TOKEN="$SILO_TEST_SECRET"
-    sleep() {
-        # Model a tick per poll in the stalled control only.
-        if [[ "$SCENARIO:$1:${FUNCNAME[1]}" == publish-stall:0.1:wait_for_child && -f "$STOP_PUBLISH" && "$PUBLISH_STOP_EXPIRED" == false && "${ARM64_FIXTURE_REAL_PUBLISH_STOP:-0}" == 0 ]]; then
-            printf '.\n' >> "$FIXTURE/stop-polls"
-        else
-            command sleep "$@"
-        fi
-    }
-''' + apphost + r'''
-    exit 0
-fi
-if [[ "$FIXTURE_FAULT" == sampler ]]; then
-''' + sampler + r'''
-fi
-if [[ "$SCENARIO" == stubborn || "$SCENARIO" == separate-session ]]; then
+if [[ "$SCENARIO" == stubborn || "$SCENARIO" == separate-session || "$SCENARIO" == publish-ignore-term ]]; then
 ''' + CleanupTests.DOCKER + r'''
     mkdir -p "$FIXTURE"/{container,image,network}
     printf '%s\n' "$RUN_KEY" | tee "$FIXTURE/container/silo" "$FIXTURE/container/$CONTAINER" \
@@ -443,6 +457,59 @@ if [[ "$SCENARIO" == stubborn || "$SCENARIO" == separate-session ]]; then
     printf '%s\n' "$RUN_ID-$PRODUCER_ATTEMPT" > "$FIXTURE/image/agent"
     INSTALL_TOKEN="$SILO_TEST_SECRET"
     DOCKER_RESOURCES_ACTIVE=true
+fi
+if [[ "$SCENARIO" == publish-* ]]; then
+    PAYLOAD="$FIXTURE/payload"
+    INSTALL_TOKEN="$SILO_TEST_SECRET"
+    stop_ticks=0
+    sleep() {
+        # Accelerate the 450 grace polls, leaving the terminal polls real.
+        if [[ "$SCENARIO" == publish-stall || "$SCENARIO" == publish-ignore-term ]] &&
+            [[ "$1:${FUNCNAME[1]}" == 0.1:wait_for_child && -f "$STOP_PUBLISH" &&
+               -z "$CLEANUP_STATUS" && "${ARM64_FIXTURE_REAL_PUBLISH_STOP:-0}" == 0 ]] &&
+            (( stop_ticks < 450 )); then
+            if [[ "$SCENARIO" == publish-ignore-term && "$stop_ticks" == 0 ]]; then
+                for ((tick=0; tick<100; tick++)); do
+                    [[ -f "$FIXTURE/apphost-term" ]] && break
+                    command sleep 0.02
+                done
+                [[ -f "$FIXTURE/apphost-term" ]] || fail "fixture apphost did not receive TERM"
+            fi
+            stop_ticks=$((stop_ticks + 1))
+            if (( stop_ticks == 450 )); then
+                builtin printf '%s\n' "$stop_ticks" > "$FIXTURE/stop-polls"
+                if [[ "$SCENARIO" == publish-ignore-term ]]; then
+                    : > "$FIXTURE/advance-publish"
+                fi
+            fi
+            return
+        fi
+        command sleep "$@"
+    }
+    if [[ "$FIXTURE_FAULT" == publish-interrupt-* ]]; then
+        printf() {
+            builtin printf "$@"
+            if [[ "$1:${2:-}" == -v:PUBLISH_TERMINAL_POLLS ]]; then
+                kill -s "${FIXTURE_FAULT##*-}" "$SCRIPT_PID"
+            fi
+        }
+        python3() {
+            if [[ "${3:-}" == stop-publish ]]; then
+                : > "$FIXTURE/masked-emergency"
+                if [[ "$FIXTURE_FAULT" == publish-interrupt-INT ]]; then
+                    kill -TERM "$SCRIPT_PID"
+                else
+                    kill -INT "$SCRIPT_PID"
+                fi
+            fi
+            command python3 "$@"
+        }
+    fi
+''' + apphost + r'''
+    exit 0
+fi
+if [[ "$FIXTURE_FAULT" == sampler ]]; then
+''' + sampler + r'''
 fi
 mkdir -p "$SILO_ROOT/store-secrets"
 printf '%s\n' "$SILO_TEST_SECRET" > "$SILO_ROOT/store-secrets/root-password"
@@ -452,6 +519,9 @@ fi
 printf 'clean smoke evidence\n' > "$RESULTS/health.json"
 printf 'must never overwrite live samples\n' > "$RESULTS/host-samples.csv"
 python3() {
+    if [[ "$FIXTURE_FAULT" == inventory-known && "$1" == -c && "$2" == *shutil.rmtree* ]]; then
+        cp "$TEMP_ROOT/workload-2-status" "$FIXTURE/known-child-status"
+    fi
     if [[ -f "$FIXTURE/workload-pids" && "$1" == -c && "$2" == *shutil.rmtree* ]]; then
         local pid state
         for pid in $(<"$FIXTURE/workload-pids"); do
@@ -679,6 +749,14 @@ source "$SCRIPT_DIR/lib/trx-evidence.sh"
         self.check_wrapper_cancellation(leader_exits=True, scenario="separate-session", fault="inventory-adoption")
         self.assertTrue((self.root / "inventory-orphan").exists())
 
+    def test_inventory_failure_after_term_still_reaps_known_child(self):
+        self.check_wrapper_cancellation(leader_exits=True, scenario="separate-session", fault="inventory-known")
+        self.assertTrue((self.root / "lost-after-term").exists())
+        self.assertTrue((self.root / "fallback-denied").exists())
+        self.assertEqual((self.root / "known-child-status").read_text(), "1\n")
+        progress = self.upload / "unit-cameraagent-acceptance/progress.log"
+        self.assertIn("child inventory failed during work", progress.read_text())
+
     def check_wrapper_cancellation(self, *, leader_exits=False, scenario="stubborn", fault=""):
         workload_file = self.root / "workload-pids"
         term_seen = self.root / "term-seen"
@@ -879,18 +957,15 @@ source "$SCRIPT_DIR/lib/trx-evidence.sh"
         self.assertTrue(json.loads((self.upload / "cleanup.json").read_text())["cleanupFailed"])
         self.assertTrue(self.first_trx.exists())
 
-    def check_apphost(self, scenario, status, *, term, message="", timeout=7.5):
+    def check_apphost(self, scenario, status, *, term, message="", timeout=7.5, fault=""):
         output_path = self.root / "apphost.log"
-        with output_path.open("w") as output, self.launch(scenario, output) as process:
+        with output_path.open("w") as output, self.launch(scenario, output, fault=fault) as process:
             self.assertEqual(process.wait(timeout=timeout), status, output_path.read_text())
         self.assertEqual((self.root / "apphost-term").exists(), term)
         self.assertIn(message, output_path.read_text())
         result = json.loads((self.upload / "cleanup.json").read_text())
         self.assertEqual(result["exitCode"], status)
-        if scenario != "publish-stall":
-            self.assertEqual(self.cleanup_signals, [])
-        else:
-            self.assertTrue(result["cleanupFailed"])
+        self.assertEqual(self.cleanup_signals, [])
 
     def test_published_apphost_stops_cleanly_after_readiness(self):
         self.check_apphost("publish-ok", 0, term=True)
@@ -905,30 +980,85 @@ source "$SCRIPT_DIR/lib/trx-evidence.sh"
         self.check_apphost("publish-marker-error", 1, term=True, message="stop-publish")
         self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-2").exists())
 
+    def test_publish_marker_stat_failure_stops_live_apphost(self):
+        self.check_apphost("publish-ok", 1, term=True, message="did not stop cleanly", fault="marker-stat")
+        self.assertTrue((self.root / "marker-stat-failed").exists())
+        self.assertIn("publish stop marker could not be checked", (self.upload / "publish-smoke.log").read_text())
+        self.assertFalse((self.runner_temp / "hvo-arm64-artifact-test-2").exists())
+
+    def test_publish_cancellation_skips_marker_stat(self):
+        output_path = self.root / "apphost-cancel.log"
+        with output_path.open("w") as output, self.launch("publish-cancel-marker", output, fault="marker-cancel") as harness:
+            supervisor, started, pid, birth = self.publish_identities(harness, output_path)
+            with owned_pidfd(supervisor, harness.pid, started) as owner, owned_pidfd(pid, supervisor, birth) as leader:
+                self.assertFalse(select.select([leader, owner], [], [], 0)[0])
+                harness.terminate()
+                self.assertEqual(harness.wait(timeout=7.5), 143, output_path.read_text())
+                self.assertTrue(select.select([leader], [], [], 0)[0])
+        self.assertTrue((self.root / "apphost-term").exists())
+        self.assertFalse((self.root / "marker-stat-failed").exists())
+        self.assertEqual(self.cleanup_signals, [])
+        self.assertEqual(json.loads((self.upload / "cleanup.json").read_text())["exitCode"], 143)
+
+    def test_healthy_publish_supervisor_finishes_forced_stop(self):
+        real_ticks = os.environ.get("ARM64_FIXTURE_REAL_PUBLISH_STOP") == "1"
+        self.check_apphost("publish-ignore-term", 1, term=True, message="did not stop cleanly",
+                           timeout=50 if real_ticks else 7.5, fault="publish-clock")
+        if not real_ticks:
+            self.assertEqual((self.root / "stop-polls").read_text(), "450\n")
+        log = (self.upload / "publish-smoke.log").read_text()
+        self.assertIn("CameraAgent Silo storage state silo-ready", log)
+        self.assertNotIn(self.secret, log)
+        inspection = json.loads((self.upload / "container-inspect.json").read_text())
+        self.assertEqual(inspection[0]["Config"]["Env"], ["ASPNETCORE_ENVIRONMENT=Production"])
+        self.assertEqual((self.root / "removed").read_text().splitlines(),
+                         ["container hvo-arm64-artifact-test-2", "container silo", "image agent", "network silo-bridge"])
+        self.assertEqual(json.loads((self.upload / "cleanup.json").read_text()),
+                         {"exitCode": 1, "cleanupFailed": False, "remainingContainers": 0,
+                          "remainingImages": 0, "remainingNetworks": 0})
+
     def test_published_apphost_stalled_supervisor_is_bounded(self):
+        self.check_stalled_apphost()
+
+    def test_publish_emergency_stop_survives_interrupt(self):
+        self.check_stalled_apphost("INT", 130)
+
+    def test_publish_emergency_stop_survives_termination(self):
+        self.check_stalled_apphost("TERM", 143)
+
+    def check_stalled_apphost(self, interrupt=None, status=1):
         real_ticks = os.environ.get("ARM64_FIXTURE_REAL_PUBLISH_STOP") == "1"
         started = time.monotonic()
         output_path = self.root / "apphost-stall.log"
-        with output_path.open("w") as output, self.launch("publish-stall", output) as harness:
+        fault = f"publish-interrupt-{interrupt}" if interrupt else ""
+        with output_path.open("w") as output, self.launch("publish-stall", output, fault=fault) as harness:
             supervisor, started_supervisor, pid, birth = self.publish_identities(harness, output_path)
             with owned_pidfd(supervisor, harness.pid, started_supervisor) as owner, owned_pidfd(pid, supervisor, birth) as leader:
                 self.assertFalse(select.select([owner], [], [], 0)[0])
                 signal.pidfd_send_signal(owner.fileno(), signal.SIGSTOP)
                 (self.root / "apphost-release").touch()
-                self.assertEqual(harness.wait(timeout=50 if real_ticks else 7.5), 1, output_path.read_text())
+                self.assertEqual(harness.wait(timeout=50 if real_ticks else 7.5), status, output_path.read_text())
                 # This check runs before leaving launch(), whose failure
                 # cleanup would otherwise fix a leaked process.
                 self.assertTrue(select.select([leader], [], [], 0)[0], "apphost survived the harness stop")
+                self.assertTrue(select.select([owner], [], [], 0)[0], "supervisor survived emergency cleanup")
             self.reap_fixture_children()
-        self.assertIn("process group did not stop", output_path.read_text())
+        if interrupt:
+            self.assertTrue((self.root / "masked-emergency").exists())
+            phases = (self.upload / "phase-durations.csv").read_text()
+            self.assertIn(f"publish-smoke-interrupted-{interrupt},", phases)
+            self.assertEqual(phases.count("publish-smoke-interrupted-"), 1)
+        else:
+            self.assertIn("process group did not stop", output_path.read_text())
         if real_ticks:
             self.assertGreaterEqual(time.monotonic() - started, 45)
         else:
-            self.assertEqual(len((self.root / "stop-polls").read_text().splitlines()), 450)
+            self.assertEqual((self.root / "stop-polls").read_text(), "450\n")
         self.assertEqual(self.cleanup_signals, [])
         result = json.loads((self.upload / "cleanup.json").read_text())
-        self.assertEqual(result["exitCode"], 1)
+        self.assertEqual(result["exitCode"], status)
         self.assertTrue(result["cleanupFailed"])
+        self.assertIn("published-process-cleanup-failed", (self.upload / "cleanup-errors.txt").read_text())
         self.assertFalse((self.upload / "publish-smoke.log").exists())
         self.assertTrue((self.runner_temp / "hvo-arm64-artifact-test-2").is_dir())
 
@@ -1183,7 +1313,7 @@ fi
 printf '0\n' > "$TEMP_ROOT/host-sampler-status"
 (:) &
 SAMPLER_PID=$!
-trap cleanup EXIT
+trap 'CLEANUP_STATUS=$?; cleanup' EXIT
 trap 'exit 143' TERM
 if [[ "$SCENARIO" == stale ]]; then
     require_clean_docker_inventory
@@ -1244,6 +1374,8 @@ esac
                     self.assertEqual(run.removed, [])
                 else:
                     self.assertTrue(run.evidence["cleanupFailed"])
+                if scenario == "inventory-error":
+                    self.assertEqual(run.errors, ["network-inventory-failed", "network-final-inventory-failed"])
 
     def test_cleanup_errors_survive_when_process_cleanup_blocks_staged_upload(self):
         run = self.run_cleanup("process-cleanup-error")

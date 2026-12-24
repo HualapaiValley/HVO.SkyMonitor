@@ -60,7 +60,8 @@ WATCHDOG_PID=""
 WATCHDOG_START=""
 PUBLISH_START=""
 CANCEL_FD=""
-PUBLISH_STOP_EXPIRED=false
+PUBLISH_TERMINAL_POLLS=""
+CLEANUP_STATUS=""
 STARTING_BACKGROUND_JOB=false
 DEFERRED_SIGNAL=""
 DEFERRED_STATUS=""
@@ -87,6 +88,7 @@ finish_phase() {
 }
 
 interrupt() {
+    [[ -z "$CLEANUP_STATUS" ]] || return 0
     local signal="${DEFERRED_SIGNAL:-$1}" status="${DEFERRED_STATUS:-$2}"
     if [[ "$STARTING_BACKGROUND_JOB" == true ]]; then
         DEFERRED_SIGNAL="$signal" DEFERRED_STATUS="$status"
@@ -139,6 +141,11 @@ child_is_running() {
     read_process_stat "$1" && [[ "${PROCESS_STAT[1]}" == "${2:-$SCRIPT_PID}" &&
         "${PROCESS_STAT[0]}" != Z && "${PROCESS_STAT[0]}" != X &&
         "${PROCESS_STAT[19]}" == "${3:-${PROCESS_STAT[19]}}" ]]
+}
+
+publish_supervisor_stopped() {
+    [[ -n "$PUBLISH_START" ]] && child_is_running "$PUBLISH_PID" "$SCRIPT_PID" "$PUBLISH_START" &&
+        [[ "${PROCESS_STAT[0]}" == T || "${PROCESS_STAT[0]}" == t ]]
 }
 
 check_watchdog() {
@@ -315,9 +322,9 @@ require_clean_docker_inventory() {
 }
 
 cleanup() {
-    local status=$?
     trap '' INT TERM
     trap - EXIT
+    local status="$CLEANUP_STATUS"
     local cleanup_failed=0 evidence_safe=1 processes_stopped=1 remaining_containers=-1 remaining_images=-1 remaining_networks=-1
     local secret file scan_status final_throttle sample_count credential
     local secret_patterns="$TEMP_ROOT/secret-patterns" secret_matches="$TEMP_ROOT/secret-matches"
@@ -337,21 +344,31 @@ cleanup() {
         [[ "${PROCESS_STAT[0]}" == T || "${PROCESS_STAT[0]}" == t ]]; then
         python3 -B "$PROCESS_HELPER" stop-watchdog "$SCRIPT_PID" "$WATCHDOG_PID" "$WATCHDOG_START"
     fi
-    local publish_wait="$PUBLISH_PID"
-    if [[ "$PUBLISH_STOP_EXPIRED" == true ]]; then
+    local publish_wait="$PUBLISH_PID" publish_emergency=false cleanup_polls=40
+    if [[ "$PUBLISH_TERMINAL_POLLS" == 0 && -f "$PUBLISH_STATUS" ]] &&
+        ! child_is_running "$PUBLISH_PID" "$SCRIPT_PID" "$PUBLISH_START"; then
+        # A healthy supervisor may finish as the terminal wait expires.
         publish_wait=""
-    elif [[ -n "$PUBLISH_START" ]] && child_is_running "$PUBLISH_PID" "$SCRIPT_PID" "$PUBLISH_START" &&
-        [[ "${PROCESS_STAT[0]}" == T || "${PROCESS_STAT[0]}" == t ]]; then
-        PUBLISH_STOP_EXPIRED=true
-        python3 -B "$PROCESS_HELPER" stop-publish "$SCRIPT_PID" "$PUBLISH_PID" "$PUBLISH_START" "$PUBLISH_STATUS.pid" 0
+    elif [[ -n "$PUBLISH_TERMINAL_POLLS" ]] || publish_supervisor_stopped; then
+        publish_emergency=true
+        if [[ -n "$PUBLISH_START" ]]; then
+            python3 -B "$PROCESS_HELPER" stop-publish "$SCRIPT_PID" "$PUBLISH_PID" "$PUBLISH_START" "$PUBLISH_STATUS.pid"
+        fi
+        if [[ -n "$PUBLISH_TERMINAL_POLLS" ]]; then
+            if (( PUBLISH_TERMINAL_POLLS )); then
+                wait_for_child "$PUBLISH_TERMINAL_POLLS" false "$PUBLISH_PID" || cleanup_failed=1
+                cleanup_polls=$((cleanup_polls - PUBLISH_TERMINAL_POLLS))
+            fi
+            publish_wait=""
+        fi
     fi
-    wait_for_child 40 false "$WORKLOAD_PID" "$publish_wait" "$SAMPLER_PID" "$CONTAINER_SAMPLER_PID" "$WATCHDOG_PID" || cleanup_failed=1
+    wait_for_child "$cleanup_polls" false "$WORKLOAD_PID" "$publish_wait" "$SAMPLER_PID" "$CONTAINER_SAMPLER_PID" "$WATCHDOG_PID" || cleanup_failed=1
     if [[ -n "$WORKLOAD_PID" && ! -f "$WORKLOAD_STATUS" ]]; then
         printf 'workload-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
         processes_stopped=0
     fi
-    if [[ -n "$PUBLISH_PID" && ( "$PUBLISH_STOP_EXPIRED" == true || ! -f "$PUBLISH_STATUS" ) ]]; then
+    if [[ -n "$PUBLISH_PID" && ( "$publish_emergency" == true || ! -f "$PUBLISH_STATUS" ) ]]; then
         printf 'published-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
         processes_stopped=0
@@ -481,7 +498,7 @@ private_path="$(readlink -m -- "$TEMP_ROOT")"
     fail "upload evidence and private runtime state must use separate directory trees"
 
 mkdir -m 700 "$TEMP_ROOT"
-trap cleanup EXIT
+trap 'CLEANUP_STATUS=$?; cleanup' EXIT
 mkdir -p "$UPLOAD_RESULTS" "$RESULTS" "$AGENT_ROOT/home" "$AGENT_ROOT/identity" "$AGENT_ROOT/provisioning" \
     "$DATA_PROTECTION_ROOT" "$PUBLISH_SMOKE_ROOT/home" \
     "$PUBLISH_SMOKE_ROOT/identity" "$PUBLISH_SMOKE_ROOT/provisioning" "$PUBLISH_SMOKE_ROOT/data-protection"
@@ -774,11 +791,15 @@ grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published
 grep -Fq "$SILO_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not verify its Silo binding"
 : > "$STOP_PUBLISH"
 if ! wait_for_child 450 true "$PUBLISH_PID"; then
-    PUBLISH_STOP_EXPIRED=true
-    if [[ -n "$PUBLISH_START" ]]; then
-        python3 -B "$PROCESS_HELPER" stop-publish "$SCRIPT_PID" "$PUBLISH_PID" "$PUBLISH_START" "$PUBLISH_STATUS.pid" 800
+    if publish_supervisor_stopped; then
+        # Reserve the terminal window for masked emergency cleanup.
+        printf -v PUBLISH_TERMINAL_POLLS '%s' 8
+        fail "published CameraAgent process group did not stop"
     fi
-    fail "published CameraAgent process group did not stop"
+    if ! wait_for_child 10 true "$PUBLISH_PID"; then
+        PUBLISH_TERMINAL_POLLS=0
+        fail "published CameraAgent process group did not stop"
+    fi
 fi
 [[ -f "$PUBLISH_STATUS" ]] || fail "published CameraAgent process group did not stop"
 IFS= read -r publish_exit < "$PUBLISH_STATUS"

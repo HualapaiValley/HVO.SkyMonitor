@@ -33,7 +33,7 @@ def owned_pidfd(pid, parent, started):
         yield identity
 
 
-def emergency_publish_stop(harness, supervisor, started, marker, wait_ms):
+def emergency_publish_stop(harness, supervisor, started, marker):
     # A paused supervisor still owns the apphost. Stop that exact child
     # through its fd, then let the supervisor drain its group and reap it.
     if os.getppid() != harness:
@@ -46,9 +46,6 @@ def emergency_publish_stop(harness, supervisor, started, marker, wait_ms):
                     if select.select([owner], [], [], 0)[0]:
                         return
                     signal.pidfd_send_signal(leader.fileno(), signal.SIGKILL)
-                    stopped = select.poll()
-                    stopped.register(leader, select.POLLIN)
-                    stopped.poll(wait_ms)
             finally:
                 signal.pidfd_send_signal(owner.fileno(), signal.SIGCONT)
     except (OSError, ValueError):
@@ -174,6 +171,7 @@ def supervise(harness, cancel, completion, published_stop, command):
 
     kill_at = stop_by = None
     terminated = set()
+    adopted = set()
     inventory = children
     while True:
         # Preserve the leader, including as a zombie, until we finish using
@@ -192,12 +190,16 @@ def supervise(harness, cancel, completion, published_stop, command):
             # calling the cleanup complete when even the fallback is lost.
             snapshot_known = False
             orphans = set()
-        adopted = set()
+        # A failed snapshot cannot take away a child we already own.
+        # Recheck direct-child ownership before signalling any retained PID.
+        orphans.update(adopted)
+        adopted.clear()
         for pid in orphans:
             try:
                 running = not os.waitpid(pid, os.WNOHANG)[0]
             except ChildProcessError:
                 # A proc snapshot cannot confer ownership.
+                terminated.discard(pid)
                 continue
             if not running:
                 terminated.discard(pid)
@@ -218,7 +220,13 @@ def supervise(harness, cancel, completion, published_stop, command):
                 return status if status >= 0 else 128 - status
 
         stopping = cancelling()
-        stopping_publish = published_stop is not None and published_stop.is_file()
+        stopping_publish = False
+        if not stopping and kill_at is None and published_stop is not None:
+            try:
+                stopping_publish = published_stop.is_file()
+            except OSError:
+                print("ARM64 publish stop marker could not be checked", file=sys.stderr)
+                failed = stopping = True
         now = time.monotonic()
         if kill_at is None and (exited or stopping or stopping_publish):
             if leader is not None:
@@ -245,7 +253,7 @@ def supervise(harness, cancel, completion, published_stop, command):
 def main():
     mode, harness, cancel, *args = sys.argv[1:]
     if mode == "stop-publish":
-        emergency_publish_stop(int(harness), int(cancel), int(args[0]), args[1], int(args[2]))
+        emergency_publish_stop(int(harness), int(cancel), int(args[0]), args[1])
         return 0
     if mode == "stop-watchdog":
         if os.getppid() != int(harness):
