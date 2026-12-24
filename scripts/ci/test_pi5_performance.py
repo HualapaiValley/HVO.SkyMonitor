@@ -1,6 +1,7 @@
 import fcntl
 import io
 import json
+import math
 import os
 import signal
 import shutil
@@ -22,6 +23,7 @@ from pi5_performance import (
 TEST_ID = "01234567-89ab-cdef-0123-456789abcdef"
 TEST_RESULT = f'<UnitTestResult testId="{TEST_ID}" outcome="Passed" duration="00:00:00.2500000" />'
 TEST_DEFINITION = f'<UnitTest id="{TEST_ID}"><TestMethod className="Suite.Measurements" name="Measured" /></UnitTest>'
+CUTOFF_TEST_STARTS = (300.2, math.nextafter(1024.0, math.inf))
 
 
 def trx_document(results, definitions=TEST_DEFINITION):
@@ -348,7 +350,7 @@ else:
         )
 
     @contextmanager
-    def launch(self, mode, setup_seconds=0):
+    def launch(self, mode, setup_seconds=0, *, clock_start=0.0):
         start = time.monotonic() - setup_seconds
         # Only the budget clock advances on a fixture event. Child waits,
         # shutdown grace and the test watchdog continue to use real time.
@@ -359,18 +361,31 @@ from pathlib import Path
 import pi5_performance as pi
 
 mode = os.environ["FIXTURE_MODE"]
-offset = None
+clock_start = float(sys.argv.pop(1))
+real_start = float(sys.argv[sys.argv.index("--job-start") + 1])
+cutoff_elapsed = None
 shutdown_started = Path("shutdown-started")
 def budget_clock():
-    global offset
-    now = time.monotonic()
-    if offset is None and Path("cutoff").exists():
-        cutoff = float(sys.argv[5]) + pi.JOB_SECONDS - pi.JOB_RESERVE_SECONDS
-        offset = max(0, cutoff - now)
+    global cutoff_elapsed
+    elapsed = time.monotonic() - real_start
+    if cutoff_elapsed is None and Path("cutoff").exists():
+        cutoff_elapsed = elapsed
+    if cutoff_elapsed is not None:
+        # Cross the unrounded deadline on the first read while retaining
+        # exactly the cutoff in the millisecond-resolution report.
+        elapsed = pi.JOB_SECONDS - pi.JOB_RESERVE_SECONDS + 1 / 4096 + (elapsed - cutoff_elapsed)
     # Separate the two stop timestamps without waiting for the clock.
     later_signal_offset = 2 if mode == "deadline-then-signal" and shutdown_started.exists() else 0
-    return now + (offset or 0) + later_signal_offset
-pi.Run.clock = staticmethod(budget_clock)
+    return clock_start + elapsed + later_signal_offset
+
+class FixtureRun(pi.Run):
+    clock = staticmethod(budget_clock)
+
+    def __init__(self, report, _job_start):
+        # The CLI validates the real marker. Measurement uses the test origin.
+        super().__init__(report, clock_start)
+
+pi.Run = FixtureRun
 if mode.startswith("launcher-"):
     # Reap the deliberately orphaned fixture child inside this disposable
     # collector process, even on hosts with a non-reaping container init.
@@ -441,7 +456,7 @@ elif mode in ("baseline-failure", "report-failure"):
 sys.exit(pi.main())
 """
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", wrapper, str(self.scratch), str(self.baseline), str(self.report),
+            [sys.executable, "-B", "-c", wrapper, str(clock_start), str(self.scratch), str(self.baseline), str(self.report),
              "--job-start", str(start), "--lock", str(self.lock)],
             cwd=self.root, env={**self.env, "FIXTURE_MODE": mode, "PYTHONPATH": str(self.script.parent)},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -524,27 +539,30 @@ sys.exit(pi.main())
         self.assertEqual(self.baseline.read_bytes(), self.prior)
 
     def test_later_signal_keeps_the_cutoff_time_and_reason_during_cleanup(self):
-        with self.launch("deadline-then-signal") as process:
-            self.wait_for(process, self.root / "trial-ready")
-            (self.root / "cutoff").touch()
-            self.wait_for(process, self.root / "shutdown-started")
-            with self.lock.open("rb") as lock:
-                with self.assertRaises(BlockingIOError):
+        for start in CUTOFF_TEST_STARTS:
+            with self.subTest(start=start):
+                self.create_fixture()
+                with self.launch("deadline-then-signal", clock_start=start) as process:
+                    self.wait_for(process, self.root / "trial-ready")
+                    (self.root / "cutoff").touch()
+                    self.wait_for(process, self.root / "shutdown-started")
+                    with self.lock.open("rb") as lock:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    process.send_signal(signal.SIGINT)
+                    report = self.finish(process, "deadline", 1)
+                self.assert_trials(report, 2)
+                self.assertIn("Controlled stop", report["error"])
+                self.assertEqual(report["stopRequestedSeconds"], self.cutoff)
+                signal_time = float((self.root / "later-signal-time").read_text())
+                self.assertGreaterEqual(signal_time, self.cutoff + 2)
+                self.assertGreaterEqual(report["elapsedSeconds"], signal_time)
+                self.assertLess(report["elapsedSeconds"], JOB_SECONDS)
+                self.assertLess(report["processCleanupSeconds"], 4.5)
+                self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
+                with self.lock.open("rb") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            process.send_signal(signal.SIGINT)
-            report = self.finish(process, "deadline", 1)
-        self.assert_trials(report, 2)
-        self.assertIn("Controlled stop", report["error"])
-        self.assertEqual(report["stopRequestedSeconds"], self.cutoff)
-        signal_time = float((self.root / "later-signal-time").read_text())
-        self.assertGreaterEqual(signal_time, self.cutoff + 2)
-        self.assertGreaterEqual(report["elapsedSeconds"], signal_time)
-        self.assertLess(report["elapsedSeconds"], JOB_SECONDS)
-        self.assertLess(report["processCleanupSeconds"], 4.5)
-        self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
-        with self.lock.open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.assertEqual(self.baseline.read_bytes(), self.prior)
+                self.assertEqual(self.baseline.read_bytes(), self.prior)
 
     def test_setup_and_lock_wait_spend_the_same_budget(self):
         with self.lock.open("wb") as lock:
@@ -585,11 +603,15 @@ sys.exit(pi.main())
                 self.assertEqual(self.baseline.read_bytes(), self.prior)
 
     def test_revision_drift_at_cutoff_preserves_only_verified_trials(self):
-        with self.launch("revision-at-cutoff") as process:
-            report = self.finish(process, "deadline", 1)
-        self.assert_trials(report, 1)
-        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.env["FIXTURE_PREVIOUS"])
-        self.assertEqual(self.baseline.read_bytes(), self.prior)
+        for start in CUTOFF_TEST_STARTS:
+            with self.subTest(start=start):
+                self.create_fixture()
+                with self.launch("revision-at-cutoff", clock_start=start) as process:
+                    report = self.finish(process, "deadline", 1)
+                self.assert_trials(report, 1)
+                self.assertEqual(report["stopRequestedSeconds"], self.cutoff)
+                self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.env["FIXTURE_PREVIOUS"])
+                self.assertEqual(self.baseline.read_bytes(), self.prior)
 
     def test_abnormal_launcher_terminates_group_before_unlocking(self):
         for mode, status, child_exit in (

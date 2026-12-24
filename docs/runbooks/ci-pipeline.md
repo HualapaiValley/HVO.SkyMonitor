@@ -1179,8 +1179,8 @@ identities, the planned case counts, revision,
 current phase, charged time, and the comparison or failure reason for 30 days.
 A controlled cutoff has status `deadline` and records when the stop was
 requested and how much time had elapsed after process cleanup. A handled
-external signal that initiates shutdown records `external_termination`. A
-signal received during shutdown leaves the initiating reason and time in the
+external signal that initiates shutdown records `external_termination`. If
+the cutoff initiated shutdown, a later signal leaves its reason and time in the
 report. The collector stages the updated baseline and complete report before
 its final cancellation and deadline decision. A stop observed by that decision
 leaves the prior baseline in place. Once accepted, the collector finishes
