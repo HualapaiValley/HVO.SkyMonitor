@@ -1,8 +1,9 @@
 """Evaluate the native smoke's one health decision and project bounded evidence."""
 
+from contextlib import closing
 import json
 from pathlib import Path
-import subprocess
+import sqlite3
 import sys
 import time
 
@@ -12,9 +13,15 @@ REQUIRED_CHECKS = (
     "capture-processing", "owner-bootstrap", "silo-storage",
 )
 STATES = ("Healthy", "Degraded", "Unhealthy")
-MAX_RESPONSE_BYTES = 65536
-SAMPLE_INTERVAL_SECONDS = 4
-SAMPLE_COUNT = 3
+# CameraAgent registrations in Program.cs and the shared, catalog and agent services.
+REGISTERED_CHECKS = frozenset(REQUIRED_CHECKS + (
+    "self", "identity-database", "deployment-location", "disk-pressure", "silo-archive",
+    "small-body-ephemeris", "registered-stack", "environmental-acquisition", "orbital-elements",
+    "space-weather", "transient-worker", "capture-admission", "calibration-library", "clock",
+    "operator-notifications",
+))
+BACKLOG_STATES = ("pending", "leased", "retry_wait", "quarantined")
+BACKLOG_LIMIT = 256
 COUNTS = (
     "RowCount", "DeepSkyObjectCount", "DeepSkyOutlineObjectCount", "LaneCount",
     "PendingCount", "PendingBytes", "LeasedCount", "QuarantineCount", "QuarantineBytes",
@@ -27,12 +34,22 @@ REASONS = frozenset((
     "accepting", "completed", "live-cadence-warning", "live-queue-age-pressure",
     "projected-scene-gate-pressure", "required-quarantine", "required-pressure",
     "required-warning", "optional-pressure", "terminal", "retry", "processing-quarantine",
+    "lane-claim-failed", "lane-worker-failed", "ephemeral-worker-failed", "lane-state-unavailable",
+    "startup-initialization-failed", "initializing",
     "processing-missing", "durable-state-unavailable", "reconciliation-failed", "replay-terminal",
     "replay-retry", "active-revision-superseded", "active-storage-policy-mismatch",
     "storage-policy-skipped", "retired-presentation-omissions",
     "silo-ready", "silo-initializing", "silo-store-unavailable", "silo-binding-refused",
     "silo-reconciliation-refused", "silo-publication-spool-full", "silo-staged-evidence-missing",
     "silo-local-io-unavailable", "silo-worker-failed",
+    # SiloStorageWorker relays raw admission, centered-view and publisher outcomes.
+    "silo-raw-admission-failed", "silo-admission-evidence-refused", "silo-admission-publication-pending",
+    "silo-centered-view-unpublishable", "silo-centered-view-publication-failed",
+    "silo-retention-delete-unsettled", "silo.store-unavailable", "silo.store-not-qualified",
+    "silo.manifest-spool-lost", "silo.payload-checksum-rejected", "silo.qualified-version-damaged",
+    "silo.create-only-conflict", "silo.readback-mismatch", "silo.operation-conflict",
+    "silo.binding-mismatch", "silo.generation-fork",
+    "temporarily-unavailable", "missing", "unverified", "conflict", "policy-expired",
     "Waiting for camera module and processing configuration.",
     "Owner bootstrap requires operator attention.",
     "Fixture celestial catalog snapshot is installed; production data is not active.",
@@ -41,8 +58,16 @@ REASONS = frozenset((
     "Raw ingress has not completed initialization.",
     "Raw ingress cannot safely accept captures.",
     "Capture lanes have not completed initialization.",
+    "Capture lanes have optional or warning-level pressure.",
+    "A required capture lane cannot safely accept work.",
     "Capture processing has retryable graph work.",
     "Capture processing has a required terminal graph outcome.",
+    "Silo physical capacity could not be measured.",
+    "Recent retained evidence requires verification or recovery.",
+    "Capture admission durable state is unavailable.",
+    "The active calibration bundle failed integrity validation.",
+    "The active calibration bundle is not completely published.",
+    "Calibration library durable state is unavailable.",
 ))
 
 
@@ -52,11 +77,16 @@ def describe(name, check):
     if not isinstance(data, dict):
         data = {}
     reason = data.get("Reason")
+    description = check.get("description")
     codes = reason.split(";") if isinstance(reason, str) else []
     if codes and all(code in REASONS for code in codes):
         reason = ";".join(dict.fromkeys(codes))
-    elif isinstance(check.get("description"), str) and check["description"] in REASONS:
-        reason = check["description"]
+    elif isinstance(description, str) and description in REASONS:
+        reason = description
+    elif name == "disk-pressure" and isinstance(description, str) and description.startswith(
+        "Silo is holding capture admission for disk pressure ("
+    ):
+        reason = "Silo is holding capture admission for disk pressure."
     elif check.get("error") is not None:
         reason = "Health check failed."
     else:
@@ -106,9 +136,12 @@ def observe(body, read_exit, elapsed_seconds):
             failures.append(row)
 
     # The original check rejected any Unhealthy entry, even outside the required set.
-    unhealthy_count = sum(check["status"] == "Unhealthy" for check in checks)
+    unhealthy = [check for check in checks if check["status"] == "Unhealthy"]
+    named_unhealthy = [describe(check["name"], check) for check in unhealthy if check["name"] in REGISTERED_CHECKS]
     result.update(response="valid", requiredChecks=required, requiredFailures=failures,
-                  unhealthyCheckCount=unhealthy_count, passed=read_exit == 0 and not failures and unhealthy_count == 0)
+                  unhealthyCheckCount=len(unhealthy), unhealthyChecks=named_unhealthy,
+                  unknownUnhealthyCheckCount=len(unhealthy) - len(named_unhealthy),
+                  passed=read_exit == 0 and not failures and not unhealthy)
     return result
 
 
@@ -121,35 +154,43 @@ def uptime():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
-def sample(container, origin, stop_file, output):
-    for index in range(SAMPLE_COUNT):
-        time.sleep(max(0, origin + index * SAMPLE_INTERVAL_SECONDS - uptime()))
-        if stop_file.exists():
-            return
-        sampled_at = uptime()
-        try:
-            response = subprocess.run(
-                ["docker", "exec", container, "curl", "--fail-with-body", "--silent",
-                 "--connect-timeout", "1", "--max-time", "2", "--max-filesize", str(MAX_RESPONSE_BYTES),
-                 "http://127.0.0.1:8080/health"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3, check=False,
-            )
-            body, status = response.stdout, response.returncode
-        except subprocess.TimeoutExpired:
-            body, status = b"", 124
-        except OSError:
-            body, status = b"", 125
-        observation = observe(body, status, elapsed(origin, sampled_at))
-        # Flush each completed observation so failure and cancellation keep the evidence so far.
-        with output.open("a") as stream:
-            stream.write(json.dumps(observation, allow_nan=False) + "\n")
+def journal_observation(database, origin, sampled_at, raw_count):
+    """Read only indexed, bounded counts and dates. Never run an application health check."""
+    result = {"elapsedSeconds": elapsed(origin, sampled_at), "visibleRawCaptures": raw_count,
+              "journal": "unavailable"}
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0)) as connection:
+            connection.execute("BEGIN")
+            exposures = connection.execute(
+                "SELECT exposure_started_unix_ms FROM raw_captures WHERE state = 'committed' "
+                "ORDER BY exposure_started_unix_ms DESC, capture_sequence DESC, raw_capture_row_id DESC LIMIT 2"
+            ).fetchall()
+            counts = {state: connection.execute(
+                "SELECT count(*) FROM (SELECT 1 FROM capture_lane_work WHERE state = ? LIMIT ?)",
+                (state, BACKLOG_LIMIT + 1),
+            ).fetchone()[0] for state in BACKLOG_STATES}
+    except sqlite3.Error:
+        return result
+
+    interval = exposures[0][0] - exposures[1][0] if len(exposures) == 2 else None
+    result.update(journal="available", latestExposureIntervalMs=interval,
+                  backlog={state: min(count, BACKLOG_LIMIT) for state, count in counts.items()},
+                  cappedBacklogStates=[state for state, count in counts.items() if count > BACKLOG_LIMIT])
+    return result
 
 
 def main():
     command, *args = sys.argv[1:]
     if command == "sample":
-        container, origin, stop_file, output = args
-        sample(container, float(origin), Path(stop_file), Path(output))
+        database, output, origin, started, raw_count = args
+        started = float(started)
+        try:
+            observation = journal_observation(Path(database), float(origin), started, int(raw_count))
+            with Path(output).open("a") as stream:
+                stream.write(json.dumps(observation) + "\n")
+        finally:
+            # Fit the optional work inside the capture loop's existing two-second wait.
+            time.sleep(max(0, started + 2 - uptime()))
         return 0
 
     body_path, output, read_exit, origin, sampled_at = args

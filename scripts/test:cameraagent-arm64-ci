@@ -49,7 +49,6 @@ readonly EXPECTED_DEPLOYMENT_LOCATION_SHA256="804A0DBBD7E53FE2D1845BE9BE0D677C5D
 
 SAMPLER_PID=""
 CONTAINER_SAMPLER_PID=""
-HEALTH_SAMPLER_PID=""
 PUBLISH_PID=""
 WORKLOAD_PID=""
 WATCHDOG_PID=""
@@ -334,17 +333,6 @@ cleanup() {
     if [[ -n "$CONTAINER_SAMPLER_PID" ]]; then
         kill "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
         wait "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$HEALTH_SAMPLER_PID" ]]; then
-        # The bounded sampler can finish long before cleanup. Only signal a live shell job.
-        if jobs -pr | grep -Fxq -- "$HEALTH_SAMPLER_PID" && ! stop_process_group "$HEALTH_SAMPLER_PID" 3; then
-            printf 'health-sampler-cleanup-failed\n' >> "$CLEANUP_ERRORS"
-            cleanup_failed=1
-            processes_stopped=0
-        fi
-        if (( processes_stopped != 0 )); then
-            wait "$HEALTH_SAMPLER_PID" 2>/dev/null || true
-        fi
     fi
     if [[ -n "$PUBLISH_PID" ]]; then
         if stop_process_group "$PUBLISH_PID" 3; then
@@ -817,16 +805,25 @@ done
 [[ "$(docker inspect --format '{{.Image}}' "$CONTAINER")" == "$IMAGE_ID" ]] || fail "container did not start from the retained image ID"
 docker stats --no-stream --format '{{json .}}' "$CONTAINER" > "$RESULTS/container-stats.json"
 sample_container() {
-    while timeout 30 docker container inspect "$CONTAINER" >/dev/null 2>&1; do
+    local cached_health
+    # Inspect Docker's cached state only. A health request would run product checks and can create ERR logs.
+    while timeout 30 docker container inspect --format \
+        '{{with .State.Health}}{"state":{{json .Status}},"failingStreak":{{.FailingStreak}}}{{else}}null{{end}}' \
+        "$CONTAINER" > "$TEMP_ROOT/container-health-state.json" 2>/dev/null; do
+        IFS= read -r cached_health < "$TEMP_ROOT/container-health-state.json" || cached_health=null
         timeout 30 docker stats --no-stream --format '{{json .}}' "$CONTAINER" |
-            jq -c --arg sampledUtc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '. + {sampledUtc:$sampledUtc}' || true
+            jq -c --arg sampledUtc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --arg cached "$cached_health" '
+                . + {sampledUtc:$sampledUtc,dockerHealth:(
+                    try ($cached | fromjson |
+                        if (.state | IN("healthy", "unhealthy", "starting")) and (.failingStreak | type == "number")
+                        then {state,failingStreak} else null end) catch null)}
+            ' || true
         sleep 5
     done
 }
 start_background CONTAINER_SAMPLER_PID sample_container > "$RESULTS/container-samples.jsonl"
 read -r health_origin _ </proc/uptime
-start_background HEALTH_SAMPLER_PID setsid -- python3 -B "$SMOKE_HEALTH" sample \
-    "$CONTAINER" "$health_origin" "$TEMP_ROOT/stop-health-sampling" "$RESULTS/health-samples.jsonl" 2>/dev/null
+health_started=$SECONDS
 
 run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     -H "X-HVO-Installation-Token: $INSTALL_TOKEN" \
@@ -847,15 +844,32 @@ jq -e --arg sha "$EXPECTED_CATALOG_SHA" --argjson length "$EXPECTED_CATALOG_LENG
     '.agentId == $agentId and .ownerEmail == "owner@arm64-ci.invalid" and .ownerBootstrapState == "owner-temporary-password" and .rawIngressRoot == "/var/lib/hvo/data/agent" and .deploymentLocationId == "hualapai-cameraagent" and .deploymentLocationVersion == 1 and .deploymentLocationSha256 == $deploymentLocationSha and .catalogId == "hyg-v44-production" and .packageVersion == "hyg-v4.4-p4-s3-r1" and .rowCount == 119613 and (.databaseSha256 | ascii_downcase) == $sha and .databaseLength == $length and .schemaVersion == $schema and .preprocessingVersion == $preprocessing and (.configurationSha256 | ascii_downcase) == $configurationSha and (.rigProfileSha256 | length == 64) and (.scheduleSha256 | length == 64)' \
     "$RESULTS/installation-verification.json" >/dev/null || fail "installation verification did not report the canonical deployment location, catalog, and configuration"
 
-deadline=$((SECONDS + 120))
+capture_wait_started=$SECONDS
+deadline=$((capture_wait_started + 120))
 readonly SILO_CATALOG_DATABASE="$AGENT_ROOT/.silo/catalog-index.db"
+readonly RAW_INGRESS_DATABASE="$AGENT_ROOT/journal/raw-ingress.db"
+# Spend only waits the gate would already take. Keep some observations for a slow run.
+readonly -a journal_offsets=(0 4 12 30 50 70 90 110)
+journal_sample=0
 raw_count=0 container_sample_count=0
 while (( SECONDS < deadline )); do
     raw_count="$(sqlite3 -readonly -cmd '.timeout 2000' "$SILO_CATALOG_DATABASE" \
         "SELECT count(*) FROM publications WHERE state='visible' AND group_kind='raw-capture';")"
     container_sample_count="$(wc -l < "$RESULTS/container-samples.jsonl")"
     (( raw_count >= 3 && container_sample_count >= 3 )) && break
-    sleep 2
+    if (( journal_sample < ${#journal_offsets[@]} &&
+          SECONDS - capture_wait_started >= journal_offsets[journal_sample] )); then
+        read -r journal_sample_at _ </proc/uptime
+        # No independent sampler or Docker exec. The existing workload wrapper owns this short read.
+        if ! run_workload timeout --foreground --kill-after=0.1 2 python3 -B "$SMOKE_HEALTH" sample \
+            "$RAW_INGRESS_DATABASE" "$RESULTS/health-samples.jsonl" "$health_origin" "$journal_sample_at" "$raw_count" 2>/dev/null; then
+            printf '{"elapsedSeconds":%d,"visibleRawCaptures":%d,"journal":"sample-interrupted"}\n' \
+                "$((SECONDS - health_started))" "$raw_count" >> "$RESULTS/health-samples.jsonl" || true
+        fi
+        journal_sample=$((journal_sample + 1))
+    else
+        sleep 2
+    fi
 done
 (( raw_count >= 3 )) || fail "bounded VirtualSky smoke produced fewer than three committed raw captures"
 (( container_sample_count >= 3 )) || fail "bounded smoke produced fewer than three container telemetry samples"
@@ -867,8 +881,6 @@ if grep -Fq 'Created camera module ZwoAsi' "$RESULTS/cameraagent.log"; then
     fail "ZWO module was created during VirtualSky smoke"
 fi
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "$CONTAINER")" == healthy ]] || fail "CameraAgent was not healthy before shutdown"
-# Do not wait for the sampler or use it for the pre-shutdown decision.
-: > "$TEMP_ROOT/stop-health-sampling" || true
 read -r health_decision_at _ </proc/uptime
 health_read_exit=0
 run_workload timeout 45 docker exec "$CONTAINER" curl --fail-with-body -sS --connect-timeout 5 --max-time 30 \
@@ -897,7 +909,6 @@ while IFS= read -r -d '' database; do
     [[ "$result" == ok ]] || fail "SQLite quick_check failed for $(basename "$database")"
     printf '%s ok\n' "$(basename "$database")"
 done < <(find "$AGENT_ROOT" -type f -name '*.db' -print0) > "$RESULTS/sqlite-quick-check.txt"
-readonly RAW_INGRESS_DATABASE="$AGENT_ROOT/journal/raw-ingress.db"
 [[ -f "$RAW_INGRESS_DATABASE" ]] || fail "raw-ingress database is missing"
 [[ "$(sqlite3 "$RAW_INGRESS_DATABASE" "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='capture_lane_work';")" == 1 ]] || \
     fail "raw-ingress database has no capture_lane_work table"
