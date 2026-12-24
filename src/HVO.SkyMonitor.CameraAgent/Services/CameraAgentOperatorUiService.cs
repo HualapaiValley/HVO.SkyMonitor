@@ -410,8 +410,9 @@ internal sealed partial class CameraAgentOperatorUiService(
         try
         {
             var summary = await operationsProvider.GetAsync(cancellationToken).ConfigureAwait(false);
+            var canMutate = await IsAuthorizedAsync(CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false);
             var displayName = await ReadDisplayNameAsync(
-                siteProfileStore, _hostOptions.DisplayName, logger, cancellationToken).ConfigureAwait(false);
+                siteProfileStore, _hostOptions.DisplayName, logger, cancellationToken, canMutate).ConfigureAwait(false);
             return OperatorUiResult<CameraAgentOperationsView>.Success(
                 new(summary, displayName));
         }
@@ -433,7 +434,8 @@ internal sealed partial class CameraAgentOperatorUiService(
         ISiteProfileStore? siteProfileStore,
         string? configuredName,
         ILogger logger,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool canMutate = true)
     {
         var configured = string.IsNullOrWhiteSpace(configuredName) ? null : configuredName.Trim();
         if (siteProfileStore is null)
@@ -442,7 +444,10 @@ internal sealed partial class CameraAgentOperatorUiService(
         }
         try
         {
-            return (await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false)).EffectiveCameraName;
+            var profile = canMutate
+                ? await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false)
+                : await siteProfileStore.ReadAsync(cancellationToken).ConfigureAwait(false);
+            return profile.EffectiveCameraName;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

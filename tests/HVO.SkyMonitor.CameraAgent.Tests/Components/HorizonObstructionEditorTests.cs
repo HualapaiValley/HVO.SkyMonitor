@@ -18,6 +18,18 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed class HorizonObstructionEditorTests
 {
     [TestMethod]
+    public void ViewerSeesHorizonStatusWithoutTheCandidateEditor()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        context.Services.AddSingleton(Mock.Of<ICameraAgentNamedRigUiService>());
+        var cut = context.Render<HorizonObstructionEditor>(parameters => parameters
+            .Add(component => component.ActiveRevision, Active()).Add(component => component.SelectionVersion, 1));
+
+        Assert.IsNotNull(cut.Find("#horizon-heading"));
+        Assert.IsEmpty(cut.FindAll("input, textarea, #horizon-preview, #horizon-save"));
+    }
+
+    [TestMethod]
     public void PreviewDoesNotSaveAndEditsInvalidateTheReviewedCandidate()
     {
         var service = new Mock<ICameraAgentNamedRigUiService>();
@@ -26,7 +38,7 @@ public sealed class HorizonObstructionEditorTests
         service.Setup(s => s.PreviewHorizonAsync(active.RevisionId, 1, "installation", 30,
             It.IsAny<IReadOnlyList<HorizonObstructionSample>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<HorizonObstructionPreview>.Success(preview));
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton(service.Object);
         var cut = context.Render<HorizonObstructionEditor>(p => p.Add(c => c.ActiveRevision, active).Add(c => c.SelectionVersion, 1));
         cut.Find("#horizon-installation").Input("installation");
@@ -50,7 +62,7 @@ public sealed class HorizonObstructionEditorTests
             .ReturnsAsync(OperatorUiResult<HorizonObstructionPreview>.Success(preview));
         service.Setup(s => s.SaveHorizonAsync(preview, It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<NamedRigRevision>.Success(active with { RevisionId = "candidate", Rig = active.Rig with { HorizonObstruction = preview.Profile } }));
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton(service.Object);
         string? selected = null;
         var cut = context.Render<HorizonObstructionEditor>(p => p.Add(c => c.ActiveRevision, active)
@@ -76,7 +88,7 @@ public sealed class HorizonObstructionEditorTests
         service.Setup(s => s.PreviewHorizonAsync(It.IsAny<string>(), It.IsAny<long>(), It.IsAny<string>(), It.IsAny<double>(),
             It.IsAny<IReadOnlyList<HorizonObstructionSample>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(OperatorUiResult<HorizonObstructionPreview>.Success(preview));
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton(service.Object);
         var cut = context.Render<HorizonObstructionEditor>(p => p.Add(c => c.ActiveRevision, active).Add(c => c.SelectionVersion, 1));
         cut.Find("#horizon-preview").Click();
@@ -102,7 +114,7 @@ public sealed class HorizonObstructionEditorTests
         var service = new Mock<ICameraAgentNamedRigUiService>();
         service.Setup(s => s.PreviewHorizonAsync(It.IsAny<string>(), It.IsAny<long>(), It.IsAny<string>(), It.IsAny<double>(),
             It.IsAny<IReadOnlyList<HorizonObstructionSample>>(), It.IsAny<CancellationToken>())).Returns(new ValueTask<OperatorUiResult<HorizonObstructionPreview>>(pending.Task));
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton(service.Object);
         var cut = context.Render<HorizonObstructionEditor>(p => p.Add(c => c.ActiveRevision, active).Add(c => c.SelectionVersion, 1));
         await cut.Find("#horizon-samples").InputAsync(new() { Value = "0,20\n20,20" }).ConfigureAwait(false);
@@ -127,7 +139,7 @@ public sealed class HorizonObstructionEditorTests
     [TestMethod]
     public void ActiveHorizonShowsRevalidationWarning()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton(Mock.Of<ICameraAgentNamedRigUiService>());
         var cut = context.Render<HorizonObstructionEditor>(p => p.Add(c => c.ActiveRevision, Active())
             .Add(c => c.Compatibility, "Horizon revalidation required. Detection is quarantined."));

@@ -4,7 +4,9 @@ using System.Security.Claims;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
@@ -98,7 +100,8 @@ internal sealed class CameraAgentScheduleUiService(
     CameraAgentOperatorTelemetry telemetry,
     TimeProvider timeProvider,
     ILogger<CameraAgentScheduleUiService> logger,
-    IProcessingGraphOperations graphs) : ICameraAgentScheduleUiService
+    IProcessingGraphOperations graphs,
+    OidcSettings? oidcSettings = null) : ICameraAgentScheduleUiService
 {
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
     {
@@ -111,16 +114,20 @@ internal sealed class CameraAgentScheduleUiService(
     public async ValueTask<OperatorUiResult<CaptureScheduleOperatorState>> GetAsync(
         CancellationToken cancellationToken)
     {
-        if (!await IsAuthorizedAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false))
+        var principal = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false);
+        if (principal is null)
         {
             return Denied<CaptureScheduleOperatorState>();
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CaptureScheduleOperatorState>("The capture schedule has not started yet.");
+            }
             return OperatorUiResult<CaptureScheduleOperatorState>.Success(
                 CameraAgentScheduleOperatorProjection.Sanitize(
-                    await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false)));
+                    await GetOperatorStateAsync(principal, cancellationToken).ConfigureAwait(false)));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -141,14 +148,18 @@ internal sealed class CameraAgentScheduleUiService(
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(nightCount, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(nightCount, CameraAgentScheduleCalendarProjection.MaximumNights);
-        if (!await IsAuthorizedAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false))
+        var principal = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false);
+        if (principal is null)
         {
             return Denied<CameraAgentScheduleCalendar>();
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
-            var state = await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CameraAgentScheduleCalendar>("The capture schedule has not started yet.");
+            }
+            var state = await GetOperatorStateAsync(principal, cancellationToken).ConfigureAwait(false);
             var current = runtime.Snapshot ?? throw new InvalidOperationException("Capture schedule runtime is not initialized.");
             var now = timeProvider.GetUtcNow().ToUniversalTime();
             var observer = current.Configuration.ResolveObservatory(now);
@@ -277,15 +288,19 @@ internal sealed class CameraAgentScheduleUiService(
     public async ValueTask<OperatorUiResult<CameraAgentPipelineOperatorState>> GetPipelineAsync(
         CancellationToken cancellationToken)
     {
-        if (!await IsAuthorizedAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false))
+        var principal = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false);
+        if (principal is null)
         {
             return Denied<CameraAgentPipelineOperatorState>();
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CameraAgentPipelineOperatorState>("The capture schedule has not started yet.");
+            }
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
-            var state = await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
+            var state = await GetOperatorStateAsync(principal, cancellationToken).ConfigureAwait(false);
             return OperatorUiResult<CameraAgentPipelineOperatorState>.Success(
                 CameraAgentPipelineOperatorProjection.CreateState(state, current.Configuration, pipelineFactory, graphs));
         }
@@ -355,7 +370,10 @@ internal sealed class CameraAgentScheduleUiService(
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<T>("The capture schedule has not started yet.");
+            }
             var basis = await store.GetRevisionAsync(basisRevisionId, cancellationToken).ConfigureAwait(false);
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(
                 ParseProfile(profileJson),
@@ -456,6 +474,26 @@ internal sealed class CameraAgentScheduleUiService(
         }
     }
 
+    private Task<CaptureScheduleOperatorState> GetOperatorStateAsync(
+        ClaimsPrincipal principal, CancellationToken cancellationToken)
+        => oidcSettings is not null && CameraAgentOidcAuthentication.IsViewer(principal, oidcSettings)
+            ? runtime.ReadOperatorStateAsync(cancellationToken)
+            : runtime.GetOperatorStateAsync(cancellationToken);
+
+    private async Task<bool> EnsureReadInitializedAsync(CancellationToken cancellationToken)
+    {
+        if (runtime.Snapshot is not null)
+        {
+            return true;
+        }
+        if (!await IsAuthorizedAsync(CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false))
+        {
+            return false;
+        }
+        await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     private async Task EnsureInitializedAsync(CancellationToken cancellationToken)
     {
         if (runtime.Snapshot is null)
@@ -493,7 +531,10 @@ internal sealed class CameraAgentScheduleUiService(
         }
         try
         {
-            await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+            if (!await EnsureReadInitializedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Unavailable<CameraAgentPipelineProfilePreview>("The capture schedule has not started yet.");
+            }
             var basis = await store.GetRevisionAsync(basisRevisionId, cancellationToken).ConfigureAwait(false);
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(
                 ParseProfile(profileJson), basis.Profile);

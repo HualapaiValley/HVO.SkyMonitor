@@ -35,6 +35,19 @@ public sealed class ObservatoryLocationPageTests
     private static readonly string[] FixturePillTexts = ["Lyra", "Orion, not in the image at this instant"];
 
     [TestMethod]
+    public void ViewerSeesSiteWithoutSettingsPathOrProfileEditor()
+    {
+        using var context = CreateContext(canMutate: false);
+        context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(SkyMapTestData.Result(Instant), manual: ManualState()));
+        var cut = context.Render<ObservatoryLocationPage>();
+
+        cut.WaitForElement("#site-profile-heading");
+        Assert.DoesNotContain(SettingsPath, cut.Markup);
+        Assert.DoesNotContain(OwnerEmail, cut.Markup);
+        Assert.IsEmpty(cut.FindAll($"#{ObservatoryLocationPage.ProfileTriggerId}, #site-current-sky-refresh, dialog"));
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task DisposedDuringInventoryDoesNotResolveSettingsOrNavigate(bool unauthorized)
@@ -901,9 +914,16 @@ public sealed class ObservatoryLocationPageTests
     }
 
     [TestMethod]
-    public void Render_History_NamesTheAccountThatActedAndNeverItsIdentifier()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Render_History_ReservesAccountNamesForAdministrators(bool canMutate)
     {
-        using var context = CreateContext();
+        using var context = CreateContext(canMutate: canMutate);
+        var site = SiteView();
+        if (!canMutate)
+        {
+            site = site with { ActorNames = new Dictionary<string, string>(StringComparer.Ordinal), OwnerLoginEmail = null };
+        }
         context.Services.AddSingleton<ICameraAgentSkyMapUiService>(new SiteUiService(
             SkyMapTestData.Result(Instant),
             manual: ManualState(
@@ -914,16 +934,22 @@ public sealed class ObservatoryLocationPageTests
                         2, Instant, OwnerId, "moved", "key-2", 3, 31.5, -110.25, 1400, "America/Phoenix"),
                     new ManualDeploymentLocationAuditEntry(
                         1, Instant.AddDays(-2), "a-deleted-account", null, "key-1", 2, 30, -110, 1200, "UTC")
-                ])));
+                ]),
+            site: site));
 
         var cut = context.Render<ObservatoryLocationPage>();
 
         var rows = cut.FindAll("section[aria-labelledby='site-history-heading'] tbody tr");
         Assert.HasCount(2, rows);
-        Assert.Contains(OwnerEmail, rows[0].TextContent, StringComparison.Ordinal);
+        Assert.AreEqual(canMutate ? OwnerEmail : "Name withheld", rows[0].Children[1].TextContent.Trim());
+        Assert.AreEqual(canMutate ? "Unrecognized account" : "Name withheld", rows[1].Children[1].TextContent.Trim());
         Assert.Contains("31.500000° N, 110.250000° W / 1,400 m", rows[0].TextContent, StringComparison.Ordinal);
-        Assert.Contains("Unrecognized account", rows[1].TextContent, StringComparison.Ordinal);
         Assert.Contains("Not recorded", rows[1].TextContent, StringComparison.Ordinal);
+        if (!canMutate)
+        {
+            Assert.DoesNotContain(OwnerEmail, cut.Markup, StringComparison.Ordinal);
+            Assert.DoesNotContain("Unrecognized account", cut.Markup, StringComparison.Ordinal);
+        }
         Assert.DoesNotContain("a-deleted-account", cut.Markup, StringComparison.Ordinal);
         Assert.DoesNotContain(OwnerId, cut.Markup, StringComparison.Ordinal);
     }
@@ -1546,9 +1572,9 @@ public sealed class ObservatoryLocationPageTests
         Assert.HasCount(1, cut.FindAll("#satellite-planner-heading"));
     }
 
-    private static BunitContext CreateContext(OperatorUiResultKind? rigFailure = null)
+    private static BunitContext CreateContext(OperatorUiResultKind? rigFailure = null, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.ComponentFactories.AddStub<MeteorShowerCard>();
         context.ComponentFactories.AddStub<SmallBodyCard>();
         context.JSInterop.Mode = JSRuntimeMode.Loose;

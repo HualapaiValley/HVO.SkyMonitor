@@ -18,6 +18,7 @@ internal sealed class CameraAgentOidcAuthorizationHandler(OidcSettings settings,
             return Task.CompletedTask;
 
         var admin = CameraAgentOidcAuthentication.IsAdmin(user, settings);
+        var viewer = browser && CameraAgentOidcAuthentication.IsViewer(user, settings);
         var authorizedCredential = false;
         foreach (var requirement in context.PendingRequirements.OfType<CredentialRequirement>().ToArray())
         {
@@ -27,7 +28,8 @@ internal sealed class CameraAgentOidcAuthorizationHandler(OidcSettings settings,
                 ApiKeyAccessLevel.ReadWrite => "hvo:sky:write",
                 _ => null
             };
-            if (browser && admin || bearer && scope is not null &&
+            if ((browser && admin) || (viewer && requirement == CredentialRequirement.ReadAccess) ||
+                bearer && scope is not null &&
                 (admin || CameraAgentOidcAuthentication.HasScope(user, scope)))
             {
                 context.Succeed(requirement);

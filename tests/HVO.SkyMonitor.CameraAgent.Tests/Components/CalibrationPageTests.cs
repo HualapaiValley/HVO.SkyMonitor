@@ -24,6 +24,16 @@ public sealed class CalibrationPageTests
     ];
 
     [TestMethod]
+    public void ViewerCanReadCalibrationWithoutAcquisition()
+    {
+        using var context = CreateContext(new CalibrationUiService(Status()), canMutate: false);
+
+        var cut = context.Render<CalibrationPage>();
+        cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "Reference library", StringComparison.Ordinal));
+        Assert.IsEmpty(cut.FindAll("#start-calibration-acquisition, #cancel-calibration-acquisition"));
+    }
+
+    [TestMethod]
     public void Render_ShowsStatusAcquisitionAndLibrary()
     {
         using var context = CreateContext(new CalibrationUiService(Status()));
@@ -360,9 +370,9 @@ public sealed class CalibrationPageTests
         Assert.AreEqual(("bundle-older", 7L, "flat was taken with the dome lit"), service.Rollback);
     }
 
-    private static BunitContext CreateContext(ICameraAgentCalibrationUiService service)
+    private static BunitContext CreateContext(ICameraAgentCalibrationUiService service, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         var module = context.JSInterop.SetupModule("./Components/Pages/CalibrationPage.razor.js");
         module.SetupVoid("showModal", _ => true).SetVoidResult();
         module.SetupVoid("focusById", _ => true).SetVoidResult();

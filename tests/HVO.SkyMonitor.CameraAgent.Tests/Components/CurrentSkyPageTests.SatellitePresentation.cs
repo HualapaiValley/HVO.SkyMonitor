@@ -14,7 +14,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("predicted-satellites")]
     public void SatellitePresentationRecognizesBothRetainedLayerNamesWithoutInventingMissingSourceFacts(string kind)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js")
             .Setup<string>("bindLayerToggles", _ => true).SetResult("valid");
@@ -38,7 +38,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void SatellitePresentationUsesTheContributorsShutterAndCalibrationForPartialAndEmptyPredictions()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var reference = CenteredExposure(103, OperatorUiTestData.Now.AddSeconds(-30));
         var other = CenteredExposure(105, OperatorUiTestData.Now.AddSeconds(-10));
@@ -107,7 +107,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("centered.satellite-exposure-mismatch", "prediction interval differs from the retained shutter interval")]
     public void SatellitePresentationExplainsWhyTheContributorOverlayIsIncompatible(string reason, string message)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var reference = CenteredExposure(103, OperatorUiTestData.Now.AddSeconds(-30));
         var other = CenteredExposure(105, OperatorUiTestData.Now.AddSeconds(-10));
@@ -131,7 +131,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("OtherCapture")]
     public void SatellitePresentationDescribesCloudOnlyForTheDisplayedExposure(string source)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var facts = CameraAgentCurrentSkyFactsProjector.Project(OperatorUiTestData.Capture(), ObservingDayCalendar.Utc);
         facts = source switch

@@ -23,6 +23,21 @@ else if (_draft is not { } draft)
         <a href="/operations/pipeline/graphs">Named graphs</a>
     </PageStateNotice>
 }
+else if (!_canEdit)
+{
+    <OperationsPageHeading Eyebrow="Operations / Pipeline" Title="Pipeline builder" HeadingId="page-heading" Description="Read-only graph preview.">
+        <Actions><a href="/operations/pipeline/graphs">Named graphs</a></Actions>
+    </OperationsPageHeading>
+    <section class="ops-panel">
+        <h2>@draft.Name / @draft.Revision</h2>
+        <ul>
+            @foreach (var node in draft.Nodes)
+            {
+                <li>@node.Id · @node.Module.Alias · @(node.Row.Enabled ? "Enabled" : "Disabled")</li>
+            }
+        </ul>
+    </section>
+}
 else
 {
     var canvasLayout = new BuilderCanvasLayout(draft);

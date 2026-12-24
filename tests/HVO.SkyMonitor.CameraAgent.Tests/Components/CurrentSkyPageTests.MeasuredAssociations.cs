@@ -13,7 +13,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task LegacyCurrentSkyReconcilesMeasuredDeepSkyAndExpectedNotDetectedDiagnosticSlots()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
@@ -69,7 +69,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CenteredCurrentSkyGroupsPreSolveMeasuredAssociationsAndExpectedNotDetectedIndependently()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var reference = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-10));
         var compatibility = new PresentationCompatibilityDescriptor(640, 480, new string('B', 64), new string('C', 64));
@@ -113,7 +113,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void CenteredCurrentSkyRendersTruthfulEmptyAndParentInvalidReasons()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var reference = CenteredExposure(105, clock.GetUtcNow().AddSeconds(-10));
         var compatibility = new PresentationCompatibilityDescriptor(640, 480, new string('B', 64), new string('C', 64));

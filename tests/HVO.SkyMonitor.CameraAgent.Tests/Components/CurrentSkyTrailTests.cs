@@ -11,7 +11,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task MeasuredEvidenceRefreshPreservesOptOutWhenLayerIdentityChanges()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         var firstIdentity = new string('D', 64);
@@ -47,7 +47,7 @@ public sealed partial class CurrentSkyPageTests
     [DataRow("Unavailable", "Source mapping is unavailable.")]
     public void MeasuredTrailControlExplainsMissingEvidenceWithoutInventingADetection(string state, string explanation)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentLayeredPresentation>.Success(
@@ -69,7 +69,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task MeasuredTrailsStartOffAndSaveTheShownCompositionIdentity()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         var identity = new string('D', 64);

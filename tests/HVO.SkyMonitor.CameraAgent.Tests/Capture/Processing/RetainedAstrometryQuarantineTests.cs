@@ -164,7 +164,7 @@ public sealed partial class DurableCaptureProcessingTests
             Assert.IsTrue(earlier.MidpointUtc < latest.MidpointUtc);
 
             using var serializedReads = new SemaphoreSlim(1, 1);
-            var context = new BunitContext();
+            var context = OperatorUiTestData.CreateContext();
             await using var contextLifetime = context.ConfigureAwait(false);
             var ui = CurrentSkyPageTests.Configure(context);
             ui.CurrentImageHandler = _ => ValueTask.FromResult(

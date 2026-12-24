@@ -28,6 +28,7 @@ internal static class CameraAgentPipelineOperationsEndpoints
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The authenticated operator boundary returns fixed sanitized failures.")]
     private static async Task<IResult> GetAsync(
+        HttpContext context,
         CaptureScheduleRuntimeCoordinator runtime,
         ICaptureProcessingPipelineFactory pipelineFactory,
         IProcessingGraphOperations graphs,
@@ -36,9 +37,14 @@ internal static class CameraAgentPipelineOperationsEndpoints
     {
         try
         {
-            await EnsureInitializedAsync(runtime, configurationAccessor, cancellationToken).ConfigureAwait(false);
+            if (!await CameraAgentScheduleOperationsEndpoints.EnsureReadInitializedAsync(
+                context, runtime, configurationAccessor, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
-            var state = await runtime.GetOperatorStateAsync(cancellationToken).ConfigureAwait(false);
+            var state = await CameraAgentScheduleOperationsEndpoints.GetOperatorStateAsync(
+                context, runtime, cancellationToken).ConfigureAwait(false);
             return Results.Ok(CameraAgentPipelineOperatorProjection.CreateState(
                 state, current.Configuration, pipelineFactory, graphs));
         }
@@ -58,6 +64,7 @@ internal static class CameraAgentPipelineOperationsEndpoints
         Justification = "The authenticated preview boundary returns only allowlisted validation details.")]
     private static async Task<IResult> PreviewAsync(
         [FromBody] PipelinePreviewRequest request,
+        HttpContext context,
         CaptureScheduleRuntimeCoordinator runtime,
         SqliteCaptureScheduleStore store,
         ICaptureProcessingPipelineFactory pipelineFactory,
@@ -71,7 +78,11 @@ internal static class CameraAgentPipelineOperationsEndpoints
         var outcome = "failed";
         try
         {
-            await EnsureInitializedAsync(runtime, configurationAccessor, cancellationToken).ConfigureAwait(false);
+            if (!await CameraAgentScheduleOperationsEndpoints.EnsureReadInitializedAsync(
+                context, runtime, configurationAccessor, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
             var basis = await store.GetRevisionAsync(request.BasisRevisionId, cancellationToken).ConfigureAwait(false);
             var profile = CameraAgentScheduleOperatorProjection.RestoreOpaqueOptions(request.Profile, basis.Profile);
             var current = runtime.Snapshot ?? throw new InvalidOperationException("The pipeline runtime is unavailable.");
@@ -111,18 +122,6 @@ internal static class CameraAgentPipelineOperationsEndpoints
             timer.Stop();
             activity?.SetTag("outcome", outcome);
             telemetry.RecordPlanPreview(timer.Elapsed, outcome);
-        }
-    }
-
-    private static async Task EnsureInitializedAsync(
-        CaptureScheduleRuntimeCoordinator runtime,
-        ICameraAgentConfigurationAccessor configurationAccessor,
-        CancellationToken cancellationToken)
-    {
-        if (runtime.Snapshot is null)
-        {
-            var configuration = await configurationAccessor.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
-            _ = await runtime.InitializeAsync(configuration, cancellationToken).ConfigureAwait(false);
         }
     }
 

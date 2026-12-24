@@ -17,7 +17,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [DataRow("labelColor", "#ffffff00")]
     public void SceneStyleInvalidFormCannotSaveEvenAfterPreview(string key, string value)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, SceneStylePresentation.StepAlias, "{ \"future\":[1e+02] }");
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("#node-options-0-pointGlyph").Change("Crosshair");
@@ -33,7 +33,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void SceneStyleUnchangedAndRestoredEditorPreservesExactJson()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string json = "{ \"LabelFont\":\"MonoBold\", \"future\":[1e+02] }";
         var service = Configure(context, SceneStylePresentation.StepAlias, json);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -48,7 +48,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
     [TestMethod]
     public void SceneStyleDeniedSavePreservesSourceAndCannotActivate()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         const string source = "{ \"future\":[1e+02] }";
         var service = Configure(context, SceneStylePresentation.StepAlias, source);
         service.Create = _ => OperatorUiResult<ProcessingGraphRevisionState>.Failure(OperatorUiResultKind.Unauthorized, "Denied");

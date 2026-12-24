@@ -24,6 +24,11 @@ public sealed class FocusPageTests
     private const string Owner = "owner-1";
     private static readonly DateTimeOffset Started = new(2026, 10, 2, 4, 0, 0, TimeSpan.Zero);
     private static readonly string[] ProcedureSteps = ["Choose a field", "Start previews", "Adjust by hand", "Secure & verify"];
+    private static readonly string[] MutationSelectors =
+    [
+        "#focus-start", "#focus-select-region", "#focus-exposure", "#focus-gain",
+        "#focus-sample", "#motor-move", "#motor-in", "#motor-out", "#motor-sweep"
+    ];
     private static readonly string[] HistoryColumns = ["Session", "Best HFD", "Target", "Conditions", "Result"];
     private static readonly string[] ReasonCodes =
     [
@@ -97,6 +102,36 @@ public sealed class FocusPageTests
         Assert.IsEmpty(cut.FindAll(".focus-trend circle"));
         StringAssert.Contains(cut.Find(".focus-simulated legend").TextContent, "not a motor", StringComparison.Ordinal);
         StringAssert.Contains(cut.Find(".focus-fidelity").TextContent, Simulated.Limitation, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public void Render_FocusActionsRequireMutationPolicy(bool canMutate, bool ended)
+    {
+        var sample = Sample(1, 4.2);
+        var session = ended ? Ended(ManualFocusReasonCodes.StoppedByOperator, sample) : Running(sample);
+        var service = new FakeFocusService(Status(session, Images(1)) with
+        {
+            Focuser = new(new(0, 100, 4), new(true, 10, null, false, 12.5))
+        });
+        using var context = CreateContext(service, out _, focuserRegistered: true, canMutate: canMutate);
+        var cut = context.Render<FocusPage>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.HasCount(1, cut.FindAll("#focus-session-status"));
+            Assert.HasCount(1, cut.FindAll("#focus-samples-heading"));
+            Assert.HasCount(1, cut.FindAll("#focus-history-heading"));
+            Assert.HasCount(1, cut.FindAll("#focus-export"));
+            foreach (var selector in MutationSelectors)
+            {
+                Assert.HasCount(canMutate ? 1 : 0, cut.FindAll(selector), selector);
+            }
+            Assert.HasCount(canMutate && ended ? 1 : 0, cut.FindAll("#focus-discard"));
+        });
     }
 
     [TestMethod]
@@ -640,9 +675,10 @@ public sealed class FocusPageTests
 
     private static string Normalize(string text) => string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
-    private static BunitContext CreateContext(FakeFocusService service, out ManualTimeProvider time, bool focuserRegistered = false)
+    private static BunitContext CreateContext(FakeFocusService service, out ManualTimeProvider time,
+        bool focuserRegistered = false, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.SetupModule("./Components/Pages/FocusPage.razor.js").SetupVoid("bindPicker", _ => true).SetVoidResult();
         time = new ManualTimeProvider();
         context.Services.AddSingleton<ICameraAgentFocusUiService>(service);

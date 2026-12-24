@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Bunit;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Modules;
@@ -24,6 +25,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -46,6 +48,62 @@ public sealed class PipelineSummaryPageTests
         Converters = { new JsonStringEnumConverter() }
     };
     private static readonly string[] EdgeStageKeys = ["detector-input", "frame-window", "causal-scan", "persist-candidate", "centered-window", "assess"];
+
+    [TestMethod]
+    public void ViewerCanInspectPipelineWithoutEditActions()
+    {
+        var runId = Guid.NewGuid();
+        using var context = CreateContext(new PipelineScheduleService(CurrentState(), Pipeline(ExplicitPlan())),
+            executions: [ProcessingExecutionPagesTests.Execution(runId, ProcessingGraphExecutionClass.Live, ProcessingGraphExecutionStatus.Completed)],
+            canMutate: false);
+
+        var cut = context.Render<PipelineSummaryPage>();
+        cut.WaitForElement(".ops-pipeline-graph");
+        Assert.IsNotNull(cut.Find("#pipeline-step-title"));
+        Assert.IsEmpty(cut.FindAll("#pipeline-create-draft, #pipeline-step-configure, #pipeline-step-toggle"));
+    }
+
+    [TestMethod]
+    public async Task ReadOnlyScheduleAndPipelineReadsDoNotStartRuntimeAsync()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-readonly-schedule");
+        try
+        {
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            var runtime = provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>();
+            var store = provider.GetRequiredService<SqliteCaptureScheduleStore>();
+            var accessor = new Mock<ICameraAgentConfigurationAccessor>(MockBehavior.Strict);
+            var factory = provider.GetRequiredService<ICaptureProcessingPipelineFactory>();
+            var graphs = provider.GetRequiredService<IProcessingGraphOperations>();
+            var viewer = new ClaimsPrincipal(new ClaimsIdentity([new Claim("roles", "Viewer")], "HvoOidcCookie"));
+            var authentication = new Mock<AuthenticationStateProvider>();
+            authentication.Setup(service => service.GetAuthenticationStateAsync()).ReturnsAsync(new AuthenticationState(viewer));
+            var authorization = new Mock<IAuthorizationService>();
+            authorization.Setup(service => service.AuthorizeAsync(viewer, It.IsAny<object?>(),
+                CameraAgentAuthorizationPolicyNames.OperationsReadV1)).ReturnsAsync(AuthorizationResult.Success());
+            authorization.Setup(service => service.AuthorizeAsync(viewer, It.IsAny<object?>(),
+                CameraAgentAuthorizationPolicyNames.OperationsMutateV1)).ReturnsAsync(AuthorizationResult.Failed());
+            using var requestServices = new ServiceCollection().AddSingleton(authorization.Object).BuildServiceProvider();
+            var http = new DefaultHttpContext { User = viewer, RequestServices = requestServices };
+            using var telemetry = new CameraAgentOperatorTelemetry();
+            var ui = new CameraAgentScheduleUiService(authentication.Object, authorization.Object, runtime, store,
+                accessor.Object, factory, telemetry, TimeProvider.System, NullLogger<CameraAgentScheduleUiService>.Instance, graphs);
+            var token = CancellationToken.None;
+
+            Assert.IsFalse(await CameraAgentScheduleOperationsEndpoints.EnsureReadInitializedAsync(
+                http, runtime, accessor.Object, token).ConfigureAwait(false));
+            Assert.AreEqual(OperatorUiResultKind.Unavailable, (await ui.GetAsync(token).ConfigureAwait(false)).Kind);
+            Assert.AreEqual(OperatorUiResultKind.Unavailable, (await ui.GetPipelineAsync(token).ConfigureAwait(false)).Kind);
+            Assert.AreEqual(OperatorUiResultKind.Unavailable, (await ui.GetCalendarAsync(1, token).ConfigureAwait(false)).Kind);
+            Assert.AreEqual(OperatorUiResultKind.Unavailable, (await ui.PreviewAsync("{}", "missing", 1, token).ConfigureAwait(false)).Kind);
+            Assert.IsNull(runtime.Snapshot);
+            accessor.VerifyNoOtherCalls();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 
     [TestMethod]
     [DataRow(true)]
@@ -1365,9 +1423,10 @@ public sealed class PipelineSummaryPageTests
         ICameraAgentProcessingGraphUiService? graphs = null,
         OperatorUiResult<NamedRigUiCatalog>? rig = null,
         ProcessingGraphExecutionState[]? executions = null,
-        OperatorUiResult<TransientOperationsView>? transients = null)
+        OperatorUiResult<TransientOperationsView>? transients = null,
+        bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentScheduleUiService>(schedule);
         context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(graphs ?? new ProcessingExecutionPagesTests.GraphUiService

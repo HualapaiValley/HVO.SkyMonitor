@@ -9,6 +9,7 @@ namespace HVO.SkyMonitor.CameraAgent.Services;
 
 internal interface IDeviceIdentityStore
 {
+    Task<DeviceIdentity?> ReadAsync(CancellationToken cancellationToken = default);
     Task<DeviceIdentity> GetOrCreateAsync(CancellationToken cancellationToken = default);
 }
 
@@ -29,6 +30,22 @@ internal sealed class DeviceIdentityStore(
     private readonly DeviceProvisioningOptions options = optionsAccessor.Value;
     private readonly SemaphoreSlim mutex = new(1, 1);
     private DeviceIdentity? cached;
+
+    public async Task<DeviceIdentity?> ReadAsync(CancellationToken cancellationToken = default)
+    {
+        await mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var path = options.GetIdentityPath();
+            return cached ?? (File.Exists(path)
+                ? await ReadFileAsync(path, cancellationToken).ConfigureAwait(false)
+                : null);
+        }
+        finally
+        {
+            mutex.Release();
+        }
+    }
 
     public async Task<DeviceIdentity> GetOrCreateAsync(CancellationToken cancellationToken = default)
     {
@@ -52,9 +69,7 @@ internal sealed class DeviceIdentityStore(
             if (File.Exists(path))
             {
                 DeviceStateFilePermissions.RestrictFile(path);
-                await using var stream = File.OpenRead(path);
-                cached = await JsonSerializer.DeserializeAsync<DeviceIdentity>(stream, SerializerOptions, cancellationToken).ConfigureAwait(false)
-                    ?? throw new InvalidOperationException("Device identity file was empty or malformed.");
+                cached = await ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
                 return cached;
             }
 
@@ -79,6 +94,13 @@ internal sealed class DeviceIdentityStore(
         {
             mutex.Release();
         }
+    }
+
+    private static async Task<DeviceIdentity> ReadFileAsync(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = File.OpenRead(path);
+        return await JsonSerializer.DeserializeAsync<DeviceIdentity>(stream, SerializerOptions, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("Device identity file was empty or malformed.");
     }
 
     public void Dispose() => mutex.Dispose();

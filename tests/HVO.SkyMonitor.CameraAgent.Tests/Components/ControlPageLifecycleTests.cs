@@ -14,7 +14,7 @@ public sealed partial class ControlPageTests
     [DataRow(CameraAgentControlPhase.Verifying, "Installer is waiting for a new process and verifying durable continuity.")]
     public void ClaimedLifecycleShowsHeldAdmissionAndItsPhaseWithFreshWorkerLease(CameraAgentControlPhase phase, string detail)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         var receipt = DisplayReceipt(phase);
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(
@@ -36,7 +36,7 @@ public sealed partial class ControlPageTests
     [DataRow("Paused")]
     public void EnabledDrainHasNoUnavailableDescription(string state)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture(state, 7)));
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(new(true, [])));
@@ -50,7 +50,7 @@ public sealed partial class ControlPageTests
     [DataRow(true)]
     public void UnavailableWorkerExplainsDrainAndFreshLeaseClearsTheDescription(bool expired)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         var lifecycle = new CameraAgentControlView(false, [], WorkerLeaseExpired: expired);
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(lifecycle));
@@ -68,7 +68,7 @@ public sealed partial class ControlPageTests
     [DataRow(true)]
     public void QueuedLifecycleExplainsDrainEvenWhenWorkerLeaseExpires(bool expired)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(
             new(!expired, [DisplayReceipt(CameraAgentControlPhase.Queued)], WorkerLeaseExpired: expired)));
@@ -87,7 +87,7 @@ public sealed partial class ControlPageTests
     [DataRow(true)]
     public void PendingStopExplainsDrainEvenWhenWorkerOrRequestAlsoBlocksIt(bool activeRequest)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(new(false,
             activeRequest ? [DisplayReceipt(CameraAgentControlPhase.Restarting)] : [], StopPending: true)));
@@ -103,7 +103,7 @@ public sealed partial class ControlPageTests
     [DataRow("Unavailable")]
     public void IneligibleCaptureExplainsDrainUntilStateBecomesPaused(string state)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture(state, 7)));
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(new(true, [])));
@@ -120,7 +120,7 @@ public sealed partial class ControlPageTests
     [DataRow(true, "Installer lifecycle availability could not be read. Refresh to try again.")]
     public void FailedStateReadExplainsDrainAndRefreshRecovers(bool lifecycleReadFails, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         var unavailable = true;
         operations.OperationsHandler = _ => ValueTask.FromResult(unavailable && !lifecycleReadFails
@@ -144,7 +144,7 @@ public sealed partial class ControlPageTests
     [DataRow(CameraAgentControlPhase.Skipped)]
     public void TerminalReceiptRefreshRemovesActiveProgressAndDrainDescription(CameraAgentControlPhase phase)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture("Paused", 7)));
         var receipt = DisplayReceipt(CameraAgentControlPhase.Draining);
@@ -166,7 +166,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public async Task SubmittingDrainExplainsTemporaryDisableAndFailedSubmissionAllowsRetry()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(new(true, [])));
         var result = new TaskCompletionSource<OperatorUiResult<CameraAgentControlReceipt>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -227,7 +227,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void TerminalReceiptRefreshReadsAdmissionAfterPublicationRatherThanKeepingEarlierRunningState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         var state = "Running";
         operations.OperationsHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture(state, 7)));
@@ -249,7 +249,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void DrainRequiresRegisteredInstallerAndConfirmedReason_OpeningAndCancellingDoNotMutate()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(new(true, [])));
         var cut = context.Render<ControlPage>();
@@ -266,7 +266,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void DrainSubmitsTrimmedReasonAndVersion_ThenShowsPendingInstallerProgress()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         CameraAgentControlReceipt? receipt = null;
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(new(true,
@@ -301,7 +301,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void DrainIsDisabledWithoutContractAndPauseRemainsAvailable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var cut = context.Render<ControlPage>();
         cut.WaitForAssertion(() =>
@@ -315,7 +315,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void ExpiredWorkerWithQueuedRequestOffersCancellationAndOrdinaryResume()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture("Paused", 7)));
         var request = new CameraAgentControlRequest(Guid.NewGuid(), CameraAgentControlKind.Drain, "owner", "maintenance", 7, OperatorUiTestData.Now);
@@ -334,7 +334,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void TerminalCancellationWithArmedStopKeepsResumeDisabledAndExplainsFence()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (operations, system, _) = Configure(context);
         operations.OperationsHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentOperationsView>.Success(WithCapture("Paused", 7)));
         system.LifecycleHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentControlView>.Success(new(false, [], StopPending: true)));
@@ -350,7 +350,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void CancelledLifecycleReceiptShowsTheActorLabelAndSiteTimeNotTheSubjectOrUtcStamp()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         var calendar = HVO.SkyMonitor.CameraAgent.Common.Gallery.ObservingDayCalendar.Create("America/Phoenix");
         context.Services.AddSingleton<HVO.SkyMonitor.CameraAgent.Common.Gallery.IObservingDayCalendarProvider>(
@@ -398,7 +398,7 @@ public sealed partial class ControlPageTests
     [TestMethod]
     public void FailedInstallerReceiptIsVisibleWithItsReasonAndFailureState()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (_, system, _) = Configure(context);
         system.ReceiptsHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<IReadOnlyList<SystemControlReceipt>>.Success(
             [new(OperatorUiTestData.Now, SystemControlReceiptKind.ScheduledRestart, SystemControlActor.Installer,

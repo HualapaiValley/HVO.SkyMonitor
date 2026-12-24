@@ -78,7 +78,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task AstrometryShowsRetainedStatusAndOnlyAcceptedSourceAllowsCalculators(string scenario, string status, bool enabled)
     {
         var evidence = await AstrometryEvidenceAsync(scenario).ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(AstrometryImage(evidence)));
         var reads = 0;
@@ -124,7 +124,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task AstrometryAbsenceMismatchAndDenialFailClosed(string scenario)
     {
         var accepted = await AstrometryEvidenceAsync().ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.AstrometryHandler = (id, _) => scenario switch
         {
@@ -153,7 +153,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task LateAstrometryCannotFollowAChangedCaptureOrImageStage()
     {
         var accepted = await AstrometryEvidenceAsync().ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentRetainedAstrometry>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var first = AstrometryImage(accepted);
@@ -182,7 +182,7 @@ public sealed partial class CurrentSkyPageTests
         var first = AstrometryImage(accepted);
         var current = first;
         var pending = new DeferredAstrometryRead<CameraAgentAstrometryPublicationState>();
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(current));
         service.AstrometryHandler = (id, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentRetainedAstrometry>.Success(
@@ -235,7 +235,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task MeasuredTogglesUseFrozenTypedManifestAndKeepExpectedLayerIndependent()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var measurement = await AstrometryEvidenceAsync().ConfigureAwait(false);
         var structured = WithStructuredBase();
@@ -281,7 +281,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task ArchivedAstrometryUsesSelectedCaptureAndStageAndClearsSensitiveEvidenceOnDenial()
     {
         var accepted = await AstrometryEvidenceAsync().ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var image = AstrometryImage(accepted);
         var archive = new CameraAgentCaptureDetailView(OperatorUiTestData.Capture(accepted.CaptureId) with { ExposureStartedUtc = accepted.Solution!.Assessment.Frame.ExposureStartUtc },
@@ -308,7 +308,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task PendingAssessmentAppearsOnSameCaptureRefreshWithoutReloadingAnAcceptedFit()
     {
         var accepted = await AstrometryEvidenceAsync().ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(AstrometryImage(accepted)));
         var reads = 0;
@@ -333,7 +333,7 @@ public sealed partial class CurrentSkyPageTests
     public async Task OlderStandaloneAstrometryCannotReplaceNewerSameCaptureLayerEvidence(string completion)
     {
         var accepted = await AstrometryEvidenceAsync().ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var image = WithStructuredBase();
         var capture = image.DisplayCapture! with { CaptureId = accepted.CaptureId, ExposureStartedUtc = accepted.Solution!.Assessment.Frame.ExposureStartUtc };
@@ -386,7 +386,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task AStaleLayerAuthorizationDenialClearsTheNewCapturesSensitiveEvidence()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var current = WithStructuredBase();
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(current));
@@ -416,7 +416,7 @@ public sealed partial class CurrentSkyPageTests
     {
         var fit = (await AstrometryEvidenceAsync().ConfigureAwait(false)) with { ArtifactId = Guid.NewGuid() };
         var summary = CameraAgentLatestAstrometry.FromVerified(fit)!;
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var ui = Configure(context);
         context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js")
             .Setup<string>("bindLayerToggles", _ => true).SetResult("valid");

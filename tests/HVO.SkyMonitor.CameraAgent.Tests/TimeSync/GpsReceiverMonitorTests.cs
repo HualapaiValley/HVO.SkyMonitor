@@ -163,7 +163,7 @@ public sealed class GpsReceiverMonitorTests
             Assert.AreEqual(ClockSyncStatus.InTolerance, view.Status);
             Assert.AreEqual(pulseUtc, view.MeasuredUtc);
 
-            using var context = new BunitContext();
+            using var context = OperatorUiTestData.CreateContext();
             HealthPageTests.Configure(context, out _, out _);
             context.Services.AddSingleton<ICameraAgentSystemUiService>(system.Service);
             context.Services.AddSingleton<ICameraAgentTimeSyncUiService>(panel);

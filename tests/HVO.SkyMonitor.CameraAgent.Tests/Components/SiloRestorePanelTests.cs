@@ -23,6 +23,25 @@ public sealed class SiloRestorePanelTests
     public Microsoft.VisualStudio.TestTools.UnitTesting.TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SiloViewerReadsPolicyAndPinsWithoutRestoreOrRetentionCommands(bool canMutate)
+    {
+        using var context = new BunitContext();
+        var retention = new Mock<ICameraAgentSiloRetention>();
+        retention.SetupGet(service => service.Ready).Returns(true);
+        retention.Setup(service => service.ReadSettingsAsync(null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CameraAgentSiloRetentionSettings(new(true, []), [new("test-pin", "member", "artifact", "1")], null));
+        ConfigureSiloUi(context, retention: retention.Object, canMutate: canMutate);
+        var policy = context.Render<SiloRetentionPanel>();
+        policy.WaitForAssertion(() => Assert.Contains("test-pin", policy.Markup));
+        Assert.HasCount(canMutate ? 1 : 0, policy.FindAll("#silo-policy-json"));
+        Assert.HasCount(canMutate ? 1 : 0, policy.FindAll("button[aria-label='Release pin test-pin']"));
+        var restore = context.Render<SiloRestorePanel>(parameters => parameters.Add(component => component.CaptureId, Guid.NewGuid()));
+        Assert.HasCount(canMutate ? 1 : 0, restore.FindAll("#silo-restore-heading"));
+    }
+
+    [TestMethod]
     public async Task InvalidRetentionStateReturnsSanitizedUnavailableResult()
     {
         using var context = new BunitContext();
@@ -315,11 +334,13 @@ public sealed class SiloRestorePanelTests
             tier is null ? null : new("fixture", "bucket", "key", "version", tier, "copy"));
 
     private static void ConfigureSiloUi(BunitContext context, ICameraAgentSiloOperations? operations = null,
-        ICameraAgentSiloRetention? retention = null, ICameraAgentSiloRestore? restore = null)
+        ICameraAgentSiloRetention? retention = null, ICameraAgentSiloRestore? restore = null, bool canMutate = true)
     {
         var auth = context.AddAuthorization();
         auth.SetAuthorized("owner");
-        auth.SetPolicies(CameraAgentAuthorizationPolicyNames.OperationsReadV1, CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
+        auth.SetPolicies(canMutate
+            ? [CameraAgentAuthorizationPolicyNames.OperationsReadV1, CameraAgentAuthorizationPolicyNames.OperationsMutateV1]
+            : [CameraAgentAuthorizationPolicyNames.OperationsReadV1]);
         context.Services.AddScoped(services => new SiloOperatorUiService(
             services.GetRequiredService<AuthenticationStateProvider>(), services.GetRequiredService<IAuthorizationService>(),
             operations ?? Mock.Of<ICameraAgentSiloOperations>(), retention ?? Mock.Of<ICameraAgentSiloRetention>(),

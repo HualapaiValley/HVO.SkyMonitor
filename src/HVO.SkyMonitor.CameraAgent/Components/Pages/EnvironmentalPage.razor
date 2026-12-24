@@ -19,13 +19,15 @@
         <button type="button" id="environment-refresh" class="icon-button" aria-label="Refresh" title="Refresh" disabled="@(_loading || _submitting)" @onclick="LoadAsync">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
         </button>
-        <button type="button" id="@AcquireTriggerId" class="button primary" title="@AcquireUnavailableReason"
-                aria-describedby="@(AcquireUnavailableReason is null ? null : "environment-acquire-reason")"
-                disabled="@(_submitting || AcquireUnavailableReason is not null)" @onclick="OpenAcquireDialog">Acquire now</button>
-        @if (AcquireUnavailableReason is not null)
-        {
-            <span id="environment-acquire-reason" class="visually-hidden">@AcquireUnavailableReason</span>
-        }
+        <OperationsEdit>
+            <button type="button" id="@AcquireTriggerId" class="button primary" title="@AcquireUnavailableReason"
+                    aria-describedby="@(AcquireUnavailableReason is null ? null : "environment-acquire-reason")"
+                    disabled="@(_submitting || AcquireUnavailableReason is not null)" @onclick="OpenAcquireDialog">Acquire now</button>
+            @if (AcquireUnavailableReason is not null)
+            {
+                <span id="environment-acquire-reason" class="visually-hidden">@AcquireUnavailableReason</span>
+            }
+        </OperationsEdit>
     </Actions>
 </OperationsPageHeading>
 

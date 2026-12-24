@@ -522,17 +522,19 @@ public sealed class SqliteCaptureScheduleStore(
 
     internal async Task<CaptureScheduleOperatorStoreState> GetOperatorStateAsync(
         int historyCount,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool readOnly = false)
     {
         if (historyCount is < 1 or > 100)
         {
             throw new ArgumentOutOfRangeException(nameof(historyCount));
         }
-        await _rawCaptureIngress.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        if (!readOnly)
+            await _rawCaptureIngress.InitializeAsync(cancellationToken).ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            using var connection = await OpenAsync(cancellationToken, readOnly).ConfigureAwait(false);
             using var transaction = BeginRead(connection);
             var snapshot = await ReadRequiredSnapshotAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             var history = await ReadHistoryAsync(
@@ -1158,12 +1160,19 @@ public sealed class SqliteCaptureScheduleStore(
         }
     }
 
-    public async Task<IReadOnlyList<CaptureScheduleOverride>> GetActiveOverridesAsync(
+    public Task<IReadOnlyList<CaptureScheduleOverride>> GetActiveOverridesAsync(
         string revisionId,
         DateTimeOffset utc,
         CancellationToken cancellationToken)
+        => GetActiveOverridesAsync(revisionId, utc, readOnly: false, cancellationToken);
+
+    internal async Task<IReadOnlyList<CaptureScheduleOverride>> GetActiveOverridesAsync(
+        string revisionId,
+        DateTimeOffset utc,
+        bool readOnly,
+        CancellationToken cancellationToken)
     {
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenAsync(cancellationToken, readOnly).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT o.override_id, r.schedule_sha256, o.mode, o.start_unix_ms, o.end_unix_ms,
@@ -1883,9 +1892,12 @@ public sealed class SqliteCaptureScheduleStore(
     private DateTimeOffset Now()
         => DateTimeOffset.FromUnixTimeMilliseconds(_timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
 
-    private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
+    private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken, bool readOnly = false)
     {
-        var connection = new SqliteConnection(_connectionString);
+        var connectionString = readOnly
+            ? new SqliteConnectionStringBuilder(_connectionString) { Mode = SqliteOpenMode.ReadOnly }.ToString()
+            : _connectionString;
+        var connection = new SqliteConnection(connectionString);
         await Sqlite.SqliteConnectionConfigurationGate.OpenAndConfigureAsync(
             connection,
             async (configuredConnection, token) =>

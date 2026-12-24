@@ -71,7 +71,7 @@ internal interface ICameraAgentSkyMapUiService
 /// <param name="CurrentSkyRefresh">The Current Sky minimum image refresh in the settings file, or null when this host loads none.</param>
 /// <param name="ActorNames">
 /// The sign-in name of every account that recorded a manual location change, keyed by the account identifier the
-/// audit stores, so history shows who acted without exposing the identifier.
+/// audit stores. Sign-in names are available only to administrators.
 /// </param>
 internal sealed record CameraAgentSiteView(
     SiteProfileState Profile,
@@ -245,7 +245,8 @@ internal sealed class CameraAgentSkyMapUiService(
         Justification = "The UI service logs internal failures and returns fixed sanitized states.")]
     public async ValueTask<OperatorUiResult<CameraAgentSiteView>> GetSiteAsync(CancellationToken cancellationToken)
     {
-        if (!await IsAuthorizedAsync().ConfigureAwait(false))
+        var user = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false);
+        if (user is null)
         {
             return OperatorUiResult<CameraAgentSiteView>.Failure(
                 OperatorUiResultKind.Unauthorized, "Authorization is required.");
@@ -257,12 +258,25 @@ internal sealed class CameraAgentSkyMapUiService(
         }
         try
         {
-            var profile = await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false);
+            var canEdit = (await authorizationService.AuthorizeAsync(
+                user, resource: null, CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false)).Succeeded;
+            var profile = canEdit
+                ? await siteProfileStore.GetAsync(cancellationToken).ConfigureAwait(false)
+                : await siteProfileStore.ReadAsync(cancellationToken).ConfigureAwait(false);
+            if (!canEdit)
+            {
+                profile = profile with { SettingsFilePath = null };
+            }
             var options = hostOptions?.Value ?? new CameraAgentHostOptions();
             var map = options.SiteMap;
             // The non-routable default an installation without an owner email receives is nobody's contact address.
             var ownerEmail = localIdentityOptions?.Value.AdminEmail?.Trim();
-            if (string.Equals(ownerEmail, LocalIdentityOptions.DefaultAdminEmail, StringComparison.OrdinalIgnoreCase))
+            if (!canEdit && !string.IsNullOrWhiteSpace(ownerEmail) &&
+                profile.Profile.OwnerContact?.Contains(ownerEmail, StringComparison.OrdinalIgnoreCase) == true)
+            {
+                profile = profile with { Profile = profile.Profile with { OwnerContact = null } };
+            }
+            if (!canEdit || string.Equals(ownerEmail, LocalIdentityOptions.DefaultAdminEmail, StringComparison.OrdinalIgnoreCase))
             {
                 ownerEmail = null;
             }
@@ -277,8 +291,9 @@ internal sealed class CameraAgentSkyMapUiService(
                 new CameraAgentSiteMapSettings(
                     map.Enabled, map.TileTemplate, map.Attribution, map.AttributionLink, map.Zoom),
                 objectLimit is null ? null : objectLimit with { Version = profile.Version },
-                await ResolveActorNamesAsync(deploymentLocationStore.Manual.History.Select(entry => entry.Actor))
-                    .ConfigureAwait(false),
+                canEdit
+                    ? await ResolveActorNamesAsync(deploymentLocationStore.Manual.History.Select(entry => entry.Actor)).ConfigureAwait(false)
+                    : new Dictionary<string, string>(StringComparer.Ordinal),
                 currentSkyRefresh is null ? null : currentSkyRefresh with { Version = profile.Version }));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

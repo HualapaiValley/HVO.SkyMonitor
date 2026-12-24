@@ -535,7 +535,7 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
             Assert.IsNotNull(detail.Value!.Plan, $"Retained {alias} revision with PlexRegular and deepSkyLabels=false must compile on Graph Revision Details; failure={detail.Value.PlanFailure}");
             Assert.IsNull(detail.Value.PlanFailure);
 
-            using var context = new BunitContext();
+            using var context = OperatorUiTestData.CreateContext();
             context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(service);
             var cut = context.Render<ProcessingGraphDetailPage>(parameters => parameters
                 .Add(static page => page.RevisionId, initial.ActiveRevisionId));

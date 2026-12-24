@@ -750,8 +750,8 @@ public sealed partial class DurableCaptureProcessingTests
         var astrometry = new Mock<ICameraAgentRetainedAstrometryService>();
         astrometry.Setup(service => service.GetAsync(captureId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => retained?.Invoke() ?? new CameraAgentRetainedAstrometry(captureId, "NotRetained", "assessment-not-retained"));
-        var site = new Mock<ISiteProfileStore>();
-        site.Setup(service => service.GetAsync(It.IsAny<CancellationToken>()))
+        var site = new Mock<ISiteProfileStore>(MockBehavior.Strict);
+        site.Setup(service => service.ReadAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => new SiteProfileState("", siteProfile?.Invoke() ?? SiteProfileValues.Empty, null, null, null));
         return new(artifacts.Object, astrometry.Object, deployment ?? Mock.Of<IDeploymentLocationStore>(), site.Object,
             Options.Create(new CameraAgentHostOptions { RawIngressRoot = root, RawIngressReserveBytes = ingressReserve }),

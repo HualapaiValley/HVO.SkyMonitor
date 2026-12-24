@@ -327,10 +327,16 @@ previewed policy. Adding or releasing a pin invalidates the preview. Use the
 artifact ID and revision or the manifest group ID and revision from capture
 detail. Both identify roles owned by this instance.
 
-The same owner controls are available under `/api/v1/operations/silo`. Use a local
-owner API key with read access for inspection and read-write access for changes
-or downloading into the cache. Browser-session mutations require antiforgery
-validation. Keep keys out of URLs and logs.
+The same owner controls are available under `/api/v1/operations/silo`. Retention
+preview and dry-run are non-destructive policy simulations under
+`OperationsReadV1`, available to Read API keys and Viewer browser sessions.
+Restore planning returns exact restore target locators, so
+`POST /api/v1/operations/silo/restore/plan` uses `OperationsMutateV1` along
+with restore batch and file requests. Use a Write (`ReadWrite`) API key or an Admin
+or local site-owner browser session for the restore workflow. Read API keys and
+Viewer browser sessions receive HTTP 403 for restore planning. Browser requests
+under the mutation policy require antiforgery validation. Keep keys out of URLs
+and logs.
 
 | Method and route | Result |
 | --- | --- |

@@ -13,10 +13,16 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 [TestProperty("Area", "Ui")]
 public sealed class TimeSyncPanelTests
 {
+    private static readonly string[] MutationSelectors =
+    [
+        "#time-check", "#time-servers", "#time-servers-save", "#time-servers-default",
+        "fieldset.time-gps", "#time-gps-save"
+    ];
+
     [TestMethod]
     public void Panel_ShowsTheMeasurementFromThisAgentsPointOfView()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<TimeSyncPanel>();
@@ -41,9 +47,34 @@ public sealed class TimeSyncPanelTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Panel_ClockAndReceiverActionsRequireMutationPolicy(bool canMutate)
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate);
+        var service = Configure(context);
+        service.GetHandler = _ => Success(TestTimeSyncUiService.View() with
+        {
+            Receiver = new(true, "/dev/ttyUSB1", 9600, true),
+        });
+        var cut = context.Render<TimeSyncPanel>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.AreEqual("In tolerance", cut.Find("#time-status").TextContent);
+            Assert.HasCount(1, cut.FindAll("#time-gps-heading"));
+            Assert.IsTrue(cut.Find("#time-set-clock").HasAttribute("disabled"));
+            foreach (var selector in MutationSelectors)
+            {
+                Assert.HasCount(canMutate ? 1 : 0, cut.FindAll(selector), selector);
+            }
+        });
+    }
+
+    [TestMethod]
     public void Panel_ListsEachServerInTheLatestCheck()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<TimeSyncPanel>();
@@ -70,7 +101,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_DisablesGpsWithoutRegisteredReaderAndExplainsHostClockOwnership()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<TimeSyncPanel>();
@@ -91,7 +122,7 @@ public sealed class TimeSyncPanelTests
     [DataRow(KernelClockStatus.Unknown, -1d, "Not reported by this host")]
     public void Panel_DescribesTheHostTimeService(KernelClockStatus status, double estimatedMilliseconds, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         TimeSpan? error = estimatedMilliseconds < 0 ? null : TimeSpan.FromMilliseconds(estimatedMilliseconds);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(kernel: new KernelClockState(status, null, error)));
@@ -104,7 +135,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_BeforeTheFirstCheck_SaysNothingWasMeasured()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(ClockSyncStatus.NotMeasured, measured: false));
 
@@ -123,7 +154,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_WhenNoServerAnswered_SaysSo()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(ClockSyncStatus.Unverified) with { Selected = null });
 
@@ -140,7 +171,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_WhenCheckingIsOff_DisablesCheckNowAndSaysWhy()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(ClockSyncStatus.Disabled, measured: false));
 
@@ -158,7 +189,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_WithoutChangeRights_IsReadOnlyAndSaysWhy()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(canChange: false));
 
@@ -182,7 +213,7 @@ public sealed class TimeSyncPanelTests
     [DataRow("overridden", "Another configuration source sets the time servers")]
     public void Panel_WhenTheListCannotBeSavedHere_DisablesTheEditorAndSaysWhy(string scenario, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var setting = new TimeSyncServersSetting(["pool.ntp.org"], true, "version-1", false);
         setting = scenario switch
@@ -209,7 +240,7 @@ public sealed class TimeSyncPanelTests
     [DataRow(3, "3 configured entries are ignored because they are not valid server names or exceed the limit. Saving a list here replaces them.")]
     public void Panel_CountsIgnoredEntriesWithoutRepeatingThem(int ignored, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(ignoredEntries: ignored));
 
@@ -221,7 +252,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_WithTheDefaultList_LeavesTheInputEmptyAndDisablesUseDefault()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(
             setting: new TimeSyncServersSetting(TimeSyncSettings.DefaultServers, true, "version-1", false)));
@@ -242,7 +273,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_WhenEveryConfiguredEntryIsInvalid_SaysNoServerIsQueried()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(
             setting: new TimeSyncServersSetting([], false, "version-1", false), ignoredEntries: 2));
@@ -258,7 +289,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Panel_WhenTheStateCannotBeRead_ShowsTheReasonAndNoControls()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => ValueTask.FromResult(OperatorUiResult<TimeSyncView>.Failure(
             OperatorUiResultKind.Unavailable, "The clock state could not be read."));
@@ -281,7 +312,7 @@ public sealed class TimeSyncPanelTests
     [DataRow(ClockCheckOutcome.RateLimited, "The clock was checked less than 30 s ago, so that result is shown. Check again after 23 Jul 2026 12:00:12 +00:00 (UTC (site time zone unavailable)).")]
     public void CheckNow_ReportsHowItWasAnsweredAndReadsTheClockAgain(ClockCheckOutcome outcome, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CheckHandler = _ => ValueTask.FromResult(OperatorUiResult<TimeSyncCheckView>.Success(new(
             outcome, outcome == ClockCheckOutcome.RateLimited ? OperatorUiTestData.Now.AddSeconds(12) : null)));
@@ -302,7 +333,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void CheckNow_WhenRefused_ShowsTheReasonAsAnAlert()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CheckHandler = _ => ValueTask.FromResult(OperatorUiResult<TimeSyncCheckView>.Failure(
             OperatorUiResultKind.Unavailable, "The clock check could not be run."));
@@ -321,7 +352,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void CheckNow_KeepsWhatTheOperatorTypedWhileTheStoredListIsUnchanged()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var cut = context.Render<TimeSyncPanel>();
         cut.WaitForAssertion(() => cut.Find("#time-servers"));
@@ -339,7 +370,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void SaveServers_SendsTheParsedListAtTheReadVersionAndShowsTheSavedList()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.SaveHandler = (servers, _) =>
         {
@@ -367,7 +398,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void UseDefault_SendsAnEmptyList()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var cut = context.Render<TimeSyncPanel>();
         cut.WaitForAssertion(() => cut.Find("#time-servers-default"));
@@ -389,7 +420,7 @@ public sealed class TimeSyncPanelTests
     [DataRow("a.example A.example", "Each time server can be listed only once.")]
     public void SaveServers_AnInvalidList_IsRefusedWithoutSending(string input, string expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var cut = context.Render<TimeSyncPanel>();
         cut.WaitForAssertion(() => cut.Find("#time-servers"));
@@ -409,7 +440,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void SaveServers_WhenRefused_KeepsTheInputAndShowsWhy()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.SaveHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<TimeSyncServersSetting>.Failure(
             OperatorUiResultKind.Conflict, "The settings file changed since this page was read. Refresh before retrying."));
@@ -432,7 +463,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void Generation_ReadsTheClockAgainOnlyWhenItChanges()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var cut = context.Render<TimeSyncPanel>(parameters => parameters.Add(panel => panel.Generation, 0));
         cut.WaitForAssertion(() => Assert.AreEqual(1, service.Reads));
@@ -446,7 +477,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void GpsPanel_ShowsUnavailableAndSavesSelectedReceiverAtReadVersion()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View() with
         {
@@ -472,7 +503,7 @@ public sealed class TimeSyncPanelTests
     public void GpsPanel_HeadlineUsesTheNetworkRoundWhenPpsUncertaintyCrossesTolerance(
         KernelClockStatus kernel, ClockSyncStatus expected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var now = OperatorUiTestData.Now;
         var settings = TimeSyncSettings.Default with { Gps = new(true, "/dev/ttyUSB1", 9600, true) };
@@ -505,7 +536,7 @@ public sealed class TimeSyncPanelTests
     [DataRow(19200)]
     public void GpsPanel_UnlistedBaudRemainsVisibleUntilTheOperatorChoosesASupportedRate(int rate)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var receiver = new GpsReceiverSettings(true, "/dev/ttyUSB1", rate, false);
         service.GetHandler = _ => Success(TestTimeSyncUiService.View() with { Receiver = receiver });
@@ -527,7 +558,7 @@ public sealed class TimeSyncPanelTests
     [TestMethod]
     public void GpsPanel_RendersFixDiagnosticsWithReadOnlySettings()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var receipt = OperatorUiTestData.Now;
         service.GetHandler = _ => Success(TestTimeSyncUiService.View(canChange: false) with

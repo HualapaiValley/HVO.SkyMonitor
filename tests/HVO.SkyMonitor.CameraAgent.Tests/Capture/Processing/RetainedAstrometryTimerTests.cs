@@ -70,7 +70,7 @@ public sealed partial class DurableCaptureProcessingTests
                 .RunAsync(_ => ValueTask.FromResult(default(CaptureMaintenanceEntry)), token).ConfigureAwait(false);
             Assert.AreEqual(1, reconciled.Quarantined);
 
-            var context = new BunitContext();
+            var context = OperatorUiTestData.CreateContext();
             await using var contextLifetime = context.ConfigureAwait(false);
             context.JSInterop.SetupModule("./Components/Pages/CurrentSkyPage.razor.js")
                 .Setup<string>("bindLayerToggles", _ => true).SetResult("valid");

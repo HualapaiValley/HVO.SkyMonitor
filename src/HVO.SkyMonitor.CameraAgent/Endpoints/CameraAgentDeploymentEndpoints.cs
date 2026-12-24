@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Deployment;
@@ -19,14 +20,14 @@ internal static class CameraAgentDeploymentEndpoints
 {
     internal static IEndpointRouteBuilder MapCameraAgentDeploymentEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        var deployment = endpoints.MapGroup("/api/internal/deployment")
-            .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
+        var deployment = endpoints.MapGroup("/api/internal/deployment");
+        var reads = deployment.MapGroup("").RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
         deployment.MapPost("/session", static () => Results.NotFound()).AllowAnonymous();
-        deployment.MapGet("/antiforgery", GetAntiforgeryToken);
+        reads.MapGet("/antiforgery", GetAntiforgeryToken);
         deployment.MapPost("/identity", GetOrCreateIdentityAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
-        deployment.MapGet("/continuity", GetContinuityAsync);
-        deployment.MapGet("/telemetry", GetTelemetry);
+        reads.MapGet("/continuity", GetContinuityAsync);
+        reads.MapGet("/telemetry", GetTelemetry);
         deployment.MapPost("/measurement/reset", ResetMeasurementWindowAsync)
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
         return endpoints;
@@ -77,6 +78,8 @@ internal static class CameraAgentDeploymentEndpoints
     }
 
     private static async Task<IResult> GetContinuityAsync(
+        HttpContext context,
+        OidcSettings oidcSettings,
         IDeviceIdentityStore identityStore,
         IOptions<CameraAgentHostOptions> options,
         DeploymentContinuityReader continuityReader,
@@ -86,7 +89,14 @@ internal static class CameraAgentDeploymentEndpoints
         long? toCaptureSequence,
         CancellationToken cancellationToken)
     {
-        var identity = await identityStore.GetOrCreateAsync(cancellationToken).ConfigureAwait(false);
+        var viewer = CameraAgentOidcAuthentication.IsViewer(context.User, oidcSettings);
+        var identity = viewer
+            ? await identityStore.ReadAsync(cancellationToken).ConfigureAwait(false)
+            : await identityStore.GetOrCreateAsync(cancellationToken).ConfigureAwait(false);
+        if (identity is null)
+        {
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
         var raw = rawIngressState.Snapshot;
         DurableDeploymentContinuity durable;
         try
@@ -98,19 +108,30 @@ internal static class CameraAgentDeploymentEndpoints
         {
             return Results.BadRequest();
         }
-        var configuration = await configurationLoader.LoadAsync(cancellationToken).ConfigureAwait(false);
-        var configurationPath = Path.GetFullPath(options.Value.ConfigFilePath);
-        await using var configurationStream = File.OpenRead(configurationPath);
-        using var configurationDocument = await JsonDocument.ParseAsync(configurationStream, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-        var configurationSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(configurationDocument.RootElement);
+        CameraRigConfig rig;
+        string configurationSha256;
+        var configurationPath = options.Value.ConfigFilePath;
+        if (viewer)
+        {
+            (rig, configurationSha256) = await FileCameraAgentConfigurationLoader.ReadContinuityConfigurationAsync(
+                configurationPath, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var configuration = await configurationLoader.LoadAsync(cancellationToken).ConfigureAwait(false);
+            rig = configuration.Rig;
+            await using var configurationStream = File.OpenRead(Path.GetFullPath(configurationPath));
+            using var configurationDocument = await JsonDocument.ParseAsync(configurationStream, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            configurationSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(configurationDocument.RootElement);
+        }
         return Results.Ok(new DeploymentContinuityResponse(
             identity.DeviceId,
             options.Value.AgentId,
             raw.PendingCount,
             raw.QuarantineCount,
-            configuration.Rig.ProfileVersion,
-            CameraRigProfileIdentity.ComputeSha256(configuration.Rig),
+            rig.ProfileVersion,
+            CameraRigProfileIdentity.ComputeSha256(rig),
             configurationSha256,
             durable));
     }

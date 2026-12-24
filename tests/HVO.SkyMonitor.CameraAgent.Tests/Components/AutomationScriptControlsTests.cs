@@ -218,15 +218,28 @@ public sealed class AutomationScriptControlsTests
     }
 
     [TestMethod]
-    public async Task RunNowRequiresConfirmationAndLostResponseRetriesTheSameDurableKey()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RunNowRequiresConfirmationAndLostResponseRetriesTheSameDurableKey(bool canMutate)
     {
         using var fixture = new ScriptControlsFixture();
         await fixture.Store.InitializeAsync(default).ConfigureAwait(false);
         var saved = await fixture.Service.SaveAsync(ScriptControlsFixture.Save(), default).ConfigureAwait(false);
+        Assert.IsTrue(saved.IsSuccess);
+        var definition = saved.Value!.State.Definitions.Single();
         var service = new LostResponseService(fixture.Service);
-        using var context = Context(service);
+        using var context = Context(service, canMutate);
         var cut = context.Render<AutomationScriptRunControls>(parameters => parameters
-            .Add(item => item.Definition, saved.Value!.State.Definitions.Single()).Add(item => item.Available, true));
+            .Add(item => item.Definition, definition).Add(item => item.Available, true));
+        var runNow = cut.FindAll("[data-script-action=run-now]");
+        Assert.HasCount(canMutate ? 1 : 0, runNow);
+        if (canMutate) Assert.IsFalse(runNow[0].HasAttribute("disabled"));
+        if (!canMutate)
+        {
+            Assert.IsEmpty(cut.FindAll("[data-script-action]"));
+            Assert.IsEmpty((await fixture.Store.GetStateAsync(default).ConfigureAwait(false)).Runs);
+            return;
+        }
         await cut.Find("[data-script-action=run-now]").ClickAsync(new()).ConfigureAwait(false);
         Assert.IsEmpty((await fixture.Store.GetStateAsync(default).ConfigureAwait(false)).Runs);
         await cut.Find("[data-script-action=cancel]").ClickAsync(new()).ConfigureAwait(false);
@@ -303,9 +316,9 @@ public sealed class AutomationScriptControlsTests
         Assert.IsEmpty((await fixture.Store.GetStateAsync(default).ConfigureAwait(false)).ActiveRuns);
     }
 
-    internal static BunitContext Context(ICameraAgentAutomationUiService service)
+    internal static BunitContext Context(ICameraAgentAutomationUiService service, bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton(service);
         context.Services.AddSingleton<ICameraAgentScheduleUiService>(new SchedulePageTests.ScheduleUiService(SchedulePageTests.State()));

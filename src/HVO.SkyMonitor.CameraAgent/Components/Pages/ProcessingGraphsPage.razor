@@ -18,7 +18,9 @@
     <nav class="graphs-links" aria-label="Pipeline sections">
         <a href="/operations/pipeline">Pipeline</a>
         <a href="/operations/pipeline/executions">Processing executions</a>
-        <a href="/operations/pipeline/graphs/new" class="graphs-links__primary">New draft graph</a>
+        <OperationsEdit>
+            <a href="/operations/pipeline/graphs/new" class="graphs-links__primary">New draft graph</a>
+        </OperationsEdit>
     </nav>
 
     @if (_loading)
@@ -71,23 +73,25 @@
                                 <td>@SiteTime.Format(revision.ActivatedUtc, unavailable: "-")</td>
                                 <td>@SiteTime.Format(revision.RetiredUtc, unavailable: "-")</td>
                                 <td class="revision-actions">
-                                    @if (revision.Lifecycle == ProcessingGraphRevisionLifecycle.Draft)
-                                    {
-                                        <button id="@TriggerId(revision.RevisionId, "validate")" type="button" class="btn btn-sm btn-outline-light" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Validate, revision)">Validate</button>
-                                    }
-                                    @if (revision.Lifecycle == ProcessingGraphRevisionLifecycle.Validated && !isActive)
-                                    {
-                                        <button id="@TriggerId(revision.RevisionId, "activate")" type="button" class="btn btn-sm btn-primary" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Activate, revision)">Review activate</button>
-                                    }
-                                    @if (!isActive && revision.Lifecycle == ProcessingGraphRevisionLifecycle.Validated &&
-                                        (revision.RevisionId == _registry.ConfiguredBasicRevisionId || revision.ActivatedUtc is not null))
-                                    {
-                                        <button id="@TriggerId(revision.RevisionId, "rollback")" type="button" class="btn btn-sm btn-outline-warning" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Rollback, revision)">Review rollback</button>
-                                    }
-                                    @if (!isActive && revision.RevisionId != _registry.ConfiguredBasicRevisionId && revision.Lifecycle is ProcessingGraphRevisionLifecycle.Draft or ProcessingGraphRevisionLifecycle.Validated)
-                                    {
-                                        <button id="@TriggerId(revision.RevisionId, "retire")" type="button" class="btn btn-sm btn-outline-light" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Retire, revision)">Retire</button>
-                                    }
+                                    <OperationsEdit>
+                                        @if (revision.Lifecycle == ProcessingGraphRevisionLifecycle.Draft)
+                                        {
+                                            <button id="@TriggerId(revision.RevisionId, "validate")" type="button" class="btn btn-sm btn-outline-light" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Validate, revision)">Validate</button>
+                                        }
+                                        @if (revision.Lifecycle == ProcessingGraphRevisionLifecycle.Validated && !isActive)
+                                        {
+                                            <button id="@TriggerId(revision.RevisionId, "activate")" type="button" class="btn btn-sm btn-primary" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Activate, revision)">Review activate</button>
+                                        }
+                                        @if (!isActive && revision.Lifecycle == ProcessingGraphRevisionLifecycle.Validated &&
+                                            (revision.RevisionId == _registry.ConfiguredBasicRevisionId || revision.ActivatedUtc is not null))
+                                        {
+                                            <button id="@TriggerId(revision.RevisionId, "rollback")" type="button" class="btn btn-sm btn-outline-warning" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Rollback, revision)">Review rollback</button>
+                                        }
+                                        @if (!isActive && revision.RevisionId != _registry.ConfiguredBasicRevisionId && revision.Lifecycle is ProcessingGraphRevisionLifecycle.Draft or ProcessingGraphRevisionLifecycle.Validated)
+                                        {
+                                            <button id="@TriggerId(revision.RevisionId, "retire")" type="button" class="btn btn-sm btn-outline-light" disabled="@_busy" @onclick="() => BeginAction(GraphAction.Retire, revision)">Retire</button>
+                                        }
+                                    </OperationsEdit>
                                 </td>
                             </tr>
                         }

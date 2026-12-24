@@ -91,7 +91,7 @@ public sealed class TransientSatelliteReviewTests
             StringAssert.Contains(cut.Markup, "expired", StringComparison.Ordinal);
             Assert.IsTrue(cut.FindAll(".layers input")[1].HasAttribute("disabled"));
             Assert.IsFalse(cut.FindAll(".layers input")[0].HasAttribute("disabled"));
-            Assert.HasCount(2, cut.FindAll("fieldset[disabled]"));
+            Assert.HasCount(writePolicy ? 2 : 0, cut.FindAll("fieldset[disabled]"));
         });
     }
 

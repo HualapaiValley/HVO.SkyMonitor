@@ -91,7 +91,7 @@ public sealed class LocalAutomationPeriodicProjectionTests : IDisposable
     public async Task AutomationsPage_RendersTheNewKindInEveryViewAndItsEditor()
     {
         var state = await ProjectedStateAsync().ConfigureAwait(false);
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.Services.AddSingleton<ICameraAgentScheduleUiService>(
             new SchedulePageTests.ScheduleUiService(SchedulePageTests.State()));

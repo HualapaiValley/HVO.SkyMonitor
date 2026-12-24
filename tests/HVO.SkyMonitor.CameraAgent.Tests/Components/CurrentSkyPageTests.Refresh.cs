@@ -73,7 +73,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void FirstLoadCanFinishAfterFiveSecondsWithinItsThirtySecondGrace()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         service.CurrentSkyHandler = async token =>
@@ -95,7 +95,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void FirstLoadStopsAtThirtySecondsAndTheNextPollRecoversAutomatically()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var logger = new RefreshLogger();
         context.Services.AddSingleton<ILogger<CurrentSkyPage>>(logger);
@@ -133,7 +133,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void SteadyStateDeadlineKeepsCaptureStatusAndPollingThenClearsOnRecovery()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var reads = 0;
@@ -163,7 +163,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task ANewerCaptureIsNotShownUntilItsOverlaysAreComplete()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var current = first;
@@ -207,7 +207,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void TheNewestCompleteCaptureWinsOnceTheIntervalHasPassed()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var interval = TimeSpan.FromSeconds(60);
         var first = View(WithStructuredBase()) with { MinimumRefreshInterval = interval };
@@ -249,7 +249,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void AnIntervalOfOnePollPeriodHoldsWhenTimerWakeUpsDrift()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase()) with { MinimumRefreshInterval = TimeSpan.FromSeconds(15) };
         var current = first;
@@ -270,7 +270,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void TheCurrentSkyReadAndTheNextCapturesLayersShareOneDeadline()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var current = first;
@@ -320,7 +320,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task ARefreshThatWaitsForTheDispatcherPastItsDeadlineAppliesNothing()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var current = first;
@@ -358,7 +358,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void OverlaysThatCannotBeReadNowLeaveTheCompleteImageUntilALaterRefresh()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var current = first;
@@ -387,7 +387,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void ACaptureWhoseProcessingEndedWithoutReadableOverlaysStillReplacesTheImage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var current = first;
@@ -411,7 +411,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task ADenialOfTheNextCapturesLayersIsNotDeferredByFullScreen()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context, module => module.Setup<bool>("requestFullScreen", _ => true).SetResult(true));
         var first = View(WithStructuredBase());
         var current = first;
@@ -445,7 +445,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public void ACaptureWhoseOverlaysNeverComeIsShownOnceItsProcessingEnds()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var current = first;
@@ -473,7 +473,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task RememberedLayerChoicesApplyOnTheNextPageLoad()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) => ValueTask.FromResult(
@@ -501,7 +501,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task ExpectedAndMeasuredDeepSkyVisibilityAreIndependentOfStarAnnotations()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) =>
@@ -551,7 +551,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task ALayerChoiceIsRememberedByKind()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.CurrentImageHandler = _ => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentImagePresentation>.Success(WithStructuredBase()));
         service.PresentationHandler = (id, _) => ValueTask.FromResult(

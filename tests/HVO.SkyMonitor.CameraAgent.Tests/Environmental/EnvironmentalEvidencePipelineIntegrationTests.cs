@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Tests.Components;
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
@@ -68,7 +69,7 @@ public sealed partial class EnvironmentalEvidencePipelineIntegrationTests
             Assert.IsTrue(latest.IsSuccess);
             Assert.AreEqual("station-temperature", latest.Value!.Single(item => item.Kind == EnvironmentalObservationKind.AirTemperature).SourceId);
             Assert.AreEqual("ir-temperature", latest.Value!.Single(item => item.Kind == EnvironmentalObservationKind.SkyTemperature).SourceId);
-            using var context = new BunitContext();
+            using var context = OperatorUiTestData.CreateContext();
             context.JSInterop.Mode = JSRuntimeMode.Loose;
             context.Services.AddSingleton<ICameraAgentEnvironmentalUiService>(ui);
             var page = context.Render<EnvironmentalPage>();

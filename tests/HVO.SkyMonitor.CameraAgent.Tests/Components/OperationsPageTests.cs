@@ -18,9 +18,22 @@ public sealed class OperationsPageTests
     private static readonly string[] LoadedFacts = ["Not reported", "Schedule open", "Installed rig"];
 
     [TestMethod]
+    public void ViewerCanReadOperationsWithNoCaptureAction()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        var service = Configure(context);
+        service.OperationsHandler = _ => ValueTask.FromResult(
+            OperatorUiResult<CameraAgentOperationsView>.Success(OperatorUiTestData.Operations()));
+        var cut = context.Render<OperationsPage>();
+
+        cut.WaitForElement(".ops-state-facts");
+        Assert.IsEmpty(cut.FindAll("#capture-action, dialog"));
+    }
+
+    [TestMethod]
     public void LoadingThenLoaded_RendersPrototypeOverviewFromRecordedSources()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentOperationsView>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var service = Configure(context);
@@ -81,7 +94,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void CaptureActivity_ReportsModeSetpointAndAverages()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<OperationsPage>();
@@ -98,7 +111,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void StorageAndLanePressure_RaiseAttentionItem()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.OperationsHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentOperationsView>.Success(
@@ -121,7 +134,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void InitialFailure_RendersSanitizedErrorWithRetry()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.OperationsHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentOperationsView>.Failure(OperatorUiResultKind.Unavailable, "Current operations data is unavailable."));
@@ -142,7 +155,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void PauseConfirmation_PreventsDuplicateSubmitAndAnnouncesToast()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var calls = 0;
@@ -186,7 +199,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void Toast_ClearsAfterItsLifetime()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         Configure(context);
         var time = new ManualTimeProvider(OperatorUiTestData.Now);
@@ -205,7 +218,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void PausedCapture_OffersPrimaryResumeAndMarksDeck()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var current = OperatorUiTestData.Operations();
@@ -238,7 +251,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void FailedRefresh_RetainsLastValidDataAndMarksItStale()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var reads = 0;
@@ -266,7 +279,7 @@ public sealed class OperationsPageTests
     [DoNotParallelize]
     public async Task Disposal_CancelsPendingReadAndAwaitsPollingCleanupAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = Configure(context);
@@ -297,7 +310,7 @@ public sealed class OperationsPageTests
     [DoNotParallelize]
     public async Task DisposalDuringInitialRefresh_DoesNotStartPollingAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var clock = new ManualTimeProvider(OperatorUiTestData.Now);
         var pending = new TaskCompletionSource<OperatorUiResult<CameraAgentOperationsView>>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -335,7 +348,7 @@ public sealed class OperationsPageTests
     [DoNotParallelize]
     public async Task Disposal_CancelsAndAwaitsPendingCommandAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var commandStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -370,7 +383,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void StaleSection_MarksDeckPendingAndRaisesAttention()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var current = OperatorUiTestData.Operations();
         service.OperationsHandler = _ => ValueTask.FromResult(
@@ -394,7 +407,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void UnknownFacts_DoNotAnnounceAllClear()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var current = OperatorUiTestData.Operations();
         service.OperationsHandler = _ => ValueTask.FromResult(
@@ -417,7 +430,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void UnavailableSchedule_DoesNotInventActiveRevisionOrRecentChanges()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         context.Services.AddSingleton<ICameraAgentScheduleUiService>(new UnavailableScheduleUiService());
         var cut = context.Render<OperationsPage>();
@@ -435,14 +448,14 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void RigCatalog_ReportsPendingRestartAndFallsBackWhenUnavailable()
     {
-        using (var context = new BunitContext())
+        using (var context = OperatorUiTestData.CreateContext())
         {
             Configure(context, new OverviewRigUiService { PendingRevisionId = "rig-v2" });
             var cut = context.Render<OperationsPage>();
             cut.WaitForAssertion(() => AssertCard(cut, "/operations/camera", "Installed rig / r1", "Revision r2 pending restart"));
         }
 
-        using (var context = new BunitContext())
+        using (var context = OperatorUiTestData.CreateContext())
         {
             Configure(context, new OverviewRigUiService { Unavailable = true });
             var cut = context.Render<OperationsPage>();
@@ -457,7 +470,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void ActiveConfiguration_IsReadAgainOnceAMinute()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var rig = new OverviewRigUiService();
         context.Services.AddSingleton<ICameraAgentNamedRigUiService>(rig);
@@ -484,7 +497,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void CalibrationActivation_AppearsInRecentChanges()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context, calibration: new CalibrationUiStatus(3, null, null, 2, 0, null, null, null, null,
             new CalibrationLibraryActivationSnapshot("RollbackBundle", "bundle-2", "bundle-1", 3,
                 OperatorUiTestData.Now.AddMinutes(-2), null)));
@@ -503,7 +516,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void LatestLiveRun_LinksToRecordedExecution()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
         var runId = Guid.Parse("55555555-5555-5555-5555-555555555555");
         var run = ProcessingExecutionPagesTests.Execution(runId, ProcessingGraphExecutionClass.Live,
@@ -528,7 +541,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void InitializingCapture_DoesNotOfferPauseOrResume()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.OperationsHandler = _ => ValueTask.FromResult(
             OperatorUiResult<CameraAgentOperationsView>.Success(WithCaptureState(OperatorUiTestData.Operations(), "Initializing")));
@@ -545,7 +558,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void AmbiguousFailure_RetryReusesRandomIdempotencyKeyUntilSuccess()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var keys = new List<string>();
@@ -583,7 +596,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void VersionConflict_RereadsStateAndRequiresANewlyReviewedCommand()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var current = OperatorUiTestData.Operations();
@@ -630,7 +643,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void VersionConflict_ClosesWithoutResendingWhenTheRequestedStateIsAlreadyCurrent()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var current = OperatorUiTestData.Operations();
@@ -664,7 +677,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void AppliedCommand_StopsWhenTheVerificationReadIsDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var applied = false;
@@ -692,7 +705,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public async Task CommandAndRefreshRequests_AreSerializedAndCoalescedAsync()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         var service = Configure(context);
         var active = 0;
@@ -734,7 +747,7 @@ public sealed class OperationsPageTests
     [TestMethod]
     public void NativeDialog_CancelInvokesCloseAndRemovesModal()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         Configure(context);
         var cut = context.Render<OperationsPage>();

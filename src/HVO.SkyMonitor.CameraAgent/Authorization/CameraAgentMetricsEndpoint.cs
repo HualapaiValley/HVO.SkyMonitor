@@ -25,6 +25,7 @@ internal static class CameraAgentMetricsEndpoint
     {
         ArgumentNullException.ThrowIfNull(endpoints);
         var mapped = endpoints.MapPrometheusScrapingEndpoint(Path)
+            .WithMetadata(new HttpMethodMetadata([HttpMethods.Get, HttpMethods.Head]))
             .RequireAuthorization(CameraAgentAuthorizationPolicyNames.OperationsReadV1);
         if (mapped is RouteHandlerBuilder route)
         {

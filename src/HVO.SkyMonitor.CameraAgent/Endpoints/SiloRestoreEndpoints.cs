@@ -10,8 +10,8 @@ internal static class SiloRestoreEndpoints
         var routes = parent.MapGroup("/silo/restore");
         routes.MapPost("/plan", (CameraAgentSiloRestoreRequest request, HttpContext context, IConfiguration configuration,
             CancellationToken cancellationToken) => ExecuteAsync(context, configuration, authorize,
-                async restore => Results.Ok(await restore.PlanAsync(request, cancellationToken).ConfigureAwait(false))))
-            .WithSiloAccess(authorize);
+                async restore => Results.Ok(await restore.PlanAsync(request, cancellationToken).ConfigureAwait(false)), mutation: true))
+            .WithSiloAccess(authorize, mutation: true);
         routes.MapPost("/batch", (CameraAgentSiloRestoreBatch batch, HttpContext context, IConfiguration configuration,
             CancellationToken cancellationToken) => ExecuteAsync(context, configuration, authorize,
                 async restore => Results.Ok(await restore.ExecuteAsync(batch, cancellationToken).ConfigureAwait(false)), mutation: true))

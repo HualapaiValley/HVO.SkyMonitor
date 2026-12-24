@@ -1,6 +1,5 @@
 using System.Security.Claims;
 using Bunit;
-using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
@@ -23,7 +22,9 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed class SmallBodySnapshotPanelTests
 {
     [TestMethod]
-    public async Task VerifiedCatalogShowsHaltAndQuarantineAndOwnerCanResumeThenQueueRefresh()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task VerifiedCatalogShowsHaltAndQuarantineAndOwnerCanResumeThenQueueRefresh(bool canMutate)
     {
         using var directory = new TempDirectory();
         using var snapshots = new SmallBodySnapshotStore(directory.Root);
@@ -60,10 +61,7 @@ public sealed class SmallBodySnapshotPanelTests
         occurrences.Setup(x => x.RunNowAsync(It.IsAny<LocalAutomationRunNowRequest>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new LocalAutomationCommandResult(LocalAutomationCommandStatus.Applied, null, null, automationView));
 
-        using var context = new BunitContext();
-        var auth = context.AddAuthorization();
-        auth.SetAuthorized("owner");
-        auth.SetPolicies(CameraAgentAuthorizationPolicyNames.OperationsMutateV1);
+        using var context = OperatorUiTestData.CreateContext(canMutate);
         context.Services.AddSingleton<AuthenticationStateProvider>(new OwnerAuthentication());
         context.Services.AddSingleton<TimeProvider>(clock);
         context.Services.AddSingleton(new SmallBodyOperations(refresh, store.Object, Options.Create(new CameraAgentHostOptions()),
@@ -76,6 +74,15 @@ public sealed class SmallBodySnapshotPanelTests
         Assert.Contains("Carried forward", panel.Markup, StringComparison.Ordinal);
         Assert.Contains("Provider refresh halted", panel.Markup, StringComparison.Ordinal);
         Assert.Contains(quarantineHash, panel.Markup, StringComparison.Ordinal);
+        var scheduleLinks = panel.FindAll("a[href='/operations/automations?setup=small-bodies']");
+        Assert.HasCount(canMutate ? 1 : 0, scheduleLinks);
+        Assert.HasCount(canMutate ? 1 : 0, panel.FindAll("#small-body-watchlist"));
+        if (!canMutate)
+        {
+            Assert.IsEmpty(panel.FindAll(".small-body-controls button"));
+            return;
+        }
+        Assert.AreEqual("Manage the small-body refresh schedule", scheduleLinks[0].TextContent);
         Assert.IsTrue(Button("Refresh now").HasAttribute("disabled"));
         await Button("Resume provider refresh").ClickAsync().ConfigureAwait(false);
         Assert.Contains("Provider refresh resumed", panel.Markup, StringComparison.Ordinal);

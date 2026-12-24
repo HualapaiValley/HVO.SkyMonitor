@@ -17,10 +17,12 @@
         <button type="button" id="calibration-refresh" class="icon-button" aria-label="Refresh" title="Refresh" disabled="@(_loading || _busy)" @onclick="RefreshAsync">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
         </button>
-        <button type="button" id="start-calibration-acquisition" class="button primary"
-                title="@_status?.AcquisitionUnavailableReason"
-                disabled="@(_status is null || _busy || AcquisitionInProgress || _status.AcquisitionUnavailableReason is not null)"
-                @onclick="OpenAcquireDialog">@(AcquisitionInProgress ? "Acquisition running" : "Acquire references")</button>
+        <OperationsEdit>
+            <button type="button" id="start-calibration-acquisition" class="button primary"
+                    title="@_status?.AcquisitionUnavailableReason"
+                    disabled="@(_status is null || _busy || AcquisitionInProgress || _status.AcquisitionUnavailableReason is not null)"
+                    @onclick="OpenAcquireDialog">@(AcquisitionInProgress ? "Acquisition running" : "Acquire references")</button>
+        </OperationsEdit>
     </Actions>
 </OperationsPageHeading>
 
@@ -69,7 +71,9 @@ else
             <div>
                 <p><strong>@AcquisitionStateLabel(pending.State).</strong> Step <code>@pending.Phase</code>, attempt @pending.AttemptCount. The new bundle is published but not activated when this finishes.</p>
                 <div class="calibration-actions">
-                    <button type="button" id="cancel-calibration-acquisition" class="button secondary small" disabled="@_busy" @onclick="CancelPendingAcquisitionAsync">Cancel acquisition</button>
+                    <OperationsEdit>
+                        <button type="button" id="cancel-calibration-acquisition" class="button secondary small" disabled="@_busy" @onclick="CancelPendingAcquisitionAsync">Cancel acquisition</button>
+                    </OperationsEdit>
                 </div>
             </div>
         </section>
@@ -149,11 +153,13 @@ else
                 {
                     <button type="button" id="inspect-calibration-active" class="button secondary small" disabled="@_busy" @onclick="() => ShowDetailAsync(active.BundleId, InspectActiveTriggerId)">Inspect evidence</button>
                 }
-                @if (RollbackTarget is { } rollbackTarget)
-                {
-                    <button type="button" id="@RollbackTriggerId" class="button secondary small" disabled="@(_busy || AcquisitionInProgress)"
-                            @onclick="() => BeginActivation(rollbackTarget, RollbackTriggerId, rollback: true)">Review rollback</button>
-                }
+                <OperationsEdit>
+                    @if (RollbackTarget is { } rollbackTarget)
+                    {
+                        <button type="button" id="@RollbackTriggerId" class="button secondary small" disabled="@(_busy || AcquisitionInProgress)"
+                                @onclick="() => BeginActivation(rollbackTarget, RollbackTriggerId, rollback: true)">Review rollback</button>
+                    }
+                </OperationsEdit>
             </div>
         </section>
     </div>
@@ -184,10 +190,12 @@ else
                                 <td>
                                     <div class="calibration-row-actions">
                                         <button type="button" id="@InspectTriggerId(bundle.BundleId)" class="button secondary small" disabled="@_busy" @onclick="() => ShowDetailAsync(bundle.BundleId, InspectTriggerId(bundle.BundleId))">Inspect</button>
-                                        @if (CanActivateOther(bundle))
-                                        {
-                                            <button type="button" id="@ActivationTriggerId(bundle.BundleId)" class="button secondary small" disabled="@(_busy || AcquisitionInProgress)" @onclick="() => BeginActivation(bundle.BundleId, ActivationTriggerId(bundle.BundleId), rollback: false)">Review activate</button>
-                                        }
+                                        <OperationsEdit>
+                                            @if (CanActivateOther(bundle))
+                                            {
+                                                <button type="button" id="@ActivationTriggerId(bundle.BundleId)" class="button secondary small" disabled="@(_busy || AcquisitionInProgress)" @onclick="() => BeginActivation(bundle.BundleId, ActivationTriggerId(bundle.BundleId), rollback: false)">Review activate</button>
+                                            }
+                                        </OperationsEdit>
                                     </div>
                                 </td>
                             </tr>
@@ -271,7 +279,7 @@ else
             </footer>
         </dialog>
     }
-    else if (_dialog == CalibrationDialog.Detail && _detail is not null)
+    @if (_dialog == CalibrationDialog.Detail && _detail is not null)
     {
         var summary = _detail.Summary;
         <dialog class="action-dialog operations-dialog calibration-dialog calibration-detail" aria-labelledby="calibration-detail-heading" @ref="_dialogElement" @oncancel="CloseDetail">
@@ -340,10 +348,12 @@ else
             </div>
             <footer>
                 <button type="button" class="button secondary" autofocus @onclick="CloseDetail">Close</button>
-                @if (CanActivateOther(summary))
-                {
-                    <button type="button" class="button primary" disabled="@(_busy || AcquisitionInProgress)" @onclick="() => BeginActivation(summary.BundleId, ActivationTriggerId(summary.BundleId), rollback: false)">Review activate</button>
-                }
+                <OperationsEdit>
+                    @if (CanActivateOther(summary))
+                    {
+                        <button type="button" class="button primary" disabled="@(_busy || AcquisitionInProgress)" @onclick="() => BeginActivation(summary.BundleId, ActivationTriggerId(summary.BundleId), rollback: false)">Review activate</button>
+                    }
+                </OperationsEdit>
             </footer>
         </dialog>
     }

@@ -15,9 +15,17 @@ public sealed class AccountShellTests
     private static readonly string[] SettingsNames = ["Profile", "Owner email", "Password", "API keys"];
 
     [TestMethod]
+    public void ViewerCannotSeeApiKeyManagementLink()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        var cut = context.Render<ManageNavMenu>();
+        Assert.IsEmpty(cut.FindAll("a[href='Account/Manage/ApiKeys']"));
+    }
+
+    [TestMethod]
     public void StatusMessage_Error_RendersTheFailureBanner()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
 
         var component = context.Render<StatusMessage>(parameters => parameters
             .Add(message => message.Message, "Error: Incorrect password.")
@@ -33,7 +41,7 @@ public sealed class AccountShellTests
     [TestMethod]
     public void StatusMessage_Confirmation_RendersTheSuccessBanner()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
 
         var component = context.Render<StatusMessage>(parameters => parameters
             .Add(message => message.Message, "Your password has been changed")
@@ -47,7 +55,7 @@ public sealed class AccountShellTests
     [TestMethod]
     public void StatusMessage_WithoutAMessage_RendersNothing()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
 
         var component = context.Render<StatusMessage>(parameters => parameters
             .AddCascadingValue<HttpContext>(new DefaultHttpContext()));
@@ -58,7 +66,7 @@ public sealed class AccountShellTests
     [TestMethod]
     public void ManageNavMenu_LinksTheFourSettingsPagesInOrder()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
 
         var links = context.Render<ManageNavMenu>().FindAll(".manage-navigation a");
 

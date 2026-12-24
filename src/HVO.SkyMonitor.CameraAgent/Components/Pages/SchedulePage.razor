@@ -20,13 +20,15 @@
         <button type="button" id="schedule-refresh" class="icon-button" aria-label="Refresh" title="Refresh" disabled="@(_loading || _busy)" @onclick="RefreshAsync">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 11"></path><path d="M16 3.5V7h-3.5"></path></svg>
         </button>
-        <button type="button" id="schedule-override-open" class="button secondary" disabled="@(_state is null || _busy || OverrideUnavailableReason is not null)"
-                title="@OverrideUnavailableReason" aria-describedby="@(OverrideUnavailableReason is null ? null : "schedule-override-unavailable")" @onclick="OpenOverrideDialog">Temporary override</button>
-        @if (OverrideUnavailableReason is { } overrideUnavailable)
-        {
-            <span id="schedule-override-unavailable" class="visually-hidden">@overrideUnavailable</span>
-        }
-        <button type="button" id="schedule-edit-open" class="button primary" disabled="@(_state is null || _model is null)" @onclick="OpenEditor">@(_editorDirty ? "Continue draft" : "Edit draft")</button>
+        <OperationsEdit>
+            <button type="button" id="schedule-override-open" class="button secondary" disabled="@(_state is null || _busy || OverrideUnavailableReason is not null)"
+                    title="@OverrideUnavailableReason" aria-describedby="@(OverrideUnavailableReason is null ? null : "schedule-override-unavailable")" @onclick="OpenOverrideDialog">Temporary override</button>
+            @if (OverrideUnavailableReason is { } overrideUnavailable)
+            {
+                <span id="schedule-override-unavailable" class="visually-hidden">@overrideUnavailable</span>
+            }
+            <button type="button" id="schedule-edit-open" class="button primary" disabled="@(_state is null || _model is null)" @onclick="OpenEditor">@(_editorDirty ? "Continue draft" : "Edit draft")</button>
+        </OperationsEdit>
     </Actions>
 </OperationsPageHeading>
 
@@ -78,12 +80,14 @@ else
                 else
                 {
                     <p><strong>Draft revision @pending.RevisionNumber is saved but not active.</strong> @(rollback ? "Applying it rolls the schedule back to an earlier revision." : "Review it and apply it at the next capture boundary.")</p>
-                    @if (!ScheduleActionsBlocked)
-                    {
-                        <div class="schedule-pending-actions">
-                            <button type="button" id="@PendingActivationTriggerId(pending.RevisionId)" class="button primary small" disabled="@_busy" @onclick="() => BeginActivation(pending.RevisionId, PendingActivationTriggerId(pending.RevisionId), rollback)">@(rollback ? "Review rollback" : "Review apply")</button>
-                        </div>
-                    }
+                    <OperationsEdit>
+                        @if (!ScheduleActionsBlocked)
+                        {
+                            <div class="schedule-pending-actions">
+                                <button type="button" id="@PendingActivationTriggerId(pending.RevisionId)" class="button primary small" disabled="@_busy" @onclick="() => BeginActivation(pending.RevisionId, PendingActivationTriggerId(pending.RevisionId), rollback)">@(rollback ? "Review rollback" : "Review apply")</button>
+                            </div>
+                        }
+                    </OperationsEdit>
                 }
             </div>
         </section>
@@ -194,7 +198,9 @@ else
         <section class="ops-panel" aria-labelledby="schedule-exceptions-heading">
             <header class="ops-panel-heading">
                 <div><h3 id="schedule-exceptions-heading">Exceptions &amp; overrides</h3><p>Blackouts outrank temporary overrides, which outrank date exceptions and the repeating week.</p></div>
-                <button type="button" id="schedule-exceptions-edit" class="button secondary small" disabled="@(_model is null)" @onclick="@(() => OpenEditorAt(EditorStep.Blackouts, "schedule-exceptions-edit"))">Edit blackouts</button>
+                <OperationsEdit>
+                    <button type="button" id="schedule-exceptions-edit" class="button secondary small" disabled="@(_model is null)" @onclick="@(() => OpenEditorAt(EditorStep.Blackouts, "schedule-exceptions-edit"))">Edit blackouts</button>
+                </OperationsEdit>
             </header>
             @{ var rules = ExceptionRows(); }
             @if (rules.Count == 0 && _state.Overrides.Count == 0)
@@ -218,7 +224,9 @@ else
                                     <td><strong>@(item.Mode == CaptureScheduleOverrideMode.ForceOpen ? "Force open" : "Force closed")</strong></td>
                                     <td>Temporary override@(item.SetpointProfileId is null ? null : $" / {item.SetpointProfileId}")@(item.OneShot ? " / one capture" : null)</td>
                                     <td>@DayClock(item.EndUtc)</td>
-                                    <td class="schedule-row-action"><button type="button" class="button secondary small" aria-label="Clear override @OverrideLabel(item)" disabled="@_busy" @onclick="() => ClearOverrideAsync(item.Id)">Clear</button></td>
+                                    <OperationsEdit>
+                                        <td class="schedule-row-action"><button type="button" class="button secondary small" aria-label="Clear override @OverrideLabel(item)" disabled="@_busy" @onclick="() => ClearOverrideAsync(item.Id)">Clear</button></td>
+                                    </OperationsEdit>
                                 </tr>
                             }
                         </tbody>
@@ -266,11 +274,13 @@ else
                             <td>@revision.Source</td>
                             <td>@DayClock(revision.CreatedUtc)</td>
                             <td class="schedule-row-action">
-                                @if (!isActive && !ScheduleActionsBlocked && revision.RevisionId != _rigSelection?.PendingScheduleRevisionId)
-                                {
-                                    var rollback = revision.RevisionNumber < _state.ActiveRevision.RevisionNumber;
-                                    <button type="button" id="@HistoryActivationTriggerId(revision)" class="button secondary small" disabled="@_busy" @onclick="() => BeginActivation(revision.RevisionId, HistoryActivationTriggerId(revision), rollback)">@(rollback ? "Review rollback" : "Review apply")</button>
-                                }
+                                <OperationsEdit>
+                                    @if (!isActive && !ScheduleActionsBlocked && revision.RevisionId != _rigSelection?.PendingScheduleRevisionId)
+                                    {
+                                        var rollback = revision.RevisionNumber < _state.ActiveRevision.RevisionNumber;
+                                        <button type="button" id="@HistoryActivationTriggerId(revision)" class="button secondary small" disabled="@_busy" @onclick="() => BeginActivation(revision.RevisionId, HistoryActivationTriggerId(revision), rollback)">@(rollback ? "Review rollback" : "Review apply")</button>
+                                    }
+                                </OperationsEdit>
                             </td>
                         </tr>
                     }

@@ -131,7 +131,7 @@ internal sealed partial class CameraAgentScientificExports(
                         descriptorSha256, StringComparison.OrdinalIgnoreCase);
                 var location = CameraAgentCaptureLocationProjector.Project(descriptor, deployment);
                 // Descriptive names come from the export-time profile. Only coordinates are captured provenance.
-                var site = (await siteProfile.GetAsync(cancellationToken).ConfigureAwait(false)).Profile;
+                var site = (await siteProfile.ReadAsync(cancellationToken).ConfigureAwait(false)).Profile;
                 var wcs = solved ? retained.Mapping!.ToCelestialWcs() : null;
                 var observation = new ScientificExportObservation(location.LatitudeDegrees, location.LongitudeDegrees, location.ElevationMeters,
                     site.ObservatoryName, site.OwnerName, wcs, wcs is not null ? retained.SolutionIdentitySha256 : null);

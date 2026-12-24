@@ -57,6 +57,20 @@ public sealed class SettingsFileSiteProfileStoreTests
     private string LegacyRecordPath => Path.Combine(_root, "data", ".site", "site-profile.v1.json");
 
     [TestMethod]
+    public async Task ReadOnlyProfileProjectsLegacyStateWithoutMigratingAsync()
+    {
+        WriteLegacyRecord("""{ "profile": { "observatoryName": "Recorded earlier", "cameraName": "Old name" } }""");
+        using var store = CreateStore();
+
+        var profile = await store.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+
+        Assert.AreEqual("Recorded earlier", profile.Profile.ObservatoryName);
+        Assert.AreEqual("Old name", profile.EffectiveCameraName);
+        Assert.IsTrue(File.Exists(LegacyRecordPath));
+        Assert.IsFalse(File.Exists(profile.SettingsFilePath));
+    }
+
+    [TestMethod]
     public async Task WithoutASettingsFile_ShowsTheInstallerNameAndRefusesToSave()
     {
         using var store = CreateStore(displayName: "  hvo-cam-01 ", withFile: false);

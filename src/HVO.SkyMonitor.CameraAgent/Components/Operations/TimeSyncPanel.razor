@@ -44,13 +44,15 @@
                 <article class="ops-action-row">
                     <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"></circle><path d="M10 6v4l3 2"></path></svg></span>
                     <span><strong>Check now</strong><small>Query the time servers and measure the offset now. At most one check every @CheckIntervalText.</small></span>
-                    <button type="button" id="time-check" class="button secondary" disabled="@(Busy || CheckUnavailableReason is not null)"
-                            title="@CheckUnavailableReason" aria-describedby="@(CheckUnavailableReason is null ? null : "time-check-unavailable")"
-                            @onclick="CheckNowAsync">@(_checking ? "Checking…" : "Check now")</button>
-                    @if (CheckUnavailableReason is { } checkUnavailable)
-                    {
-                        <span id="time-check-unavailable" class="visually-hidden">@checkUnavailable</span>
-                    }
+                    <OperationsEdit>
+                        <button type="button" id="time-check" class="button secondary" disabled="@(Busy || CheckUnavailableReason is not null)"
+                                title="@CheckUnavailableReason" aria-describedby="@(CheckUnavailableReason is null ? null : "time-check-unavailable")"
+                                @onclick="CheckNowAsync">@(_checking ? "Checking…" : "Check now")</button>
+                        @if (CheckUnavailableReason is { } checkUnavailable)
+                        {
+                            <span id="time-check-unavailable" class="visually-hidden">@checkUnavailable</span>
+                        }
+                    </OperationsEdit>
                 </article>
                 <article class="ops-action-row">
                     <span class="ops-action-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"></circle><path d="M10 6v4h4"></path><path d="M3 3l14 14"></path></svg></span>
@@ -92,19 +94,21 @@
                 {
                     <p id="time-ignored" class="time-note warning">@IgnoredText(view.IgnoredEntries) Saving a list here replaces them.</p>
                 }
-                <fieldset class="time-settings-form" disabled="@(Busy || ServersUnavailableReason is not null)" aria-describedby="@(ServersUnavailableReason is null ? null : "time-servers-unavailable")">
-                    <legend class="visually-hidden">Time servers</legend>
-                    <label class="ops-field">Servers<input id="time-servers" autocomplete="off" spellcheck="false" maxlength="@ServersInputMaxLength"
-                                                           placeholder="@string.Join(", ", TimeSyncSettings.DefaultServers)" @bind="_serversInput" /></label>
-                    <div class="time-settings-actions">
-                        <button type="button" id="time-servers-save" class="button secondary" @onclick="() => SaveServersAsync(useDefault: false)">@(_savingServers ? "Saving…" : "Save servers")</button>
-                        <button type="button" id="time-servers-default" class="text-button" disabled="@view.Setting.UsingDefault" @onclick="() => SaveServersAsync(useDefault: true)">Use default</button>
-                    </div>
-                </fieldset>
-                @if (ServersUnavailableReason is { } serversUnavailable)
-                {
-                    <p id="time-servers-unavailable" class="time-note">@serversUnavailable</p>
-                }
+                <OperationsEdit>
+                    <fieldset class="time-settings-form" disabled="@(Busy || ServersUnavailableReason is not null)" aria-describedby="@(ServersUnavailableReason is null ? null : "time-servers-unavailable")">
+                        <legend class="visually-hidden">Time servers</legend>
+                        <label class="ops-field">Servers<input id="time-servers" autocomplete="off" spellcheck="false" maxlength="@ServersInputMaxLength"
+                                                               placeholder="@string.Join(", ", TimeSyncSettings.DefaultServers)" @bind="_serversInput" /></label>
+                        <div class="time-settings-actions">
+                            <button type="button" id="time-servers-save" class="button secondary" @onclick="() => SaveServersAsync(useDefault: false)">@(_savingServers ? "Saving…" : "Save servers")</button>
+                            <button type="button" id="time-servers-default" class="text-button" disabled="@view.Setting.UsingDefault" @onclick="() => SaveServersAsync(useDefault: true)">Use default</button>
+                        </div>
+                    </fieldset>
+                    @if (ServersUnavailableReason is { } serversUnavailable)
+                    {
+                        <p id="time-servers-unavailable" class="time-note">@serversUnavailable</p>
+                    }
+                </OperationsEdit>
             </div>
             <div class="time-settings">
                 <h3 id="time-gps-heading">GPS receiver</h3>
@@ -123,32 +127,34 @@
                         }
                     </dl>
                 }
-                <fieldset class="time-settings-form time-gps" disabled="@(Busy || GpsFormReason is not null)" aria-describedby="@(GpsFormReason is null ? null : "time-gps-unavailable")">
-                    <legend class="visually-hidden">GPS receiver</legend>
-                    <label class="ops-field">Time sources<select id="time-gps-source" @bind="_gpsSource"><option value="network">Network time servers</option><option value="gps">Network and GPS receiver</option></select></label>
-                    <label class="ops-field">Serial device<input id="time-gps-device" autocomplete="off" placeholder="/dev/ttyUSB0" @bind="_device" /></label>
-                    <label class="ops-field">Baud rate
-                        <select id="time-gps-baud" @bind="_baudRate">
-                            @if (!BaudRates.Contains(_baudRate))
-                            {
-                                <option value="@_baudRate" selected disabled>Unsupported baud rate</option>
-                            }
-                            @foreach (var baud in BaudRates)
-                            {
-                                <option value="@baud">@baud</option>
-                            }
-                        </select>
-                    </label>
-                    <label class="time-gps-pps"><input id="time-gps-pps" type="checkbox" @bind="_usePps" /> Use rising DCD PPS (within 5 ms of UTC, following RMC names the pulse)</label>
-                    @if (view.Receiver is not null)
+                <OperationsEdit>
+                    <fieldset class="time-settings-form time-gps" disabled="@(Busy || GpsFormReason is not null)" aria-describedby="@(GpsFormReason is null ? null : "time-gps-unavailable")">
+                        <legend class="visually-hidden">GPS receiver</legend>
+                        <label class="ops-field">Time sources<select id="time-gps-source" @bind="_gpsSource"><option value="network">Network time servers</option><option value="gps">Network and GPS receiver</option></select></label>
+                        <label class="ops-field">Serial device<input id="time-gps-device" autocomplete="off" placeholder="/dev/ttyUSB0" @bind="_device" /></label>
+                        <label class="ops-field">Baud rate
+                            <select id="time-gps-baud" @bind="_baudRate">
+                                @if (!BaudRates.Contains(_baudRate))
+                                {
+                                    <option value="@_baudRate" selected disabled>Unsupported baud rate</option>
+                                }
+                                @foreach (var baud in BaudRates)
+                                {
+                                    <option value="@baud">@baud</option>
+                                }
+                            </select>
+                        </label>
+                        <label class="time-gps-pps"><input id="time-gps-pps" type="checkbox" @bind="_usePps" /> Use rising DCD PPS (within 5 ms of UTC, following RMC names the pulse)</label>
+                        @if (view.Receiver is not null)
+                        {
+                            <button id="time-gps-save" type="button" class="button secondary" @onclick="SaveGpsAsync">@(_savingGps ? "Saving…" : "Save receiver")</button>
+                        }
+                    </fieldset>
+                    @if (GpsFormReason is { } reason)
                     {
-                        <button id="time-gps-save" type="button" class="button secondary" @onclick="SaveGpsAsync">@(_savingGps ? "Saving…" : "Save receiver")</button>
+                        <p id="time-gps-unavailable" class="time-note">@reason</p>
                     }
-                </fieldset>
-                @if (GpsFormReason is { } reason)
-                {
-                    <p id="time-gps-unavailable" class="time-note">@reason</p>
-                }
+                </OperationsEdit>
             </div>
         </div>
     }

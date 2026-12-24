@@ -26,7 +26,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void InspectorToggleShowsBlockingDependentAndOneUndoRestoresEnabledNode()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var previews = 0;
         service.BuilderPreviewHandler = (pipeline, _, _) =>
@@ -64,7 +64,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [DataRow(true)]
     public void ResetPreservesLegacyDisabledCloudAssessment(bool hasEditedGrid)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var options = hasEditedGrid
             ? JsonSerializer.SerializeToElement(new { enabled = false, gridColumns = 8 })
             : JsonSerializer.SerializeToElement(new { enabled = false });
@@ -190,7 +190,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void CenteredRegionalVisibilityResetAndTogglePreserveIndependentPredictionWiring()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var durable = new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.DurableLocal);
         var pipeline = new CapturePipelineConfig(
         [
@@ -353,7 +353,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void CanvasConnectsAndDisconnectsPortsAndRejectsACycle()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context), "JpegEncoding");
         cut.Find("button[data-module='JpegEncoding']").Click();
         cut.Find("button[aria-label='Disconnect PresentationMaterializer from JpegEncoding']").Click();
@@ -374,7 +374,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void CanvasDragAndReorderChangesOptionalNodePlacement()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
         cut.Find("button[data-module='PredictedSmallBodyLayer']").DragStart(new DragEventArgs());
         cut.Find(".canvas-band[data-slot='Pre']").Drop(new DragEventArgs());
@@ -399,7 +399,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void AstrometryPresetAddsItsThreeNodesAndCanBeSaved()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.FindAll(".palette-module").Single(button => button.TextContent.Contains("Measured astrometry branch", StringComparison.Ordinal)).Click();
@@ -416,7 +416,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [DataRow(true)]
     public void ImportRejectsInvalidOrOversizeJsonWithoutReplacingDraft(bool oversize)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
         cut.Find(".builder-toolbar input").Change("unsaved-draft");
         var content = oversize ? new string(' ', BuilderDraft.MaximumImportBytes + 1) : "{";
@@ -434,7 +434,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void InspectorExtensionsRenderAndHostOptionsAloneDoNotInventUsage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var extension = new InspectorExtension();
         context.Services.AddSingleton<IBuilderInspectorExtension>(extension);
         context.Services.AddSingleton<IOptions<CameraAgentHostOptions>>(Options.Create(new CameraAgentHostOptions
@@ -457,7 +457,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public async Task HostInspectorsLoadEachSettingsGroupAndKeepScheduledControlsInAutomations()
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         await using var lifetime = context.ConfigureAwait(false);
         using var settings = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
         var module = context.JSInterop.SetupModule("./Components/Operations/SceneSettingsEditor.razor.js");
@@ -501,7 +501,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public async Task HostInspectorSavesAChangedFieldAndRequiresReloadAfterAConflict()
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         await using var lifetime = context.ConfigureAwait(false);
         using var settings = await CameraAgentSettingsHarness.CreateAsync().ConfigureAwait(false);
         const string group = "processingGraphs";
@@ -541,7 +541,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public async Task SceneInspectorDeepLinkUsesTheSharedEditorAndSavesOnlyInstanceSettings()
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext();
         await using var lifetime = context.ConfigureAwait(false);
         using var settings = await CameraAgentSettingsHarness.CreateAsync(withSceneContent: true).ConfigureAwait(false);
         const string group = CameraAgentSettingsCatalogue.SceneContentGroup;

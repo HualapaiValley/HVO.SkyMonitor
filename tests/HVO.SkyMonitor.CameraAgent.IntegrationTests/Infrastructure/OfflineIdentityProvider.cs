@@ -25,6 +25,7 @@ internal sealed class OfflineIdentityProvider : HttpMessageHandler
     private readonly RsaSecurityKey key;
     private IDictionary<string, StringValues>? pendingAuthorization;
     private bool admin;
+    private bool viewer;
     private int requests;
 
     public OfflineIdentityProvider() => key = new RsaSecurityKey(rsa) { KeyId = "fixture-rsa" };
@@ -48,7 +49,7 @@ internal sealed class OfflineIdentityProvider : HttpMessageHandler
         services.Configure<JwtBearerOptions>(CameraAgentOidcAuthentication.ApiScheme, options => options.BackchannelHttpHandler = this);
     }
 
-    internal Uri Authorize(Uri destination, bool isAdmin)
+    internal Uri Authorize(Uri destination, bool isAdmin, bool isViewer = false)
     {
         Assert.AreEqual(Issuer + "/authorize", destination.GetLeftPart(UriPartial.Path));
         var parameters = QueryHelpers.ParseQuery(destination.Query);
@@ -59,6 +60,7 @@ internal sealed class OfflineIdentityProvider : HttpMessageHandler
         Assert.IsFalse(parameters.ContainsKey("client_secret"));
         pendingAuthorization = parameters;
         admin = isAdmin;
+        viewer = isViewer;
 
         return new Uri(QueryHelpers.AddQueryString(parameters["redirect_uri"].ToString(), new Dictionary<string, string?>
         {
@@ -69,18 +71,18 @@ internal sealed class OfflineIdentityProvider : HttpMessageHandler
 
     internal string Token(
         string? scope = null, string? scp = null, bool isAdmin = false, string? issuer = null, string? audience = null,
-        int expirationSeconds = 180, string? algorithm = SecurityAlgorithms.RsaSha256, string? nonce = null)
+        int expirationSeconds = 180, string? algorithm = SecurityAlgorithms.RsaSha256, string? nonce = null, bool isViewer = false)
     {
         var now = DateTime.UtcNow;
         var claims = new List<Claim>
         {
             new("sub", "fixture-subject"),
-            new("iat", EpochTime.GetIntDate(now).ToString(System.Globalization.CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
-            new("roles", "Viewer")
+            new("iat", EpochTime.GetIntDate(now).ToString(System.Globalization.CultureInfo.InvariantCulture), ClaimValueTypes.Integer64)
         };
         if (scope is not null) claims.Add(new Claim("scope", scope));
         if (scp is not null) claims.Add(new Claim("scp", scp));
         if (nonce is not null) claims.Add(new Claim("nonce", nonce));
+        if (isViewer) claims.Add(new Claim("roles", "Viewer"));
         if (isAdmin) claims.Add(new Claim("roles", "Admin"));
 
         var token = new JwtSecurityToken(issuer ?? Issuer, audience ?? Audience, claims,
@@ -133,7 +135,7 @@ internal sealed class OfflineIdentityProvider : HttpMessageHandler
                     access_token = "fixture-access-token",
                     token_type = "Bearer",
                     expires_in = 180,
-                    id_token = Token(isAdmin: admin, audience: ClientId, nonce: authorization["nonce"].ToString())
+                    id_token = Token(isAdmin: admin, isViewer: viewer, audience: ClientId, nonce: authorization["nonce"].ToString())
                 });
             default:
                 throw new HttpRequestException("Unexpected request to the offline provider.");

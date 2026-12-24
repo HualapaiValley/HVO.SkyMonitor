@@ -19,6 +19,17 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed partial class AutomationsPageTests
 {
     [TestMethod]
+    public void ViewerCannotOpenGuidedAutomationEditor()
+    {
+        using var context = CreateContext(canMutate: false);
+        var service = Register(context, WithOrbital(Automation(definitions: [], calendar: [], runs: [])));
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/automations?setup=orbital");
+        var cut = context.Render<AutomationsPage>();
+        cut.WaitForElement(".automation-tabs");
+        Assert.IsEmpty(cut.FindAll("#automation-create, .automation-card-actions button, dialog"));
+    }
+
+    [TestMethod]
     public void GuidedOrbitalSetup_PrefillsTheExistingEditorAndSavesThroughItsNormalCommand()
     {
         using var context = CreateContext();
@@ -199,9 +210,84 @@ public sealed partial class AutomationsPageTests
     }
 
     [TestMethod]
-    public void SourceWindowDefinition_CanBeEditedAndTogglePreservesItsPolicy()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void SourceWindowDefinition_CanBeEditedAndTogglePreservesItsPolicy(bool canMutate)
     {
-        using var context = CreateContext();
+        using var context = CreateContext(canMutate);
+        var state = SourceWindowAutomation();
+        var policy = state.Definitions.Single().Definition.SourceWindow;
+        var service = Register(context, state);
+        var cut = context.Render<AutomationsPage>();
+        cut.WaitForElement(".automation-card");
+        Assert.Contains("Sunrise to sunrise / dark-night sources", cut.Markup, StringComparison.Ordinal);
+        var runControls = cut.FindAll(".automation-run-control");
+        Assert.HasCount(canMutate ? 1 : 0, runControls);
+        if (!canMutate)
+        {
+            Assert.IsEmpty(cut.FindAll(".automation-run-control, #automation-edit-sky-temperature, #automation-toggle-sky-temperature"));
+            Assert.IsEmpty(service.SaveRequests);
+            return;
+        }
+
+        var buttons = runControls[0].QuerySelectorAll("button");
+        Assert.IsFalse(buttons.Single(static button => button.TextContent == "Preview eligible windows").HasAttribute("disabled"));
+        Assert.IsTrue(buttons.Single(static button => button.TextContent.StartsWith("Queue ", StringComparison.Ordinal)).HasAttribute("disabled"));
+        Assert.IsFalse(cut.Find("#automation-create").HasAttribute("disabled"));
+        Assert.IsFalse(cut.Find("#automation-edit-sky-temperature").HasAttribute("disabled"));
+        Assert.AreEqual("3", cut.FindAll(".ops-status-rail > div")[2].QuerySelector("strong")!.TextContent.Trim());
+        cut.Find("#automation-toggle-sky-temperature").Click();
+        cut.Find($"#{AutomationsPage.ConfirmId}").Click();
+        Assert.AreEqual(policy, service.SaveRequests.Single().SourceWindow);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RetainedSourceWindowRetry_PreservesRunSummaryAndReservesActionsForAdmin(bool canMutate)
+    {
+        using var context = CreateContext(canMutate);
+        var state = SourceWindowAutomation();
+        var definition = state.Definitions.Single();
+        var planner = new LocalAutomationWindowPlanner(new Common.Gallery.FixedObservingDayCalendarProvider(
+            Common.Gallery.ObservingDayCalendar.ForDeployment(HVO.SkyMonitor.CameraAgent.Tests.Automation.LocalAutomationWindowTests.Site())));
+        var window = planner.ResolveWindows(new DateOnly(2026, 9, 1), definition.Definition.SourceWindow!).Single();
+        var run = Run(1, LocalAutomationRunOutcome.Failed) with
+        {
+            TriggerKind = LocalAutomationTriggerKind.SourceWindowClosed,
+            ScheduledForUtc = window.EarliestFinalUtc,
+            Occurrence = LocalAutomationOccurrence.Create(
+                new(definition.Definition, definition.Version, definition.RevisionSha256, null, null),
+                "sky-temperature|1", window.EarliestFinalUtc, window)
+        };
+        Register(context, state with { Runs = [run], RetryableSourceWindowRunKeys = [run.RunKey] });
+        context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/automations?view=runs");
+
+        var cut = context.Render<AutomationsPage>();
+
+        var row = cut.WaitForElement(".automation-run-table tbody tr");
+        Assert.Contains("Sky temperature", row.TextContent, StringComparison.Ordinal);
+        Assert.Contains("Failed detail", row.TextContent, StringComparison.Ordinal);
+        Assert.Contains("Source window and provenance", row.TextContent, StringComparison.Ordinal);
+        var retry = cut.FindComponents<PredefinedAutomationRunControls>().Single();
+        Assert.AreEqual(run, retry.Instance.Run);
+        Assert.AreEqual(definition, retry.Instance.Definition);
+        Assert.HasCount(canMutate ? 1 : 0, retry.FindAll(".automation-run-control"));
+        if (!canMutate)
+        {
+            Assert.IsEmpty(retry.FindAll("button, input, select"));
+            return;
+        }
+
+        Assert.AreEqual("Retry", retry.Find("summary").TextContent);
+        Assert.IsTrue(retry.Find("button").HasAttribute("disabled"));
+        await retry.Find("label input").InputAsync("Retry the retained occurrence").ConfigureAwait(false);
+        Assert.AreEqual("Queue retry", retry.Find("button").TextContent);
+        Assert.IsFalse(retry.Find("button").HasAttribute("disabled"));
+    }
+
+    private static LocalAutomationOperatorState SourceWindowAutomation()
+    {
         var initial = Automation();
         var policy = new LocalAutomationSourceWindowPolicy(LocalAutomationSourceWindowPolicy.CurrentVersion,
             LocalAutomationSourceWindowKind.SunriseDay, LocalAutomationSourceSelection.DarkNightActualSources, TimeSpan.FromMinutes(15));
@@ -212,24 +298,18 @@ public sealed partial class AutomationsPageTests
             TriggerInterval = 1,
             SourceWindow = policy
         };
-        var state = initial with
+        return initial with
         {
-            Definitions = [initial.Definitions.Single() with { Definition = definition }],
+            Definitions = [initial.Definitions.Single() with
+            {
+                Definition = definition,
+                RevisionSha256 = LocalAutomationContract.ComputeRevisionSha256(definition)
+            }],
             Registry = [new(LocalAutomationTaskKind.StillImageGeneration, "Installed producer",
                 [LocalAutomationTriggerKind.SourceWindowClosed], [definition.TaskTarget], true, null)
                 { SupportedSourceWindows = [LocalAutomationSourceWindowKind.SunriseDay] }],
             RunningRunCount = 3
         };
-        var service = Register(context, state);
-        var cut = context.Render<AutomationsPage>();
-        cut.WaitForElement(".automation-card");
-        Assert.Contains("Sunrise to sunrise / dark-night sources", cut.Markup, StringComparison.Ordinal);
-        Assert.IsFalse(cut.Find("#automation-create").HasAttribute("disabled"));
-        Assert.IsFalse(cut.Find("#automation-edit-sky-temperature").HasAttribute("disabled"));
-        Assert.AreEqual("3", cut.FindAll(".ops-status-rail > div")[2].QuerySelector("strong")!.TextContent.Trim());
-        cut.Find("#automation-toggle-sky-temperature").Click();
-        cut.Find($"#{AutomationsPage.ConfirmId}").Click();
-        Assert.AreEqual(policy, service.SaveRequests.Single().SourceWindow);
     }
 
     /// <summary>20:00 on 4 September in America/Phoenix, which has no daylight saving.</summary>
@@ -1297,9 +1377,9 @@ public sealed partial class AutomationsPageTests
         return registered with { Definitions = [.. registered.Definitions, spaceWeather] };
     }
 
-    private static BunitContext CreateContext()
+    private static BunitContext CreateContext(bool canMutate = true)
     {
-        var context = new BunitContext();
+        var context = OperatorUiTestData.CreateContext(canMutate);
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         return context;
     }

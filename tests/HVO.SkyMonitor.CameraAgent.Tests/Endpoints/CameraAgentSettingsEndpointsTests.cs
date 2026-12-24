@@ -1,11 +1,14 @@
+using System.Globalization;
 using System.IO.Pipelines;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
+using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Settings;
 using HVO.SkyMonitor.CameraAgent.Tests.Settings;
@@ -29,6 +32,7 @@ public sealed class CameraAgentSettingsEndpointsTests
 {
     private const string Put = "UpdateCameraAgentSettingsGroup";
     private const string Preview = "PreviewCameraAgentAutomationSettings";
+    private static readonly OidcSettings Oidc = new() { Authority = "https://idp.invalid", ClientId = "browser" };
 
     [TestMethod]
     public async Task Endpoints_ReadWithTheReadPolicyAndWriteWithTheMutatePolicyAndAntiforgeryAsync()
@@ -68,6 +72,68 @@ public sealed class CameraAgentSettingsEndpointsTests
         Assert.AreEqual(StatusCodes.Status200OK, values.Status);
         Assert.AreEqual(CameraAgentSettingsCatalogue.Groups.Count, JsonDocumentLength(values.Body, "groups"));
         Assert.AreEqual(StatusCodes.Status404NotFound, unknown.Status);
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public async Task SettingsViewerReadsDoNotPublishScheduleRolloverAsync(bool fullSettings, bool centered)
+    {
+        const string group = CameraAgentSettingsCatalogue.ScheduleGroup;
+        var clock = new RolloverClock { UtcNow = new(2026, 12, 21, 23, 59, 0, TimeSpan.Zero) };
+        using var harness = await CameraAgentSettingsHarness.CreateAsync(timeProvider: clock, centered: centered)
+            .ConfigureAwait(false);
+        using var app = CreateApp(harness);
+        var durable = await harness.StageScheduleDraftAsync("draft", 2).ConfigureAwait(false);
+        var original = harness.Runtime.Snapshot!;
+        var admission = harness.MeteorAdmission.Snapshot;
+        var rows = await harness.SchedulePreviewCountsAsync().ConfigureAwait(false);
+        clock.UtcNow = original.Preview.PreviewEndUtc;
+        Assert.AreEqual(centered, rows.AdmissionExpansions > 0);
+        Assert.IsNull(await harness.Schedule.TryReadPreviewAsync(original.Revision, original.Location, clock.UtcNow,
+            CancellationToken.None).ConfigureAwait(false));
+
+        await AssertSettingsAsync(Credential.Viewer, canWrite: false).ConfigureAwait(false);
+        Assert.AreEqual(rows, await harness.SchedulePreviewCountsAsync().ConfigureAwait(false),
+            "A Viewer read must leave normal previews, admission expansions and intervals unchanged.");
+        Assert.AreSame(original, harness.Runtime.Snapshot);
+        Assert.AreSame(admission, harness.MeteorAdmission.Snapshot);
+        var observed = await harness.Schedule.GetSnapshotAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(durable.Version, observed.Version);
+        Assert.AreEqual(durable.LastEvaluatedUtc, observed.LastEvaluatedUtc);
+        Assert.AreEqual(durable.UpdatedUtc, observed.UpdatedUtc);
+
+        await AssertSettingsAsync(Credential.Admin, canWrite: true).ConfigureAwait(false);
+        Assert.AreEqual(clock.UtcNow, harness.Runtime.Snapshot!.Preview.PreviewStartUtc);
+        var published = await harness.SchedulePreviewCountsAsync().ConfigureAwait(false);
+        Assert.AreEqual(rows.Previews + 1, published.Previews);
+        Assert.AreEqual(rows.AdmissionExpansions + (centered ? 1 : 0), published.AdmissionExpansions);
+        Assert.IsGreaterThan(rows.Intervals, published.Intervals);
+
+        // Read-only response metadata also applies to a read-scoped machine credential.
+        clock.UtcNow = harness.Runtime.Snapshot.Preview.PreviewEndUtc;
+        await AssertSettingsAsync(Credential.ReadKey, canWrite: false).ConfigureAwait(false);
+        Assert.AreEqual(clock.UtcNow, harness.Runtime.Snapshot!.Preview.PreviewStartUtc);
+
+        async Task AssertSettingsAsync(Credential credential, bool canWrite)
+        {
+            var response = await InvokeAsync(app, fullSettings ? "GetCameraAgentSettings" : "GetCameraAgentSettingsGroup",
+                credential, group: fullSettings ? null : group).ConfigureAwait(false);
+            Assert.AreEqual(StatusCodes.Status200OK, response.Status, response.Body);
+            using var document = JsonDocument.Parse(response.Body);
+            var state = fullSettings
+                ? document.RootElement.GetProperty("groups").EnumerateArray().Single(item => item.GetProperty("group").GetString() == group)
+                : document.RootElement;
+            Assert.AreEqual(durable.Version.ToString(CultureInfo.InvariantCulture), state.GetProperty("version").GetString());
+            Assert.AreEqual(canWrite, state.GetProperty("canWrite").GetBoolean());
+            var field = state.GetProperty("settings")[0];
+            Assert.AreEqual(canWrite, field.GetProperty("canWrite").GetBoolean());
+            Assert.AreEqual(durable.ActiveRevision.RevisionId, field.GetProperty("value").GetString());
+            Assert.AreEqual(durable.PendingRevision!.RevisionId, field.GetProperty("pendingValue").GetString());
+            Assert.AreEqual(2, field.GetProperty("allowedValues").GetArrayLength());
+        }
     }
 
     [TestMethod]
@@ -232,6 +298,8 @@ public sealed class CameraAgentSettingsEndpointsTests
     {
         None,
         Session,
+        Viewer,
+        Admin,
         ReadKey,
         ReadWriteKey
     }
@@ -299,6 +367,11 @@ public sealed class CameraAgentSettingsEndpointsTests
     {
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddSingleton(harness.Service);
+        builder.Services.AddSingleton(Oidc);
+        builder.Services.AddSingleton<IAuthorizationHandler>(new CameraAgentOidcAuthorizationHandler(Oidc, TimeProvider.System));
+        builder.Services.AddAuthorization(options => options.AddPolicy(CameraAgentAuthorizationPolicyNames.OperationsMutateV1,
+            policy => policy.RequireAuthenticatedUser().AddRequirements(CredentialRequirement.ReadWriteAccess)));
+        builder.Services.AddSingleton<IAuthorizationHandler, CredentialAuthorizationHandler>();
         if (automation is not null)
         {
             builder.Services.AddSingleton(automation);
@@ -368,6 +441,12 @@ public sealed class CameraAgentSettingsEndpointsTests
         {
             Credential.None => new ClaimsPrincipal(new ClaimsIdentity()),
             Credential.Session => new ClaimsPrincipal(new ClaimsIdentity(claims, IdentityConstants.ApplicationScheme)),
+            Credential.Viewer or Credential.Admin => new ClaimsPrincipal(new ClaimsIdentity(
+                credential == Credential.Admin
+                    ? [new("iss", Oidc.Authority), new(Oidc.RoleClaimType, Oidc.ViewerRole), new(Oidc.RoleClaimType, Oidc.AdminRole)]
+                    : [new("iss", Oidc.Authority), new(Oidc.RoleClaimType, Oidc.ViewerRole)],
+                CameraAgentOidcAuthentication.CookieScheme)
+            { BootstrapContext = DateTimeOffset.UtcNow.AddMinutes(1) }),
             _ => new ClaimsPrincipal(new ClaimsIdentity(
                 claims.Concat(
                 [
@@ -379,6 +458,13 @@ public sealed class CameraAgentSettingsEndpointsTests
                 ]),
                 ApiKeyAuthenticationOptions.AuthenticationScheme))
         };
+    }
+
+    private sealed class RolloverClock : TimeProvider
+    {
+        public DateTimeOffset UtcNow { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => UtcNow;
     }
 
     private sealed class AntiforgeryFeature(bool valid) : IAntiforgeryValidationFeature

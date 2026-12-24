@@ -381,17 +381,37 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         }
     }
 
-    public async Task<CaptureScheduleOperatorState> GetOperatorStateAsync(
-        CancellationToken cancellationToken)
+    /// <summary>Projects the current schedule without recording an admission evaluation.</summary>
+    public Task<CaptureScheduleOperatorState> GetOperatorStateAsync(CancellationToken cancellationToken)
+        => GetOperatorStateAsync(readOnly: false, cancellationToken);
+
+    /// <summary>Projects a warm schedule without publishing rollover previews or initializing durable state.</summary>
+    public Task<CaptureScheduleOperatorState> ReadOperatorStateAsync(CancellationToken cancellationToken)
+        => GetOperatorStateAsync(readOnly: true, cancellationToken);
+
+    private async Task<CaptureScheduleOperatorState> GetOperatorStateAsync(
+        bool readOnly, CancellationToken cancellationToken)
     {
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var current = Snapshot ?? throw new InvalidOperationException("Capture schedule runtime is not initialized.");
             var now = _timeProvider.GetUtcNow().ToUniversalTime();
-            current = await EnsurePreviewAsync(current, now, cancellationToken).ConfigureAwait(false);
+            if (readOnly)
+            {
+                if (now < current.Preview.PreviewStartUtc || now >= current.Preview.PreviewEndUtc)
+                {
+                    current = await CreateSnapshotAsync(current.Revision, current.PendingRevisionId,
+                        current.Configuration, now, cancellationToken, persistPreview: false).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                current = await EnsurePreviewAsync(current, now, cancellationToken).ConfigureAwait(false);
+            }
+
             var overrides = await _store.GetActiveOverridesAsync(
-                current.Revision.RevisionId, now, cancellationToken).ConfigureAwait(false);
+                current.Revision.RevisionId, now, readOnly, cancellationToken).ConfigureAwait(false);
             var decision = CaptureScheduleEvaluator.Evaluate(
                 current.Revision.Definition,
                 current.AdmissionPolicy,
@@ -400,11 +420,7 @@ public sealed class CaptureScheduleRuntimeCoordinator(
                     ResolveSafetyState(_rawIngressState.Snapshot, _captureLaneState.Snapshot),
                     _admissionCoordinator.Snapshot.State != CaptureAdmissionState.Running,
                     overrides));
-            if (!await RecordDecisionAsync(current, decision, cancellationToken).ConfigureAwait(false))
-            {
-                continue;
-            }
-            var durableState = await _store.GetOperatorStateAsync(OperatorHistoryCount, cancellationToken).ConfigureAwait(false);
+            var durableState = await _store.GetOperatorStateAsync(OperatorHistoryCount, cancellationToken, readOnly).ConfigureAwait(false);
             var durable = durableState.Snapshot;
             if (!string.Equals(
                     durable.ActiveRevision.RevisionId,
@@ -697,7 +713,8 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         string? pendingRevisionId,
         CameraModuleConfig configuration,
         DateTimeOffset utc,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool persistPreview = true)
     {
         var effectiveProfileSha256 = LocalCaptureProfileContract.ComputeEffectiveSha256(configuration);
         if (!string.Equals(revision.ProfileSha256, effectiveProfileSha256, StringComparison.OrdinalIgnoreCase))
@@ -710,12 +727,15 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         var observer = configuration.ResolveObservatory(utc);
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(observer.TimeZoneId);
         var localDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utc, timeZone).DateTime);
-        var preview = await _store.TryReadPreviewAsync(revision, location, utc, cancellationToken).ConfigureAwait(false);
+        var preview = persistPreview
+            ? await _store.TryReadPreviewAsync(revision, location, utc, cancellationToken).ConfigureAwait(false)
+            : null;
         if (preview is null)
         {
             preview = CaptureScheduleIntervalExpander.Expand(
                 revision.Definition, localDate, 1, timeZone, observer, _solarEvents);
-            await _store.PersistPreviewAsync(revision, location, preview, cancellationToken).ConfigureAwait(false);
+            if (persistPreview)
+                await _store.PersistPreviewAsync(revision, location, preview, cancellationToken).ConfigureAwait(false);
         }
         CaptureSchedulePreview? admissionExpansion = null;
         if (configuration.CenteredExposure is not null)
@@ -725,13 +745,17 @@ public sealed class CaptureScheduleRuntimeCoordinator(
             var padding = revision.Definition.LegacyAlwaysOpen && revision.Definition.WeeklyWindows.Count > 0 ? 11 : 4;
             var firstDate = localDate.AddDays(-padding);
             var start = CaptureScheduleTimeZone.ResolveDay(firstDate, timeZone).StartUtc;
-            admissionExpansion = await _store.TryReadPreviewAsync(revision, location, utc,
-                CaptureScheduleIntervalExpander.AdmissionAlgorithmVersion, start, cancellationToken).ConfigureAwait(false);
+            if (persistPreview)
+            {
+                admissionExpansion = await _store.TryReadPreviewAsync(revision, location, utc,
+                    CaptureScheduleIntervalExpander.AdmissionAlgorithmVersion, start, cancellationToken).ConfigureAwait(false);
+            }
             if (admissionExpansion is null)
             {
                 admissionExpansion = CaptureScheduleIntervalExpander.ExpandAdmission(
                     revision.Definition, firstDate, 2 * padding + 1, timeZone, observer, _solarEvents);
-                await _store.PersistPreviewAsync(revision, location, admissionExpansion, cancellationToken).ConfigureAwait(false);
+                if (persistPreview)
+                    await _store.PersistPreviewAsync(revision, location, admissionExpansion, cancellationToken).ConfigureAwait(false);
             }
         }
         return new CaptureScheduleRuntimeSnapshot(revision, pendingRevisionId, configuration, preview, location)

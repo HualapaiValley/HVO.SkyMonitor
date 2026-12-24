@@ -10,6 +10,7 @@ using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Components.PipelineBuilder;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.Deployment.Contracts;
+using HVO.SkyMonitor.CameraAgent.Settings;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
 using InstallerDefaults = InstallerRuntime::HVO.SkyMonitor.Deployment.CameraConfigurationDefaults;
@@ -30,9 +31,38 @@ public sealed partial class ProcessingGraphEditorPageTests
     };
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void HostInspectorKeepsSettingsReadableAndGatesEditor(bool canMutate)
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate);
+        var module = context.JSInterop.SetupModule("./Components/Operations/SceneSettingsEditor.razor.js");
+        var group = CameraAgentSettingsCatalogue.FindGroup("processingGraphs")!;
+        var fields = group.Settings.Select(field => new CameraAgentSettingState(
+            field.Key, JsonSerializer.SerializeToElement(75), true, CameraAgentSettingSource.SettingsFile,
+            null, true, null, null, null, null)).ToArray();
+        module.Setup<CameraAgentSettingsGroupState>("loadGroup", "processingGraphs")
+            .SetResult(new("processingGraphs", "fixture", true, null, fields));
+        var cut = context.Render<BuilderHostInspector>(parameters => parameters.Add(component => component.Alias, "ReplayRunner"));
+
+        cut.WaitForAssertion(() => Assert.Contains("75", cut.Markup));
+        Assert.HasCount(canMutate ? 1 : 0, cut.FindAll("button[type='submit']"));
+    }
+
+    [TestMethod]
+    public void ViewerSeesGraphPreviewWithoutEditingIt()
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate: false);
+        var service = Configure(context);
+        var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
+        cut.WaitForAssertion(() => Assert.Contains("Read-only graph preview", cut.Markup));
+        Assert.IsEmpty(cut.FindAll("#builder-save, #builder-validate, input, textarea, .palette-module"));
+    }
+
+    [TestMethod]
     public void NewGraphShowsLockedSpineAndFullPaletteFromInstallerDefaults()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
 
@@ -52,7 +82,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void PaletteAddsAnOptionalNodeAndUndoRedoPreservesItsSlot()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
         cut.Find("input[placeholder='Search optional modules…']").Input("small body");
@@ -76,7 +106,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void RetiredAndUnknownKindsAreIgnoredAndMissingSpineRequiresAcknowledgement()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, new([
             new("Annotation", "removed", DependsOn: ["$raw"]),
             new("UnknownThing", "unknown", DependsOn: ["$raw"]),
@@ -97,7 +127,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void SchedulePinsUseTheirRealNodeIdsAndOnlyEnabledDefinitionsWarn()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins());
         var service = Configure(context);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -128,7 +158,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void ChangedDraftOutputWarnsForThePinnedStillSourceUntilUndo()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins(readDraftSources: pipeline =>
         {
             var options = pipeline.Steps.Single(step => step.Id == PinnedStillSource.NodeId).Options!.Value;
@@ -153,7 +183,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void FailedDraftSourceReadLeavesDraftSavingAvailable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins(readDraftSources: _ =>
             ValueTask.FromException<IReadOnlyList<NightlyProductSourceChoice>?>(new IOException("The draft sources could not be read."))));
         var service = Configure(context);
@@ -168,7 +198,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void UnavailableAutomationUsageLeavesDraftSavingAvailable()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         context.Services.AddSingleton<IScheduledProductPinProvider>(new TestPins(unavailable: true));
         var service = Configure(context);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -182,7 +212,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void CenteredStagesAreReadOnlyAndPredictionPlaceholderDoesNotAlterTheDefinition()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, new([new(BuilderModuleCatalog.Measurement, DependsOn: ["$raw"])]));
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service, BuilderModuleCatalog.Prediction);
 
@@ -198,7 +228,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     public void DetailLinksUseTheBuilderAndEscapedQueryValues()
     {
         Assert.AreEqual("/operations/pipeline/graphs/new?from=rev%2Fone&node=..", ProcessingGraphEditorPage.NodeHref("rev/one", ".."));
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context, new([new("Preview", "a/b?", DependsOn: ["$raw"])]));
         var detail = context.Render<ProcessingGraphDetailPage>(parameters => parameters.Add(static page => page.RevisionId, "rev-active"));
 

@@ -19,7 +19,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void SavedDraftCanRetryValidationAndOffersActivationOnlyAfterSuccess()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var state = service.Registry!.Revisions[0] with { RevisionId = "draft-created", Lifecycle = ProcessingGraphRevisionLifecycle.Validated };
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -47,7 +47,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void PreviewFailureBlocksSaveAndUnavailableSaveKeepsRetryKey()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var preview = service.Preview;
         var create = service.Create;
@@ -76,7 +76,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public void LeavingSectionDeepLinkReloadsInstallerDefaultsOnTheSamePage()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, new([new("CloudAssessment", "active-cloud", DependsOn: ["$raw"])]));
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         navigation.NavigateTo(BuilderRoute + "?section=cloud-assessment");
@@ -102,7 +102,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [DataRow("validate")]
     public async Task StaleOperationsCannotChangeRevisionOrClearItsBusyState(string operation)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, new([new("CloudAssessment", DependsOn: ["$raw"])]));
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, service);
@@ -164,7 +164,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public async Task LateRevisionReadCannotReplaceNewerRoute()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context, new([new("CloudAssessment", "old-cloud", DependsOn: ["$raw"])]));
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         var stale = new TaskCompletionSource<OperatorUiResult<CameraAgentProcessingGraphRevisionDetail>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -184,7 +184,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public async Task PendingJavaScriptModuleImportIsSharedAndDisposedWhenItResolvesLate()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var runtime = new BuilderJsRuntime();
         context.Services.AddSingleton<IJSRuntime>(runtime);
         var cut = PipelineBuilderTestSetup.RenderBuilder(context, Configure(context));
@@ -206,7 +206,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [DataRow(true)]
     public async Task ZoomAndExportTolerateDisconnectedOrDisposedModule(bool disconnected)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var runtime = new BuilderJsRuntime();
         runtime.Import.SetResult(runtime.Module);
         runtime.Module.Failure = disconnected ? new JSDisconnectedException("Circuit closed.") : new ObjectDisposedException("module");
@@ -226,7 +226,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [TestMethod]
     public async Task BusyStateDisablesDropCellsAndIgnoresDrop()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var pending = new TaskCompletionSource<OperatorUiResult<CaptureProcessingPlanPreview>>(TaskCreationOptions.RunContinuationsAsynchronously);
         service.PendingPreview = pending.Task;
@@ -250,7 +250,7 @@ public sealed partial class ProcessingGraphEditorPageTests
     [DataRow(true)]
     public async Task JsExceptionIsCaughtAndLoggedAndFaultedModuleTaskIsToleratedOnDispose(bool faultImport)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var runtime = new BuilderJsRuntime();
         var logger = new RecordingLogger();
         if (faultImport)

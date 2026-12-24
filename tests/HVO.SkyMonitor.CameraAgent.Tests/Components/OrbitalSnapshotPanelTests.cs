@@ -22,7 +22,7 @@ public sealed class OrbitalSnapshotPanelTests
     [DataRow(false, false, false)]
     public void Setup_IsOfferedOnlyForEnabledRefreshWithoutAnExistingDefinition(bool enabled, bool exists, bool offered)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(TestOrbitalUiService.Status() with { Enabled = enabled },
             schedule: TestOrbitalUiService.Schedule() with { Exists = exists }));
@@ -45,7 +45,7 @@ public sealed class OrbitalSnapshotPanelTests
     [DataRow("US Space Force / Space-Track public GP data via CelesTrak")]
     public void CelesTrakManifest_ShowsApprovedCreditAndBundlePolicy(string lineage)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var manifest = TestOrbitalUiService.Manifest();
         var source = manifest.Sources.Single() with { Provider = "celestrak", UnderlyingLineage = lineage };
@@ -68,7 +68,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void SuccessfulActivation_ShowsFreshCountsHashesEpochsAndLinks()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         Configure(context);
 
         var cut = context.Render<OrbitalSnapshotPanel>();
@@ -106,7 +106,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void RecentRetrievalOfOldElements_KeepsTheirAgeAndReadsStale()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = TestOrbitalUiService.Status() with
         {
@@ -138,7 +138,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void TooEarlyRefresh_ReportsTheNextPermittedAttempt()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var next = Now.AddMinutes(90);
         service.RefreshHandler = (_, _) => ValueTask.FromResult(TestOrbitalUiService.Command(
@@ -162,7 +162,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void ThrottledStatus_DisablesRefreshWithTheNextPermittedTime()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(TestOrbitalUiService.Status() with
         {
@@ -189,7 +189,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void UnauthorizedRead_NavigatesToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => ValueTask.FromResult(OperatorUiResult<OrbitalDataStatusView>.Failure(
             OperatorUiResultKind.Unauthorized, "Authorization is required."));
@@ -204,7 +204,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void DisabledDefinitionWithAnUnavailableSchedule_DisablesRefreshAndStillShowsTheStatus()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = TestOrbitalUiService.Status() with
         {
@@ -232,7 +232,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void UnauthorizedRefresh_NavigatesToAccessDenied()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.RefreshHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<OrbitalCommandView>.Failure(
             OperatorUiResultKind.Unauthorized, "Authorization is required."));
@@ -247,9 +247,29 @@ public sealed class OrbitalSnapshotPanelTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void LoadedOrbitalStatusReservesSwitchLinkForAdmin(bool canMutate)
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate);
+        var service = Configure(context);
+        service.GetHandler = _ => Success(TestOrbitalUiService.View(Halted(403), canMutate: canMutate,
+            health: OrbitalElementsHealthState.Degraded));
+
+        var cut = context.Render<OrbitalSnapshotPanel>();
+
+        Assert.AreEqual("On", cut.WaitForElement("#orbital-enabled").TextContent);
+        Assert.Contains("403", cut.Find("#orbital-halt-status").TextContent);
+        Assert.IsNotNull(cut.Find("#orbital-schedule a"));
+        var switchLinks = cut.FindAll("a[href='/operations/site#orbitalElements-switch']");
+        Assert.HasCount(canMutate ? 1 : 0, switchLinks);
+        if (canMutate) Assert.AreEqual("Change orbital refresh switch", switchLinks[0].TextContent);
+    }
+
+    [TestMethod]
     public void ReadOnlyOperator_SeesTheStateButNoEnabledCommand()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(Halted(403), canMutate: false,
             health: OrbitalElementsHealthState.Degraded));
@@ -271,7 +291,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void PendingRefresh_IgnoresADuplicateClick()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(TestOrbitalUiService.Status() with
         {
@@ -324,7 +344,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void RefreshKey_IsReusedOnlyAfterAnUnavailableOutcome()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var outcomes = new Queue<OperatorUiResult<OrbitalCommandView>>(
         [
@@ -356,7 +376,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void ProviderHalt_ShowsResumeAndTheDialogBindsTheDisplayedHaltTime()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var halted = Halted(403);
         var reads = 0;
@@ -402,7 +422,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void ResumeConflict_ClosesTheDialogAndReReads()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(Halted(429), health: OrbitalElementsHealthState.Degraded));
         service.ResumeHandler = (_, _, _) => ValueTask.FromResult(TestOrbitalUiService.Command(
@@ -427,7 +447,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void ResumeUnavailable_PinsTheRequestAndRetriesWithTheSameKey()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(Halted(403), health: OrbitalElementsHealthState.Degraded));
         var calls = 0;
@@ -456,7 +476,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void ResumeReason_IsRequiredBeforeAnyRequest()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(Halted(403), health: OrbitalElementsHealthState.Degraded));
         var cut = context.Render<OrbitalSnapshotPanel>();
@@ -475,7 +495,7 @@ public sealed class OrbitalSnapshotPanelTests
     [DataRow(OrbitalOperatorText.InvalidHttpStatusReasonCode)]
     public void HaltWithoutAValidStatus_SaysSoInsteadOfANumber(string haltReasonCode)
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => Success(TestOrbitalUiService.View(Halted(null, haltReasonCode + ": no valid HTTP status recorded"),
             health: OrbitalElementsHealthState.Degraded));
@@ -502,7 +522,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void InvalidCandidate_ShowsTheQuarantineAndKeepsLastKnownGood()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = TestOrbitalUiService.Status() with
         {
@@ -533,7 +553,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void StoreUnavailable_AsksForRepairAndMakesNoDataClaim()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = TestOrbitalUiService.Status() with
         {
@@ -567,7 +587,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void UnsettledAttemptAfterRestart_SaysSoAndAsksForARestart()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = TestOrbitalUiService.Status() with
         {
@@ -591,7 +611,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void ReadFailure_ShowsAnAlertAndReloadReadsAgain()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         service.GetHandler = _ => ValueTask.FromResult(OperatorUiResult<OrbitalDataStatusView>.Failure(
             OperatorUiResultKind.Unavailable, "Orbital data status is unavailable."));
@@ -617,7 +637,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void RenderedMarkupAndDiagnostics_HoldNoPathsOrHeaderValues()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var root = TestOrbitalUiService.SyntheticStoreRoot;
         var status = TestOrbitalUiService.Status() with
@@ -657,7 +677,7 @@ public sealed class OrbitalSnapshotPanelTests
     [TestMethod]
     public void NoInstalledData_SaysSoWithoutClaimingAnEmptySky()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var service = Configure(context);
         var status = TestOrbitalUiService.Status() with
         {

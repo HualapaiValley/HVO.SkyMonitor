@@ -56,7 +56,7 @@ public sealed partial class CurrentSkyPageTests
             }
         };
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var current = first;
         var invalidation = new DeferredAstrometryRead<CameraAgentLatestAstrometryRead>();
@@ -266,7 +266,7 @@ public sealed partial class CurrentSkyPageTests
             };
         }
 
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var current = first;
         var selectedLayerRead = OperatorUiResult<CameraAgentLayeredPresentation>.Success(assessmentInLayers ? measuredLayers : retainedLayers);
@@ -375,7 +375,7 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     public async Task SustainedMismatchUsesLayerAssessmentAbsenceWithoutStandaloneReads()
     {
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var first = View(WithStructuredBase());
         var next = Next(first, SecondCaptureId, first.Presentation.DisplayCapture!.CaptureSequence + 1);
@@ -475,7 +475,7 @@ public sealed partial class CurrentSkyPageTests
             "preview-dimensions" => eligible with { PreviewWidth = 320, PreviewHeight = 240 },
             _ => eligible
         };
-        using var context = new BunitContext();
+        using var context = OperatorUiTestData.CreateContext();
         var (service, clock) = ConfigurePolling(context);
         var current = first;
         var reportedBase = scenario == "different-base" ? Guid.NewGuid() : secondBase;

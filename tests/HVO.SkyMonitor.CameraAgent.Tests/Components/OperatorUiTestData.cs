@@ -1,3 +1,5 @@
+using Bunit;
+using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
@@ -7,6 +9,18 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 internal static class OperatorUiTestData
 {
+    internal static BunitContext CreateContext(bool canMutate = true)
+    {
+        var context = new BunitContext();
+        var authorization = context.AddAuthorization();
+        authorization.SetAuthorized(canMutate ? "Admin" : "Viewer");
+        authorization.SetPolicies(canMutate
+            ? [CameraAgentAuthorizationPolicyNames.OperationsReadV1, CameraAgentAuthorizationPolicyNames.OperationsMutateV1,
+                CameraAgentAuthorizationPolicyNames.ApiKeyManagementV1, CameraAgentAuthorizationPolicyNames.OwnerBootstrapReadV1]
+            : [CameraAgentAuthorizationPolicyNames.OperationsReadV1]);
+        return context;
+    }
+
     internal static readonly DateTimeOffset Now = new(2026, 7, 23, 12, 0, 0, TimeSpan.Zero);
 
     internal static CameraAgentOperationsView Operations(
