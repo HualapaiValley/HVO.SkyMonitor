@@ -209,15 +209,15 @@ public sealed partial class ProtectedDeploymentLocationStore(
         if (fullScrub) await _scrubGate.WaitAsync(operation.Token).ConfigureAwait(false);
         try
         {
-            return await InitializeCoreAsync(seed, strict, fullScrub, configurationStillCurrent, operation.Token,
-                startupRecentOnly, allowIncremental, startup).ConfigureAwait(false);
+            return await InitializeCoreAsync(seed, strict, fullScrub, configurationStillCurrent,
+                startupRecentOnly, allowIncremental, startup, operation.Token).ConfigureAwait(false);
         }
         finally { if (fullScrub) _scrubGate.Release(); }
     }
 
     private async ValueTask<DeploymentLocationSnapshot> InitializeCoreAsync(
         DeploymentLocationSeed seed, bool strictRetainedValidation, bool fullScrub, Func<bool>? configurationStillCurrent,
-        CancellationToken cancellationToken, bool startupRecentOnly, bool allowIncremental, bool startup)
+        bool startupRecentOnly, bool allowIncremental, bool startup, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(seed);
         var started = Stopwatch.GetTimestamp();
@@ -279,7 +279,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
             if (manual is not null && history is not null && manual.LocationId != history.LocationId)
                 throw new InvalidDataException("Protected manual deployment-location state does not match protected history.");
             var wasManual = history?.ConfigurationSeed is
-                { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel };
+            { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel };
             if (!startup && (hasOverride || wasManual) && Active is { } active && active != history?.Snapshots[^1])
                 throw new InvalidDataException("Protected deployment-location history does not match the running location.");
             // A scrub qualifies the current protected history. Only capture startup can

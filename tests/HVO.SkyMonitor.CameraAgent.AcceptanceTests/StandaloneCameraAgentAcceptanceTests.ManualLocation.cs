@@ -34,8 +34,9 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
 
         var loader = fixture.Services.GetRequiredService<ICameraAgentConfigurationLoader>();
         using (var stages = new InstallationReadStageCollector())
-        using (var trace = new Activity("manual-location-ordinary-verification").Start())
+        using (var trace = new Activity("manual-location-ordinary-verification"))
         {
+            trace.Start();
             Assert.IsNull(await ReadVerifiedLocationAsync(client).ConfigureAwait(false));
             await WaitForConditionAsync(async () =>
             {
