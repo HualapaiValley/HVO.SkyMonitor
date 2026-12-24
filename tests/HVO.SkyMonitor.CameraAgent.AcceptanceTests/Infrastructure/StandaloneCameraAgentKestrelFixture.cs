@@ -20,6 +20,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Http;
+using Microsoft.Extensions.Hosting;
 
 namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
 
@@ -281,8 +282,10 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
         ?? throw new InvalidOperationException("The standalone fixture has no controllable lane fault injector."))
         .Disarm();
 
-    internal Task StartStoppedHostAsync(Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector = null)
-        => StartHostAsync(rawIngressFaultInjector);
+    internal Task StartStoppedHostAsync(
+        Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector = null,
+        CancellationToken startupCancellation = default)
+        => StartHostAsync(rawIngressFaultInjector, startupCancellation);
 
     private static async Task WriteEnvironmentalSettingsAsync(string path)
     {
@@ -457,7 +460,9 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "The created factory is transferred to HostInstance ownership or disposed by the failure path.")]
-    private async Task StartHostAsync(Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector = null)
+    private async Task StartHostAsync(
+        Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector = null,
+        CancellationToken startupCancellation = default)
     {
         if (_host is not null)
         {
@@ -472,7 +477,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
             _outboundAttempts,
             _timeProvider,
             _laneFaultInjector,
-            rawIngressFaultInjector);
+            rawIngressFaultInjector,
+            startupCancellation.CanBeCanceled ? new ObservedProgramLifetime(startupCancellation) : null);
         factory.UseKestrel(0);
         try
         {
@@ -488,9 +494,16 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
                 .WaitAsync(CancellationToken.None).ConfigureAwait(false);
             _host = new HostInstance(factory, client);
         }
-        catch
+        catch (Exception startupFailure)
         {
-            await factory.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await factory.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception cleanupFailure)
+            {
+                throw new AggregateException("Standalone startup and factory cleanup both failed.", startupFailure, cleanupFailure);
+            }
             throw;
         }
     }
@@ -647,8 +660,16 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
         ConcurrentQueue<OutboundHttpAttempt> outboundAttempts,
         TimeProvider? timeProvider,
         ControllableLaneFaultInjector? laneFaultInjector,
-        Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector) : WebApplicationFactory<Program>
+        Func<IServiceProvider, IRawIngressFaultInjector>? rawIngressFaultInjector,
+        ObservedProgramLifetime? observedStartup) : WebApplicationFactory<Program>
     {
+        protected override IHost CreateHost(IHostBuilder builder)
+        {
+            var host = base.CreateHost(builder);
+            // The deferred Program owns shutdown. The factory still owns and disposes its HTTP clients.
+            return observedStartup is null ? host : new ProgramOwnedHost(host.Services, observedStartup);
+        }
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseEnvironment(timeProvider is null ? "Development" : "StandaloneProductionSmoke");
@@ -678,6 +699,15 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
                     services.RemoveAll<ICaptureLaneFaultInjector>();
                     services.AddSingleton<ICaptureLaneFaultInjector>(laneFaultInjector);
                 }
+                if (observedStartup is not null)
+                {
+                    // Resolve before the raw owner's StartingAsync, even if its read probe is never reached.
+                    services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(provider =>
+                    {
+                        observedStartup.Attach(provider.GetRequiredService<IHostApplicationLifetime>());
+                        return observedStartup;
+                    }));
+                }
                 if (rawIngressFaultInjector is not null)
                 {
                     services.RemoveAll<IRawIngressFaultInjector>();
@@ -692,6 +722,49 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
                             0,
                             new RejectingOutboundHttpHandler(outboundAttempts))));
             });
+        }
+    }
+
+    private sealed class ProgramOwnedHost(IServiceProvider services, ObservedProgramLifetime lifetime) : IHost
+    {
+        public IServiceProvider Services { get; } = services;
+
+        // WebApplicationFactory has already awaited the deferred host in CreateHost.
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken = default) => lifetime.StopProgramAsync(cancellationToken);
+
+        public void Dispose() { }
+    }
+
+    private sealed class ObservedProgramLifetime(CancellationToken startupCancellation) : IHostedService, IDisposable
+    {
+        private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private IHostApplicationLifetime? _lifetime;
+        private CancellationTokenRegistration _startupRegistration;
+
+        internal void Attach(IHostApplicationLifetime lifetime)
+        {
+            _lifetime = lifetime;
+            _startupRegistration = startupCancellation.UnsafeRegister(
+                static state => ((IHostApplicationLifetime)state!).StopApplication(), lifetime);
+        }
+
+        internal async Task StopProgramAsync(CancellationToken cancellationToken)
+        {
+            if (_lifetime is { } lifetime && !lifetime.ApplicationStopping.IsCancellationRequested)
+                lifetime.StopApplication();
+            await _disposed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public void Dispose()
+        {
+            _startupRegistration.Dispose();
+            _disposed.TrySetResult();
         }
     }
 
