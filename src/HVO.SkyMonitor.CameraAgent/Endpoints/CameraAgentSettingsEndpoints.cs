@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Settings;
@@ -81,22 +82,25 @@ internal static class CameraAgentSettingsEndpoints
     }
 
     private static async Task<IResult> GetAsync(
-        HttpContext context, CameraAgentSettingsService service, IOptions<LocalIdentityOptions> identity,
+        HttpContext context, CameraAgentSettingsService service, IOptions<LocalIdentityOptions> identity, OidcSettings oidc,
         IAuthorizationService authorization, CancellationToken cancellationToken)
         => Results.Ok(await service.GetAsync(cancellationToken,
             !await CanEditAsync(context, authorization).ConfigureAwait(false),
-            identity.Value.AdminEmail.Trim()).ConfigureAwait(false));
+            identity.Value.AdminEmail.Trim(),
+            viewer: CameraAgentOidcAuthentication.IsViewer(context.User, oidc)).ConfigureAwait(false));
 
     private static async Task<IResult> GetGroupAsync(
         string group,
         HttpContext context,
         CameraAgentSettingsService service,
         IOptions<LocalIdentityOptions> identity,
+        OidcSettings oidc,
         IAuthorizationService authorization,
         CancellationToken cancellationToken)
         => await service.GetGroupAsync(group, cancellationToken,
             !await CanEditAsync(context, authorization).ConfigureAwait(false),
-            identity.Value.AdminEmail.Trim()).ConfigureAwait(false) is { } state
+            identity.Value.AdminEmail.Trim(),
+            viewer: CameraAgentOidcAuthentication.IsViewer(context.User, oidc)).ConfigureAwait(false) is { } state
             ? Results.Ok(state)
             : Results.Problem(statusCode: StatusCodes.Status404NotFound, title: "No settings group has this name.");
 

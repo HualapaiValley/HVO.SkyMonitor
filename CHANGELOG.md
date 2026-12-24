@@ -531,6 +531,10 @@ starts with the work merged from 2026-10-16 onward. Pull requests record earlier
 
 - Grant the HVO Viewer role for read-only CameraAgent browser access and reserve administrative controls and private configuration details for administrators. Silo restore planning (`POST /api/v1/operations/silo/restore/plan`) exposes exact restore target locators and requires `OperationsMutateV1`, allowing Write (`ReadWrite`) API keys and Admin or local owner browser sessions and denying Read API keys and Viewer sessions. Retention preview and dry-run remain non-destructive, read-only policy simulations. (#2603)
 
+### Fixed
+
+- Restore CameraAgent continuity reads for owners before device provisioning and keep Viewer continuity and schedule reads from publishing deployment markers or rollover previews. (#2603)
+
 ## [0.9.0] - 2026-10-19
 
 ### Added

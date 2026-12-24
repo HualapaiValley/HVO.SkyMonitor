@@ -13,6 +13,12 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 [TestProperty("Area", "Ui")]
 public sealed class TimeSyncPanelTests
 {
+    private static readonly string[] MutationSelectors =
+    [
+        "#time-check", "#time-servers", "#time-servers-save", "#time-servers-default",
+        "fieldset.time-gps", "#time-gps-save"
+    ];
+
     [TestMethod]
     public void Panel_ShowsTheMeasurementFromThisAgentsPointOfView()
     {
@@ -37,6 +43,31 @@ public sealed class TimeSyncPanelTests
             StringAssert.Contains(cut.Find("#time-site time").TextContent, "05:00:00 -07:00 (America/Phoenix)", StringComparison.Ordinal);
             Assert.AreEqual("pool.ntp.org, time.example.org", cut.Find("#time-servers").GetAttribute("value"));
             Assert.IsNull(cut.Find("#time-check").GetAttribute("disabled"));
+        });
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Panel_ClockAndReceiverActionsRequireMutationPolicy(bool canMutate)
+    {
+        using var context = OperatorUiTestData.CreateContext(canMutate);
+        var service = Configure(context);
+        service.GetHandler = _ => Success(TestTimeSyncUiService.View() with
+        {
+            Receiver = new(true, "/dev/ttyUSB1", 9600, true),
+        });
+        var cut = context.Render<TimeSyncPanel>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.AreEqual("In tolerance", cut.Find("#time-status").TextContent);
+            Assert.HasCount(1, cut.FindAll("#time-gps-heading"));
+            Assert.IsTrue(cut.Find("#time-set-clock").HasAttribute("disabled"));
+            foreach (var selector in MutationSelectors)
+            {
+                Assert.HasCount(canMutate ? 1 : 0, cut.FindAll(selector), selector);
+            }
         });
     }
 

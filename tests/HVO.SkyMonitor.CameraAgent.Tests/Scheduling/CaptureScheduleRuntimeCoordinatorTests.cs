@@ -16,7 +16,9 @@ using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.SkyMap;
 using HVO.SkyMonitor.CameraAgent.Common.Telemetry;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.CameraAgent.Tests.SkyMap;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -119,6 +121,53 @@ public sealed class CaptureScheduleRuntimeCoordinatorTests
         Assert.AreEqual(before.LastEvaluatedUtc, after.LastEvaluatedUtc);
         Assert.AreEqual(before.UpdatedUtc, after.UpdatedUtc);
         Assert.AreEqual(previousDecision, fixture.Runtime.Snapshot!.CurrentDecision);
+    }
+
+    [TestMethod]
+    public async Task ReadOperatorState_RolloverProjectsWithoutPublishingPreviewAsync()
+    {
+        using var fixture = await RuntimeFixture.CreateAsync().ConfigureAwait(false);
+        var token = CancellationToken.None;
+        var original = fixture.Runtime.Snapshot!;
+        var durable = await fixture.Store.GetSnapshotAsync(token).ConfigureAwait(false);
+        var now = original.Preview.PreviewEndUtc;
+        fixture.Clock.UtcNow = now;
+
+        Assert.IsNull(await fixture.Store.TryReadPreviewAsync(original.Revision, original.Location, now, token).ConfigureAwait(false));
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var projected = await fixture.Runtime.ReadOperatorStateAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(original.Revision.RevisionId, projected.ActiveRevision.RevisionId);
+            Assert.AreEqual(now, projected.Preview.PreviewStartUtc);
+            Assert.AreEqual(now, projected.Decision.DecisionUtc);
+            Assert.AreSame(original, fixture.Runtime.Snapshot);
+            Assert.IsNull(await fixture.Store.TryReadPreviewAsync(original.Revision, original.Location, now, token).ConfigureAwait(false));
+        }
+
+        var settings = new OidcSettings();
+        var viewer = new ClaimsPrincipal(new ClaimsIdentity([new Claim(settings.RoleClaimType, settings.ViewerRole)],
+            CameraAgentOidcAuthentication.CookieScheme));
+        var authorization = new Mock<IAuthorizationService>(MockBehavior.Strict);
+        authorization.Setup(service => service.AuthorizeAsync(viewer, null, CameraAgentAuthorizationPolicyNames.OperationsReadV1))
+            .ReturnsAsync(AuthorizationResult.Success());
+        var ui = new CameraAgentScheduleUiService(new FixedAuthenticationStateProvider(viewer), authorization.Object,
+            fixture.Runtime, fixture.Store, null!, null!, null!, fixture.TimeProvider,
+            NullLogger<CameraAgentScheduleUiService>.Instance, null!, settings);
+        var view = await ui.GetAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(view.IsSuccess);
+        Assert.AreEqual(now, view.Value!.Preview.PreviewStartUtc);
+        Assert.AreSame(original, fixture.Runtime.Snapshot);
+        Assert.IsNull(await fixture.Store.TryReadPreviewAsync(original.Revision, original.Location, now, token).ConfigureAwait(false));
+
+        var after = await fixture.Store.GetSnapshotAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(durable.Version, after.Version);
+        Assert.AreEqual(durable.LastEvaluatedUtc, after.LastEvaluatedUtc);
+        Assert.AreEqual(durable.UpdatedUtc, after.UpdatedUtc);
+
+        var refreshed = await fixture.Runtime.GetOperatorStateAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(now, refreshed.Preview.PreviewStartUtc);
+        Assert.IsNotNull(await fixture.Store.TryReadPreviewAsync(original.Revision, original.Location, now, token).ConfigureAwait(false));
+        Assert.AreEqual(now, fixture.Runtime.Snapshot!.Preview.PreviewStartUtc);
     }
 
     [TestMethod]
