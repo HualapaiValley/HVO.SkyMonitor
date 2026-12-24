@@ -1157,15 +1157,47 @@ only `TestCategory=Performance`, and takes the median TRX duration for each
 case. Every trial must pass the discovered number of cases with the same identities.
 A failed, skipped, missing, or duplicated case fails the measurement.
 
+The first workflow step records a monotonic start time. Checkout, SDK setup,
+cache restore, the host lock wait, build, discovery and trials share the same
+cutoff at 29m 15s from that marker. The remaining 45s also allow for runner
+startup before the marker (6–9s from job start to the end of runner setup in
+five historical successful pushes). Upload took 2s in those pushes. The
+accepted tail, including upload, cache and post-steps, took 7–13s. The stopped
+tail needs process-group cleanup and upload. Group cleanup allows up to 3s
+after TERM and 1s after KILL, and the report measures the time spent in that
+cleanup. These are separate tails. The reserve leaves headroom for either
+tail and variation in scheduling and artifact upload.
+
+Using the end of runner setup as a proxy for the first-step marker, two of
+those five pushes reached measurement completion after the new cutoff, by
+4s and 19s. Both completed within the outer job timeout. A cutoff result can
+therefore reflect the reserve even when the same work previously fit in
+30 minutes. Use the next scheduled native run's phase times and artifact
+upload duration to assess the reserve. Record the unfinished trial and
+observed shortfall without estimating the finish time of a trial that stopped.
+
 The baseline is the median of the most recent five accepted run medians per
 case. A duration **more than 20%** above its previous median fails the Pi job.
 Exactly 20% is accepted. An entirely new baseline or a new test case seeds from
 the first clean Pi measurement. A failing run leaves the full previous history
-in place. The uploaded comparison JSON retains per-case timings and decisions
-or a failure summary for 30 days. When the TRX identifies a failed case, the
-summary includes its class, method, test ID, and outcome. Raw TRX files and
-full test logs, including build and discovery evidence, are written under
-`$RUNNER_TEMP`.
+in place. The comparison JSON is replaced atomically as trials finish. It
+retains completed trial IDs and timings after checking the revision and case
+identities, the planned case counts, revision,
+current phase, charged time, and the comparison or failure reason for 30 days.
+A controlled cutoff has status `deadline` and records when the stop was
+requested and how much time had elapsed after process cleanup. A handled
+external signal that initiates shutdown records `external_termination`. If
+the cutoff initiated shutdown, a later signal does not change the cutoff's
+recorded reason and time.
+
+The collector stages the updated baseline and complete report before
+its final cancellation and deadline decision. A stop observed by that decision
+leaves the prior baseline in place. Once accepted, the collector finishes
+publishing the local files and GitHub's success gate still controls the cache
+save. GitHub may skip the upload when it cancels a job. If the TRX identifies
+a failed case, the summary includes its class, method, test ID, and outcome.
+Raw TRX files and full test logs, including build and discovery evidence, are
+written under `$RUNNER_TEMP`.
 
 New Pi performance runs cancel older runs on the same ref under
 `skymonitor-perf-${{ github.ref }}`. Native CameraAgent Evidence uses its own
