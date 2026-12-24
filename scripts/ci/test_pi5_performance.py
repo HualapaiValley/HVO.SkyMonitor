@@ -1,13 +1,22 @@
+import fcntl
 import io
 import json
+import os
+import signal
+import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from pi5_performance import compare, evaluate, load_baseline, main, measure, performance_projects, read_trx, ticks
+from pi5_performance import (
+    JOB_RESERVE_SECONDS, JOB_SECONDS, Run, compare, evaluate, load_baseline, main, measure,
+    performance_projects, read_trx, ticks,
+)
 
 
 TEST_ID = "01234567-89ab-cdef-0123-456789abcdef"
@@ -43,20 +52,20 @@ class RegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             baseline = Path(directory, "cache", "baseline.json")
             report = Path(directory, "evidence", "comparison.json")
-            self.assertEqual(evaluate({"first": 100}, baseline, report), 0)
+            self.assertEqual(evaluate({"first": 100}, baseline, Run(report)), 0)
             self.assertEqual(load_baseline(baseline), {"first": [100]})
             self.assertEqual(json.loads(report.read_text())["cases"]["first"]["status"], "seeded")
 
             for value in (101, 102, 103, 104, 105):
-                self.assertEqual(evaluate({"first": value, "added": 200}, baseline, report), 0)
+                self.assertEqual(evaluate({"first": value, "added": 200}, baseline, Run(report)), 0)
             self.assertEqual(load_baseline(baseline), {"first": [101, 102, 103, 104, 105], "added": [200] * 5})
 
             prior = baseline.read_bytes()
-            self.assertEqual(evaluate({"first": 124, "added": 198}, baseline, report), 1)
+            self.assertEqual(evaluate({"first": 124, "added": 198}, baseline, Run(report)), 1)
             self.assertEqual(baseline.read_bytes(), prior)
             self.assertEqual(json.loads(report.read_text())["cases"]["first"]["baselineTicks"], 103)
 
-            self.assertEqual(evaluate({"first": 99}, baseline, report), 0)
+            self.assertEqual(evaluate({"first": 99}, baseline, Run(report)), 0)
             self.assertEqual(load_baseline(baseline), {"first": [102, 103, 104, 105, 99]})
 
     def test_corrupt_history_is_an_error(self):
@@ -78,7 +87,7 @@ class RegressionTests(unittest.TestCase):
                 with self.subTest(outcome=outcome, key=key), patch.dict("os.environ", {
                     "PI5_CACHE_MATCHED_KEY": key, "PI5_CACHE_RESTORE_OUTCOME": outcome,
                 }):
-                    self.assertEqual(evaluate({"case": 100}, baseline, report), 0)
+                    self.assertEqual(evaluate({"case": 100}, baseline, Run(report)), 0)
                     self.assertEqual(json.loads(report.read_text())["baselineCache"], {
                         "matchedKey": key or None, "restoreOutcome": outcome or None,
                     })
@@ -155,15 +164,16 @@ class TrialTests(unittest.TestCase):
                 actions.append(command[1])
                 if command[1] == "build":
                     self.assertEqual(command[2:], ["HVO.SkyMonitor.v9.slnx", "--configuration", "Release", "-warnaserror"])
-                    return subprocess.CompletedProcess(command, 0)
+                    return 0
                 self.assertEqual(command[1], "run")
                 stdout.write("Performance\ttests/Fixture.Tests/Fixture.Tests.csproj\t1\n")
-                return subprocess.CompletedProcess(command, 1)
+                return 1
 
             with (patch("pi5_performance.REPO_ROOT", root),
-                  patch("pi5_performance.subprocess.run", side_effect=run)):
+                  patch.object(Run, "verify_revision"),
+                  patch.object(Run, "command", side_effect=run)):
                 with self.assertRaisesRegex(ValueError, "Performance discovery failed"):
-                    measure(scratch, no_build=False)
+                    measure(scratch, no_build=False, run=Run(root / "comparison.json"))
             self.assertEqual(actions, ["build", "run"])
 
     def test_failed_trial_reports_its_case_to_stdout_log_and_artifact(self):
@@ -183,17 +193,18 @@ class TrialTests(unittest.TestCase):
                 if command[1] == "run":
                     self.assertEqual(command[-2:], ["--", "--emit-matrix"])
                     stdout.write(f"Performance\t{project.relative_to(root)}\t1\n")
-                    return subprocess.CompletedProcess(command, 0)
+                    return 0
                 self.assertEqual(command[1:3], ["test", str(project)])
                 self.assertIn("--no-build", command)
                 self.assertIn("TestCategory=Performance", command)
                 result = TEST_RESULT.replace('outcome="Passed"', 'outcome="Failed" testName="Raw display text"')
                 trx.write_text(trx_document(result))
-                return subprocess.CompletedProcess(command, 1)
+                return 1
 
             stdout = io.StringIO()
             with (patch("pi5_performance.REPO_ROOT", root),
-                  patch("pi5_performance.subprocess.run", side_effect=run_test),
+                  patch.object(Run, "verify_revision"),
+                  patch.object(Run, "command", side_effect=run_test),
                   patch.dict("os.environ", {"PI5_CACHE_MATCHED_KEY": "prior-key", "PI5_CACHE_RESTORE_OUTCOME": "success"}),
                   redirect_stdout(stdout)):
                 self.assertEqual(main([str(scratch), str(baseline), str(report), "--no-build"]), 1)
@@ -212,8 +223,190 @@ class TrialTests(unittest.TestCase):
             for count in (0, 2):
                 with self.subTest(count=count), patch("pi5_performance.SAMPLES_PER_RUN", count):
                     with self.assertRaisesRegex(ValueError, "positive odd integer"):
-                        measure(scratch, no_build=True)
+                        measure(scratch, no_build=True, run=Run(scratch / "comparison.json"))
             self.assertFalse(scratch.exists())
+
+
+class ProgressTests(unittest.TestCase):
+    project = Path("tests/Fixture.Performance.Tests/Fixture.Performance.Tests.csproj")
+    case = f"{project.stem}/Suite.Measurements.Measured [{TEST_ID}]"
+    cutoff = JOB_SECONDS - JOB_RESERVE_SECONDS
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.baseline = self.root / "baseline.json"
+        self.report = self.root / "comparison.json"
+        self.lock = self.root / "heavy.lock"
+        self.scratch = self.root / "raw"
+        self.script = self.root / "scripts/ci/pi5_performance.py"
+        self.script.parent.mkdir(parents=True)
+        shutil.copyfile(Path(__file__).with_name(self.script.name), self.script)
+        (self.root / self.project).parent.mkdir(parents=True)
+        (self.root / self.project).touch()
+        self.baseline.write_text(json.dumps({"version": 1, "history": {self.case: [2_500_000]}}))
+        self.prior = self.baseline.read_bytes()
+
+        self.git("init", "--quiet", "--template=")
+        self.git("add", "scripts", "tests")
+        self.git("commit", "--quiet", "-m", "Fixture initial")
+        previous = self.git("rev-parse", "HEAD").strip()
+        self.git("commit", "--quiet", "--allow-empty", "-m", "Fixture checkout")
+        revision = self.git("rev-parse", "HEAD").strip()
+        self.env = {
+            **os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_SHA": revision, "FIXTURE_PREVIOUS": previous, "FIXTURE_MODE": "complete",
+        }
+
+        dotnet = self.root / "dotnet"
+        matrix_row = f"Performance\t{self.project}\t1"
+        dotnet.write_text(f"""#!{sys.executable}
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+def hang():
+    child = subprocess.Popen(["sleep", "60"])
+    def stopped(signum, frame):
+        Path("child-exit").write_text(str(child.wait(timeout=1)))
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stopped)
+    Path("trial-ready").touch()
+    while True:
+        time.sleep(60)
+
+action = sys.argv[1]
+mode = os.environ["FIXTURE_MODE"]
+if action == "build":
+    if mode == "build-hang":
+        hang()
+    print("Fixture build")
+elif action == "run":
+    print({matrix_row!r})
+else:
+    assert action == "test"
+    output = Path(sys.argv[sys.argv.index("--results-directory") + 1])
+    name = sys.argv[-1].removeprefix("trx;LogFileName=")
+    result = {trx_document(TEST_RESULT)!r}
+    if name == "sample-2.trx" and mode == "different-case":
+        result = result.replace("Measured", "Other")
+    (output / name).write_text(result)
+    if name == "sample-2.trx" and mode == "failed":
+        sys.exit(9)
+    if name == "sample-2.trx" and mode == "different-revision":
+        subprocess.run(["git", "update-ref", "HEAD", os.environ["FIXTURE_PREVIOUS"]], check=True)
+    if name == "sample-3.trx" and mode == "hang":
+        hang()
+""")
+        dotnet.chmod(0o700)
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=self.root, stderr=subprocess.PIPE, text=True,
+        )
+
+    def launch(self, mode, seconds_left=10):
+        start = time.monotonic() - self.cutoff + seconds_left
+        return subprocess.Popen(
+            [sys.executable, str(self.script), str(self.scratch), str(self.baseline), str(self.report),
+             "--job-start", str(start), "--lock", str(self.lock)],
+            cwd=self.root, env={**self.env, "FIXTURE_MODE": mode},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+
+    def finish(self, process, status, code):
+        output, _ = process.communicate(timeout=12)
+        self.assertEqual(process.returncode, code, output)
+        report = json.loads(self.report.read_text())
+        self.assertEqual(report["status"], status, report)
+        self.assertEqual(report["complete"], status == "accepted", report)
+        self.assertEqual(report["revision"], self.env["GITHUB_SHA"] if report["phase"] != "lock wait" else None)
+        return report
+
+    def assert_trials(self, report, count):
+        self.assertEqual(report["projects"], {self.project.stem: 1})
+        self.assertEqual(report["samplesPerProject"], 3)
+        self.assertEqual(report["expectedTrials"], 3)
+        self.assertEqual(report["completedTrials"], count)
+        self.assertEqual([trial["trial"] for trial in report["trials"]], list(range(1, count + 1)))
+        for trial in report["trials"]:
+            self.assertEqual(trial["cases"], {self.case: 2_500_000})
+
+    def test_complete_trials_update_baseline_and_report_all_results(self):
+        with self.launch("complete") as process:
+            report = self.finish(process, "accepted", 0)
+        self.assert_trials(report, 3)
+        self.assertEqual(report["cases"][self.case]["status"], "accepted")
+        self.assertEqual(load_baseline(self.baseline), {self.case: [2_500_000, 2_500_000]})
+
+    def test_cutoff_checkpoints_partial_trials_stops_children_and_allows_next_attempt(self):
+        with self.launch("hang", seconds_left=2) as process:
+            report = self.finish(process, "deadline", 1)
+        self.assert_trials(report, 2)
+        self.assertEqual(report["cutoffSeconds"], self.cutoff)
+        self.assertGreaterEqual(report["stopRequestedSeconds"], self.cutoff)
+        self.assertLess(report["elapsedSeconds"], JOB_SECONDS)
+        self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
+        self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+        self.scratch = self.root / "retry-raw"
+        with self.launch("complete") as process:
+            self.assert_trials(self.finish(process, "accepted", 0), 3)
+        self.assertEqual(load_baseline(self.baseline), {self.case: [2_500_000, 2_500_000]})
+
+    def test_external_signal_is_distinct_and_preserves_checkpoints_and_baseline(self):
+        with self.launch("hang") as process:
+            until = time.monotonic() + 5
+            while not (self.root / "trial-ready").exists() and process.poll() is None and time.monotonic() < until:
+                time.sleep(0.05)
+            live_report = json.loads(self.report.read_text())
+            process.send_signal(signal.SIGINT)
+            report = self.finish(process, "external_termination", 1)
+        self.assertTrue((self.root / "trial-ready").exists())
+        self.assertEqual(live_report["status"], "in_progress")
+        self.assert_trials(live_report, 2)
+        self.assert_trials(report, 2)
+        self.assertIn("Received SIGINT", report["error"])
+        self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
+        self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+    def test_setup_and_lock_wait_spend_the_same_budget(self):
+        with self.lock.open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.launch("complete", seconds_left=0.3) as process:
+                report = self.finish(process, "deadline", 1)
+        self.assertEqual(report["phase"], "lock wait")
+        self.assertGreater(report["phaseStartsSeconds"]["lock wait"], self.cutoff - 0.3)
+        self.assertFalse(self.scratch.exists())
+        self.assertEqual(report["trials"], [])
+        self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+    def test_cutoff_stops_build_inside_the_job_budget(self):
+        with self.launch("build-hang", seconds_left=1) as process:
+            report = self.finish(process, "deadline", 1)
+        self.assertEqual(report["phase"], "build")
+        self.assertFalse((self.scratch / "discovery.tsv").exists())
+        self.assertEqual(report["trials"], [])
+        self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
+        self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+    def test_failing_or_inconsistent_trials_never_update_baseline(self):
+        for mode, message, count in (
+            ("failed", "exit 9", 1),
+            ("different-case", "different Performance cases", 2),
+            ("different-revision", "expected revision", 2),
+        ):
+            with self.subTest(mode=mode):
+                self.scratch = self.root / mode
+                with self.launch(mode) as process:
+                    report = self.finish(process, "failed", 1)
+                self.assertIn(message, report["error"])
+                self.assertEqual(len(report["trials"]), count)
+                self.assertEqual(self.baseline.read_bytes(), self.prior)
 
 
 if __name__ == "__main__":

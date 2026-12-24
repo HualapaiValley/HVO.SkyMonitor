@@ -32,6 +32,11 @@ jobs:
     runs-on: [self-hosted, linux, arm64, pi5, hvo-skymonitor-arm64]
     timeout-minutes: 30
     steps:
+      - name: Record Pi job start
+        shell: bash
+        run: |
+          started="$(python3 -c 'import time; print(time.monotonic())')"
+          printf 'PI5_JOB_START=%s\n' "$started" >> "$GITHUB_ENV"
       - name: Checkout exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,9 +74,10 @@ jobs:
           PI5_CACHE_MATCHED_KEY: ${{ steps.restore-baseline.outputs.cache-matched-key }}
           PI5_CACHE_RESTORE_OUTCOME: ${{ steps.restore-baseline.outcome }}
         run: |
-          flock --close /tmp/hvo-heavy-gate.lock python3 scripts/ci/pi5_performance.py \
+          exec python3 scripts/ci/pi5_performance.py \
             "$RUNNER_TEMP/pi5-performance-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            "$BASELINE_PATH" TestResults/pi5-performance/comparison.json
+            "$BASELINE_PATH" TestResults/pi5-performance/comparison.json \
+            --job-start "${PI5_JOB_START:?}" --lock /tmp/hvo-heavy-gate.lock
       - name: Upload timing comparison
         if: ${{ !cancelled() && (steps.measure.outcome == 'success' || steps.measure.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -1150,12 +1150,26 @@ only `TestCategory=Performance`, and takes the median TRX duration for each
 case. Every trial must pass the discovered number of cases with the same identities.
 A failed, skipped, missing, or duplicated case fails the measurement.
 
+The first workflow step records a monotonic start time. Checkout, SDK setup,
+cache restore, the host lock wait, build, discovery and trials share the same
+cutoff at 29m 15s from that marker. The remaining 45s also allow for runner
+startup before the marker. Historical successful push jobs took 4–7s in runner
+setup and 2s to upload. The last one took another 7s to save and verify its
+baseline. The reserve also covers process-group shutdown and scheduling
+variation. A controlled cutoff fails the measurement step so the upload can
+still run within the existing 30-minute limit.
+
 The baseline is the median of the most recent five accepted run medians per
 case. A duration **more than 20%** above its previous median fails the Pi job.
 Exactly 20% is accepted. An entirely new baseline or a new test case seeds from
 the first clean Pi measurement. A failing run leaves the full previous history
-in place. The uploaded comparison JSON retains per-case timings and decisions
-or a failure summary for 30 days. When the TRX identifies a failed case, the
+in place. The comparison JSON is replaced atomically as trials finish. It
+retains completed trial IDs and timings, the planned case counts, revision,
+current phase, charged time, and the comparison or failure reason for 30 days.
+A controlled cutoff has status `deadline` and records when the stop was
+requested and how much time had elapsed after process cleanup. A handled
+external signal records `external_termination` instead. GitHub may skip the
+upload when it cancels a job. When the TRX identifies a failed case, the
 summary includes its class, method, test ID, and outcome. Raw TRX files and
 full test logs, including build and discovery evidence, are written under
 `$RUNNER_TEMP`.
