@@ -123,7 +123,8 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     [DataRow(true)]
     public async Task RawStartupObservationRetainsOwnershipOnUnexpectedSuccessOrDeadline(bool expire)
     {
-        await using var custody = new RawSchemaFixtureCustody(await StandaloneCameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false));
+        await using var custody = new RawSchemaFixtureCustody();
+        await custody.InitializeAsync().ConfigureAwait(false);
         var fixture = custody.Fixture;
         _ = await WaitForCompleteCaptureAsync(fixture.Services, fixture.Root).ConfigureAwait(false);
         var objects = fixture.Services.GetRequiredService<SiloTestStore>();
@@ -162,9 +163,10 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
 
     private static async Task ObserveInvalidJournalStartupAsync(string defect, bool cancelStartup)
     {
-        var custody = new RawSchemaFixtureCustody(await StandaloneCameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false));
+        var custody = new RawSchemaFixtureCustody();
         try
         {
+            await custody.InitializeAsync().ConfigureAwait(false);
             await VerifyInvalidJournalStartupAsync(custody, defect, cancelStartup).ConfigureAwait(false);
         }
         catch (Exception primaryFailure)
@@ -216,8 +218,10 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
         Assert.AreEqual(0L, await command.ExecuteScalarAsync().ConfigureAwait(false));
         var mainBeforeDefect = ReadDurableJournalHashes(database)[0];
-        command.CommandText = defect == "future-schema" ? "PRAGMA user_version=2147483647;" :
-            "CREATE TABLE recovery_schema_drift(id INTEGER);";
+        if (defect == "future-schema")
+            command.CommandText = "PRAGMA user_version=2147483647;";
+        else
+            command.CommandText = "CREATE TABLE recovery_schema_drift(id INTEGER);";
         _ = await command.ExecuteNonQueryAsync().ConfigureAwait(false);
         var durableBefore = ReadDurableJournalHashes(database);
         Assert.IsNotNull(durableBefore[0]);
@@ -458,9 +462,17 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         return state;
     }
 
-    private sealed class RawSchemaFixtureCustody(StandaloneCameraAgentKestrelFixture fixture) : IAsyncDisposable
+    private sealed class RawSchemaFixtureCustody : IAsyncDisposable
     {
-        internal StandaloneCameraAgentKestrelFixture Fixture { get; } = fixture;
+        private StandaloneCameraAgentKestrelFixture? _fixture;
+
+        internal StandaloneCameraAgentKestrelFixture Fixture => _fixture
+            ?? throw new InvalidOperationException("The raw schema fixture has not been initialized.");
+
+        internal async Task InitializeAsync()
+        {
+            _fixture = await StandaloneCameraAgentKestrelFixture.CreateAsync().ConfigureAwait(false);
+        }
 
         internal SqliteConnection? Writer { get; set; }
 
@@ -483,11 +495,11 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             {
                 var lateFailure = await pending.ConfigureAwait(false);
                 if (lateFailure is not null)
-                    Console.Error.WriteLine($"Late raw journal startup failure: {lateFailure.GetType().Name}");
+                    await Console.Error.WriteLineAsync($"Late raw journal startup failure: {lateFailure.GetType().Name}").ConfigureAwait(false);
             }
             catch (Exception failure)
             {
-                Console.Error.WriteLine($"Late raw journal host teardown failure: {failure.GetType().Name}");
+                await Console.Error.WriteLineAsync($"Late raw journal host teardown failure: {failure.GetType().Name}").ConfigureAwait(false);
             }
 
             try
@@ -496,7 +508,7 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             }
             catch (Exception failure)
             {
-                Console.Error.WriteLine($"Late raw journal fixture teardown failure: {failure.GetType().Name}");
+                await Console.Error.WriteLineAsync($"Late raw journal fixture teardown failure: {failure.GetType().Name}").ConfigureAwait(false);
             }
         }
 
@@ -511,7 +523,8 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             {
                 try
                 {
-                    await Fixture.DisposeAsync().ConfigureAwait(false);
+                    if (_fixture is not null)
+                        await _fixture.DisposeAsync().ConfigureAwait(false);
                 }
                 catch (Exception fixtureFailure)
                 {
@@ -519,7 +532,8 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
                 }
                 throw;
             }
-            await Fixture.DisposeAsync().ConfigureAwait(false);
+            if (_fixture is not null)
+                await _fixture.DisposeAsync().ConfigureAwait(false);
         }
     }
 
