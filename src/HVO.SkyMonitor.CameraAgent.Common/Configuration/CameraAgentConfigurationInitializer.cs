@@ -48,11 +48,10 @@ public sealed partial class CameraAgentConfigurationInitializer(
         // Keep that work after Kestrel startup; the host-owned service calls this
         // again after ApplicationStarted, before publishing capture configuration.
         if (hostLifetime is not null && !hostLifetime.ApplicationStarted.IsCancellationRequested) return;
-        // A real edit can arrive between the initial background result and this
-        // capture initialization. Join a fresh, bounded-snapshot reconciliation
-        // instead of leaving capture unpublished until the daily timer fires.
+        // Reconcile the fresh startup snapshot before publishing it to capture.
+        // The background integrity worker cannot adopt staged coordinates.
         if (deploymentLocationStore?.RequiresDeploymentLocationReconciliation == true)
-            config = await _loader.LoadForRetainedIntegrityScrubAsync(cancellationToken).ConfigureAwait(false);
+            config = await _loader.LoadForStartupReconciliationAsync(cancellationToken).ConfigureAwait(false);
         _pipelineFactory.SetFilePipeline(config.Pipeline);
         if (_scheduleStore is not null)
         {

@@ -283,6 +283,14 @@ internal sealed partial class InstallationReadAttributionFixture(CameraAgentKest
     }
 
 #if !HVO_BASELINE
+    internal async Task RestartAndInitializeConfigurationAsync()
+    {
+        await Host.RestartAsync().ConfigureAwait(false);
+        await Host.Services.GetRequiredService<CameraAgentConfigurationInitializer>()
+            .StartAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.IsTrue(Host.Services.GetRequiredService<ICameraAgentConfigurationAccessor>().IsConfigured);
+    }
+
     internal async Task QualifyLegacyScaleAsync()
     {
         // SeedScale asserted an empty ledger before importing this synthetic legacy corpus.
@@ -405,6 +413,9 @@ internal sealed class DelayedInstallationLoader(FileCameraAgentConfigurationLoad
             : await ((Task<CameraModuleConfig>)verification.Invoke(inner, [cancellationToken])!).ConfigureAwait(false);
     }
 #if !HVO_BASELINE
+    Task<CameraModuleConfig> ICameraAgentConfigurationLoader.LoadForStartupReconciliationAsync(CancellationToken cancellationToken)
+        => ((ICameraAgentConfigurationLoader)inner).LoadForStartupReconciliationAsync(cancellationToken);
+
     public Task<CameraModuleConfig> LoadForRetainedIntegrityScrubAsync(CancellationToken cancellationToken)
         => inner.LoadForRetainedIntegrityScrubAsync(cancellationToken);
 
