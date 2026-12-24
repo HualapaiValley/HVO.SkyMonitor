@@ -306,7 +306,7 @@ cleanup() {
     trap '' INT TERM
     trap - EXIT
     local cleanup_failed=0 evidence_safe=1 processes_stopped=1 remaining_containers=-1 remaining_images=-1 remaining_networks=-1
-    local secret file scan_status final_throttle sample_count credential
+    local secret file scan_status final_throttle sample_count credential journal_row
     local secret_patterns="$TEMP_ROOT/secret-patterns" secret_matches="$TEMP_ROOT/secret-matches"
     local -a secrets=("${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}")
     set +e
@@ -373,6 +373,14 @@ cleanup() {
         remaining_containers="$(record_remaining_docker_resources container)" || cleanup_failed=1
         remaining_images="$(record_remaining_docker_resources image)" || cleanup_failed=1
         remaining_networks="$(record_remaining_docker_resources network)" || cleanup_failed=1
+    fi
+    if (( processes_stopped != 0 )); then
+        # Only committed slots are eligible for publication, in attempt order.
+        for file in "$TEMP_ROOT"/health-sample-*.json; do
+            if [[ -f "$file" ]] && IFS= read -r journal_row 2>/dev/null < "$file"; then
+                printf '%s\n' "$journal_row" 2>/dev/null >> "$RESULTS/health-samples.jsonl" || true
+            fi
+        done
     fi
     cp -a "$RESULTS/." "$UPLOAD_STAGING/" || { cleanup_failed=1; evidence_safe=0; }
     for credential in "$SILO_ROOT"/store-secrets/root-{user,password} \
@@ -806,11 +814,10 @@ done
 docker stats --no-stream --format '{{json .}}' "$CONTAINER" > "$RESULTS/container-stats.json"
 sample_container() {
     local cached_health
-    # Inspect Docker's cached state only. A health request would run product checks and can create ERR logs.
-    while timeout 30 docker container inspect --format \
+    # Keep Docker's cached state in memory so optional file I/O cannot stop required telemetry.
+    while cached_health="$(exec timeout 30 docker container inspect --format \
         '{{with .State.Health}}{"state":{{json .Status}},"failingStreak":{{.FailingStreak}}}{{else}}null{{end}}' \
-        "$CONTAINER" > "$TEMP_ROOT/container-health-state.json" 2>/dev/null; do
-        IFS= read -r cached_health < "$TEMP_ROOT/container-health-state.json" || cached_health=null
+        "$CONTAINER" 2>/dev/null)"; do
         timeout 30 docker stats --no-stream --format '{{json .}}' "$CONTAINER" |
             jq -c --arg sampledUtc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --arg cached "$cached_health" '
                 . + {sampledUtc:$sampledUtc,dockerHealth:(
@@ -823,7 +830,6 @@ sample_container() {
 }
 start_background CONTAINER_SAMPLER_PID sample_container > "$RESULTS/container-samples.jsonl"
 read -r health_origin _ </proc/uptime
-health_started=$SECONDS
 
 run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     -H "X-HVO-Installation-Token: $INSTALL_TOKEN" \
@@ -860,12 +866,15 @@ while (( SECONDS < deadline )); do
     if (( journal_sample < ${#journal_offsets[@]} &&
           SECONDS - capture_wait_started >= journal_offsets[journal_sample] )); then
         read -r journal_sample_at _ </proc/uptime
+        journal_result="$TEMP_ROOT/health-sample-$journal_sample.json"
+        journal_elapsed=$((10#${journal_sample_at/./} - 10#${health_origin/./}))
+        # Record the attempt before starting the workload. The helper replaces this slot
+        # only after a complete read, so a timeout during the remaining wait keeps the result.
+        printf '{"elapsedSeconds":%d.%02d,"visibleRawCaptures":%d,"journal":"sample-interrupted"}\n' \
+            "$((journal_elapsed / 100))" "$((journal_elapsed % 100))" "$raw_count" 2>/dev/null > "$journal_result" || true
         # No independent sampler or Docker exec. The existing workload wrapper owns this short read.
-        if ! run_workload timeout --foreground --kill-after=0.1 2 python3 -B "$SMOKE_HEALTH" sample \
-            "$RAW_INGRESS_DATABASE" "$RESULTS/health-samples.jsonl" "$health_origin" "$journal_sample_at" "$raw_count" 2>/dev/null; then
-            printf '{"elapsedSeconds":%d,"visibleRawCaptures":%d,"journal":"sample-interrupted"}\n' \
-                "$((SECONDS - health_started))" "$raw_count" >> "$RESULTS/health-samples.jsonl" || true
-        fi
+        run_workload timeout --foreground --kill-after=0.1 2 python3 -B "$SMOKE_HEALTH" sample \
+            "$RAW_INGRESS_DATABASE" "$journal_result" "$health_origin" "$journal_sample_at" "$raw_count" 2>/dev/null || true
         journal_sample=$((journal_sample + 1))
     else
         sleep 2

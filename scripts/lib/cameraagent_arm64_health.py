@@ -68,6 +68,9 @@ REASONS = frozenset((
     "The active calibration bundle failed integrity validation.",
     "The active calibration bundle is not completely published.",
     "Calibration library durable state is unavailable.",
+    "Orbital elements storage is unavailable.",
+    "Environmental acquisition requires operator attention.",
+    "Environmental acquisition journal is unavailable.",
 ))
 
 
@@ -186,8 +189,10 @@ def main():
         started = float(started)
         try:
             observation = journal_observation(Path(database), float(origin), started, int(raw_count))
-            with Path(output).open("a") as stream:
-                stream.write(json.dumps(observation) + "\n")
+            output = Path(output)
+            pending = output.with_suffix(".tmp")
+            pending.write_text(json.dumps(observation) + "\n")
+            pending.replace(output)
         finally:
             # Fit the optional work inside the capture loop's existing two-second wait.
             time.sleep(max(0, started + 2 - uptime()))

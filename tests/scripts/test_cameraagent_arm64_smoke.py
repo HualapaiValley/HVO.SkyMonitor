@@ -94,6 +94,26 @@ class HealthTests(unittest.TestCase):
         self.assertFalse(decision["passed"])
         self.assertEqual(decision["readExitCode"], 22)
 
+    def test_optional_global_veto_retains_fixed_reasons_without_copying_free_text(self):
+        reasons = (
+            ("orbital-elements", "Orbital elements storage is unavailable."),
+            ("environmental-acquisition", "Environmental acquisition requires operator attention."),
+            ("environmental-acquisition", "Environmental acquisition journal is unavailable."),
+        )
+        for name, reason in reasons:
+            with self.subTest(reason=reason):
+                report = self.report()
+                check = {"name": name, "status": "Unhealthy", "description": reason, "data": {"Other": "fixture-secret"}}
+                report["checks"].append(check)
+                decision = health.observe(json.dumps(report).encode(), 22, 1)
+                self.assertFalse(decision["passed"])
+                self.assertEqual(decision["requiredFailures"], [])
+                self.assertEqual(decision["unhealthyChecks"], [{"name": name, "state": "Unhealthy", "reason": reason}])
+                check["description"] += " fixture-secret"
+                decision = health.observe(json.dumps(report).encode(), 22, 1)
+                self.assertEqual(decision["unhealthyChecks"][0]["reason"], "No safe reason reported")
+                self.assertNotIn("fixture-secret", json.dumps(decision))
+
     def test_http_failure_reports_known_lane_and_silo_codes_without_private_fields(self):
         lane_codes = ("lane-claim-failed", "lane-worker-failed", "ephemeral-worker-failed",
                       "lane-state-unavailable", "startup-initialization-failed")
@@ -136,15 +156,20 @@ class HealthTests(unittest.TestCase):
 
     def test_supplemental_samples_retain_failure_and_recovery_at_bounded_relative_times(self):
         with tempfile.TemporaryDirectory() as directory:
-            output, database = (Path(directory) / name for name in ("samples.jsonl", "journal.sqlite"))
+            root = Path(directory)
+            database = root / "journal.sqlite"
+            outputs = []
 
             def sample_at(started, raw_count):
+                output = root / f"health-sample-{len(outputs)}.json"
+                output.write_text('{"journal":"sample-interrupted"}\n')
                 with patch.object(sys, "argv", ["health", "sample", str(database), str(output),
                                                "100", str(started), str(raw_count)]), \
                         patch.object(health, "uptime", return_value=started + 0.25), \
                         patch.object(health.time, "sleep") as sleep:
                     self.assertEqual(health.main(), 0)
                     sleep.assert_called_once_with(1.75)
+                outputs.append(output)
 
             sample_at(100.25, 0)
             self.assertFalse(database.exists(), "missing diagnostic journal must not be created")
@@ -165,7 +190,7 @@ class HealthTests(unittest.TestCase):
                 connection.execute("UPDATE capture_lane_work SET state = 'completed'")
                 connection.commit()
             sample_at(110.25, 3)
-            rows = [json.loads(line) for line in output.read_text().splitlines()]
+            rows = [json.loads(output.read_text()) for output in outputs]
             self.assertEqual([row["elapsedSeconds"] for row in rows], [0.25, 4.25, 10.25])
             self.assertEqual([row["visibleRawCaptures"] for row in rows], [0, 2, 3])
             self.assertEqual([row["journal"] for row in rows], ["unavailable", "available", "available"])
@@ -173,25 +198,32 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(rows[1]["backlog"], {"pending": 256, "leased": 1, "retry_wait": 0, "quarantined": 1})
             self.assertEqual(rows[1]["cappedBacklogStates"], ["pending"])
             self.assertEqual(sum(rows[2]["backlog"].values()), 0)
-            self.assertNotIn("fixture-", output.read_text())
+            self.assertNotIn("fixture-", json.dumps(rows))
 
     def test_journal_observations_spend_existing_waits_from_start_to_tail(self):
         start = HARNESS.index("\ncapture_wait_started=")
         end = HARNESS.index("\ncapture_docker_logs", start)
-        setup = """
+        setup = r"""
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-sqlite3() { if (( SECONDS >= ready_at )); then printf '3\\n'; else printf '0\\n'; fi; }
+sqlite3() { if (( SECONDS >= ready_at )); then printf '3\n'; else printf '0\n'; fi; }
 sleep() { SECONDS=$((SECONDS + 2)); }
+read() { printf -v "$2" '%d.25' "$((100 + SECONDS))"; }
 run_workload() {
     [[ "$*" == 'timeout --foreground --kill-after=0.1 2 python3 -B '* ]] || return 90
-    printf '%s\\n' "$SECONDS" >> "$RESULTS/sample-times"
+    printf '%s\n' "$SECONDS" >> "$RESULTS/sample-times"
+    if (( journal_sample % 2 == 0 )); then
+        # Timeout during the write, with no complete replacement for this attempt.
+        printf '{' > "${10%.json}.tmp"
+    else
+        # Run the real bounded command with an already elapsed fixture timestamp,
+        # then model a timeout in the remaining wait after the atomic write.
+        command "$@" || fail "fixture helper did not finish"
+    fi
     sleep 2
-    return 1
+    return 124
 }
 AGENT_ROOT="$RESULTS"
-SMOKE_HEALTH=fixture-helper
-health_origin=0
-health_started=0
+health_origin=100.00
 SECONDS=0
 """
         for ready_at, sample_times in ((0, []), (10, [0, 4]), (116, [0, 4, 12, 30, 50, 70, 90, 110])):
@@ -199,45 +231,68 @@ SECONDS=0
                 root = Path(directory)
                 (root / "container-samples.jsonl").write_text("{}\n{}\n{}\n")
                 run = subprocess.run(["bash", "-eu", "-c", setup + HARNESS[start:end]],
-                                     env={**os.environ, "RESULTS": str(root), "ready_at": str(ready_at)},
+                                     env={**os.environ, "RESULTS": str(root), "ready_at": str(ready_at),
+                                          "TEMP_ROOT": str(root),
+                                          "SMOKE_HEALTH": str(ROOT / "scripts/lib/cameraagent_arm64_health.py")},
                                      text=True, capture_output=True, timeout=5)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 times = root / "sample-times"
                 self.assertEqual(times.read_text().splitlines() if times.exists() else [], list(map(str, sample_times)))
-                history = root / "health-samples.jsonl"
+                rows = []
+                for slot in sorted(root.glob("health-sample-*.json")):
+                    lines = slot.read_text().splitlines()
+                    self.assertEqual(len(lines), 1, slot.name)
+                    rows.append(json.loads(lines[0]))
+                self.assertEqual([row["elapsedSeconds"] for row in rows], [time + 0.25 for time in sample_times])
+                self.assertEqual([row["visibleRawCaptures"] for row in rows], [0] * len(sample_times))
                 self.assertEqual(
-                    [json.loads(line)["journal"] for line in history.read_text().splitlines()] if history.exists() else [],
-                    ["sample-interrupted"] * len(sample_times),
+                    [row["journal"] for row in rows],
+                    ["unavailable" if index % 2 else "sample-interrupted" for index in range(len(sample_times))],
                 )
 
     def test_pre_shutdown_uses_only_the_decisive_read_even_if_a_later_sample_recovers(self):
         # Run the real telemetry projection, pre-shutdown decision and original runtime log gate.
         sampler_start = HARNESS.index("\nsample_container() {")
         sampler_end = HARNESS.index("\nstart_background CONTAINER_SAMPLER_PID", sampler_start)
+        poll_start = HARNESS.index("\ncapture_wait_started=")
+        poll_end = HARNESS.index("\ncapture_docker_logs", poll_start)
         start = HARNESS.index('\n[[ "$(docker inspect --format \'{{.State.Health.Status}}\'')
         end = HARNESS.index("\ndatabase_count=", start)
         setup = r"""
-fail() { printf '%s\\n' "$*" >&2; exit 1; }
+fail() { printf '%s\n' "$*" >&2; exit 1; }
 timeout() { shift; "$@"; }
-sleep() { :; }
+sleep() { if [[ "$1" == 2 ]]; then SECONDS=$((SECONDS + 2)); fi; }
+sqlite3() { printf '3\n'; }
 docker() {
     case "$1 $2" in
         'container inspect')
             [[ "$*" == *'.State.Health'* && "$*" != *'.Log'* ]] || exit 90
-            case "$(wc -l < "$RESULTS/container-samples.jsonl")" in
+            local inspect_count=0
+            if [[ -f "$TEMP_ROOT/inspect-count" ]]; then
+                read -r inspect_count < "$TEMP_ROOT/inspect-count"
+            fi
+            printf '%s\n' "$((inspect_count + 1))" > "$TEMP_ROOT/inspect-count"
+            case "$inspect_count" in
                 0) printf '{"state":"unhealthy","failingStreak":3,"Output":"fixture-secret"}\n' ;;
                 1) printf '{"state":"healthy","failingStreak":0}\n' ;;
-                2) printf '["fixture-secret"]\n' ;;
+                2) [[ "$SCENARIO" == cache-unopenable ]] || printf '["fixture-secret"]\n' ;;
                 *) return 1 ;;
             esac
             ;;
-        'stats --no-stream') printf '{}\n' ;;
+        'stats --no-stream')
+            case "$SCENARIO:$(<"$TEMP_ROOT/inspect-count")" in
+                missing-stats:3) return 1 ;;
+                *) printf '{"CPUPerc":"3.00%%"}\n' ;;
+            esac
+            ;;
         'inspect --format') case "$3" in *ExitCode*) printf '0\n';; *) printf 'healthy\n';; esac ;;
         *) return 91 ;;
     esac
 }
+export -f docker
 run_workload() {
     if [[ "$1 $2" == 'docker stop' ]]; then return 0; fi
+    if [[ "$1 $2" == 'timeout --foreground' ]]; then sleep 2; return 124; fi
     printf '%s\n' "$*" >> "$TEMP_ROOT/requests"
     cat "$TEMP_ROOT/fixture.json"
     printf '{"journal":"available","backlog":{"quarantined":0}}\n' >> "$RESULTS/health-samples.jsonl"
@@ -250,17 +305,25 @@ capture_docker_logs() {
     fi
 }
 CONTAINER=fixture
-health_origin=0
+AGENT_ROOT="$TEMP_ROOT"
+read -r health_origin _ </proc/uptime
+SECONDS=0
 """
         for scenario, state, read_exit, expected in (
             ("transient", "Healthy", 0, 0), ("runtime-error", "Healthy", 0, 1),
             ("degraded", "Degraded", 0, 1), ("unhealthy", "Unhealthy", 22, 1),
             ("global-veto", "Healthy", 22, 1),
+            ("cache-unopenable", "Healthy", 0, 0), ("missing-stats", "Healthy", 0, 1),
         ):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 results = root / "evidence"
                 results.mkdir()
+                fake_docker = root / "docker"
+                fake_docker.write_text('#!/bin/bash\ndocker "$@"\n')
+                fake_docker.chmod(0o700)
+                if scenario == "cache-unopenable":
+                    (root / "container-health-state.json").mkdir()
                 report = self.report(state)
                 if state == "Unhealthy":
                     report["checks"][3]["data"]["Reason"] = "lane-worker-failed"
@@ -274,13 +337,20 @@ health_origin=0
                 (results / "health-samples.jsonl").write_text('{"journal":"available","backlog":{"quarantined":1}}\n')
                 telemetry = '\nsample_container > "$RESULTS/container-samples.jsonl"\n'
                 run = subprocess.run(
-                    ["bash", "-eu", "-c", setup + HARNESS[sampler_start:sampler_end] + telemetry + HARNESS[start:end]],
+                    ["bash", "-euo", "pipefail", "-c", setup + HARNESS[sampler_start:sampler_end] +
+                     telemetry + HARNESS[poll_start:poll_end] + HARNESS[start:end]],
                     env={**os.environ, "TEMP_ROOT": str(root), "RESULTS": str(results), "READ_EXIT": str(read_exit),
-                         "SCENARIO": scenario,
+                         "SCENARIO": scenario, "PATH": f"{root}:{os.environ['PATH']}",
                          "SMOKE_HEALTH": str(ROOT / "scripts/lib/cameraagent_arm64_health.py")},
                     text=True, capture_output=True, timeout=5,
                 )
                 self.assertEqual(run.returncode, expected, run.stderr)
+                rows = [json.loads(line) for line in (results / "container-samples.jsonl").read_text().splitlines()]
+                if scenario == "missing-stats":
+                    self.assertEqual(len(rows), 2)
+                    self.assertIn("fewer than three container telemetry samples", run.stderr)
+                    self.assertFalse((root / "requests").exists())
+                    continue
                 requests = (root / "requests").read_text().splitlines()
                 self.assertEqual(len(requests), 1)
                 self.assertIn("timeout 45 docker exec fixture curl", requests[0])
@@ -290,7 +360,7 @@ health_origin=0
                 self.assertEqual(decision["passed"], state == "Healthy" and read_exit == 0)
                 self.assertEqual(decision["readExitCode"], read_exit)
                 self.assertEqual((results / "cameraagent.log").exists(), decision["passed"])
-                rows = [json.loads(line) for line in (results / "container-samples.jsonl").read_text().splitlines()]
+                self.assertEqual([row["CPUPerc"] for row in rows], ["3.00%"] * 3)
                 self.assertEqual([row["dockerHealth"] for row in rows], [
                     {"state": "unhealthy", "failingStreak": 3}, {"state": "healthy", "failingStreak": 0}, None,
                 ])
@@ -1019,9 +1089,11 @@ case "$SCENARIO" in
         start_background WORKLOAD_PID setsid -- bash -c '
             printf "{\"journal\":\"unavailable\"}\n" > "$1"
             exec sleep 30
-        ' fixture "$RESULTS/health-samples.jsonl"
+        ' fixture "$TEMP_ROOT/health-sample-0.json"
         printf '%s\n' "$WORKLOAD_PID" > "$FIXTURE/journal-workload-pid"
-        while [[ ! -s "$RESULTS/health-samples.jsonl" ]]; do sleep 0.01; done
+        while [[ ! -s "$TEMP_ROOT/health-sample-0.json" ]]; do sleep 0.01; done
+        printf '{"journal":"sample-interrupted"}\n' > "$TEMP_ROOT/health-sample-1.json"
+        printf '{' > "$TEMP_ROOT/health-sample-1.tmp"
         kill -TERM "$$"
         ;;
     partial) exit 23 ;;
@@ -1048,7 +1120,8 @@ esac
             if scenario == "cancel":
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int((fixture / "journal-workload-pid").read_text()), 0)
-                self.assertEqual(json.loads((results / "health-samples.jsonl").read_text()), {"journal": "unavailable"})
+                rows = [json.loads(line) for line in (results / "health-samples.jsonl").read_text().splitlines()]
+                self.assertEqual(rows, [{"journal": "unavailable"}, {"journal": "sample-interrupted"}])
             removed = fixture / "removed"
             errors = results / "cleanup-errors.txt"
             return SimpleNamespace(
