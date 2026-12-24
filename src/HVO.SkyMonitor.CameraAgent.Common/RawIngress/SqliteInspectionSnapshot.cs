@@ -40,8 +40,8 @@ internal static class SqliteInspectionSnapshot
                     ensureDatabaseFilesArePhysical,
                     inspectAsync,
                     sourceOpenedSeam,
-                    cancellationToken,
-                    beforeReadAsync).ConfigureAwait(false);
+                    beforeReadAsync,
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (SqliteException) when (cancellationToken.IsCancellationRequested)
             {
@@ -66,8 +66,8 @@ internal static class SqliteInspectionSnapshot
         Action ensureDatabaseFilesArePhysical,
         Func<SqliteConnection, CancellationToken, ValueTask<TResult>> inspectAsync,
         Action? sourceOpenedSeam,
-        CancellationToken cancellationToken,
-        Func<SqliteConnection, CancellationToken, ValueTask>? beforeReadAsync)
+        Func<SqliteConnection, CancellationToken, ValueTask>? beforeReadAsync,
+        CancellationToken cancellationToken)
     {
         ensureDatabaseFilesArePhysical();
         using var source = new SqliteConnection(new SqliteConnectionStringBuilder
