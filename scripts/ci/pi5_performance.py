@@ -8,21 +8,22 @@ import re
 import signal
 import statistics
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
 
 SAMPLES_PER_RUN = 3
 HISTORY_SIZE = 5
 JOB_SECONDS = 30 * 60
-# The last successful push used 6s of runner setup before checkout, 2s for the
-# artifact upload and 7s for baseline save/verification. Allow for overhead,
-# process cleanup and variation inside the same outer limit.
+# Includes runner setup before the marker and headroom for either the stopped
+# or accepted job tail. See the Pi runbook for the historical tradeoff.
 JOB_RESERVE_SECONDS = 45
 POLL_SECONDS = 0.1
 TERMINATION_GRACE_SECONDS = 3
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 NS = {"trx": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
 DURATION = re.compile(r"(?:(\d+)\.)?(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?")
 TEST_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
@@ -39,41 +40,53 @@ class RunStopped(ValueError):
 
 
 class Run:
+    clock = staticmethod(time.monotonic)
+
     def __init__(self, report, job_start=None):
         self.report = report
-        self.started = time.monotonic() if job_start is None else job_start
+        self.started = self.clock() if job_start is None else job_start
         self.limit = None if job_start is None else JOB_SECONDS - JOB_RESERVE_SECONDS
         self.phase = "starting"
         self.phase_starts = {self.phase: self.elapsed()}
         self.received_signal = None
         self.stop_requested = None
+        self.cleanup_seconds = 0.0
         self.revision = None
         self.projects = {}
         self.trials = []
 
     def elapsed(self):
-        return round(time.monotonic() - self.started, 3)
+        return round(self.clock() - self.started, 3)
 
-    def write(self, status, *, complete=False, **data):
+    def report_data(self, status, *, complete=False, **data):
         expected_trials = len(self.projects) * SAMPLES_PER_RUN if self.projects else None
-        write_report(
-            self.report, status=status, complete=complete, revision=self.revision,
+        return dict(
+            version=1, baselineCache={
+                "matchedKey": os.environ.get("PI5_CACHE_MATCHED_KEY") or None,
+                "restoreOutcome": os.environ.get("PI5_CACHE_RESTORE_OUTCOME") or None,
+            },
+            status=status, complete=complete, revision=self.revision,
             samplesPerProject=SAMPLES_PER_RUN, projects=self.projects, trials=self.trials,
             expectedTrials=expected_trials, completedTrials=len(self.trials),
             phase=self.phase, phaseStartsSeconds=self.phase_starts,
             elapsedSeconds=self.elapsed(), cutoffSeconds=self.limit,
-            stopRequestedSeconds=self.stop_requested, **data,
+            stopRequestedSeconds=self.stop_requested,
+            processCleanupSeconds=round(self.cleanup_seconds, 3), **data,
         )
 
-    def request_stop(self, signum, _frame):
-        self.received_signal = signal.Signals(signum).name
+    def write(self, status, **data):
+        write_json(self.report, self.report_data(status, **data))
 
-    def check(self):
-        elapsed = time.monotonic() - self.started
+    def request_stop(self, signum, _frame):
+        if self.received_signal is None:
+            self.received_signal = signal.Signals(signum).name
+            self.stop_requested = self.elapsed()
+
+    def check(self, *, check_deadline=True):
+        elapsed = self.clock() - self.started
         if self.received_signal:
-            self.stop_requested = round(elapsed, 3)
             raise RunStopped("external_termination", f"Received {self.received_signal} during {self.phase}")
-        if self.limit is not None and elapsed >= self.limit:
+        if check_deadline and self.limit is not None and elapsed >= self.limit:
             self.stop_requested = round(elapsed, 3)
             raise RunStopped("deadline", f"Controlled stop at the Pi job cutoff during {self.phase}")
 
@@ -113,14 +126,28 @@ class Run:
         try:
             while True:
                 self.check()
-                try:
-                    return process.wait(timeout=POLL_SECONDS)
-                except subprocess.TimeoutExpired:
-                    continue
-        except RunStopped:
-            if not stop_process_group(process):
-                print("Pi performance: process did not exit after group shutdown")
+                # Keep the launcher PID reserved until we have decided whether
+                # to signal its group, even if the launcher already exited.
+                status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if status is not None:
+                    break
+                time.sleep(POLL_SECONDS)
+            if status.si_code == os.CLD_EXITED and status.si_status == 0:
+                self.check()
+                return process.wait()
+        except BaseException:
+            self.stop(process)
+            self.check(check_deadline=False)
             raise
+        self.stop(process)
+        self.check(check_deadline=False)
+        return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+
+    def stop(self, process):
+        started = time.monotonic()
+        if not stop_process_group(process):
+            print("Pi performance: process group did not exit after shutdown")
+        self.cleanup_seconds += time.monotonic() - started
 
     def verify_revision(self):
         self.check()
@@ -134,6 +161,7 @@ class Run:
         if not re.fullmatch(r"[0-9a-f]{40}", head) or head != (self.revision or os.environ.get("GITHUB_SHA") or head):
             raise ValueError("Pi measurement checkout does not match the expected revision")
         self.revision = head
+        self.check()
 
 
 def stop_process_group(process):
@@ -141,17 +169,24 @@ def stop_process_group(process):
     # Wait on the group before releasing the heavy-work lock.
     with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGTERM)
-        until = time.monotonic() + TERMINATION_GRACE_SECONDS
-        while time.monotonic() < until:
-            process.poll()
-            os.killpg(process.pid, 0)
-            time.sleep(POLL_SECONDS)
+        if wait_for_group(process, TERMINATION_GRACE_SECONDS):
+            return True
         os.killpg(process.pid, signal.SIGKILL)
-    try:
-        process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        return False
-    return True
+    return wait_for_group(process, 1)
+
+
+def wait_for_group(process, seconds):
+    until = time.monotonic() + seconds
+    while True:
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return True
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(POLL_SECONDS, remaining))
 
 
 def ticks(duration):
@@ -286,15 +321,15 @@ def measure(scratch, no_build, run):
                     message = f"{project.stem} Performance trial {trial + 1} failed (exit {result}): {detail}"
                     print(message, file=log)
                     raise ValueError(message) from error
+            run.verify_revision()
+            if trials and sample.keys() != trials[0].keys():
+                raise ValueError(f"{project.stem} discovered different Performance cases between trials")
             trials.append(sample)
             run.trials.append({
                 "project": project.stem, "trial": trial + 1, "cases": sample,
                 "elapsedSeconds": round(time.monotonic() - started, 3),
             })
             run.write("in_progress")
-            run.verify_revision()
-            if sample.keys() != trials[0].keys():
-                raise ValueError(f"{project.stem} discovered different Performance cases between trials")
         measurements.update({
             case: statistics.median(trial[case] for trial in trials) for case in trials[0]
         })
@@ -334,24 +369,61 @@ def compare(measurements, history):
     return rows
 
 
-def write_report(path, **data):
-    baseline_cache = {
-        "matchedKey": os.environ.get("PI5_CACHE_MATCHED_KEY") or None,
-        "restoreOutcome": os.environ.get("PI5_CACHE_RESTORE_OUTCOME") or None,
-    }
-    write_json(path, {"version": 1, "baselineCache": baseline_cache, **data})
-
-
-def write_json(path, data, before_replace=None):
+@contextmanager
+def stage_file(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
-    replacement = path.with_suffix(path.suffix + ".next")
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    replacement = Path(name)
     try:
-        replacement.write_text(json.dumps(data, indent=2) + "\n")
-        if before_replace is not None:
-            before_replace()
-        replacement.replace(path)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+        yield replacement
     finally:
-        replacement.unlink(missing_ok=True)
+        try:
+            replacement.unlink(missing_ok=True)
+        except OSError:
+            print("Pi performance: could not remove a staged timing file")
+
+
+def json_bytes(data):
+    return (json.dumps(data, indent=2) + "\n").encode()
+
+
+def write_json(path, data):
+    with stage_file(path, json_bytes(data)) as replacement:
+        replacement.replace(path)
+
+
+def publish_accepted(run, baseline, updated, comparison):
+    try:
+        prior = baseline.read_bytes()
+    except FileNotFoundError:
+        prior = None
+    backup = nullcontext() if prior is None else stage_file(baseline, prior)
+    accepted = run.report_data("accepted", complete=True, cases=comparison)
+    with (backup as previous,
+          stage_file(baseline, json_bytes(updated)) as replacement,
+          stage_file(run.report, json_bytes(accepted)) as report):
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            # All files are staged. This final check is the acceptance decision.
+            # Signals already delivered or pending reject the set. Later signals
+            # cannot split the two renames, and Actions still gates cache save.
+            pending = signal.sigpending().intersection(STOP_SIGNALS)
+            if pending:
+                run.request_stop(min(pending), None)
+            run.check()
+            replacement.replace(baseline)
+            try:
+                report.replace(run.report)
+            except OSError:
+                if previous is None:
+                    baseline.unlink()
+                else:
+                    previous.replace(baseline)
+                raise
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def evaluate(measurements, baseline_path, run):
@@ -370,8 +442,7 @@ def evaluate(measurements, baseline_path, run):
     updated = {
         case: (history.get(case, []) + [value])[-HISTORY_SIZE:] for case, value in measurements.items()
     }
-    run.write("accepted", complete=True, cases=comparison)
-    write_json(baseline_path, {"version": 1, "history": updated}, before_replace=run.check)
+    publish_accepted(run, baseline_path, {"version": 1, "history": updated}, comparison)
     seeded = sum(row["status"] == "seeded" for row in comparison.values())
     print(f"Pi performance: {len(comparison)} cases passed, {seeded} seeded")
     return 0
@@ -389,7 +460,7 @@ def main(argv=None):
     if args.job_start is not None and not float("-inf") < args.job_start <= time.monotonic():
         parser.error("--job-start must be a valid monotonic timestamp in the past")
     run = Run(args.report, args.job_start)
-    handlers = {sig: signal.signal(sig, run.request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    handlers = {sig: signal.signal(sig, run.request_stop) for sig in STOP_SIGNALS}
     try:
         with run.lock(args.lock):
             measurements = measure(args.scratch, args.no_build, run)

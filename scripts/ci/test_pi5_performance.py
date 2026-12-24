@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -233,6 +233,9 @@ class ProgressTests(unittest.TestCase):
     cutoff = JOB_SECONDS - JOB_RESERVE_SECONDS
 
     def setUp(self):
+        self.create_fixture()
+
+    def create_fixture(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.baseline = self.root / "baseline.json"
         self.report = self.root / "comparison.json"
@@ -246,16 +249,23 @@ class ProgressTests(unittest.TestCase):
         self.baseline.write_text(json.dumps({"version": 1, "history": {self.case: [2_500_000]}}))
         self.prior = self.baseline.read_bytes()
 
-        self.git("init", "--quiet", "--template=")
+        home = self.root / "home"
+        home.mkdir()
+        self.env = {
+            "PATH": f"{self.root}{os.pathsep}{os.defpath}", "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C",
+            "TMPDIR": str(self.root), "TMP": str(self.root), "TEMP": str(self.root),
+        }
+        self.git("init", "--quiet", "--template=", "--object-format=sha1")
         self.git("add", "scripts", "tests")
         self.git("commit", "--quiet", "-m", "Fixture initial")
         previous = self.git("rev-parse", "HEAD").strip()
         self.git("commit", "--quiet", "--allow-empty", "-m", "Fixture checkout")
         revision = self.git("rev-parse", "HEAD").strip()
-        self.env = {
-            **os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+        self.env.update({
             "GITHUB_SHA": revision, "FIXTURE_PREVIOUS": previous, "FIXTURE_MODE": "complete",
-        }
+        })
 
         dotnet = self.root / "dotnet"
         matrix_row = f"Performance\t{self.project}\t1"
@@ -268,14 +278,40 @@ import time
 from pathlib import Path
 
 def hang():
-    child = subprocess.Popen(["sleep", "60"])
+    child = subprocess.Popen(["sleep", "12"])
     def stopped(signum, frame):
         Path("child-exit").write_text(str(child.wait(timeout=1)))
         sys.exit(143)
     signal.signal(signal.SIGTERM, stopped)
     Path("trial-ready").touch()
-    while True:
-        time.sleep(60)
+    time.sleep(12)
+    child.wait(timeout=1)
+    sys.exit(99)
+
+def leave_child():
+    code = '''
+import fcntl, signal, sys, time
+from pathlib import Path
+def stopped(signum, frame):
+    with Path("heavy.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            Path("child-exit").write_text("terminated with collector lock held")
+    if os.environ["FIXTURE_MODE"] == "launcher-stubborn":
+        return
+    sys.exit(143)
+import os
+signal.signal(signal.SIGTERM, stopped)
+Path("child-ready").touch()
+time.sleep(8)
+'''
+    child = subprocess.Popen([sys.executable, "-c", code])
+    Path("child-pid").write_text(str(child.pid))
+    until = time.monotonic() + 5
+    while not Path("child-ready").exists() and time.monotonic() < until:
+        time.sleep(0.01)
+    sys.exit(9)
 
 action = sys.argv[1]
 mode = os.environ["FIXTURE_MODE"]
@@ -295,8 +331,10 @@ else:
     (output / name).write_text(result)
     if name == "sample-2.trx" and mode == "failed":
         sys.exit(9)
-    if name == "sample-2.trx" and mode == "different-revision":
+    if name == "sample-2.trx" and mode in ("different-revision", "revision-at-cutoff"):
         subprocess.run(["git", "update-ref", "HEAD", os.environ["FIXTURE_PREVIOUS"]], check=True)
+    if name == "sample-2.trx" and mode.startswith("launcher-"):
+        leave_child()
     if name == "sample-3.trx" and mode == "hang":
         hang()
 """)
@@ -306,20 +344,108 @@ else:
         return subprocess.check_output(
             ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
              "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
-            cwd=self.root, stderr=subprocess.PIPE, text=True,
+            cwd=self.root, env=self.env, stderr=subprocess.PIPE, text=True, timeout=8,
         )
 
-    def launch(self, mode, seconds_left=10):
-        start = time.monotonic() - self.cutoff + seconds_left
-        return subprocess.Popen(
-            [sys.executable, str(self.script), str(self.scratch), str(self.baseline), str(self.report),
+    @contextmanager
+    def launch(self, mode, setup_seconds=0):
+        start = time.monotonic() - setup_seconds
+        # Only the budget clock advances on a fixture event. Child waits,
+        # shutdown grace and the test watchdog continue to use real time.
+        wrapper = """
+import ctypes, os, signal, sys, time
+from contextlib import suppress
+from pathlib import Path
+import pi5_performance as pi
+
+mode = os.environ["FIXTURE_MODE"]
+offset = None
+def budget_clock():
+    global offset
+    now = time.monotonic()
+    if offset is None and Path("cutoff").exists():
+        cutoff = float(sys.argv[5]) + pi.JOB_SECONDS - pi.JOB_RESERVE_SECONDS
+        offset = max(0, cutoff - now)
+    return now + (offset or 0)
+pi.Run.clock = staticmethod(budget_clock)
+if mode.startswith("launcher-"):
+    # Reap the deliberately orphaned fixture child inside this disposable
+    # collector process, even on hosts with a non-reaping container init.
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    stop = pi.stop_process_group
+    def reap(process):
+        poll = process.poll
+        def poll_and_reap():
+            result = poll()
+            pid = int(Path("child-pid").read_text())
+            with suppress(ChildProcessError):
+                child, status = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    Path("child-status").write_text(str(os.waitstatus_to_exitcode(status)))
+            return result
+        process.poll = poll_and_reap
+        return stop(process)
+    pi.stop_process_group = reap
+    if mode == "launcher-signaled":
+        waitid = os.waitid
+        def signal_at_exit(*args):
+            status = waitid(*args)
+            if status is not None and status.si_code == os.CLD_EXITED and status.si_status == 9:
+                signal.raise_signal(signal.SIGINT)
+            return status
+        os.waitid = signal_at_exit
+elif mode == "revision-at-cutoff":
+    verify = pi.Run.verify_revision
+    def cutoff_at_verification(run):
+        if run.phase.endswith("trial 2"):
+            Path("cutoff").touch()
+        verify(run)
+    pi.Run.verify_revision = cutoff_at_verification
+elif mode == "publication-signal":
+    sigmask = signal.pthread_sigmask
+    def stop_at_publication(how, mask):
+        previous = sigmask(how, mask)
+        if how == signal.SIG_BLOCK:
+            signal.raise_signal(signal.SIGTERM)
+        return previous
+    signal.pthread_sigmask = stop_at_publication
+elif mode in ("baseline-failure", "report-failure"):
+    replace = Path.replace
+    def fail_publication(path, destination):
+        if ((mode == "baseline-failure" and destination == Path(sys.argv[2])) or
+            (mode == "report-failure" and destination == Path(sys.argv[3]) and
+             '"status": "accepted"' in path.read_text())):
+            raise OSError("Fixture publication failed")
+        return replace(path, destination)
+    Path.replace = fail_publication
+sys.exit(pi.main())
+"""
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", wrapper, str(self.scratch), str(self.baseline), str(self.report),
              "--job-start", str(start), "--lock", str(self.lock)],
-            cwd=self.root, env={**self.env, "FIXTURE_MODE": mode},
+            cwd=self.root, env={**self.env, "FIXTURE_MODE": mode, "PYTHONPATH": str(self.script.parent)},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+            process.stdout.close()
+
+    def wait_for(self, process, marker):
+        until = time.monotonic() + 6
+        while not marker.exists() and process.poll() is None and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertTrue(marker.exists(), f"Fixture did not reach {marker.name}")
 
     def finish(self, process, status, code):
-        output, _ = process.communicate(timeout=12)
+        output, _ = process.communicate(timeout=6)
         self.assertEqual(process.returncode, code, output)
         report = json.loads(self.report.read_text())
         self.assertEqual(report["status"], status, report)
@@ -344,15 +470,19 @@ else:
         self.assertEqual(load_baseline(self.baseline), {self.case: [2_500_000, 2_500_000]})
 
     def test_cutoff_checkpoints_partial_trials_stops_children_and_allows_next_attempt(self):
-        with self.launch("hang", seconds_left=2) as process:
+        with self.launch("hang") as process:
+            self.wait_for(process, self.root / "trial-ready")
+            (self.root / "cutoff").touch()
             report = self.finish(process, "deadline", 1)
         self.assert_trials(report, 2)
         self.assertEqual(report["cutoffSeconds"], self.cutoff)
         self.assertGreaterEqual(report["stopRequestedSeconds"], self.cutoff)
         self.assertLess(report["elapsedSeconds"], JOB_SECONDS)
+        self.assertLess(report["processCleanupSeconds"], 4.5)
         self.assertEqual((self.root / "child-exit").read_text(), str(-signal.SIGTERM))
         self.assertEqual(self.baseline.read_bytes(), self.prior)
 
+        (self.root / "cutoff").unlink()
         self.scratch = self.root / "retry-raw"
         with self.launch("complete") as process:
             self.assert_trials(self.finish(process, "accepted", 0), 3)
@@ -360,13 +490,10 @@ else:
 
     def test_external_signal_is_distinct_and_preserves_checkpoints_and_baseline(self):
         with self.launch("hang") as process:
-            until = time.monotonic() + 5
-            while not (self.root / "trial-ready").exists() and process.poll() is None and time.monotonic() < until:
-                time.sleep(0.05)
+            self.wait_for(process, self.root / "trial-ready")
             live_report = json.loads(self.report.read_text())
             process.send_signal(signal.SIGINT)
             report = self.finish(process, "external_termination", 1)
-        self.assertTrue((self.root / "trial-ready").exists())
         self.assertEqual(live_report["status"], "in_progress")
         self.assert_trials(live_report, 2)
         self.assert_trials(report, 2)
@@ -377,16 +504,20 @@ else:
     def test_setup_and_lock_wait_spend_the_same_budget(self):
         with self.lock.open("wb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with self.launch("complete", seconds_left=0.3) as process:
+            with self.launch("complete", setup_seconds=self.cutoff - 10) as process:
+                self.wait_for(process, self.report)
+                (self.root / "cutoff").touch()
                 report = self.finish(process, "deadline", 1)
         self.assertEqual(report["phase"], "lock wait")
-        self.assertGreater(report["phaseStartsSeconds"]["lock wait"], self.cutoff - 0.3)
+        self.assertGreaterEqual(report["phaseStartsSeconds"]["lock wait"], self.cutoff - 10)
         self.assertFalse(self.scratch.exists())
         self.assertEqual(report["trials"], [])
         self.assertEqual(self.baseline.read_bytes(), self.prior)
 
     def test_cutoff_stops_build_inside_the_job_budget(self):
-        with self.launch("build-hang", seconds_left=1) as process:
+        with self.launch("build-hang") as process:
+            self.wait_for(process, self.root / "trial-ready")
+            (self.root / "cutoff").touch()
             report = self.finish(process, "deadline", 1)
         self.assertEqual(report["phase"], "build")
         self.assertFalse((self.scratch / "discovery.tsv").exists())
@@ -397,16 +528,79 @@ else:
     def test_failing_or_inconsistent_trials_never_update_baseline(self):
         for mode, message, count in (
             ("failed", "exit 9", 1),
-            ("different-case", "different Performance cases", 2),
-            ("different-revision", "expected revision", 2),
+            ("different-case", "different Performance cases", 1),
+            ("different-revision", "expected revision", 1),
         ):
             with self.subTest(mode=mode):
                 self.scratch = self.root / mode
                 with self.launch(mode) as process:
                     report = self.finish(process, "failed", 1)
                 self.assertIn(message, report["error"])
-                self.assertEqual(len(report["trials"]), count)
+                self.assert_trials(report, count)
                 self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+    def test_revision_drift_at_cutoff_preserves_only_verified_trials(self):
+        with self.launch("revision-at-cutoff") as process:
+            report = self.finish(process, "deadline", 1)
+        self.assert_trials(report, 1)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.env["FIXTURE_PREVIOUS"])
+        self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+    def test_abnormal_launcher_terminates_group_before_unlocking(self):
+        for mode, status, child_exit in (
+            ("launcher-failed", "failed", 143),
+            ("launcher-signaled", "external_termination", 143),
+            ("launcher-stubborn", "failed", -signal.SIGKILL),
+        ):
+            with self.subTest(mode=mode):
+                self.scratch = self.root / mode
+                for name in ("child-ready", "child-exit", "child-status"):
+                    (self.root / name).unlink(missing_ok=True)
+                with self.launch(mode) as process:
+                    report = self.finish(process, status, 1)
+                self.assert_trials(report, 1)
+                self.assertIn("SIGINT" if mode == "launcher-signaled" else "exit 9", report["error"])
+                self.assertEqual((self.root / "child-exit").read_text(), "terminated with collector lock held")
+                self.assertEqual((self.root / "child-status").read_text(), str(child_exit))
+                self.assertLess(report["processCleanupSeconds"], 4.5)
+                with self.lock.open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(self.baseline.read_bytes(), self.prior)
+
+    def test_publication_signal_or_io_failure_preserves_baseline_and_provisional_report(self):
+        modes = (("publication-signal", "external_termination"), ("baseline-failure", "failed"),
+                 ("report-failure", "failed"))
+        for mode, status in modes:
+            with self.subTest(mode=mode):
+                self.scratch = self.root / mode
+                with self.launch(mode) as process:
+                    report = self.finish(process, status, 1)
+                self.assert_trials(report, 3)
+                self.assertEqual(self.baseline.read_bytes(), self.prior)
+                self.assertNotIn("cases", report)
+                self.assertFalse(list(self.root.glob(".baseline.json.*")))
+                self.assertFalse(list(self.root.glob(".comparison.json.*")))
+
+    def test_git_setup_and_descendants_ignore_caller_repository_overrides(self):
+        outer = self.root
+        index = outer / ".git/index"
+        refs = self.git("show-ref")
+        head = self.git("rev-parse", "HEAD")
+        prior = index.read_bytes()
+        with patch.dict(os.environ, {
+            "GIT_DIR": str(outer / ".git"), "GIT_WORK_TREE": str(outer),
+            "GIT_INDEX_FILE": str(index), "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare",
+            "GIT_CONFIG_VALUE_0": "true",
+        }):
+            self.create_fixture()
+            with self.launch("different-revision") as process:
+                report = self.finish(process, "failed", 1)
+            self.assert_trials(report, 1)
+            self.assertIn("expected revision", report["error"])
+            self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.env["FIXTURE_PREVIOUS"])
+        self.assertEqual(index.read_bytes(), prior)
+        self.assertEqual(self.git("-C", str(outer), "show-ref"), refs)
+        self.assertEqual(self.git("-C", str(outer), "rev-parse", "HEAD"), head)
 
 
 if __name__ == "__main__":
