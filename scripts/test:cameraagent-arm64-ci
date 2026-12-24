@@ -39,6 +39,7 @@ readonly SILO_NETWORK="hvo-arm64-silo-$RUN_KEY"
 readonly PUBLISH_SILO_SETTINGS="$TEMP_ROOT/publish-silo-settings"
 readonly CONTAINER_SILO_SETTINGS="$TEMP_ROOT/container-silo-settings"
 readonly SILO_SMOKE="$SCRIPT_DIR/lib/cameraagent_arm64_smoke.py"
+readonly SMOKE_HEALTH="$SCRIPT_DIR/lib/cameraagent_arm64_health.py"
 readonly IMAGE_TAG="hvo-cameraagent-arm64-ci:$RUN_ID-$PRODUCER_ATTEMPT"
 readonly CONTAINER="hvo-arm64-$RUN_KEY"
 readonly OWNERSHIP_LABEL_KEY="io.hvo.skymonitor.arm64-ci-run"
@@ -48,6 +49,7 @@ readonly EXPECTED_DEPLOYMENT_LOCATION_SHA256="804A0DBBD7E53FE2D1845BE9BE0D677C5D
 
 SAMPLER_PID=""
 CONTAINER_SAMPLER_PID=""
+HEALTH_SAMPLER_PID=""
 PUBLISH_PID=""
 WORKLOAD_PID=""
 WATCHDOG_PID=""
@@ -332,6 +334,17 @@ cleanup() {
     if [[ -n "$CONTAINER_SAMPLER_PID" ]]; then
         kill "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
         wait "$CONTAINER_SAMPLER_PID" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$HEALTH_SAMPLER_PID" ]]; then
+        # The bounded sampler can finish long before cleanup. Only signal a live shell job.
+        if jobs -pr | grep -Fxq -- "$HEALTH_SAMPLER_PID" && ! stop_process_group "$HEALTH_SAMPLER_PID" 3; then
+            printf 'health-sampler-cleanup-failed\n' >> "$CLEANUP_ERRORS"
+            cleanup_failed=1
+            processes_stopped=0
+        fi
+        if (( processes_stopped != 0 )); then
+            wait "$HEALTH_SAMPLER_PID" 2>/dev/null || true
+        fi
     fi
     if [[ -n "$PUBLISH_PID" ]]; then
         if stop_process_group "$PUBLISH_PID" 3; then
@@ -811,6 +824,9 @@ sample_container() {
     done
 }
 start_background CONTAINER_SAMPLER_PID sample_container > "$RESULTS/container-samples.jsonl"
+read -r health_origin _ </proc/uptime
+start_background HEALTH_SAMPLER_PID setsid -- python3 -B "$SMOKE_HEALTH" sample \
+    "$CONTAINER" "$health_origin" "$TEMP_ROOT/stop-health-sampling" "$RESULTS/health-samples.jsonl" 2>/dev/null
 
 run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     -H "X-HVO-Installation-Token: $INSTALL_TOKEN" \
@@ -851,13 +867,20 @@ if grep -Fq 'Created camera module ZwoAsi' "$RESULTS/cameraagent.log"; then
     fail "ZWO module was created during VirtualSky smoke"
 fi
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "$CONTAINER")" == healthy ]] || fail "CameraAgent was not healthy before shutdown"
-run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
-    http://127.0.0.1:8080/health > "$RESULTS/health.json"
-jq -e '
-    ([.checks[] | select(.status == "Unhealthy")] | length) == 0 and
-    (. as $health | ["catalog", "camera-configuration", "raw-ingress", "capture-lanes", "capture-processing", "owner-bootstrap", "silo-storage"] |
-        all(.[]; . as $required | any($health.checks[]; .name == $required and .status == "Healthy")))
-' "$RESULTS/health.json" >/dev/null || fail "CameraAgent detailed health contains an unhealthy or missing required check"
+# Do not wait for the sampler or use it for the pre-shutdown decision.
+: > "$TEMP_ROOT/stop-health-sampling" || true
+read -r health_decision_at _ </proc/uptime
+health_read_exit=0
+run_workload timeout 45 docker exec "$CONTAINER" curl --fail-with-body -sS --connect-timeout 5 --max-time 30 \
+    http://127.0.0.1:8080/health > "$TEMP_ROOT/health-response.json" || health_read_exit=$?
+if (( health_read_exit == 0 )); then
+    mv -- "$TEMP_ROOT/health-response.json" "$RESULTS/health.json"
+    health_response="$RESULTS/health.json"
+else
+    health_response="$TEMP_ROOT/health-response.json"
+fi
+python3 -B "$SMOKE_HEALTH" decide "$health_response" "$RESULTS/health-decision.json" \
+    "$health_read_exit" "$health_origin" "$health_decision_at" || fail "CameraAgent detailed health decision failed"
 
 run_workload docker stop --time 45 "$CONTAINER" >/dev/null
 capture_docker_logs

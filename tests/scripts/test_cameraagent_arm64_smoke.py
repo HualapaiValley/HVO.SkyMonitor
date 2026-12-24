@@ -22,12 +22,148 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
 
+import cameraagent_arm64_health as health
 import cameraagent_arm64_smoke as smoke
 import cameraagent_arm64_test_activity as test_activity
 
 HARNESS = (ROOT / "scripts/test:cameraagent-arm64-ci").read_text()
 PRODUCER = (ROOT / "scripts/build:cameraagent-arm64-advisory").read_text()
 TRACE_LINE_PREFIX = b"TpTrace Verbose: 0 : 123, 4, 2026/12/07, 19:02:50.221, 42, testhost.dll, "
+
+
+class HealthTests(unittest.TestCase):
+    @staticmethod
+    def report(lanes="Healthy"):
+        names = ("catalog", "camera-configuration", "raw-ingress", "capture-lanes",
+                 "capture-processing", "owner-bootstrap", "silo-storage")
+        checks = [{"name": name, "status": "Healthy"} for name in names]
+        checks[3].update(status=lanes, data={
+            "Reason": "live-cadence-warning" if lanes == "Degraded" else "accepting",
+            "PendingCount": 4, "PendingBytes": 153600, "LeasedCount": 1, "QuarantineCount": 0,
+        })
+        return {"status": lanes, "checks": checks}
+
+    def test_required_checks_and_global_unhealthy_rule(self):
+        report = self.report()
+        report["checks"].append({"name": "extra", "status": "Degraded"})
+        self.assertTrue(health.observe(json.dumps(report).encode(), 0, 1)["passed"])
+        report["checks"][-1]["status"] = "Unhealthy"
+        decision = health.observe(json.dumps(report).encode(), 0, 1)
+        self.assertFalse(decision["passed"])
+        self.assertEqual(decision["requiredFailures"], [])
+        self.assertEqual(decision["unhealthyCheckCount"], 1)
+        report["checks"].pop()
+        for check in report["checks"]:
+            with self.subTest(missing=check["name"]):
+                missing = {"checks": [item for item in report["checks"] if item != check]}
+                decision = health.observe(json.dumps(missing).encode(), 0, 1)
+                self.assertFalse(decision["passed"])
+                self.assertEqual(decision["requiredFailures"], [
+                    {"name": check["name"], "state": "Missing", "reason": "Required check absent"},
+                ])
+
+    def test_degraded_health_reports_only_safe_reasons_and_typed_diagnostics(self):
+        report = self.report("Degraded")
+        lane = report["checks"][3]
+        lane["description"] = "fixture-secret"
+        lane["data"].update(Token="fixture-secret", LaneCount="fixture-secret", LiveExecutionCadenceRatio=0.9)
+        decision = health.observe(json.dumps(report).encode(), 0, 2)
+        self.assertFalse(decision["passed"])
+        self.assertEqual(decision["requiredFailures"], [{
+            "name": "capture-lanes", "state": "Degraded", "reason": "live-cadence-warning",
+            "counts": {"PendingCount": 4, "PendingBytes": 153600, "LeasedCount": 1, "QuarantineCount": 0},
+            "cadence": {"warning": True, "executionRatio": 0.9},
+        }])
+        lane["data"]["Reason"] = "fixture-secret"
+        decision = health.observe(json.dumps(report).encode(), 0, 2)
+        self.assertNotIn("fixture-secret", json.dumps(decision))
+        self.assertEqual(decision["requiredFailures"][0]["cadence"]["warning"], None)
+
+    def test_malformed_and_failed_reads_do_not_pass(self):
+        for body in (b"", b"not-json", b"\xff", b"[]", b'{"checks":null}', b'{"checks":[false]}',
+                     b'{"checks":[{"name":"capture-lanes","status":{}}]}'):
+            with self.subTest(body=body):
+                decision = health.observe(body, 0, 1)
+                self.assertFalse(decision["passed"])
+                self.assertEqual(decision["response"], "invalid" if body else "empty")
+        decision = health.observe(json.dumps(self.report()).encode(), 22, 1)
+        self.assertFalse(decision["passed"])
+        self.assertEqual(decision["readExitCode"], 22)
+
+    def test_supplemental_samples_retain_failure_and_recovery_at_bounded_relative_times(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, stop = (Path(directory) / name for name in ("samples.jsonl", "stop"))
+            with patch.object(health.time, "sleep") as sleep, patch.object(health, "uptime") as uptime, \
+                    patch.object(health.subprocess, "run") as read:
+                uptime.side_effect = [100, 100.1, 100.3, 104.1, 104.2, 108.1]
+                read.side_effect = [
+                    SimpleNamespace(stdout=json.dumps(self.report("Degraded")).encode(), returncode=0),
+                    subprocess.TimeoutExpired("fixture", 3),
+                    SimpleNamespace(stdout=json.dumps(self.report()).encode(), returncode=0),
+                ]
+                health.sample("fixture", 100, stop, output)
+                self.assertEqual(read.call_count, 3)
+                self.assertEqual([round(call.args[0], 1) for call in sleep.call_args_list], [0, 3.7, 3.8])
+                self.assertTrue(all(call.kwargs["timeout"] == 3 for call in read.call_args_list))
+                stop.touch()
+                uptime.side_effect = [110]
+                health.sample("fixture", 100, stop, output)
+                self.assertEqual(read.call_count, 3)
+            rows = [json.loads(line) for line in output.read_text().splitlines()]
+            self.assertEqual([row["elapsedSeconds"] for row in rows], [0.1, 4.1, 8.1])
+            self.assertEqual([row["passed"] for row in rows], [False, False, True])
+            self.assertEqual(rows[0]["requiredFailures"][0]["reason"], "live-cadence-warning")
+            self.assertEqual(rows[1]["readExitCode"], 124)
+
+    def test_pre_shutdown_uses_only_the_decisive_read_even_if_a_later_sample_recovers(self):
+        # Run the real pre-shutdown shell block and helper. A fake Docker read
+        # records a healthy supplemental result immediately after its own response.
+        start = HARNESS.index('\n[[ "$(docker inspect --format \'{{.State.Health.Status}}\'')
+        end = HARNESS.index("\nrun_workload docker stop", start)
+        setup = """
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+docker() { printf 'healthy\\n'; }
+run_workload() {
+    printf '%s\\n' "$*" >> "$TEMP_ROOT/requests"
+    cat "$TEMP_ROOT/fixture.json"
+    cp "$TEMP_ROOT/recovered.jsonl" "$RESULTS/health-samples.jsonl"
+    return "$READ_EXIT"
+}
+CONTAINER=fixture
+health_origin=0
+"""
+        for state, read_exit, expected in (("Healthy", 0, 0), ("Degraded", 0, 1), ("Unhealthy", 22, 1)):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                results = root / "evidence"
+                results.mkdir()
+                report = self.report(state)
+                if state == "Unhealthy":
+                    report["checks"][3]["data"]["Reason"] = "required-pressure"
+                (root / "fixture.json").write_text(json.dumps(report))
+                recovered = health.observe(json.dumps(self.report()).encode(), 0, health.uptime() + 1)
+                (root / "recovered.jsonl").write_text(json.dumps(recovered) + "\n")
+                run = subprocess.run(
+                    ["bash", "-eu", "-c", setup + HARNESS[start:end] + "\ntouch \"$RESULTS/reached-shutdown\"\n"],
+                    env={**os.environ, "TEMP_ROOT": str(root), "RESULTS": str(results), "READ_EXIT": str(read_exit),
+                         "SMOKE_HEALTH": str(ROOT / "scripts/lib/cameraagent_arm64_health.py")},
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertEqual(run.returncode, expected, run.stderr)
+                requests = (root / "requests").read_text().splitlines()
+                self.assertEqual(len(requests), 1)
+                self.assertIn("timeout 45 docker exec fixture curl", requests[0])
+                self.assertIn("--connect-timeout 5 --max-time 30", requests[0])
+                self.assertTrue(requests[0].endswith("http://127.0.0.1:8080/health"))
+                decision = json.loads((results / "health-decision.json").read_text())
+                self.assertEqual(decision["passed"], expected == 0)
+                self.assertEqual(decision["readExitCode"], read_exit)
+                self.assertEqual((results / "reached-shutdown").exists(), expected == 0)
+                self.assertTrue(json.loads((results / "health-samples.jsonl").read_text())["passed"])
+                if expected:
+                    self.assertIn("capture-lanes", run.stderr)
+                    self.assertIn(decision["requiredFailures"][0]["reason"], run.stderr)
+                self.assertEqual((results / "health.json").exists(), read_exit == 0)
 
 
 class TestActivityTests(unittest.TestCase):
@@ -652,7 +788,6 @@ class SiloStartupTests(unittest.TestCase):
         self.assertIn('--network "$SILO_NETWORK"', container)
         self.assertIn('source=$CONTAINER_SILO_SETTINGS,target=/run/hvo-silo-settings,readonly', container)
         self.assertIn('--env HVO_KEY_PER_FILE_DIRECTORY=/run/hvo-silo-settings', container)
-        self.assertIn('"silo-storage"', container)
         self.assertNotIn("options.storageRoot", HARNESS)
 
 
@@ -733,7 +868,15 @@ if [[ "$SCENARIO" == stale ]]; then
 fi
 DOCKER_RESOURCES_ACTIVE=true
 case "$SCENARIO" in
-    cancel) kill -TERM "$$" ;;
+    cancel)
+        start_background HEALTH_SAMPLER_PID setsid -- bash -c '
+            printf "{\"readExitCode\":22}\n" > "$1"
+            exec sleep 30
+        ' fixture "$RESULTS/health-samples.jsonl"
+        printf '%s\n' "$HEALTH_SAMPLER_PID" > "$FIXTURE/health-sampler-pid"
+        while [[ ! -s "$RESULTS/health-samples.jsonl" ]]; do sleep 0.01; done
+        kill -TERM "$$"
+        ;;
     partial) exit 23 ;;
 esac
 '''
@@ -755,6 +898,10 @@ esac
             self.assertEqual((root / "hvo-arm64-fixture-2").exists(), scenario == "process-cleanup-error", process.stderr)
             self.assertFalse((results / "leak.log").exists())
             self.assertTrue((fixture / "network/unlabelled-bridge").exists())
+            if scenario == "cancel":
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int((fixture / "health-sampler-pid").read_text()), 0)
+                self.assertEqual(json.loads((results / "health-samples.jsonl").read_text()), {"readExitCode": 22})
             removed = fixture / "removed"
             errors = results / "cleanup-errors.txt"
             return SimpleNamespace(
