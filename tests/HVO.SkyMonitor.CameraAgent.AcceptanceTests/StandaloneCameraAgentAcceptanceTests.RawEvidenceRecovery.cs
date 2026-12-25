@@ -228,20 +228,31 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         Assert.AreEqual(0L, await command.ExecuteScalarAsync().ConfigureAwait(false));
         var mainBeforeDefect = ReadDurableJournalHashes(database)[0];
         var stateBeforeDefect = await ReadJournalStateAsync(writer, capture.CaptureId, raw.ArtifactId).ConfigureAwait(false);
-        command.CommandText = defect switch
+        switch (defect)
         {
-            "future-schema" => "PRAGMA user_version=2147483647;",
-            "schema-drift" => "CREATE TABLE recovery_schema_drift(id INTEGER);",
-            // Change only the value of the independent marker in the synthetic fixture.
-            "future-processing-schema" => """
-                PRAGMA ignore_check_constraints=ON;
-                UPDATE capture_processing_schema SET version=2 WHERE schema_key=1;
-                PRAGMA ignore_check_constraints=OFF;
-                """,
-            "processing-schema-drift" => "ALTER TABLE processing_nodes ADD COLUMN recovery_schema_drift TEXT;",
-            "transient-schema-drift" => "ALTER TABLE transient_worker_frames ADD COLUMN recovery_schema_drift TEXT;",
-            _ => throw new ArgumentOutOfRangeException(nameof(defect))
-        };
+            case "future-schema":
+                command.CommandText = "PRAGMA user_version=2147483647;";
+                break;
+            case "schema-drift":
+                command.CommandText = "CREATE TABLE recovery_schema_drift(id INTEGER);";
+                break;
+            case "future-processing-schema":
+                // Change only the value of the independent marker in the synthetic fixture.
+                command.CommandText = """
+                    PRAGMA ignore_check_constraints=ON;
+                    UPDATE capture_processing_schema SET version=2 WHERE schema_key=1;
+                    PRAGMA ignore_check_constraints=OFF;
+                    """;
+                break;
+            case "processing-schema-drift":
+                command.CommandText = "ALTER TABLE processing_nodes ADD COLUMN recovery_schema_drift TEXT;";
+                break;
+            case "transient-schema-drift":
+                command.CommandText = "ALTER TABLE transient_worker_frames ADD COLUMN recovery_schema_drift TEXT;";
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(defect));
+        }
         _ = await command.ExecuteNonQueryAsync().ConfigureAwait(false);
         var durableBefore = ReadDurableJournalHashes(database);
         Assert.IsNotNull(durableBefore[0]);
