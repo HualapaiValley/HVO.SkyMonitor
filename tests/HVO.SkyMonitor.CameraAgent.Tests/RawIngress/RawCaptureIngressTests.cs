@@ -333,7 +333,6 @@ public sealed partial class RawCaptureIngressTests
     [DataRow(-7)]
     [DataRow(-1)]
     [DataRow(0)]
-    [DataRow(1)]
     [DataRow(2)]
     [DataRow(3)]
     [DataRow(4)]
@@ -344,35 +343,85 @@ public sealed partial class RawCaptureIngressTests
     [DataRow(9)]
     [DataRow(10)]
     [DataRow(11)]
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The data rows provide only fixed schema-version integers.")]
-    public async Task InitializeAsync_WhenPopulatedSchemaVersionIsUnsupported_FailsWithoutMutation(int version)
+    public Task InitializeAsync_WhenPopulatedSchemaVersionIsUnsupported_FailsWithoutMutation(int version)
+        => VerifyPopulatedJournalIdentityAsync(version, SqliteRawCaptureJournal.ApplicationId, expectRefusal: true);
+
+    [TestMethod]
+    public Task InitializeAsync_WhenPopulatedSchemaIdentityIsSupported_ReopensJournal()
+        => VerifyPopulatedJournalIdentityAsync(
+            SqliteRawCaptureJournal.CurrentSchemaVersion, SqliteRawCaptureJournal.ApplicationId, expectRefusal: false);
+
+    [TestMethod]
+    public Task InitializeAsync_WhenPopulatedSchemaApplicationIdIsWrong_FailsWithoutMutation()
+        => VerifyPopulatedJournalIdentityAsync(SqliteRawCaptureJournal.CurrentSchemaVersion, 0, expectRefusal: true);
+
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The tests pass only fixed integer PRAGMA values.")]
+    private static async Task VerifyPopulatedJournalIdentityAsync(int version, int applicationId, bool expectRefusal)
     {
+        const string schemaSql = """
+            SELECT group_concat(definition, char(10))
+            FROM (
+                SELECT quote(type) || ' ' || quote(name) || ' ' || quote(tbl_name) || ' ' || quote(sql) AS definition
+                FROM sqlite_schema ORDER BY type, name
+            );
+            """;
+        const string captureIdSql = "SELECT capture_id FROM raw_captures;";
+        const string manifestSql = "SELECT manifest_json FROM raw_captures;";
         var root = CreateRoot();
         try
         {
             var databasePath = Path.Combine(root, "journal", "raw-ingress.db");
-            var journal = new SqliteRawCaptureJournal(databasePath, 1);
-            await journal.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            using (var setup = await OpenJournalAsync(root).ConfigureAwait(false))
+            using (var ingress = CreateIngress(root, new RawIngressState(TimeProvider.System)))
             {
-                using var command = setup.CreateCommand();
-                command.CommandText = $"""
-                    CREATE TABLE unsupported_schema_sentinel(value TEXT NOT NULL);
-                    INSERT INTO unsupported_schema_sentinel(value) VALUES ('unchanged');
-                    PRAGMA application_id = 0;
-                    PRAGMA user_version = {version};
-                    """;
-                await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+                _ = await ingress.AcceptAsync(
+                    CreateConfiguration(), CreateSubmission(Timestamp(2), [1, 2, 3, 4]),
+                    CancellationToken.None).ConfigureAwait(false);
             }
 
-            var exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
-                journal.InitializeAsync(CancellationToken.None)).ConfigureAwait(false);
+            string schema;
+            string captureId;
+            byte[] manifest;
+            using (var setup = await OpenJournalAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(1L, await ScalarLongAsync(setup, "SELECT COUNT(*) FROM raw_captures;").ConfigureAwait(false));
+                schema = await ScalarStringAsync(setup, schemaSql).ConfigureAwait(false);
+                captureId = await ScalarStringAsync(setup, captureIdSql).ConfigureAwait(false);
+                manifest = await ScalarBytesAsync(setup, manifestSql).ConfigureAwait(false);
+                if (expectRefusal)
+                {
+                    using var command = setup.CreateCommand();
+                    command.CommandText = $"PRAGMA user_version = {version}; PRAGMA application_id = {applicationId};";
+                    await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+                }
+            }
 
-            StringAssert.Contains(exception.Message, "fresh install required", StringComparison.Ordinal);
+            // Close pooled writers so the main file contains the committed fixture before taking its snapshot.
+            SqliteConnection.ClearAllPools();
+            var journal = new SqliteRawCaptureJournal(databasePath, 1);
+            if (expectRefusal)
+            {
+                var before = await File.ReadAllBytesAsync(databasePath).ConfigureAwait(false);
+                var exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+                    journal.InitializeAsync(CancellationToken.None)).ConfigureAwait(false);
+
+                Assert.AreEqual(
+                    $"Raw ingress SQLite schema {version} is unsupported (application ID {applicationId}); fresh install required.",
+                    exception.Message);
+                SqliteConnection.ClearAllPools();
+                CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(databasePath).ConfigureAwait(false));
+            }
+            else
+            {
+                await journal.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             using var verify = await OpenJournalAsync(root).ConfigureAwait(false);
-            Assert.AreEqual(version, await ScalarLongAsync(verify, "PRAGMA user_version;").ConfigureAwait(false));
-            Assert.AreEqual("unchanged", await ScalarStringAsync(
-                verify, "SELECT value FROM unsupported_schema_sentinel;").ConfigureAwait(false));
+            Assert.AreEqual((long)version, await ScalarLongAsync(verify, "PRAGMA user_version;").ConfigureAwait(false));
+            Assert.AreEqual((long)applicationId, await ScalarLongAsync(verify, "PRAGMA application_id;").ConfigureAwait(false));
+            Assert.AreEqual(schema, await ScalarStringAsync(verify, schemaSql).ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM raw_captures;").ConfigureAwait(false));
+            Assert.AreEqual(captureId, await ScalarStringAsync(verify, captureIdSql).ConfigureAwait(false));
+            CollectionAssert.AreEqual(manifest, await ScalarBytesAsync(verify, manifestSql).ConfigureAwait(false));
         }
         finally
         {
