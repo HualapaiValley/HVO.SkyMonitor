@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 
 internal enum RawIngressFaultPoint
@@ -33,6 +35,8 @@ internal interface IRawIngressFaultInjector
     void Inject(RawIngressFaultPoint point);
 
     // Scheduling-only seams keep initialization races separate from publication fault inventory.
+    ValueTask BeforeStartupSchemaReadAsync(SqliteConnection source, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
     void AfterInitializationStateReset() { }
 
     void BeforeOperationsReadinessDecision() { }
