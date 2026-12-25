@@ -112,6 +112,7 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     [TestMethod]
     [DataRow("future-schema")]
     [DataRow("schema-drift")]
+    [DataRow("raw-column-spelling")]
     [DataRow("future-processing-schema")]
     [DataRow("processing-schema-drift")]
     [DataRow("transient-schema-drift")]
@@ -236,6 +237,9 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             case "schema-drift":
                 command.CommandText = "CREATE TABLE recovery_schema_drift(id INTEGER);";
                 break;
+            case "raw-column-spelling":
+                command.CommandText = "ALTER TABLE raw_captures RENAME COLUMN failure_reason TO FAILURE_REASON;";
+                break;
             case "future-processing-schema":
                 // Change only the value of the independent marker in the synthetic fixture.
                 command.CommandText = """
@@ -267,6 +271,13 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
                 .Where(property => property.Value.GetRawText() != originalState.RootElement.GetProperty(property.Name).GetRawText())
                 .Select(static property => property.Name).ToArray();
             CollectionAssert.AreEqual(new[] { defect }, changed, "The committed fixture must contain only the selected defect.");
+            if (defect == "raw-column-spelling")
+            {
+                var originalDefinition = originalState.RootElement.GetProperty(defect).GetString();
+                Assert.IsNotNull(originalDefinition);
+                Assert.AreEqual(originalDefinition.Replace("failure_reason TEXT", "FAILURE_REASON TEXT", StringComparison.Ordinal),
+                    invalidState.RootElement.GetProperty(defect).GetString());
+            }
         }
         if (!cancelStartup)
             await ObserveRawStartupAttemptAsync(custody, defect, database, objects, holdRead: false, cancelStartup: false, AssertCustodyAsync, RawStartupDeadline).ConfigureAwait(false);
@@ -466,6 +477,8 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
                 $"Raw ingress SQLite schema 2147483647 is unsupported (application ID {SqliteRawCaptureJournal.ApplicationId}); fresh install required.")),
             "schema-drift" => (typeof(InvalidDataException), FormattableString.Invariant(
                 $"Raw ingress SQLite schema is not the canonical schema {SqliteRawCaptureJournal.CurrentSchemaVersion} definition; fresh install required.")),
+            "raw-column-spelling" => (typeof(InvalidDataException),
+                "Raw ingress SQLite table 'raw_captures' has unexpected columns."),
             "future-processing-schema" => (typeof(InvalidOperationException),
                 "Capture processing SQLite schema 2 is unsupported; fresh install required."),
             "processing-schema-drift" => (typeof(InvalidDataException),
@@ -491,6 +504,7 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
                 'application_id', (SELECT application_id FROM pragma_application_id),
                 'future-schema', (SELECT user_version FROM pragma_user_version),
                 'schema-drift', (SELECT COUNT(*) FROM sqlite_schema WHERE name='recovery_schema_drift'),
+                'raw-column-spelling', (SELECT sql FROM sqlite_schema WHERE type='table' AND name='raw_captures'),
                 'future-processing-schema', (SELECT version FROM capture_processing_schema WHERE schema_key=1),
                 'processing-marker-definition', (SELECT sql FROM sqlite_schema WHERE name='capture_processing_schema'),
                 'processing-schema-drift', (SELECT sql FROM sqlite_schema WHERE name='processing_nodes'),

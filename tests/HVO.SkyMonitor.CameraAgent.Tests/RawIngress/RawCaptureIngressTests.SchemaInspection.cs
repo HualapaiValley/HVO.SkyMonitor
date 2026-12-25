@@ -727,6 +727,46 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
+    public async Task SchemaInspection_RejectsCaseOnlyPartialIndexPredicateDrift()
+    {
+        var token = TestContext.CancellationToken;
+        var root = CreateRoot();
+        try
+        {
+            var path = Path.Combine(root, "journal", "raw-ingress.db");
+            var journal = new SqliteRawCaptureJournal(path, 1);
+            await journal.InitializeAsync(token).ConfigureAwait(false);
+            using var writer = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = false
+            }.ToString());
+            await writer.OpenAsync(token).ConfigureAwait(false);
+            using var command = writer.CreateCommand();
+            command.CommandText = """
+                BEGIN IMMEDIATE;
+                DROP INDEX ux_calibration_acquisition_jobs_camera_nonterminal;
+                CREATE UNIQUE INDEX ux_calibration_acquisition_jobs_camera_nonterminal
+                    ON calibration_acquisition_jobs(camera_key)
+                    where state NOT IN ('published', 'failed', 'cancelled');
+                COMMIT;
+                """;
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+
+            await SqliteRawCaptureJournal.ValidateCanonicalSchemaDefinitionsAsync(writer, null, token).ConfigureAwait(false);
+            var before = ReadDatabaseFiles(path);
+            var refusal = await Assert.ThrowsExactlyAsync<InvalidDataException>(
+                () => journal.ValidateSchemaForStartupAsync(token)).ConfigureAwait(false);
+            Assert.AreEqual(
+                "Raw ingress SQLite index 'ux_calibration_acquisition_jobs_camera_nonterminal' is not the expected partial unique index.",
+                refusal.Message);
+            AssertDatabaseFilesUnchanged(before, ReadDatabaseFiles(path));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [TestMethod]
     [DataRow(1, 2)]
     [DataRow(2, 1)]
     public async Task SchemaInspection_UsesCommittedWalVersionBeforeOpeningForWrites(int mainVersion, int walVersion)

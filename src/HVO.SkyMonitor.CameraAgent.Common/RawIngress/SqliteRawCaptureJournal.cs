@@ -295,6 +295,15 @@ internal sealed partial class SqliteRawCaptureJournal(
             }
         }
         await ValidateCanonicalSchemaDefinitionsAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        await ValidateSchemaStructureAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (expectedBusyTimeoutSeconds is { } busyTimeoutSeconds)
+        {
+            await VerifyConnectionSettingsAsync(connection, busyTimeoutSeconds, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ValidateSchemaStructureAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
         var schemaObjectCount = await ExecuteScalarLongAsync(connection, """
             SELECT COUNT(*) FROM sqlite_master
             WHERE name IN (
@@ -410,10 +419,6 @@ internal sealed partial class SqliteRawCaptureJournal(
         await VerifyIndexAsync(connection, "ix_transient_capture_work_backlog", "state,created_unix_ms,raw_capture_row_id", cancellationToken).ConfigureAwait(false);
         await VerifyIndexAsync(connection, "ix_transient_candidate_conflicts_observed", "observed_unix_ms,conflict_id", cancellationToken).ConfigureAwait(false);
         await VerifyIndexAsync(connection, "ix_transient_candidate_conflicts_candidate", "candidate_id,conflict_id", cancellationToken).ConfigureAwait(false);
-        if (expectedBusyTimeoutSeconds is { } busyTimeoutSeconds)
-        {
-            await VerifyConnectionSettingsAsync(connection, busyTimeoutSeconds, cancellationToken).ConfigureAwait(false);
-        }
     }
 
     internal Task<RawCaptureIdentity> ReserveIdentityAsync(
@@ -2079,6 +2084,7 @@ internal sealed partial class SqliteRawCaptureJournal(
                     connection, token).ConfigureAwait(false);
                 if (validateCanonicalDefinitions)
                 {
+                    await ValidateSchemaStructureAsync(connection, token).ConfigureAwait(false);
                     if (hasProcessingSchema)
                     {
                         _ = await SqliteCaptureProcessingStore.ValidateProcessingSchemaMetadataAsync(
