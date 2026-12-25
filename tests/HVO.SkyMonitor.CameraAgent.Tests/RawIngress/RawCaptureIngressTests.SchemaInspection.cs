@@ -46,6 +46,11 @@ public sealed partial class RawCaptureIngressTests
             using (var connection = await OpenJournalAsync(root).ConfigureAwait(false))
                 await RawIngressBaselineSchema.ReverseReadPerformanceIndexesAsync(connection, token).ConfigureAwait(false);
 
+            var database = Path.Combine(root, "journal", "raw-ingress.db");
+            var beforePreflight = ReadDatabaseFiles(database);
+            await new SqliteRawCaptureJournal(database, 1).ValidateSchemaForStartupAsync(token).ConfigureAwait(false);
+            AssertDatabaseFilesUnchanged(beforePreflight, ReadDatabaseFiles(database));
+
             var injector = new PausedReadIndexCreation(resumeIndex, token);
             var state = new RawIngressState(TimeProvider.System);
             using var upgraded = new SqliteCaptureProcessingStore(options, faultInjector: injector);
@@ -420,8 +425,14 @@ public sealed partial class RawCaptureIngressTests
         try
         {
             var path = Path.Combine(root, "journal", "raw-ingress.db");
+            var inspection = new SqliteRawCaptureJournal(path, 1);
+            await inspection.ValidateSchemaForStartupAsync(TestContext.CancellationToken).ConfigureAwait(false);
+            Assert.IsFalse(Directory.Exists(Path.GetDirectoryName(path)));
+
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllBytesAsync(path, []).ConfigureAwait(false);
+            await inspection.ValidateSchemaForStartupAsync(TestContext.CancellationToken).ConfigureAwait(false);
+            Assert.AreEqual(0L, new FileInfo(path).Length);
             var creations = new List<bool>();
             for (var attempt = 0; attempt < 2; attempt++)
             {
@@ -534,6 +545,16 @@ public sealed partial class RawCaptureIngressTests
             if (shape == "stray-shm")
                 Assert.AreEqual("stray", await File.ReadAllTextAsync(path + "-shm", token).ConfigureAwait(false));
             WriteSchemaEvidence("after preflight", path, before);
+
+            var inspection = new SqliteRawCaptureJournal(path, 1);
+            if (foreignTable is null)
+                await inspection.ValidateSchemaForStartupAsync(token).ConfigureAwait(false);
+            else if (version == 0)
+                await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => inspection.ValidateSchemaForStartupAsync(token)).ConfigureAwait(false);
+            else
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(() => inspection.ValidateSchemaForStartupAsync(token)).ConfigureAwait(false);
+            AssertDatabaseFilesUnchanged(durableFiles, ReadDatabaseFiles(path));
+            Assert.AreEqual(before, InspectSchemaCopy(path, probePath));
 
             var transactions = new List<(string Name, bool Committed)>();
             for (var attempt = 1; attempt <= 2; attempt++)
@@ -700,6 +721,46 @@ public sealed partial class RawCaptureIngressTests
                 new SqliteRawCaptureJournal(path, 1).InitializeAsync(CancellationToken.None)).ConfigureAwait(false);
             Assert.AreEqual(SQLitePCL.raw.SQLITE_NOTADB, error.SqliteErrorCode);
             StringAssert.Contains(error.Message, "file is not a database", StringComparison.Ordinal);
+            AssertDatabaseFilesUnchanged(before, ReadDatabaseFiles(path));
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [TestMethod]
+    public async Task SchemaInspection_RejectsCaseOnlyPartialIndexPredicateDrift()
+    {
+        var token = TestContext.CancellationToken;
+        var root = CreateRoot();
+        try
+        {
+            var path = Path.Combine(root, "journal", "raw-ingress.db");
+            var journal = new SqliteRawCaptureJournal(path, 1);
+            await journal.InitializeAsync(token).ConfigureAwait(false);
+            using var writer = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = false
+            }.ToString());
+            await writer.OpenAsync(token).ConfigureAwait(false);
+            using var command = writer.CreateCommand();
+            command.CommandText = """
+                BEGIN IMMEDIATE;
+                DROP INDEX ux_calibration_acquisition_jobs_camera_nonterminal;
+                CREATE UNIQUE INDEX ux_calibration_acquisition_jobs_camera_nonterminal
+                    ON calibration_acquisition_jobs(camera_key)
+                    where state NOT IN ('published', 'failed', 'cancelled');
+                COMMIT;
+                """;
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+
+            await SqliteRawCaptureJournal.ValidateCanonicalSchemaDefinitionsAsync(writer, null, token).ConfigureAwait(false);
+            var before = ReadDatabaseFiles(path);
+            var refusal = await Assert.ThrowsExactlyAsync<InvalidDataException>(
+                () => journal.ValidateSchemaForStartupAsync(token)).ConfigureAwait(false);
+            Assert.AreEqual(
+                "Raw ingress SQLite index 'ux_calibration_acquisition_jobs_camera_nonterminal' is not the expected partial unique index.",
+                refusal.Message);
             AssertDatabaseFilesUnchanged(before, ReadDatabaseFiles(path));
         }
         finally { DeleteRoot(root); }

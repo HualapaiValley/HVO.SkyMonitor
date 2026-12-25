@@ -2526,10 +2526,8 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
                     if (rawVersion != SqliteRawCaptureJournal.CurrentSchemaVersion)
                         return new RuntimeSchemaInspection(rawVersion, 0);
                     await SqliteRawCaptureJournal.ValidateIdentityAsync(connection, null, token).ConfigureAwait(false);
-                    var runtimeObjectCount = await CountRuntimeSchemaObjectsAsync(
-                        connection, null, token).ConfigureAwait(false);
-                    if (runtimeObjectCount > 0)
-                        await ValidateRuntimeSchemaAsync(connection, null, token).ConfigureAwait(false);
+                    var runtimeObjectCount = await ValidatePresentRuntimeSchemaAsync(connection, token)
+                        .ConfigureAwait(false);
                     await SqliteRawCaptureJournal.ValidateCanonicalSchemaDefinitionsAsync(
                         connection, null, token).ConfigureAwait(false);
                     return new RuntimeSchemaInspection(rawVersion, runtimeObjectCount);
@@ -2556,6 +2554,15 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
     private static bool IsInspectionContention(SqliteException exception)
         => exception.SqliteErrorCode == SQLitePCL.raw.SQLITE_BUSY ||
             exception.SqliteErrorCode == SQLitePCL.raw.SQLITE_LOCKED;
+
+    internal static async ValueTask<long> ValidatePresentRuntimeSchemaAsync(
+        SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        var count = await CountRuntimeSchemaObjectsAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        if (count > 0)
+            await ValidateRuntimeSchemaAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        return count;
+    }
 
     private static async ValueTask ValidateRuntimeSchemaAsync(
         SqliteConnection connection,
