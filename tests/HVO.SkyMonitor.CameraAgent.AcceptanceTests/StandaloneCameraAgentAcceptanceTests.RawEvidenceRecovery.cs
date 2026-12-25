@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using HVO.SkyMonitor.AgentCore;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -111,6 +112,9 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     [TestMethod]
     [DataRow("future-schema")]
     [DataRow("schema-drift")]
+    [DataRow("future-processing-schema")]
+    [DataRow("processing-schema-drift")]
+    [DataRow("transient-schema-drift")]
     public Task RawEvidenceRecoveryStillRejectsInvalidJournalAtRegisteredHostStartup(string defect)
         => ObserveInvalidJournalStartupAsync(defect, cancelStartup: false);
 
@@ -196,6 +200,11 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             CaptureContractJson.ComputeDescriptorSha256(manifest.Descriptor), CancellationToken.None).ConfigureAwait(false);
         var objects = fixture.Services.GetRequiredService<SiloTestStore>();
         var checksum = SHA256.HashData(objects.Read(locator.Key, locator.VersionId));
+        if (defect == "transient-schema-drift")
+        {
+            await fixture.Services.GetRequiredService<SqliteTransientRuntimeStore>()
+                .InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+        }
         await fixture.StopAsync().ConfigureAwait(false);
         var objectsBefore = objects.Fingerprint();
         var database = Path.Combine(fixture.Root, "journal", "raw-ingress.db");
@@ -218,10 +227,21 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
         Assert.AreEqual(0L, await command.ExecuteScalarAsync().ConfigureAwait(false));
         var mainBeforeDefect = ReadDurableJournalHashes(database)[0];
-        if (defect == "future-schema")
-            command.CommandText = "PRAGMA user_version=2147483647;";
-        else
-            command.CommandText = "CREATE TABLE recovery_schema_drift(id INTEGER);";
+        var stateBeforeDefect = await ReadJournalStateAsync(writer, capture.CaptureId, raw.ArtifactId).ConfigureAwait(false);
+        command.CommandText = defect switch
+        {
+            "future-schema" => "PRAGMA user_version=2147483647;",
+            "schema-drift" => "CREATE TABLE recovery_schema_drift(id INTEGER);",
+            // Change only the value of the independent marker in the synthetic fixture.
+            "future-processing-schema" => """
+                PRAGMA ignore_check_constraints=ON;
+                UPDATE capture_processing_schema SET version=2 WHERE schema_key=1;
+                PRAGMA ignore_check_constraints=OFF;
+                """,
+            "processing-schema-drift" => "ALTER TABLE processing_nodes ADD COLUMN recovery_schema_drift TEXT;",
+            "transient-schema-drift" => "ALTER TABLE transient_worker_frames ADD COLUMN recovery_schema_drift TEXT;",
+            _ => throw new ArgumentOutOfRangeException(nameof(defect))
+        };
         _ = await command.ExecuteNonQueryAsync().ConfigureAwait(false);
         var durableBefore = ReadDurableJournalHashes(database);
         Assert.IsNotNull(durableBefore[0]);
@@ -229,6 +249,14 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         Assert.IsGreaterThan(0L, new FileInfo(database + "-wal").Length);
         Assert.AreEqual(mainBeforeDefect, durableBefore[0]);
         var stateBefore = await ReadJournalStateAsync(writer, capture.CaptureId, raw.ArtifactId).ConfigureAwait(false);
+        using (var originalState = JsonDocument.Parse(stateBeforeDefect))
+        using (var invalidState = JsonDocument.Parse(stateBefore))
+        {
+            var changed = invalidState.RootElement.EnumerateObject()
+                .Where(property => property.Value.GetRawText() != originalState.RootElement.GetProperty(property.Name).GetRawText())
+                .Select(static property => property.Name).ToArray();
+            CollectionAssert.AreEqual(new[] { defect }, changed, "The committed fixture must contain only the selected defect.");
+        }
         if (!cancelStartup)
             await ObserveRawStartupAttemptAsync(custody, defect, database, objects, holdRead: false, cancelStartup: false, AssertCustodyAsync, RawStartupDeadline).ConfigureAwait(false);
         await ObserveRawStartupAttemptAsync(custody, defect, database, objects, holdRead: true, cancelStartup, AssertCustodyAsync, RawStartupDeadline).ConfigureAwait(false);
@@ -421,18 +449,22 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     private static void AssertSchemaStartupRefusal(Exception? failure, string defect)
     {
         Assert.IsNotNull(failure, "The invalid journal unexpectedly allowed successful startup.");
-        if (defect == "future-schema")
+        var (type, message) = defect switch
         {
-            var refusal = Assert.ThrowsExactly<InvalidOperationException>(() => ExceptionDispatchInfo.Throw(failure));
-            Assert.AreEqual(FormattableString.Invariant(
-                $"Raw ingress SQLite schema 2147483647 is unsupported (application ID {SqliteRawCaptureJournal.ApplicationId}); fresh install required."), refusal.Message);
-        }
-        else
-        {
-            var refusal = Assert.ThrowsExactly<InvalidDataException>(() => ExceptionDispatchInfo.Throw(failure));
-            Assert.AreEqual(FormattableString.Invariant(
-                $"Raw ingress SQLite schema is not the canonical schema {SqliteRawCaptureJournal.CurrentSchemaVersion} definition; fresh install required."), refusal.Message);
-        }
+            "future-schema" => (typeof(InvalidOperationException), FormattableString.Invariant(
+                $"Raw ingress SQLite schema 2147483647 is unsupported (application ID {SqliteRawCaptureJournal.ApplicationId}); fresh install required.")),
+            "schema-drift" => (typeof(InvalidDataException), FormattableString.Invariant(
+                $"Raw ingress SQLite schema is not the canonical schema {SqliteRawCaptureJournal.CurrentSchemaVersion} definition; fresh install required.")),
+            "future-processing-schema" => (typeof(InvalidOperationException),
+                "Capture processing SQLite schema 2 is unsupported; fresh install required."),
+            "processing-schema-drift" => (typeof(InvalidDataException),
+                "Capture processing SQLite schema is not the canonical schema 1 definition; fresh install required."),
+            "transient-schema-drift" => (typeof(InvalidDataException),
+                "Transient runtime schema is unsupported; fresh install required."),
+            _ => throw new ArgumentOutOfRangeException(nameof(defect))
+        };
+        Assert.AreEqual(type, failure.GetType(), failure.ToString());
+        Assert.AreEqual(message, failure.Message);
     }
 
     private static string?[] ReadDurableJournalHashes(string database)
@@ -444,14 +476,19 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     {
         using var command = reader.CreateCommand();
         command.CommandText = """
-            SELECT json_array((SELECT application_id FROM pragma_application_id),
-                              (SELECT user_version FROM pragma_user_version),
-                              (SELECT COUNT(*) FROM sqlite_schema WHERE name='recovery_schema_drift'),
-                              (SELECT COUNT(*) FROM raw_captures),
-                              (SELECT COUNT(*) FROM raw_capture_assignments),
-                              (SELECT last_sequence FROM raw_capture_sequences WHERE agent_id=capture.agent_id),
-                              capture.capture_sequence, capture.state, capture.retention_hold,
-                              capture.descriptor_sha256, capture.manifest_sha256, capture.payload_sha256)
+            SELECT json_object(
+                'application_id', (SELECT application_id FROM pragma_application_id),
+                'future-schema', (SELECT user_version FROM pragma_user_version),
+                'schema-drift', (SELECT COUNT(*) FROM sqlite_schema WHERE name='recovery_schema_drift'),
+                'future-processing-schema', (SELECT version FROM capture_processing_schema WHERE schema_key=1),
+                'processing-marker-definition', (SELECT sql FROM sqlite_schema WHERE name='capture_processing_schema'),
+                'processing-schema-drift', (SELECT sql FROM sqlite_schema WHERE name='processing_nodes'),
+                'transient-schema-drift', (SELECT sql FROM sqlite_schema WHERE name='transient_worker_frames'),
+                'captures', (SELECT COUNT(*) FROM raw_captures),
+                'assignments', (SELECT COUNT(*) FROM raw_capture_assignments),
+                'last_sequence', (SELECT last_sequence FROM raw_capture_sequences WHERE agent_id=capture.agent_id),
+                'capture_sequence', capture.capture_sequence, 'state', capture.state, 'retention_hold', capture.retention_hold,
+                'descriptor', capture.descriptor_sha256, 'manifest', capture.manifest_sha256, 'payload', capture.payload_sha256)
             FROM raw_captures AS capture
             WHERE capture.capture_id=$capture AND capture.raw_artifact_id=$artifact;
             """;

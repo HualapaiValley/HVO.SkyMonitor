@@ -112,6 +112,12 @@ public sealed partial class SqliteCaptureProcessingSchemaTests
         var filesBefore = ReadDatabaseFiles(fixture.DatabasePath);
         Assert.IsTrue(filesBefore.ContainsKey("raw-ingress.db-wal"));
 
+        var preflight = new SqliteRawCaptureJournal(fixture.DatabasePath, 1);
+        var refusal = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            preflight.ValidateSchemaForStartupAsync(TestContext.CancellationToken)).ConfigureAwait(false);
+        Assert.AreEqual(FormattableString.Invariant(
+            $"Capture processing SQLite schema {version} is unsupported; fresh install required."), refusal.Message);
+
         using var rejected = new SqliteCaptureProcessingStore(fixture.Options);
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
             await rejected.InitializeAsync(CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);

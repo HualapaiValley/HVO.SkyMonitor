@@ -9,6 +9,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
+using HVO.SkyMonitor.LocalFiles;
 using HVO.SkyMonitor.Processing;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -140,31 +141,51 @@ internal sealed partial class SqliteRawCaptureJournal(
     internal async Task ValidateSchemaForStartupAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        EnsureDatabaseFilesArePhysical();
-        if (!JournalPathExists(_databasePath))
-        {
-            if (JournalPathExists(_databasePath + "-wal") || JournalPathExists(_databasePath + "-shm") ||
-                JournalPathExists(_databasePath + "-journal"))
-            {
-                throw new InvalidDataException("Raw ingress SQLite recovery files exist without the journal.");
-            }
-            return;
-        }
-
-        _ = await InspectExistingDatabaseAsync(validateCanonicalDefinitions: true, cancellationToken).ConfigureAwait(false);
+        if (InspectStartupJournalFiles())
+            _ = await InspectExistingDatabaseAsync(validateCanonicalDefinitions: true, cancellationToken).ConfigureAwait(false);
     }
 
-    private static bool JournalPathExists(string path)
+    private bool InspectStartupJournalFiles()
     {
-        try
+        EnsureDatabaseFilesArePhysical();
+        var main = InspectStartupJournalFile(_databasePath);
+        var wal = InspectStartupJournalFile(_databasePath + "-wal");
+        var sharedMemory = InspectStartupJournalFile(_databasePath + "-shm");
+        var rollback = InspectStartupJournalFile(_databasePath + "-journal");
+        if (!main && (wal || sharedMemory || rollback))
+            throw new InvalidDataException("Raw ingress SQLite recovery files exist without the journal.");
+        return main;
+    }
+
+    private static bool InspectStartupJournalFile(string path)
+    {
+        var kind = SecureFileSystem.InspectPathNoFollow(path);
+        return kind switch
         {
-            _ = File.GetAttributes(path);
-            return true;
-        }
-        catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+            PathEntryKind.NotFound => false,
+            PathEntryKind.RegularFile => true,
+            PathEntryKind.SymbolicLink => throw new FileSystemFaultException(
+                FileSystemFaultKind.Containment, "inspect-raw-path", path),
+            PathEntryKind.Directory or PathEntryKind.Other => throw new InvalidDataException(
+                $"Raw ingress SQLite path '{path}' is not a regular file."),
+            PathEntryKind.PermissionDenied => throw new UnauthorizedAccessException(
+                $"Raw ingress SQLite path '{path}' could not be inspected."),
+            // The managed metadata API also reports a missing parent as NotDirectory.
+            PathEntryKind.NotDirectory when !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() &&
+                HasMissingStartupJournalAncestor(path) => false,
+            _ => throw new IOException($"Raw ingress SQLite path '{path}' could not be inspected ({kind}).")
+        };
+    }
+
+    private static bool HasMissingStartupJournalAncestor(string path)
+    {
+        for (var parent = Path.GetDirectoryName(path); parent is not null; parent = Path.GetDirectoryName(parent))
         {
-            return false;
+            var kind = SecureFileSystem.InspectPathNoFollow(parent);
+            if (kind != PathEntryKind.NotDirectory)
+                return kind == PathEntryKind.NotFound;
         }
+        return false;
     }
 
     internal Task InitializeAsync(CancellationToken cancellationToken)
@@ -2036,7 +2057,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         => SqliteInspectionSnapshot.InspectAsync(
             _databasePath,
             _busyTimeoutSeconds,
-            EnsureDatabaseFilesArePhysical,
+            validateCanonicalDefinitions ? () => InspectStartupJournalFiles() : EnsureDatabaseFilesArePhysical,
             async (connection, token) =>
             {
                 var version = await ExecuteScalarLongAsync(
@@ -2054,8 +2075,17 @@ internal sealed partial class SqliteRawCaptureJournal(
 
                 if (validateCanonicalDefinitions)
                     await ValidateCanonicalSchemaDefinitionsAsync(connection, null, token).ConfigureAwait(false);
-                else
-                    await SqliteCaptureProcessingStore.ValidateExistingProcessingVersionAsync(connection, token).ConfigureAwait(false);
+                var hasProcessingSchema = await SqliteCaptureProcessingStore.ValidateExistingProcessingVersionAsync(
+                    connection, token).ConfigureAwait(false);
+                if (validateCanonicalDefinitions)
+                {
+                    if (hasProcessingSchema)
+                    {
+                        _ = await SqliteCaptureProcessingStore.ValidateProcessingSchemaMetadataAsync(
+                            connection, null, token).ConfigureAwait(false);
+                    }
+                    _ = await SqliteTransientRuntimeStore.ValidatePresentRuntimeSchemaAsync(connection, token).ConfigureAwait(false);
+                }
                 return false;
             },
             _inspectionSourceOpenedSeam,

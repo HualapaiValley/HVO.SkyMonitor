@@ -46,6 +46,11 @@ public sealed partial class RawCaptureIngressTests
             using (var connection = await OpenJournalAsync(root).ConfigureAwait(false))
                 await RawIngressBaselineSchema.ReverseReadPerformanceIndexesAsync(connection, token).ConfigureAwait(false);
 
+            var database = Path.Combine(root, "journal", "raw-ingress.db");
+            var beforePreflight = ReadDatabaseFiles(database);
+            await new SqliteRawCaptureJournal(database, 1).ValidateSchemaForStartupAsync(token).ConfigureAwait(false);
+            AssertDatabaseFilesUnchanged(beforePreflight, ReadDatabaseFiles(database));
+
             var injector = new PausedReadIndexCreation(resumeIndex, token);
             var state = new RawIngressState(TimeProvider.System);
             using var upgraded = new SqliteCaptureProcessingStore(options, faultInjector: injector);
