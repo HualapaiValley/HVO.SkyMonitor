@@ -111,6 +111,7 @@ public sealed class SqliteInspectionSnapshotTests
     [DataRow("-journal")]
     public async Task StartupInspectionRefusesNonregularJournalPathBeforeOpenAndAllowsRetry(string suffix)
     {
+        ArgumentNullException.ThrowIfNull(suffix);
         var token = TestContext.CancellationToken;
         var root = Directory.CreateTempSubdirectory("hvo-jtype-");
         try
