@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Focus;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
@@ -6,6 +7,62 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.DeploymentLocation;
 
 public sealed partial class ProtectedDeploymentLocationStoreTests
 {
+    [TestMethod]
+    public async Task ManualEditDuringDeferredStartupInvalidatesTheScanAndStaysPending()
+    {
+        var seed = CreateSeed(35, -113, 0, "America/Phoenix");
+        var token = CancellationToken.None;
+        DeploymentLocationSnapshot active;
+        using (var original = CreateStore())
+        {
+            active = await original.InitializeAsync(seed, token).ConfigureAwait(false);
+            _ = await WriteSummaryCaptureAsync(active).ConfigureAwait(false);
+            var edit = await original.ApplyManualAsync(new ManualDeploymentLocationRequest(
+                36, -113, 0, "America/Phoenix", active.Version, 0, "first", "synthetic-owner", null), token).ConfigureAwait(false);
+            Assert.AreEqual(ManualDeploymentLocationStatus.Applied, edit.Status);
+        }
+
+        _timeProvider.UtcNow = Now.AddMinutes(1);
+        using var starting = CreateStore();
+        var startup = (IDeploymentLocationStore)starting;
+        Assert.AreEqual(active, await starting.LoadCurrentAsync(seed, verification: false, static () => true, token).ConfigureAwait(false));
+        Assert.IsTrue(starting.RequiresDeploymentLocationReconciliation);
+        var staleConfig = await Assert.ThrowsExactlyAsync<InstallationVerificationPendingException>(
+            () => startup.ReconcileStartupAsync(seed, static () => false, token).AsTask()).ConfigureAwait(false);
+        Assert.IsTrue(staleConfig.ConfigurationChanged);
+        Assert.AreEqual(active, starting.Active);
+
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(10);
+        starting.BeforeRetainedManifestValidationForTest = () =>
+        {
+            entered.TrySetResult();
+            Assert.IsTrue(release.Wait(timeout));
+        };
+        var scrub = Task.Run(() => startup.ReconcileStartupAsync(seed, static () => true, token).AsTask());
+        try
+        {
+            await entered.Task.WaitAsync(timeout).ConfigureAwait(false);
+            var edit = await starting.ApplyManualAsync(new ManualDeploymentLocationRequest(
+                37, -113, 0, "America/Phoenix", active.Version, 1, "second", "synthetic-owner", null), token).ConfigureAwait(false);
+            Assert.AreEqual(ManualDeploymentLocationStatus.Applied, edit.Status);
+        }
+        finally
+        {
+            release.Set();
+            await ((Task)scrub).WaitAsync(timeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        var staleAuthority = await Assert.ThrowsExactlyAsync<InstallationVerificationPendingException>(() => scrub).ConfigureAwait(false);
+        Assert.IsTrue(staleAuthority.ConfigurationChanged);
+        starting.BeforeRetainedManifestValidationForTest = null;
+        Assert.AreEqual(active, await startup.ReconcileStartupAsync(seed, static () => true, token).ConfigureAwait(false));
+        Assert.IsTrue(starting.Manual.Override!.PendingRestart);
+        Assert.AreEqual(2L, starting.Manual.ManualSequence);
+        Assert.AreEqual(active, await starting.VerifyInstallationAsync(seed, token).ConfigureAwait(false));
+    }
+
     [TestMethod]
     public async Task DisposeCancelsAndDrainsScrubHoldingLedgerBarrierBeforeReopeningRoot()
     {

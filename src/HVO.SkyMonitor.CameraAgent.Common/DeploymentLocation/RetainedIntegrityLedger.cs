@@ -137,13 +137,21 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         // readiness until this process authenticates rows and checks current metadata.
     }
 
-    internal static void CheckExistingSchema(string root)
+    internal static void CheckExistingSchema(string root) => InspectExistingSchema(root, null);
+
+    private static void InspectExistingSchema(string root, Action<SqliteConnection>? inspect)
     {
         var path = Path.Combine(root, LocationDirectoryName, DatabaseName);
         foreach (var suffix in new[] { "", "-journal", "-wal", "-shm" })
             RawIngressFileStore.EnsureNoSymbolicLinks(root, path + suffix);
-        Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId, 1,
-            static message => new Sqlite.UnsupportedSqliteSchemaException(message));
+        Sqlite.SqliteSchemaBaseline.InspectExisting(path, 1, connection =>
+        {
+            var needsCreation = Sqlite.SqliteSchemaBaseline.NeedsCreation(
+                connection, null, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId,
+                static message => new Sqlite.UnsupportedSqliteSchemaException(message));
+            if (!needsCreation) inspect?.Invoke(connection);
+            return needsCreation;
+        });
     }
 
     internal string Nonce => _nonce;
@@ -347,6 +355,13 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             Flush();
             _invalid = owner.Scalar("SELECT COUNT(*) FROM scan_entries WHERE kind=3;") != 0;
             // No new writer can enter between this final validation and the authority publication.
+        }
+
+        internal void ValidateInitialAdoption()
+        {
+            if (!_locked || _invalid || owner._established)
+                throw new InvalidDataException("Interrupted adoption no longer has an unestablished retained authority.");
+            owner.ValidatePathMetadata(requireMetadata: true);
         }
 
         internal void Publish()

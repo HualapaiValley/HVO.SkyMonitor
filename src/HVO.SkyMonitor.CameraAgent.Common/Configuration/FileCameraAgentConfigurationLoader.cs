@@ -61,16 +61,24 @@ public sealed class FileCameraAgentConfigurationLoader(
     private string? _lastConfigurationSha256;
     private DateTimeOffset _nextRefreshUtc;
 
-    public async Task<CameraModuleConfig> LoadAsync(CancellationToken cancellationToken)
+    public Task<CameraModuleConfig> LoadAsync(CancellationToken cancellationToken)
+        => LoadCurrentAsync(startup: false, cancellationToken);
+
+    Task<CameraModuleConfig> ICameraAgentConfigurationLoader.LoadForStartupReconciliationAsync(CancellationToken cancellationToken)
+        => LoadCurrentAsync(startup: true, cancellationToken);
+
+    private async Task<CameraModuleConfig> LoadCurrentAsync(bool startup, CancellationToken cancellationToken)
     {
         for (var attempt = 0; ; attempt++)
         {
             try
             {
-                var configuration = (await LoadCoreAsync(strictRetainedValidation: false, cancellationToken).ConfigureAwait(false)).Configuration;
-                if (_deploymentLocationStore?.RequiresRetainedIntegrityScrub == true && hostLifetime is not null)
+                var configuration = (await LoadCoreAsync(strictRetainedValidation: false, cancellationToken,
+                    startup: startup).ConfigureAwait(false)).Configuration;
+                if (_deploymentLocationStore?.RequiresRetainedIntegrityScrub == true)
                 {
-                    _ = QueueFullScrub(force: false, hostLifetime.ApplicationStopping);
+                    if (startup) throw new InvalidDataException("Retained integrity requires recovery before qualification.");
+                    if (hostLifetime is not null) _ = QueueFullScrub(force: false, hostLifetime.ApplicationStopping);
                 }
                 return configuration;
             }
@@ -172,7 +180,7 @@ public sealed class FileCameraAgentConfigurationLoader(
     }
 
     private async Task<InstallationConfigurationSnapshot> LoadCoreAsync(bool strictRetainedValidation, CancellationToken cancellationToken,
-        bool fullScrub = false, bool forceFullScrub = true)
+        bool fullScrub = false, bool forceFullScrub = true, bool startup = false)
     {
         using var activity = ActivitySource.StartActivity("configuration.load");
         var path = Path.GetFullPath(_options.ConfigFilePath);
@@ -249,12 +257,15 @@ public sealed class FileCameraAgentConfigurationLoader(
         {
             bool ConfigurationStillCurrent() => File.Exists(path) &&
                 System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)).AsSpan().SequenceEqual(snapshotDigest);
-            location = fullScrub
-                ? forceFullScrub
-                    ? await _deploymentLocationStore.FullScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
-                    : await _deploymentLocationStore.ScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
-                : await _deploymentLocationStore.LoadCurrentAsync(locationSeed, strictRetainedValidation,
-                    ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false);
+            if (startup)
+                location = await _deploymentLocationStore.ReconcileStartupAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false);
+            else
+                location = fullScrub
+                    ? forceFullScrub
+                        ? await _deploymentLocationStore.FullScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
+                        : await _deploymentLocationStore.ScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
+                    : await _deploymentLocationStore.LoadCurrentAsync(locationSeed, strictRetainedValidation,
+                        ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false);
             config = config with { DeploymentLocation = location };
             if (config.Schedule is not null)
             {

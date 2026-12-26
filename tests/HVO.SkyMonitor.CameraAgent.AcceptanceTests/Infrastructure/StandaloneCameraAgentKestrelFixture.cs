@@ -82,7 +82,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
         bool useSyntheticCalibration = false,
         bool useEnvironmentalAcquisition = false,
         bool useProjectedScene = false,
-        string? captureInterval = null)
+        string? captureInterval = null,
+        bool verifyInstallation = false)
     {
         var root = Path.Combine(Path.GetTempPath(), $"hvo-cameraagent-standalone-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
@@ -122,6 +123,8 @@ internal sealed class StandaloneCameraAgentKestrelFixture : IAsyncDisposable
                 ["Logging:LogLevel:Default"] = "Warning",
                 ["Serilog:MinimumLevel:Default"] = "Warning"
             };
+            if (verifyInstallation)
+                overrides["InstallationVerification:Token"] = CameraAgentKestrelFixture.InstallationVerificationToken;
             if (useEnvironmentalAcquisition)
             {
                 // This history/restart fixture requires a location valid over its periodic

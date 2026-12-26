@@ -498,7 +498,8 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     private static async Task<CameraAgentGalleryCapture> WaitForCompleteCaptureAsync(
         IServiceProvider services,
         string root,
-        long minimumSequence = 0)
+        long minimumSequence = 0,
+        DateTimeOffset? exposedAtOrAfter = null)
     {
         CameraAgentGalleryCapture? selected = null;
         await WaitForConditionAsync(async () =>
@@ -510,6 +511,7 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
                 CancellationToken.None).ConfigureAwait(false);
             foreach (var candidate in page.Items.OrderByDescending(static capture => capture.CaptureSequence))
             {
+                if (candidate.ExposureStartedUtc < exposedAtOrAfter) continue;
                 var roles = candidate.Artifacts.Select(static artifact => artifact.Role).Distinct().ToArray();
                 if (!ExpectedRoles.All(roles.Contains) ||
                     !candidate.Artifacts.Any(static artifact =>

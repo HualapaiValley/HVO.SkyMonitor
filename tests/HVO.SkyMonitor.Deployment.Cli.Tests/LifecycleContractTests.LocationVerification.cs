@@ -52,6 +52,60 @@ public sealed partial class LifecycleContractTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task BackupVerifiesActiveLocationBeforeDrainAndCommitsTheRestartedSuccessor()
+    {
+        using var fixture = await BackupFixtureAsync();
+        var token = CancellationToken.None;
+        var active = fixture.Manifest.DeploymentLocationVersion;
+        var successorHash = new string('a', 64);
+        var manualPath = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, SnapshotProtectedLocations[1]);
+        SafeFileSystem.CreateOwnerDirectory(Path.GetDirectoryName(manualPath)!);
+        SafeFileSystem.WriteTextAtomic(manualPath, "opaque synthetic staged manual record");
+        var stagedHash = await SafeFileSystem.ComputeSha256Async(manualPath, token);
+        var lifecycle = new FakeLifecycleClient().WithRunningCapture(fixture.Paths);
+        var starts = fixture.Runner.ComposeUpCount;
+        var stops = fixture.Runner.ComposeStopCount;
+        var verifiedVersions = new List<long>();
+        using var endpoint = new OwnerReadyInstallationEndpoint(fixture)
+        {
+            ScrubPendingOnFirstRead = true,
+            ReadLocation = () =>
+            {
+                var restarted = fixture.Runner.ComposeUpCount > starts;
+                var version = restarted ? active + 1 : active;
+                verifiedVersions.Add(version);
+                if (!restarted)
+                {
+                    Assert.AreEqual(0, lifecycle.PauseCount);
+                    Assert.AreEqual(stops, fixture.Runner.ComposeStopCount);
+                }
+                return (version, restarted ? successorHash : fixture.Manifest.DeploymentLocationSha256);
+            }
+        };
+        var owner = new OwnerBootstrapClient(new Uri("http://verification.invalid"), endpoint);
+        var result = await CameraAgentLifecycleManager.ExecuteAsync(fixture.Request(LifecycleOperationKind.Backup),
+            fixture.Runner, _ => lifecycle, _ => owner, fixture.Uid, fixture.Gid, token, error: TextWriter.Null);
+
+        Assert.AreEqual("completed", result.Outcome);
+        Assert.AreEqual(active, verifiedVersions[0]);
+        Assert.IsGreaterThan(1, verifiedVersions.Count);
+        Assert.IsTrue(verifiedVersions.Skip(1).All(version => version == active + 1));
+        Assert.AreEqual(verifiedVersions.Count + 1, endpoint.VerificationRequests);
+        Assert.AreEqual(starts + 1, fixture.Runner.ComposeUpCount);
+        Assert.AreEqual(stops + 1, fixture.Runner.ComposeStopCount);
+        Assert.AreEqual(1, lifecycle.PauseCount);
+        Assert.AreEqual(1, lifecycle.ResumeCount);
+        var manifest = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token);
+        Assert.AreEqual(active + 1, manifest.DeploymentLocationVersion);
+        Assert.AreEqual(successorHash, manifest.DeploymentLocationSha256);
+        await using var stream = File.OpenRead(result.Backup!.Path);
+        var archive = await BackupArchive.ReadAsync(stream, null, null, token);
+        Assert.AreEqual(stagedHash, archive.Entries.Single(entry =>
+            entry.Path == BackupArchive.InstancePrefix + "state/" + SnapshotProtectedLocations[1]).Sha256);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow(LifecycleOperationKind.Backup, "accepted")]
     [DataRow(LifecycleOperationKind.Rollback, "accepted")]
     [DataRow(LifecycleOperationKind.Rollback, "location-id")]
