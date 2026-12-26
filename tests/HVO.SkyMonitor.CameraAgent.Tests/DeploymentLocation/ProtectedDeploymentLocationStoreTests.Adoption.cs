@@ -99,8 +99,8 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
     [DataRow(false, true, false, false)]
     [DataRow(false, false, true, false)]
     [DataRow(false, false, false, true)]
-    [DataRow(false, true, false, true)]
     [DataRow(true, false, false, true)]
+    [DataRow(false, true, false, true)]
     public async Task InterruptedSiloAdoptionQueuesProofBeforeVerifyingIdentity(
         bool reuseStore, bool loseLedger, bool loadContinuity, bool markerPublished)
     {
