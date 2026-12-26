@@ -873,7 +873,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private static bool IsFirstConfiguredLocation(DeploymentLocationHistory history, ManualDeploymentLocationRecord? manual)
         => history.Snapshots.Count == 1 && manual is null &&
             history.ConfigurationSeed is not
-                { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel };
+            { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel };
 
     private static bool HasUnestablishedConfiguredLocation(
         DeploymentLocationHistory? history, ManualDeploymentLocationRecord? manual, RetainedIntegrityLedger? ledger)

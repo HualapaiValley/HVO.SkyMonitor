@@ -165,7 +165,7 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
             CollectionAssert.AreEqual(ledgerBytes, await File.ReadAllBytesAsync(LedgerPath()).ConfigureAwait(false));
 
             if (loseLedger) File.Delete(LedgerPath());
-            started.Cancel();
+            await started.CancelAsync().ConfigureAwait(false);
             await loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEqual(historyBytes, await File.ReadAllBytesAsync(HistoryPath()).ConfigureAwait(false));
 
@@ -189,7 +189,7 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
         }
         finally
         {
-            stopping.Cancel();
+            await stopping.CancelAsync().ConfigureAwait(false);
             await loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
         }
     }
@@ -248,8 +248,14 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
             }.ToString());
             await database.OpenAsync().ConfigureAwait(false);
             using var command = database.CreateCommand();
-            command.CommandText = removeRow ? "DELETE FROM metadata WHERE id=1;" :
-                "UPDATE metadata SET payload=zeroblob(16385) WHERE id=1;";
+            if (removeRow)
+            {
+                command.CommandText = "DELETE FROM metadata WHERE id=1;";
+            }
+            else
+            {
+                command.CommandText = "UPDATE metadata SET payload=zeroblob(16385) WHERE id=1;";
+            }
             affectedRows = await command.ExecuteNonQueryAsync().ConfigureAwait(false);
         };
         await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
