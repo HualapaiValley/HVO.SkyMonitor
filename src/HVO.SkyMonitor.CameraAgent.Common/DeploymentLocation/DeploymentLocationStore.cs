@@ -147,7 +147,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
         => _initialActive.Task.WaitAsync(cancellationToken);
 
     public bool RequiresRetainedIntegrityScrub => _needsReconciliation || _manualVerificationDue ||
-        silo is null && (Volatile.Read(ref _integrity)?.RequiresScrub ?? true);
+        (silo is null ? Volatile.Read(ref _integrity)?.RequiresScrub ?? true :
+            HasUnestablishedConfiguredLocation(Volatile.Read(ref _history), Volatile.Read(ref _manual), Volatile.Read(ref _integrity)));
     public bool RecentRetainedEvidenceReady => _recentReady;
     public bool RetainedIntegrityRefreshDue => RequiresRetainedIntegrityScrub || silo is null && (_integrity?.RefreshDue ?? true);
     public DateTimeOffset? RetainedIntegrityRefreshUtc => _integrity?.RefreshUtc;
@@ -243,12 +244,30 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 manual.Entries[^1].Sequence >= firstSequence;
             var supersedeManual = startup && hasOverride && !governs;
             var historyExists = File.Exists(path);
-            if (_integrity is null && (!historyExists || (!fullScrub && strictRetainedValidation)))
+            var coldVerification = !startup && !startupRecentOnly && _history is null && historyExists;
+            var loadedAdoption = silo is not null && !startup && _manual is null && (strictRetainedValidation || fullScrub) &&
+                HasUnestablishedConfiguredLocation(_history, manual, _integrity);
+            var coldSiloAdoption = coldVerification && silo is not null && manual is null;
+            var inspectAdoption = loadedAdoption || coldSiloAdoption ||
+                coldVerification && !RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath);
+            string? unestablishedNonce = null;
+            if (inspectAdoption || _integrity is null && (!historyExists || (!fullScrub && strictRetainedValidation)))
             {
-                // These paths can return before opening a ledger. Inspect its schema without acquiring authority.
-                try { RetainedIntegrityLedger.CheckExistingSchema(Path.GetFullPath(_options.RawIngressRoot)); }
+                // Inspect the durable path even if an interrupted attempt left an open ledger in this process.
+                try
+                {
+                    var root = Path.GetFullPath(_options.RawIngressRoot);
+                    if (inspectAdoption)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        unestablishedNonce = RetainedIntegrityLedger.ReadUnestablishedNonce(root, _protector);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    else RetainedIntegrityLedger.CheckExistingSchema(root);
+                }
                 catch (Exception exception) when (exception is not UnsupportedSqliteSchemaException &&
-                    exception is (IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException))
+                    (exception is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException ||
+                     inspectAdoption && exception is (CryptographicException or JsonException or FormatException)))
                 {
                     // Missing or damaged authority is handled by the existing recovery paths below.
                 }
@@ -298,6 +317,28 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 ? await ReadMarkerAsync(markerPath, cancellationToken).ConfigureAwait(false)
                 : null;
             ValidateMarker(marker, history);
+            var interruptedAdoption = coldVerification && history is not null &&
+                (marker is null || coldSiloAdoption && IsFirstConfiguredLocation(history, manual) &&
+                    (unestablishedNonce is not null || _integrity is { HasExpectedEvidence: false }));
+            var recoveringAdoption = interruptedAdoption || loadedAdoption;
+            if (recoveringAdoption)
+            {
+                if (unestablishedNonce is null || history is null || history.RetainedIntegrityNonce != unestablishedNonce ||
+                    !IsFirstConfiguredLocation(history, manual) ||
+                    (loadedAdoption && Active != history.Snapshots[^1]) ||
+                    RetainedIntegrityLedger.PathExistsOrInaccessible(manualPath) ||
+                    (marker is null ? loadedAdoption || RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath) :
+                        marker.Version != history.Snapshots[^1].Version) ||
+                    !ReferenceEquals(Reconcile(history, configurationSeed).History, history))
+                {
+                    throw new InvalidDataException("Deployment-location identity marker does not identify the active version.");
+                }
+
+                // No request may qualify or repair this identity, even with a verified Silo binding.
+                if (!fullScrub) throw new InstallationVerificationPendingException(requiresScrub: true);
+                // A host scrub must not continue through the normal non-strict ledger recovery fallback.
+                strictRetainedValidation = true;
+            }
             if (strictRetainedValidation && !fullScrub && history is not null)
             {
                 if (marker?.Version != history.Snapshots[^1].Version)
@@ -393,6 +434,17 @@ public sealed partial class ProtectedDeploymentLocationStore(
             }
             if (BeforeRetainedIntegrityFinishForTest is { } beforeFinish) await beforeFinish().ConfigureAwait(false);
             integrityScrub?.Finish(cancellationToken);
+            if (recoveringAdoption)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // Finish holds the ledger barrier. Confirm the scrub still owns the durable first-adoption binding.
+                integrityScrub!.ValidateInitialAdoption();
+                if (RetainedIntegrityLedger.PathExistsOrInaccessible(manualPath) ||
+                    marker is null && RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath))
+                {
+                    throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
+                }
+            }
             if (fullScrub && !AuthorityStamp(path, markerPath, manualPath).AsSpan().SequenceEqual(initialAuthority))
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
             if (configurationStillCurrent is not null && !configurationStillCurrent())
@@ -817,6 +869,16 @@ public sealed partial class ProtectedDeploymentLocationStore(
         ValidateHistory(updated);
         return new ReconciledLocation(updated, snapshot, Appended: true);
     }
+
+    private static bool IsFirstConfiguredLocation(DeploymentLocationHistory history, ManualDeploymentLocationRecord? manual)
+        => history.Snapshots.Count == 1 && manual is null &&
+            history.ConfigurationSeed is not
+                { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel };
+
+    private static bool HasUnestablishedConfiguredLocation(
+        DeploymentLocationHistory? history, ManualDeploymentLocationRecord? manual, RetainedIntegrityLedger? ledger)
+        => history is { RetainedIntegrityNonce: not null } && IsFirstConfiguredLocation(history, manual) &&
+            ledger is { HasExpectedEvidence: false } && ledger.Nonce == history.RetainedIntegrityNonce;
 
     private static bool SameConfiguredLocation(
         DeploymentLocationHistory history,
