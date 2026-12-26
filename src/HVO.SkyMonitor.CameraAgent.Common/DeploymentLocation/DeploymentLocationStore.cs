@@ -309,7 +309,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
             // A configured seed may legitimately use the audited label. Only the complete
             // protected seed, validated against the active history, can establish that match.
             var requiresManualState = history is
-                { ConfigurationSeed: { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel } }
+            { ConfigurationSeed: { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel } }
                 && history.ConfigurationSeed != configurationSeed;
             if (!startup && Active is { } active && active != history?.Snapshots[^1])
                 throw new InvalidDataException("Protected deployment-location history does not match the running location.");

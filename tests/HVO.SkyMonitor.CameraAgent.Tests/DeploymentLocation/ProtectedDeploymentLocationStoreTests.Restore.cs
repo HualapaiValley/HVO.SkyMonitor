@@ -180,6 +180,8 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
     [DataRow("silo-preserved-file-tamper")]
     public async Task CompleteArchiveStagesItsAuthenticatedLedgerWithoutPermittingDatabaseOnlyAdoption(string fault)
     {
+        ArgumentNullException.ThrowIfNull(fault);
+
         var silo = fault.StartsWith("silo-", StringComparison.Ordinal);
         if (silo) fault = fault["silo-".Length..];
         var id = Guid.NewGuid();

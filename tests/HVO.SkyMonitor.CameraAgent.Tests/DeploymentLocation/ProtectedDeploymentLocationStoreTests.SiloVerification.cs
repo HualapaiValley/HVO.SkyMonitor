@@ -97,6 +97,8 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
     [DataRow("replayed-edit")]
     public async Task RunningSiloReadsAndQueuedScrubsPreserveAcknowledgedAuthority(string fault)
     {
+        ArgumentNullException.ThrowIfNull(fault);
+
         var seed = CreateConfiguredSiloSeed();
         using var store = CreateBoundSiloStore();
         _ = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
