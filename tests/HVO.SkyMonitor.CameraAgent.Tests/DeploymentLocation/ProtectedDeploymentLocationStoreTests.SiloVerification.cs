@@ -198,6 +198,176 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
         }
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task QualifiedConfiguredSiloLoadRestoresOnlyTheMissingMarker(bool successor)
+    {
+        var seed = CreateConfiguredSiloSeed();
+        using var store = CreateBoundSiloStore();
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        if (successor)
+        {
+            seed = seed with { Coordinates = seed.Coordinates with { LatitudeDegrees = 36 } };
+            _timeProvider.UtcNow = Now.AddSeconds(1);
+            active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        }
+        Assert.AreEqual(successor ? 2L : 1L, active.Version);
+        var loader = CreateSiloVerificationLoader(store, seed);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+        var authority = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+        var checkpointPath = Path.Combine(Path.GetDirectoryName(LedgerPath())!, RetainedIntegrityLedger.CheckpointName);
+        var checkpoint = await File.ReadAllBytesAsync(checkpointPath).ConfigureAwait(false);
+        var metadata = await ReadDurableLedgerMetadataAsync().ConfigureAwait(false);
+        Assert.IsNotEmpty(authority.Marker);
+        Assert.IsEmpty(authority.Manual);
+        File.Delete(MarkerPath());
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => loader.LoadInstallationSnapshotAsync(CancellationToken.None)).ConfigureAwait(false);
+        await loader.RequestRetainedIntegrityScrubAsync(force: true, CancellationToken.None).ConfigureAwait(false);
+        Assert.IsTrue(loader.RetainedIntegrityRecoveryRequired);
+        await AssertLocationAuthorityAsync((authority.History, [], authority.Manual)).ConfigureAwait(false);
+
+        var configuration = await loader.LoadAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(active, configuration.DeploymentLocation);
+        Assert.AreEqual(active, store.Active);
+        Assert.IsNull(store.Manual.Override);
+        await AssertLocationAuthorityAsync(authority).ConfigureAwait(false);
+        CollectionAssert.AreEqual(metadata, await ReadDurableLedgerMetadataAsync().ConfigureAwait(false));
+        CollectionAssert.AreEqual(checkpoint, await File.ReadAllBytesAsync(checkpointPath).ConfigureAwait(false));
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task ConfiguredSiloSuccessorRefusesAnExistingStaleMarker()
+    {
+        var seed = CreateConfiguredSiloSeed();
+        using var store = CreateBoundSiloStore();
+        _ = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        var firstMarker = await File.ReadAllBytesAsync(MarkerPath()).ConfigureAwait(false);
+        seed = seed with { Coordinates = seed.Coordinates with { LatitudeDegrees = 36 } };
+        _timeProvider.UtcNow = Now.AddSeconds(1);
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(2L, active.Version);
+        var loader = CreateSiloVerificationLoader(store, seed);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+        var authority = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+        Assert.IsFalse(firstMarker.AsSpan().SequenceEqual(authority.Marker));
+        await File.WriteAllBytesAsync(MarkerPath(), firstMarker).ConfigureAwait(false);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => loader.LoadAsync(CancellationToken.None)).ConfigureAwait(false);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => loader.LoadInstallationSnapshotAsync(CancellationToken.None)).ConfigureAwait(false);
+        await AssertLocationAuthorityAsync((authority.History, firstMarker, authority.Manual)).ConfigureAwait(false);
+        Assert.AreEqual(active, store.Active);
+    }
+
+    [TestMethod]
+    public async Task QualifiedPendingEditPreventsOrdinarySiloMarkerRestorationAtVersionOne()
+    {
+        var seed = CreateConfiguredSiloSeed();
+        using var store = CreateBoundSiloStore();
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(1L, active.Version);
+        _ = await RecordPendingManualEditAsync(store, active, 36, "pending").ConfigureAwait(false);
+        var loader = CreateSiloVerificationLoader(store, seed);
+        await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+        await loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+        var authority = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+        Assert.IsNotEmpty(authority.Manual);
+        File.Delete(MarkerPath());
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => loader.LoadAsync(CancellationToken.None)).ConfigureAwait(false);
+        await AssertLocationAuthorityAsync((authority.History, [], authority.Manual)).ConfigureAwait(false);
+        Assert.AreEqual(active, store.Active);
+        Assert.AreEqual(1L, store.Manual.ManualSequence);
+        Assert.IsTrue(store.Manual.Override!.PendingRestart);
+    }
+
+    [TestMethod]
+    public async Task AdoptedSiloOverrideWithMissingRecordAndMarkerRefusesWarmAndColdReads()
+    {
+        var seed = CreateConfiguredSiloSeed();
+        using (var original = CreateBoundSiloStore())
+        {
+            var configured = await original.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+            _ = await RecordPendingManualEditAsync(original, configured, 36, "pending").ConfigureAwait(false);
+        }
+
+        _timeProvider.UtcNow = Now.AddSeconds(1);
+        (byte[] History, byte[] Marker, byte[] Manual) authority;
+        using (var restarted = CreateBoundSiloStore())
+        {
+            var active = await restarted.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(2L, active.Version);
+            Assert.AreEqual(36d, active.LatitudeDegrees);
+            Assert.IsFalse(restarted.Manual.Override!.PendingRestart);
+            var loader = CreateSiloVerificationLoader(restarted, seed);
+            await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+            authority = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+            Assert.IsNotEmpty(authority.Marker);
+            Assert.IsNotEmpty(authority.Manual);
+            File.Delete(MarkerPath());
+            File.Delete(ProtectedManualStatePath());
+
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => loader.LoadAsync(CancellationToken.None)).ConfigureAwait(false);
+            await AssertLocationAuthorityAsync((authority.History, [], [])).ConfigureAwait(false);
+            Assert.AreEqual(active, restarted.Active);
+        }
+
+        using var cold = CreateBoundSiloStore();
+        var coldLoader = CreateSiloVerificationLoader(cold, seed);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => coldLoader.LoadAsync(CancellationToken.None)).ConfigureAwait(false);
+        await AssertLocationAuthorityAsync((authority.History, [], [])).ConfigureAwait(false);
+        Assert.IsNull(cold.Active);
+    }
+
+    [TestMethod]
+    public async Task ConfiguredSiloLoadWithRevokedCheckpointRefusesMissingMarkerRestoration()
+    {
+        var seed = CreateConfiguredSiloSeed();
+        using var store = CreateBoundSiloStore();
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        var loader = CreateSiloVerificationLoader(store, seed);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+        var authority = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+        var metadata = await ReadDurableLedgerMetadataAsync().ConfigureAwait(false);
+        var checkpointPath = Path.Combine(Path.GetDirectoryName(LedgerPath())!, RetainedIntegrityLedger.CheckpointName);
+        Assert.IsTrue(File.Exists(checkpointPath));
+        File.Delete(checkpointPath);
+        File.Delete(MarkerPath());
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => loader.LoadAsync(CancellationToken.None)).ConfigureAwait(false);
+        Assert.IsFalse(File.Exists(checkpointPath));
+        Assert.IsTrue(store.RequiresRetainedIntegrityScrub);
+        await AssertLocationAuthorityAsync((authority.History, [], authority.Manual)).ConfigureAwait(false);
+        CollectionAssert.AreEqual(metadata, await ReadDurableLedgerMetadataAsync().ConfigureAwait(false));
+        Assert.AreEqual(active, store.Active);
+    }
+
+    [TestMethod]
+    public async Task InterruptedFirstSiloQualificationCannotAuthorizeOrdinaryMarkerRestoration()
+    {
+        var seed = CreateConfiguredSiloSeed();
+        var protector = new QualificationFaultProtector(_protector, beforeCommit: true) { RejectQualification = true };
+        using var store = CreateBoundSiloStore(protector);
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(1, protector.Failures);
+        Assert.AreEqual(1L, active.Version);
+        Assert.IsTrue(store.RequiresRetainedIntegrityScrub);
+        Assert.IsNotNull(RetainedIntegrityLedger.ReadUnestablishedNonce(_options.Value.RawIngressRoot, _protector));
+        var authority = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+        var metadata = await ReadDurableLedgerMetadataAsync().ConfigureAwait(false);
+        Assert.IsNotEmpty(authority.Marker);
+        File.Delete(MarkerPath());
+        var loader = CreateSiloVerificationLoader(store, seed);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => loader.LoadAsync(CancellationToken.None)).ConfigureAwait(false);
+        await AssertLocationAuthorityAsync((authority.History, [], authority.Manual)).ConfigureAwait(false);
+        CollectionAssert.AreEqual(metadata, await ReadDurableLedgerMetadataAsync().ConfigureAwait(false));
+        Assert.AreEqual(active, store.Active);
+    }
+
     private static DeploymentLocationSeed CreateConfiguredSiloSeed() =>
         CreateSeed(35, -113, 0, "America/Phoenix") with { SourceKind = DeploymentLocationSourceKind.Manual };
 
