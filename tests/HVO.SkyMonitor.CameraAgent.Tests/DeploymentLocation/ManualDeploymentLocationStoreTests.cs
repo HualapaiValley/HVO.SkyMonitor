@@ -481,6 +481,49 @@ public sealed class ManualDeploymentLocationStoreTests
     }
 
     [TestMethod]
+    public async Task ConfiguredManualLabelRemainsConfiguredAcrossAColdSuccessorReopen()
+    {
+        var first = CreateSeed(35.347, -113.878, 0, "America/Phoenix") with
+        {
+            SourceKind = DeploymentLocationSourceKind.Manual,
+            Source = ManualDeploymentLocationContract.SourceLabel
+        };
+        DeploymentLocationSnapshot initial;
+        using (var store = CreateStore())
+        {
+            initial = await store.InitializeAsync(first, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(1L, initial.Version);
+            Assert.AreEqual(initial, await store.VerifyInstallationAsync(first, CancellationToken.None).ConfigureAwait(false));
+            Assert.IsNull(store.Manual.Override);
+        }
+
+        var second = first with { Coordinates = first.Coordinates with { LatitudeDegrees = 36 } };
+        _timeProvider.UtcNow = Now.AddSeconds(1);
+        DeploymentLocationSnapshot successor;
+        using (var store = CreateStore())
+        {
+            successor = await store.InitializeAsync(second, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(2L, successor.Version);
+            Assert.AreEqual(36d, successor.LatitudeDegrees);
+            Assert.AreEqual(successor, await store.VerifyInstallationAsync(second, CancellationToken.None).ConfigureAwait(false));
+        }
+
+        var before = await File.ReadAllBytesAsync(HistoryPath()).ConfigureAwait(false);
+        using var reopened = CreateStore();
+        Assert.AreEqual(successor, await reopened.LoadCurrentAsync(second, verification: false,
+            () => true, CancellationToken.None).ConfigureAwait(false));
+        var pending = await Assert.ThrowsExactlyAsync<InstallationVerificationPendingException>(() =>
+            reopened.VerifyInstallationAsync(second, CancellationToken.None).AsTask()).ConfigureAwait(false);
+        Assert.IsTrue(pending.RequiresScrub);
+        Assert.AreEqual(successor, await reopened.ScrubCurrentAsync(second, () => true, CancellationToken.None).ConfigureAwait(false));
+        Assert.AreEqual(successor, await reopened.VerifyInstallationAsync(second, CancellationToken.None).ConfigureAwait(false));
+        Assert.AreEqual(initial, reopened.Resolve(initial.ToProvenance(), Now));
+        Assert.IsNull(reopened.Manual.Override);
+        Assert.IsFalse(File.Exists(ManualPath()));
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(HistoryPath()).ConfigureAwait(false));
+    }
+
+    [TestMethod]
     public async Task Initialize_AfterAManualActivation_AppendsAConfiguredVersionExactlyAsABaselineWould()
     {
         var seed = CreateSeed(35.347, -113.878, 0, "America/Phoenix");
@@ -501,6 +544,15 @@ public sealed class ManualDeploymentLocationStoreTests
         // A rolled-back baseline never reads the sidecar, so remove it and reconcile the configured seed
         // against the manual-activated history exactly as that baseline would.
         File.Delete(ManualPath());
+        var appliedHistory = await File.ReadAllBytesAsync(HistoryPath()).ConfigureAwait(false);
+        using (var protectedReader = CreateStore())
+        {
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                protectedReader.VerifyInstallationAsync(seed, CancellationToken.None).AsTask()).ConfigureAwait(false);
+            Assert.IsNull(protectedReader.Active);
+            Assert.IsFalse(File.Exists(ManualPath()));
+            CollectionAssert.AreEqual(appliedHistory, await File.ReadAllBytesAsync(HistoryPath()).ConfigureAwait(false));
+        }
         _timeProvider.UtcNow = Now.AddSeconds(2);
         using var baseline = CreateStore();
         var reverted = await baseline.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);

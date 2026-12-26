@@ -176,8 +176,12 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
     [DataRow("missing-keys")]
     [DataRow("preserved-file-tamper")]
     [DataRow("journal-tamper")]
+    [DataRow("silo-whole")]
+    [DataRow("silo-preserved-file-tamper")]
     public async Task CompleteArchiveStagesItsAuthenticatedLedgerWithoutPermittingDatabaseOnlyAdoption(string fault)
     {
+        var silo = fault.StartsWith("silo-", StringComparison.Ordinal);
+        if (silo) fault = fault["silo-".Length..];
         var id = Guid.NewGuid();
         var paths = InstallerPaths.Create(Path.Combine(_root, "archive-installer"), id, "synthetic");
         foreach (var directory in new[] { paths.ProductRoot, paths.InstanceRoot, paths.StateRoot, paths.OperationsRoot })
@@ -187,7 +191,7 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
             RawIngressRoot = Path.Combine(paths.StateRoot, "raw")
         });
         _protector = new DataProtectionDeploymentLocationProtector(_options);
-        var seed = CreateSeed(35, -113, 0, "America/Phoenix");
+        var seed = silo ? CreateConfiguredSiloSeed() : CreateSeed(35, -113, 0, "America/Phoenix");
         using var original = CreateStore();
         var active = await original.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
         var (retained, captureBytes, capture) = await WriteRound7CaptureAsync(active).ConfigureAwait(false);
@@ -251,12 +255,39 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
             RawIngressRoot = stagedRaw
         });
         _protector = new DataProtectionDeploymentLocationProtector(_options);
-        using var restored = CreateStore();
+        using var restored = silo ? CreateBoundSiloStore() : CreateStore();
         await Assert.ThrowsExactlyAsync<InstallationVerificationPendingException>(async () =>
             _ = await restored.VerifyInstallationAsync(seed, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
         _ = await restored.LoadCurrentAsync(seed, false, () => true, CancellationToken.None).ConfigureAwait(false);
         var reads = 0;
         restored.BeforeRetainedManifestValidationForTest = () => reads++;
+        if (silo)
+        {
+            var checkpoint = Path.Combine(Path.GetDirectoryName(stagedLedger)!, RetainedIntegrityLedger.CheckpointName);
+            Assert.IsFalse(File.Exists(checkpoint), "Complete restore must revoke the archived qualification.");
+            var authority = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+            var retainedPath = Path.Combine(staged, "state", Path.GetRelativePath(paths.StateRoot, retained));
+            var retainedBefore = await File.ReadAllBytesAsync(retainedPath).ConfigureAwait(false);
+            var loader = CreateSiloVerificationLoader(restored, seed);
+            await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+            await loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
+            if (fault == "whole")
+            {
+                Assert.AreEqual(2, reads, "The queued check must qualify both sidecar and journal.");
+                Assert.IsTrue(File.Exists(checkpoint));
+                await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+            }
+            else
+            {
+                Assert.IsGreaterThan(0, reads, "The queued check must observe the retained change.");
+                Assert.IsTrue(loader.RetainedIntegrityRecoveryRequired);
+                Assert.IsFalse(File.Exists(checkpoint));
+                await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+            }
+            CollectionAssert.AreEqual(retainedBefore, await File.ReadAllBytesAsync(retainedPath).ConfigureAwait(false));
+            await AssertLocationAuthorityAsync(authority).ConfigureAwait(false);
+            return;
+        }
         if (fault != "whole")
         {
             try { _ = await restored.ScrubCurrentAsync(seed, () => true, CancellationToken.None).ConfigureAwait(false); }

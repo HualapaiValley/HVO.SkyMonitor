@@ -3,6 +3,7 @@ using System.Net;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -88,6 +89,77 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             successor).ConfigureAwait(false);
         using var restartedClient = new HttpClient { BaseAddress = fixture.BaseAddress, Timeout = client.Timeout };
         Assert.AreEqual((successor.Version, successor.CanonicalSha256), await ReadVerifiedLocationAsync(restartedClient).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    public async Task BoundStandaloneSiloCannotVerifyAStagedEditAfterTheLedgerDisappears()
+    {
+        await using var fixture = await StandaloneCameraAgentKestrelFixture.CreateAsync(
+            captureInterval: "00:00:04", verifyInstallation: true).ConfigureAwait(false);
+        var capture = await WaitForCompleteCaptureAsync(fixture.Services, fixture.Root).ConfigureAwait(false);
+        var owner = await ReadOwnerAsync(fixture.Services).ConfigureAwait(false);
+        var control = fixture.Services.GetRequiredService<CaptureAdmissionCoordinator>();
+        var paused = await control.PauseAsync("review-ledger-pause", control.Snapshot.Version, owner.Id,
+            "preserve the retained evidence during verification", CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(CaptureAdmissionState.Paused, paused.State);
+        await WaitForDurableConvergenceAsync(fixture.Root).ConfigureAwait(false);
+
+        var locations = fixture.Services.GetRequiredService<IDeploymentLocationStore>();
+        var active = ReadActiveLocation(fixture.Services);
+        var loader = fixture.Services.GetRequiredService<ICameraAgentConfigurationLoader>();
+        var silo = fixture.Services.GetRequiredService<ICameraAgentSiloVerification>();
+        var raw = capture.Artifacts.Single(artifact => artifact.Role == FrameArtifactRole.Raw);
+        await AssertRetainedLocationAsync(fixture.Services, raw.ArtifactId, active).ConfigureAwait(false);
+        using var client = new HttpClient { BaseAddress = fixture.BaseAddress, Timeout = TimeSpan.FromSeconds(120) };
+        var edit = await locations.ApplyManualAsync(new ManualDeploymentLocationRequest(
+            -31.2733, 149.07, 1165, "Australia/Sydney", active.Version, locations.Manual.ManualSequence,
+            "retained-ledger-review", "standalone-owner", "Synthetic observer change"), CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(ManualDeploymentLocationStatus.Applied, edit.Status);
+        await WaitForConditionAsync(async () =>
+        {
+            var current = await ReadVerifiedLocationAsync(client).ConfigureAwait(false);
+            if (current is null) return false;
+            Assert.AreEqual((active.Version, active.CanonicalSha256), current);
+            return true;
+        }, "ordinary Silo verification before the ledger is displaced", TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+        await loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.IsTrue(silo.BindingVerified);
+        Assert.IsTrue(locations.Manual.Override!.PendingRestart);
+
+        var state = Path.Combine(fixture.Root, ".location");
+        var history = Path.Combine(state, "deployment-location.v1.protected");
+        var manual = Path.Combine(state, "manual-deployment-location.v1.protected");
+        var marker = Path.Combine(fixture.Root, ".deployment-location.v1.identity");
+        var historyBytes = await File.ReadAllBytesAsync(history).ConfigureAwait(false);
+        var manualBytes = await File.ReadAllBytesAsync(manual).ConfigureAwait(false);
+        var markerBytes = await File.ReadAllBytesAsync(marker).ConfigureAwait(false);
+        var ledger = Path.Combine(state, "retained-integrity.v1.db");
+        var displaced = ledger + ".displaced";
+        var ledgerBytes = await File.ReadAllBytesAsync(ledger).ConfigureAwait(false);
+        File.Move(ledger, displaced);
+        Assert.IsFalse(File.Exists(ledger));
+
+        Assert.IsNull(await ReadVerifiedLocationAsync(client).ConfigureAwait(false));
+        // Exercise the real host queue using its existing explicit maintenance path,
+        // which may retry during the cooldown from the first, successful proof.
+        await loader.RequestRetainedIntegrityScrubAsync(force: true, CancellationToken.None).ConfigureAwait(false);
+        Assert.IsTrue(loader.RetainedIntegrityRecoveryRequired);
+        using var recoveryRequest = new HttpRequestMessage(HttpMethod.Get, "/api/internal/owner-bootstrap/installation-verification");
+        recoveryRequest.Headers.Add("X-HVO-Installation-Token", CameraAgentKestrelFixture.InstallationVerificationToken);
+        using var recoveryResponse = await client.SendAsync(recoveryRequest).ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.ServiceUnavailable, recoveryResponse.StatusCode);
+        Assert.AreEqual("recovery-required", recoveryResponse.Headers.GetValues("X-HVO-Installation-Verification").Single());
+        Assert.IsNull(recoveryResponse.Headers.RetryAfter);
+        Assert.IsTrue(silo.BindingVerified, "The Silo binding alone must remain valid for this control.");
+        Assert.IsFalse(File.Exists(ledger), "Ordinary verification cannot recreate the displaced ledger.");
+        CollectionAssert.AreEqual(ledgerBytes, await File.ReadAllBytesAsync(displaced).ConfigureAwait(false));
+        CollectionAssert.AreEqual(historyBytes, await File.ReadAllBytesAsync(history).ConfigureAwait(false));
+        CollectionAssert.AreEqual(manualBytes, await File.ReadAllBytesAsync(manual).ConfigureAwait(false));
+        CollectionAssert.AreEqual(markerBytes, await File.ReadAllBytesAsync(marker).ConfigureAwait(false));
+        Assert.AreEqual(active, locations.Active);
+        Assert.IsTrue(locations.Manual.Override!.PendingRestart);
+        await AssertRetainedLocationAsync(fixture.Services, raw.ArtifactId, active).ConfigureAwait(false);
     }
 
     private static async Task<(long Version, string Sha256)?> ReadVerifiedLocationAsync(HttpClient client)

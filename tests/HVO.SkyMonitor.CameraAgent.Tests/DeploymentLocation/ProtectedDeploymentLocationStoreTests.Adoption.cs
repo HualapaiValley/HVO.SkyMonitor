@@ -99,6 +99,7 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
     [DataRow(false, true, false, false)]
     [DataRow(false, false, true, false)]
     [DataRow(false, false, false, true)]
+    [DataRow(false, true, false, true)]
     [DataRow(true, false, false, true)]
     public async Task InterruptedSiloAdoptionQueuesProofBeforeVerifyingIdentity(
         bool reuseStore, bool loseLedger, bool loadContinuity, bool markerPublished)
@@ -172,7 +173,10 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
             if (loseLedger)
             {
                 Assert.IsTrue(loader.RetainedIntegrityRecoveryRequired);
-                Assert.IsFalse(File.Exists(MarkerPath()));
+                if (markerBytes is null)
+                    Assert.IsFalse(File.Exists(MarkerPath()));
+                else
+                    CollectionAssert.AreEqual(markerBytes, await File.ReadAllBytesAsync(MarkerPath()).ConfigureAwait(false));
                 Assert.IsFalse(File.Exists(LedgerPath()));
                 Assert.IsNull(store.Active);
                 await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
@@ -186,6 +190,44 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
                 Assert.AreEqual(1L, verified.Configuration.DeploymentLocation!.Version);
                 Assert.AreEqual(store.Active, verified.Configuration.DeploymentLocation);
             }
+        }
+        finally
+        {
+            await stopping.CancelAsync().ConfigureAwait(false);
+            await loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
+    public async Task InterruptedConfiguredManualLabelQualifiesTheOriginalFirstVersionThroughTheQueue()
+    {
+        var seed = CreateSeed(35, -113, 0, "America/Phoenix") with
+        {
+            SourceKind = DeploymentLocationSourceKind.Manual,
+            Source = ManualDeploymentLocationContract.SourceLabel
+        };
+        using (var first = CreateBoundSiloStore())
+            await InterruptInitialAdoptionAsync(first, seed, markerPublished: true).ConfigureAwait(false);
+        var original = await ReadLocationAuthorityAsync().ConfigureAwait(false);
+        Assert.IsTrue(original.Marker.Length > 0);
+        Assert.AreEqual(0, original.Manual.Length);
+        using var restarted = CreateBoundSiloStore();
+        using var started = new CancellationTokenSource();
+        using var stopping = new CancellationTokenSource();
+        var loader = CreateSiloVerificationLoader(restarted, seed, started.Token, stopping.Token);
+        try
+        {
+            await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+            Assert.IsNull(restarted.Active);
+            await AssertLocationAuthorityAsync(original).ConfigureAwait(false);
+            await started.CancelAsync().ConfigureAwait(false);
+            await loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
+            var active = restarted.Active ?? throw new AssertFailedException("The original configured version must be qualified.");
+            Assert.AreEqual(1L, active.Version);
+            Assert.AreEqual(seed.Source, active.Source);
+            Assert.IsNull(restarted.Manual.Override);
+            await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+            await AssertLocationAuthorityAsync(original).ConfigureAwait(false);
         }
         finally
         {
