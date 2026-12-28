@@ -122,6 +122,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private volatile bool _needsManualStartupReconciliation;
     private volatile bool _manualVerificationDue;
     private long? _firstLocalManualSequence;
+    private ManualDeploymentLocationRecord? _publishedLocalManualWrite;
     private string? _pendingInitialAdoptionNonce;
     private readonly CameraAgentHostOptions _options = options.Value;
     private readonly IDeploymentLocationProtector _protector = protector;
@@ -235,6 +236,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
         else if (!await _gate.WaitAsync(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false))
             throw new InstallationVerificationPendingException(requiresScrub: false);
         RetainedIntegrityLedger.Scrub? integrityScrub = null;
+        SemaphoreSlim? siloAdmissionBarrier = null;
         var gateHeld = true;
         try
         {
@@ -432,8 +434,9 @@ public sealed partial class ProtectedDeploymentLocationStore(
                     (silo is null || history.RetainedIntegrityNonce == ledger.Nonce) &&
                     await ledger.VerifyAsync(RetainedIdentity(history), cancellationToken,
                         waitForMutation: !strictRetainedValidation).ConfigureAwait(false);
-                if (strictRetainedValidation && (!qualified || _needsReconciliation || !_recentReady || _manualVerificationDue))
-                    throw new InstallationVerificationPendingException(RequiresRetainedIntegrityScrub);
+                var unsettledSiloAdmission = qualified && silo is not null && HasUnsettledSiloRawIntents();
+                if (strictRetainedValidation && (!qualified || _needsReconciliation || !_recentReady || _manualVerificationDue || unsettledSiloAdmission))
+                    throw new InstallationVerificationPendingException(unsettledSiloAdmission || RequiresRetainedIntegrityScrub);
             }
             else if (history is null || !ReferenceEquals(snapshot.History, history))
             {
@@ -460,7 +463,17 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 finally { await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true; }
             }
             if (BeforeRetainedIntegrityFinishForTest is { } beforeFinish) await beforeFinish().ConfigureAwait(false);
-            integrityScrub?.Finish(cancellationToken);
+            if (integrityScrub is not null && silo is not null)
+            {
+                // The scan and digest accounting run alongside admissions. Fence only final
+                // qualification, after the writer can settle, in raw lifecycle -> store -> ledger order.
+                _gate.Release(); gateHeld = false;
+                var lifecycle = RawIngressLifecycleLock.ForRoot(_options.RawIngressRoot);
+                await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+                siloAdmissionBarrier = lifecycle;
+                await _gate.WaitAsync(cancellationToken).ConfigureAwait(false); gateHeld = true;
+            }
+            integrityScrub?.Finish(cancellationToken, siloAdmissionBarrier is not null && HasUnsettledSiloRawIntents());
             if (recoveringAdoption)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -480,7 +493,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 if (!ReferenceEquals(snapshot.History, history) ||
                     _integrity is not { HasExpectedEvidence: true } ledger || snapshot.History.RetainedIntegrityNonce != ledger.Nonce ||
                     silo is { BindingVerified: false } ||
-                    !await ledger.VerifyAsync(RetainedIdentity(snapshot.History), cancellationToken).ConfigureAwait(false))
+                    !await ledger.VerifyAsync(RetainedIdentity(snapshot.History), cancellationToken).ConfigureAwait(false) ||
+                    silo is not null && HasUnsettledSiloRawIntents())
                     throw new InvalidDataException("Retained integrity is not qualified to restore the deployment-location identity marker.");
                 if (!AuthorityStamp(path, markerPath, manualPath).AsSpan().SequenceEqual(initialAuthority) ||
                     RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath) ||
@@ -490,6 +504,9 @@ public sealed partial class ProtectedDeploymentLocationStore(
             if (configurationStillCurrent is not null && !configurationStillCurrent())
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
             cancellationToken.ThrowIfCancellationRequested();
+            var recoveringLocalManualWrite = _publishedLocalManualWrite is { } published && SameManualRecord(manual, published);
+            if (recoveringLocalManualWrite)
+                RawIngressFileStore.SyncDirectory(Path.GetDirectoryName(manualPath)!);
             operation = history is null ? "initialize" : snapshot.Appended ? "change" : "load";
             if (ledgerRequirementAdded || history is null || !ReferenceEquals(snapshot.History, history))
             {
@@ -510,6 +527,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 // A reader that observes the new history must also observe the reconciled manual state.
                 Volatile.Write(ref _configurationSeed, configurationSeed);
                 Volatile.Write(ref _manual, manual);
+                if (recoveringLocalManualWrite) _publishedLocalManualWrite = null;
                 Volatile.Write(ref _history, snapshot.History);
                 _needsManualStartupReconciliation = governs
                     ? !editedInThisProcess && !SameConfiguredLocation(snapshot.History, snapshot.Active, manual!.Seed)
@@ -543,6 +561,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 _manualVerificationDue = false;
             integrityScrub?.Dispose();
             integrityScrub = null;
+            siloAdmissionBarrier?.Release();
+            siloAdmissionBarrier = null;
             if (fullScrub && _integrity is { RequiresScrub: false })
             {
                 if (completedFullPass) _recentReady = true;
@@ -585,8 +605,11 @@ public sealed partial class ProtectedDeploymentLocationStore(
         {
             integrityScrub?.Dispose();
             if (gateHeld) _gate.Release();
+            siloAdmissionBarrier?.Release();
         }
     }
+
+    private bool HasUnsettledSiloRawIntents() => RawCaptureIngress.HasUnsettledSiloRawIntents(Path.GetFullPath(_options.RawIngressRoot));
 
     private bool CanRestoreConfiguredMarker(DeploymentLocationHistory history, DeploymentLocationSeed configurationSeed) =>
         _history is { } published && published.Snapshots[^1] == history.Snapshots[^1] &&
@@ -600,13 +623,17 @@ public sealed partial class ProtectedDeploymentLocationStore(
     // both sides of that boundary, even if the durable bytes were replayed.
     private void ValidateAcknowledgedManual(ManualDeploymentLocationRecord? manual)
     {
-        if (_manual is not { } acknowledged) return;
-        if (manual is null || manual.Entries[^1].Sequence < acknowledged.Entries[^1].Sequence ||
-            manual.Entries[^1].Sequence == acknowledged.Entries[^1].Sequence &&
-            ((manual with { Entries = acknowledged.Entries }) != acknowledged ||
-             !manual.Entries.SequenceEqual(acknowledged.Entries)))
-            throw new InvalidDataException("Protected manual deployment-location state does not match the acknowledged edit.");
+        if (_manual is { } acknowledged && SameManualRecord(manual, acknowledged)) return;
+        if (_manual is null && (manual is null || _history is null && _publishedLocalManualWrite is null)) return;
+        // The only warm continuation is the exact record this process appended
+        // from its acknowledged entries and renamed before a failed directory sync.
+        if (_publishedLocalManualWrite is { } published && SameManualRecord(manual, published)) return;
+        throw new InvalidDataException("Protected manual deployment-location state does not match the acknowledged edit.");
     }
+
+    private static bool SameManualRecord(ManualDeploymentLocationRecord? actual, ManualDeploymentLocationRecord expected) =>
+        actual is not null && (actual with { Entries = expected.Entries }) == expected &&
+        actual.Entries.SequenceEqual(expected.Entries);
 
     public async ValueTask<ManualDeploymentLocationAuditEntry?> FindManualCommandAsync(
         string idempotencyKey,
@@ -644,6 +671,20 @@ public sealed partial class ProtectedDeploymentLocationStore(
             var configurationSeed = _configurationSeed
                 ?? throw new InvalidOperationException("Deployment-location history has not been initialized.");
             var manual = _manual;
+            if (_publishedLocalManualWrite is { } published)
+            {
+                var (_, _, publishedPath) = EnsureStatePaths();
+                var durable = RetainedIntegrityLedger.PathExistsOrInaccessible(publishedPath)
+                    ? await ReadManualAsync(publishedPath, cancellationToken).ConfigureAwait(false) : null;
+                ValidateAcknowledgedManual(durable);
+                if (SameManualRecord(durable, published))
+                {
+                    RawIngressFileStore.SyncDirectory(Path.GetDirectoryName(publishedPath)!);
+                    Volatile.Write(ref _manual, published);
+                    _publishedLocalManualWrite = null;
+                    manual = published;
+                }
+            }
             var actor = request.Actor?.Trim() ?? string.Empty;
             var idempotencyKey = request.IdempotencyKey?.Trim() ?? string.Empty;
             var reason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim();
@@ -796,12 +837,14 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 ]);
             ValidateManual(record);
             var (_, _, manualPath) = EnsureStatePaths();
-            // Record the sequence before writing: even a failure after rename can
-            // leave this process's edit on disk. Older records remain eligible.
-            _firstLocalManualSequence ??= record.Entries[^1].Sequence;
             _manualVerificationDue = true;
-            await WriteManualAsync(manualPath, record, cancellationToken).ConfigureAwait(false);
+            await WriteManualAsync(manualPath, record, cancellationToken, afterRename: () =>
+            {
+                _firstLocalManualSequence ??= record.Entries[^1].Sequence;
+                _publishedLocalManualWrite = record;
+            }).ConfigureAwait(false);
             Volatile.Write(ref _manual, record);
+            _publishedLocalManualWrite = null;
             DeploymentLocationLog.ManualEntryRecorded(_logger, history.LocationId, record.Entries[^1].Sequence);
             outcome = "applied";
             return ManualOutcome(
@@ -1052,7 +1095,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
             overwrite, cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask WriteDurableAsync(string path, byte[] payload, bool overwrite, CancellationToken cancellationToken)
+    private async ValueTask WriteDurableAsync(string path, byte[] payload, bool overwrite, CancellationToken cancellationToken,
+        Action? afterRename = null)
     {
         var directory = Path.GetDirectoryName(path)!;
         RawIngressFileStore.EnsureNoSymbolicLinks(directory, path);
@@ -1075,6 +1119,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
             RestrictFile(temporaryPath);
             cancellationToken.ThrowIfCancellationRequested();
             CameraAgentFileSystem.PublishPrepared(directory, temporaryPath, path, overwrite);
+            afterRename?.Invoke();
             RestrictFile(path);
             BeforeStateDirectorySyncForTest?.Invoke(directory);
             RawIngressFileStore.SyncDirectory(directory);
@@ -1448,11 +1493,11 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 }
                 if (!hasNext) break;
                 using var observation = scrub?.Observe(cancellationToken);
+                var key = RetainedIntegrityLedger.FileKey(root, path!);
                 try
                 {
                     using (attribution?.Measure(ReadStage.Security))
                         RawIngressFileStore.EnsureNoSymbolicLinks(root, path!);
-                    var key = RetainedIntegrityLedger.FileKey(root, path!);
                     var file = new FileInfo(path!);
                     var stamp = new RetainedIntegrityLedger.FileStamp(file.Length, file.LastWriteTimeUtc.Ticks);
                     if (scrub?.Reuse(key, stamp) is not null) continue;
@@ -1479,6 +1524,12 @@ public sealed partial class ProtectedDeploymentLocationStore(
                     if (file.Length != stamp.Length || file.LastWriteTimeUtc.Ticks != stamp.ModifiedUtcTicks)
                         throw new InvalidDataException("Retained evidence changed while being verified.");
                     scrub?.Record(new RetainedIntegrityLedger.Entry(key, result.Digest, result.Kind) { Stamp = stamp }, index: summary);
+                }
+                catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException &&
+                    scrub?.SettledDeletion(key) == true && !RetainedIntegrityLedger.PathExistsOrInaccessible(path!))
+                {
+                    // Enumeration can retain a name from before an authenticated deletion.
+                    // Finish will reconcile the tombstone and any subsequent write under the barrier.
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -1860,12 +1911,13 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private async ValueTask WriteManualAsync(
         string path,
         ManualDeploymentLocationRecord record,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? afterRename = null)
     {
         var plaintext = JsonSerializer.SerializeToUtf8Bytes(record, SerializerOptions);
         var protectedPayload = _protector.Protect(plaintext);
         EnsureProtectionKeysDurable(path);
-        await WriteDurableAsync(path, protectedPayload, overwrite: true, cancellationToken).ConfigureAwait(false);
+        await WriteDurableAsync(path, protectedPayload, overwrite: true, cancellationToken, afterRename).ConfigureAwait(false);
     }
 
     private static void ValidateManual(ManualDeploymentLocationRecord record)

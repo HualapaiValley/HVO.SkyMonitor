@@ -100,7 +100,9 @@ internal sealed class SiloRetention(
         StorageLifecycleLock? storageLifecycle, SiloNoDetectionReader? readNoDetection,
         Action<SiloRetentionSweepDiagnostics>? reportEvaluation, CancellationToken cancellationToken)
     {
-        if (SiloRetentionState.Read(root).Attempt is { } outstanding)
+        var outstanding = await publisher.WithPublicationLockAsync(
+            () => ValueTask.FromResult(SiloRetentionState.Read(root, verifyAttempt: true).Attempt), cancellationToken).ConfigureAwait(false);
+        if (outstanding is not null)
             return await ReconcileAsync(outstanding, verifiedStoreExit, cancellationToken).ConfigureAwait(false);
 
         if (!canStartDelete) return "maintenance-held";
