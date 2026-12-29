@@ -9,6 +9,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
+using HVO.SkyMonitor.LocalFiles;
 using HVO.SkyMonitor.Processing;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -137,6 +138,56 @@ internal sealed partial class SqliteRawCaptureJournal(
         return options;
     }
 
+    internal async Task ValidateSchemaForStartupAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (InspectStartupJournalFiles())
+            _ = await InspectExistingDatabaseAsync(validateCanonicalDefinitions: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    private bool InspectStartupJournalFiles()
+    {
+        EnsureDatabaseFilesArePhysical();
+        var main = InspectStartupJournalFile(_databasePath);
+        var wal = InspectStartupJournalFile(_databasePath + "-wal");
+        var sharedMemory = InspectStartupJournalFile(_databasePath + "-shm");
+        var rollback = InspectStartupJournalFile(_databasePath + "-journal");
+        if (!main && (wal || sharedMemory || rollback))
+            throw new InvalidDataException("Raw ingress SQLite recovery files exist without the journal.");
+        return main;
+    }
+
+    private static bool InspectStartupJournalFile(string path)
+    {
+        var kind = SecureFileSystem.InspectPathNoFollow(path);
+        return kind switch
+        {
+            PathEntryKind.NotFound => false,
+            PathEntryKind.RegularFile => true,
+            PathEntryKind.SymbolicLink => throw new FileSystemFaultException(
+                FileSystemFaultKind.Containment, "inspect-raw-path", path),
+            PathEntryKind.Directory or PathEntryKind.Other => throw new InvalidDataException(
+                $"Raw ingress SQLite path '{path}' is not a regular file."),
+            PathEntryKind.PermissionDenied => throw new UnauthorizedAccessException(
+                $"Raw ingress SQLite path '{path}' could not be inspected."),
+            // The managed metadata API also reports a missing parent as NotDirectory.
+            PathEntryKind.NotDirectory when !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() &&
+                HasMissingStartupJournalAncestor(path) => false,
+            _ => throw new IOException($"Raw ingress SQLite path '{path}' could not be inspected ({kind}).")
+        };
+    }
+
+    private static bool HasMissingStartupJournalAncestor(string path)
+    {
+        for (var parent = Path.GetDirectoryName(path); parent is not null; parent = Path.GetDirectoryName(parent))
+        {
+            var kind = SecureFileSystem.InspectPathNoFollow(parent);
+            if (kind != PathEntryKind.NotDirectory)
+                return kind == PathEntryKind.NotFound;
+        }
+        return false;
+    }
+
     internal Task InitializeAsync(CancellationToken cancellationToken)
         => InitializeAsync(DefaultLaneDefinitions, cancellationToken);
 
@@ -150,10 +201,8 @@ internal sealed partial class SqliteRawCaptureJournal(
         var initializeSchema = !File.Exists(_databasePath);
         if (!initializeSchema)
         {
-            var inspection = await InspectExistingDatabaseAsync(cancellationToken).ConfigureAwait(false);
-            initializeSchema = inspection is (0, 0, 0);
-            if (!initializeSchema && (inspection.Version != CurrentSchemaVersion || inspection.ApplicationId != ApplicationId))
-                throw UnsupportedSchema(inspection.Version, inspection.ApplicationId);
+            initializeSchema = await InspectExistingDatabaseAsync(
+                validateCanonicalDefinitions: false, cancellationToken).ConfigureAwait(false);
         }
 
         using var connection = await OpenUnconfiguredAsync(cancellationToken).ConfigureAwait(false);
@@ -246,6 +295,15 @@ internal sealed partial class SqliteRawCaptureJournal(
             }
         }
         await ValidateCanonicalSchemaDefinitionsAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        await ValidateSchemaStructureAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (expectedBusyTimeoutSeconds is { } busyTimeoutSeconds)
+        {
+            await VerifyConnectionSettingsAsync(connection, busyTimeoutSeconds, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ValidateSchemaStructureAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
         var schemaObjectCount = await ExecuteScalarLongAsync(connection, """
             SELECT COUNT(*) FROM sqlite_master
             WHERE name IN (
@@ -361,10 +419,6 @@ internal sealed partial class SqliteRawCaptureJournal(
         await VerifyIndexAsync(connection, "ix_transient_capture_work_backlog", "state,created_unix_ms,raw_capture_row_id", cancellationToken).ConfigureAwait(false);
         await VerifyIndexAsync(connection, "ix_transient_candidate_conflicts_observed", "observed_unix_ms,conflict_id", cancellationToken).ConfigureAwait(false);
         await VerifyIndexAsync(connection, "ix_transient_candidate_conflicts_candidate", "candidate_id,conflict_id", cancellationToken).ConfigureAwait(false);
-        if (expectedBusyTimeoutSeconds is { } busyTimeoutSeconds)
-        {
-            await VerifyConnectionSettingsAsync(connection, busyTimeoutSeconds, cancellationToken).ConfigureAwait(false);
-        }
     }
 
     internal Task<RawCaptureIdentity> ReserveIdentityAsync(
@@ -2001,13 +2055,14 @@ internal sealed partial class SqliteRawCaptureJournal(
         }
     }
 
-    private async Task<(long Version, long ApplicationId, long SchemaObjectCount)> InspectExistingDatabaseAsync(
-        CancellationToken cancellationToken)
-    {
-        return await SqliteInspectionSnapshot.InspectAsync(
+    // Returns true only for an existing empty bootstrap journal. The writable initializer still
+    // validates the processing marker and rechecks ownership and schema on its own connection.
+    private ValueTask<bool> InspectExistingDatabaseAsync(
+        bool validateCanonicalDefinitions, CancellationToken cancellationToken)
+        => SqliteInspectionSnapshot.InspectAsync(
             _databasePath,
             _busyTimeoutSeconds,
-            EnsureDatabaseFilesArePhysical,
+            validateCanonicalDefinitions ? () => InspectStartupJournalFiles() : EnsureDatabaseFilesArePhysical,
             async (connection, token) =>
             {
                 var version = await ExecuteScalarLongAsync(
@@ -2018,13 +2073,30 @@ internal sealed partial class SqliteRawCaptureJournal(
                     token).ConfigureAwait(false);
                 var applicationId = await ExecuteScalarLongAsync(
                     connection, "PRAGMA application_id;", token).ConfigureAwait(false);
-                if (version == CurrentSchemaVersion && applicationId == ApplicationId)
-                    await SqliteCaptureProcessingStore.ValidateExistingProcessingVersionAsync(connection, token).ConfigureAwait(false);
-                return (version, applicationId, schemaObjectCount);
+                if (version == 0 && applicationId == 0 && schemaObjectCount == 0)
+                    return true;
+                if (version != CurrentSchemaVersion || applicationId != ApplicationId)
+                    throw UnsupportedSchema(version, applicationId);
+
+                if (validateCanonicalDefinitions)
+                    await ValidateCanonicalSchemaDefinitionsAsync(connection, null, token).ConfigureAwait(false);
+                var hasProcessingSchema = await SqliteCaptureProcessingStore.ValidateExistingProcessingVersionAsync(
+                    connection, token).ConfigureAwait(false);
+                if (validateCanonicalDefinitions)
+                {
+                    await ValidateSchemaStructureAsync(connection, token).ConfigureAwait(false);
+                    if (hasProcessingSchema)
+                    {
+                        _ = await SqliteCaptureProcessingStore.ValidateProcessingSchemaMetadataAsync(
+                            connection, null, token).ConfigureAwait(false);
+                    }
+                    _ = await SqliteTransientRuntimeStore.ValidatePresentRuntimeSchemaAsync(connection, token).ConfigureAwait(false);
+                }
+                return false;
             },
             _inspectionSourceOpenedSeam,
-            cancellationToken).ConfigureAwait(false);
-    }
+            cancellationToken,
+            validateCanonicalDefinitions ? _faultInjector.BeforeStartupSchemaReadAsync : null);
 
     private async Task ConfigureConnectionAsync(
         SqliteConnection connection,

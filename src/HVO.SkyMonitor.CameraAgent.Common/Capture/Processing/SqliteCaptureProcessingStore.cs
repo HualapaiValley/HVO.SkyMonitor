@@ -2629,6 +2629,13 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         await SqliteRawCaptureJournal.ValidateIdentityAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (verifyDatabase)
             await CheckDatabaseAsync(connection, "schema", transaction, cancellationToken).ConfigureAwait(false);
+        return await ValidateProcessingSchemaMetadataAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The startup preflight uses this on its existing read-only snapshot after checking raw identity and processing version.
+    internal static async ValueTask<bool> ValidateProcessingSchemaMetadataAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
         if (await ExecuteScalarLongAsync(
                 connection,
                 $"SELECT COUNT(*) FROM capture_processing_schema WHERE schema_key = 1 AND version = {CurrentSchemaVersion};",

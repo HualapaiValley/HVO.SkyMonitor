@@ -94,7 +94,13 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/hvo-pyyaml" ./scripts/test:cameraagent-arm64-restore \
             --pinned-bundles "$HVO_PRODUCTION_CATALOG_BUNDLE" "$HVO_OPENNGC_CATALOG_BUNDLE" \
             2>&1 | tee "$evidence/arm64-restore-replay.log"
-          ./scripts/test:openngc-contracts "$evidence"
+          ./scripts/test:openngc-contracts "$evidence" catalog-and-installer
+      - name: Run hosted OpenNGC Distribution contract
+        timeout-minutes: 2
+        env:
+          HVO_PRODUCTION_CATALOG_BUNDLE: ${{ runner.temp }}/hyg-v44-contracts/build/hyg-v4.4-p4-s3-r1.bundle
+          HVO_OPENNGC_CATALOG_BUNDLE: ${{ runner.temp }}/hyg-v44-contracts/openngc/openngc-v20260501-p6-s5-r1.bundle
+        run: ./scripts/test:openngc-contracts "$RUNNER_TEMP/openngc-contract-evidence" distribution
       - name: Upload hosted OpenNGC contract evidence
         if: ${{ !cancelled() && (steps.openngc-contracts.outcome == 'success' || steps.openngc-contracts.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

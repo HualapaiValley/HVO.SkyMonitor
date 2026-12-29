@@ -85,6 +85,29 @@ For GitHub Codespaces:
 4. Wait for the Codespace to initialize
 5. Your development environment is ready to use
 
+### Building the shipping applications
+
+From the repository root with the SDK pinned in `global.json`, build the
+application you are working on:
+
+```bash
+dotnet build src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj -c Release -warnaserror
+dotnet build src/HVO.SkyMonitor.CameraAgent.Cli/HVO.SkyMonitor.CameraAgent.Cli.csproj -c Release -warnaserror
+dotnet build src/HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj -c Release -warnaserror
+dotnet build src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj -c Release -warnaserror
+```
+
+To build all four applications and their transitive project references locally,
+use [the product solution filter](HVO.SkyMonitor.Products.slnf):
+
+```bash
+dotnet build HVO.SkyMonitor.Products.slnf -c Release -warnaserror
+```
+
+Use `HVO.SkyMonitor.v9.slnx` for the full solution build, including test and tool
+projects. CI uses the full solution. Follow the existing release commands for
+packaging and publishing.
+
 ### Running CameraAgent
 
 Install a verified [production catalog](docs/catalog/production-install.md)

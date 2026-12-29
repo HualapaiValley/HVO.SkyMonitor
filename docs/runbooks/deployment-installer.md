@@ -2427,9 +2427,12 @@ manifest. Exceeding a limit refuses recent readiness. Recent evidence failures
 leave the host and recovery UI available, report unhealthy location readiness,
 and prevent capture admission. Older and quarantined evidence is checked during
 background verification.
-An unsupported or structurally drifted raw-journal SQLite contract still refuses
-host startup; deferred worker failure can surface through a host-cancellation
-wrapper. The underlying journal validator retains its schema-specific refusal.
+The registered host directly refuses startup before reporting success if the
+configured raw journal has an unsupported SQLite version, identity or schema,
+if a journal or SQLite companion path is not a regular file, or if recovery
+files remain without the main journal. Preserve the journal, its SQLite
+companions and the diagnostic. For a supported schema, later retained-evidence
+recovery follows the readiness behavior described above.
 
 After host startup, one coordinator performs incremental or full background
 qualification; a checkpoint alone never grants new-process lifecycle readiness.

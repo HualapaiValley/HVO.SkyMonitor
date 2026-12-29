@@ -8,6 +8,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.Logging;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Deployment;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
@@ -25,6 +26,7 @@ internal sealed partial class RawCaptureIngress :
     IProcessingLaneQuarantineOperations,
     IOperationsQueueSnapshotRefresher,
     IProjectedSceneStageOwnerProvider,
+    IHostedLifecycleService,
     IDisposable
 {
     private readonly CameraAgentHostOptions _options;
@@ -152,6 +154,21 @@ internal sealed partial class RawCaptureIngress :
             _projectedSceneLifecycle is null ? null : _projectedSceneLifecycle.RequestReconciliation,
             _projectedSceneLifecycle is null ? null : _projectedSceneLifecycle.ConsumeStageRemoval);
     }
+
+    // Generic Host awaits this phase before starting the listener or any background worker.
+    // The read-only result grants no initialization or admission authority.
+    Task IHostedLifecycleService.StartingAsync(CancellationToken cancellationToken)
+        => _journal.ValidateSchemaForStartupAsync(cancellationToken);
+
+    Task IHostedService.StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    Task IHostedLifecycleService.StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    Task IHostedLifecycleService.StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    Task IHostedService.StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    Task IHostedLifecycleService.StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
         => _ = await InitializeCoreAsync(allowEvidenceUnavailable: false, readStartupOnly: false, cancellationToken).ConfigureAwait(false);

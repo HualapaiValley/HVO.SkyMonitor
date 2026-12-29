@@ -324,6 +324,12 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: ./scripts/coverage:policy "$EVENT_NAME" "$BASE_REF"
 
+      - name: Test coverage policy and line inventory
+        shell: bash
+        run: |
+          ./scripts/test:coverage-policy-enforce
+          ./scripts/test:coverage-line-inventory
+
       # tests/cli/ansi-to-svg.py, which draws the terminal programs' screens, and scripts/docs:terminal-screenshots, which
       # replaces docs/images/terminal with them (#1317).
       - name: Test the terminal screenshot converter and script

@@ -242,6 +242,7 @@ repo, fixtures = map(Path, sys.argv[1:])
 runner = repo / "scripts/test:openngc-contracts"
 catalog = fixtures / "openngc-catalog-sqlite.trx"
 cli = ET.parse(fixtures / "openngc-deployment-cli.trx")
+distribution = ET.parse(fixtures / "openngc-deployment-distribution.trx")
 ET.register_namespace("", "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
 
 with tempfile.TemporaryDirectory() as directory:
@@ -259,12 +260,17 @@ done
 case "$name" in
     catalog-sqlite.trx) input="$HVO_TRX_TEST_CATALOG" ;;
     deployment-cli.trx) input="$HVO_TRX_TEST_CLI" ;;
+    deployment-distribution.trx)
+        input="$HVO_TRX_TEST_DISTRIBUTION"
+        [[ -f "$input" ]] || exit 0
+        ;;
     *) exit 2 ;;
 esac
 cp -- "$input" "$results/$name"
 """)
     dotnet.chmod(0o700)
     fixture = root / "cli.trx"
+    distribution_fixture = root / "distribution.trx"
     env = {
         **os.environ,
         "PATH": f"{root}:{os.environ['PATH']}",
@@ -272,11 +278,16 @@ cp -- "$input" "$results/$name"
         "HVO_OPENNGC_CATALOG_BUNDLE": directory,
         "HVO_TRX_TEST_CATALOG": str(catalog),
         "HVO_TRX_TEST_CLI": str(fixture),
+        "HVO_TRX_TEST_DISTRIBUTION": str(distribution_fixture),
     }
 
-    def check(label, evidence, status, *messages, output=None):
+    def check(label, evidence, status, *messages, output=None, distribution_evidence=distribution, selection=()):
         evidence.write(fixture, encoding="utf-8")
-        result = subprocess.run([runner, output or root / label], env=env, capture_output=True, text=True)
+        if distribution_evidence is None:
+            distribution_fixture.unlink(missing_ok=True)
+        else:
+            distribution_evidence.write(distribution_fixture, encoding="utf-8")
+        result = subprocess.run([runner, output or root / label, *selection], env=env, capture_output=True, text=True)
         log = result.stdout + result.stderr
         if result.returncode != status or any(message not in log for message in messages):
             sys.exit(f"{label}: expected exit {status} and {messages}, got exit {result.returncode}\n{log}")
@@ -290,9 +301,20 @@ cp -- "$input" "$results/$name"
         sys.exit("Expected four Boolean pairs in the recorded OpenNGC TRX fixture")
 
     green = "counters verified, executed=11 passed=11"
+    distribution_case = "StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices"
     check("intended cases", cli, 0, green,
+          f"ReleaseCatalogBoundaryTests.{distribution_case}: Passed",
           *(f"{name}: Passed" for name in boolean_cases),
           *(name.replace(" (False)", " (True): Passed") for name in boolean_cases))
+
+    split = root / "hosted"
+    check("hosted catalog and installer step", cli, 0, green, output=split, selection=("catalog-and-installer",))
+    check("hosted Distribution step", cli, 0, f"ReleaseCatalogBoundaryTests.{distribution_case}: Passed",
+          output=split, selection=("distribution",))
+    if sorted(path.name for path in split.glob("*.trx")) != [
+        "catalog-sqlite.trx", "deployment-cli.trx", "deployment-distribution.trx"
+    ]:
+        sys.exit("Expected three distinct TRX files from the two hosted steps")
 
     for false_name in sorted(boolean_cases):
         changed = copy.deepcopy(cli)
@@ -355,4 +377,30 @@ cp -- "$input" "$results/$name"
     ET.SubElement(results[0], "InnerResults").append(nested)
     check("nested result", changed, 1, green, "unexpected nested TRX results")
     check("stale evidence", cli, 1, "Evidence file already exists", output=root / "intended cases")
+
+    project = "HVO.SkyMonitor.Deployment.Distribution.Tests"
+    check("missing Distribution TRX", cli, 1, green, project, "no results file was written",
+          distribution_evidence=None)
+
+    changed = copy.deepcopy(distribution)
+    results = changed.find("./{*}Results")
+    repeated = copy.deepcopy(results[0])
+    repeated.set("executionId", "00000000-0000-0000-0000-000000000001")
+    results.append(repeated)
+    counters = changed.find("./{*}ResultSummary/{*}Counters")
+    for attribute in ("total", "executed", "passed"):
+        counters.set(attribute, "2")
+    check("duplicate Distribution result", cli, 1, project, "executed=2 passed=2",
+          "unexpected or repeated cases", distribution_case, distribution_evidence=changed)
+
+    changed = copy.deepcopy(distribution)
+    changed.find("./{*}TestDefinitions/{*}UnitTest/{*}TestMethod").set("name", "UnknownMethod")
+    check("wrong Distribution identity", cli, 1, project, "executed=1 passed=1", "missing OpenNGC cases",
+          distribution_case, "UnknownMethod", distribution_evidence=changed)
+
+    for outcome in ("NotExecuted", "Failed"):
+        changed = copy.deepcopy(distribution)
+        changed.find(result_path).set("outcome", outcome)
+        check(f"Distribution {outcome}", cli, 1, project, f"{distribution_case}: {outcome}",
+              distribution_evidence=changed)
 PY

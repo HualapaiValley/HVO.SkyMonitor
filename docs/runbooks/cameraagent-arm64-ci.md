@@ -210,11 +210,23 @@ The hosted x64 catalog job builds the approved HYG 4.4 and standalone OpenNGC
 bundles on `ubuntu-24.04` using the pinned public inputs and repository recipes.
 Before archiving the catalogs, it replays the restore against synthetic fixtures
 and the approved bundles, and runs the OpenNGC reader and eleven bundle-dependent
-installer and lifecycle cases in Release with Docker disabled. Every expected
-case and data row must report Passed. The
-`hosted-openngc-contracts-<run-id>-<attempt>` artifact retains all 12 results,
-the restore replay log, catalog identity, source URL, checksums, commit, run,
-producer architecture, attempt, and build duration.
+installer and lifecycle cases in Release with Docker disabled. The same
+**Canonical Catalog Contract** job runs the standalone release-asset test in
+**Run hosted OpenNGC Distribution contract**, with a two-minute step limit
+inside the existing ten-minute job limit. Both steps use the verified bundles
+from that job. Every expected case and data row must report Passed.
+
+Download `hosted-openngc-contracts-<run-id>-<attempt>` from that job. It retains
+all 13 results, the restore replay log, catalog identity, source URL, checksums,
+commit, run, producer architecture, attempt, and build duration. In
+`deployment-distribution.trx`, match the sole `UnitTestResult` by `testId` to
+`HVO.SkyMonitor.Deployment.Distribution.Tests.ReleaseCatalogBoundaryTests.StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices`
+and check `outcome="Passed"`. The case checks the standalone archive version,
+database and required notices, and refusal when supplied as the star catalog.
+The passing test records `The catalog bundle belongs to the other catalog family.`
+in its TRX standard error.
+The four OpenNGC rollback/uninstall rows run in the broader hosted ARM64 Unit
+selection described below.
 
 The `ubuntu-24.04-arm` hosted ARM64 VM verifies the same-run catalog transfer
 and checks the OpenNGC database SHA-256 and byte length against the approved
