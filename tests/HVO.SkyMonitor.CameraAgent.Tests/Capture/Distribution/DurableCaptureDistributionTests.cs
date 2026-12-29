@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
@@ -30,11 +31,6 @@ public sealed partial class DurableCaptureDistributionTests
     [
         CaptureLaneFaultPoint.BeforeCompletionCommit,
         CaptureLaneFaultPoint.AfterCompletionCommit
-    ];
-    private static readonly CaptureLaneFaultPoint[] HandlerFaultPoints =
-    [
-        CaptureLaneFaultPoint.BeforeHandler,
-        CaptureLaneFaultPoint.AfterHandler
     ];
 
     [TestMethod]
@@ -1140,25 +1136,8 @@ public sealed partial class DurableCaptureDistributionTests
     }
 
     [TestMethod]
-    public async Task CompletionCommitFault_DoesNotTerminateWorkerOrDuplicateCompletion()
-    {
-        var fault = new OneShotLaneFaultInjector(CaptureLaneFaultPoint.AfterCompletionCommit);
-        using var fixture = CreateFixture(new CaptureDistributionOptions(), fault);
-        await fixture.AcceptAsync(0).ConfigureAwait(false);
-        await fixture.AcceptAsync(1).ConfigureAwait(false);
-        using var standard = fixture.CreateStandardHandler();
-        using var service = new CaptureDistributionService(
-            new ConfigurationAccessor(fixture.Configuration), fixture.Ingress, fixture.Store, fixture.Policy,
-            [standard], standard, fixture.Options, fixture.Time,
-            fault, fixture.LaneTelemetry, fixture.LaneState, NullLogger<CaptureDistributionService>.Instance);
-
-        await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
-        await WaitForCountAsync(
-            fixture.Root,
-            "SELECT COUNT(*) FROM capture_lane_work WHERE lane_name = 'standard' AND state = 'completed';",
-            2).ConfigureAwait(false);
-        await service.StopAsync(CancellationToken.None).ConfigureAwait(false);
-    }
+    public Task CompletionCommitFault_DoesNotTerminateWorkerOrDuplicateCompletion()
+        => VerifyWorkerRecoveryAsync(CaptureLaneFaultPoint.AfterCompletionCommit, [1], 1);
 
     [TestMethod]
     public async Task LaneCommitAndClaimFaults_RetryToOneDurableWorkItem()
@@ -1207,13 +1186,20 @@ public sealed partial class DurableCaptureDistributionTests
     {
         foreach (var point in CompletionFaultPoints)
         {
-            using var fixture = CreateFixture(new CaptureDistributionOptions(), new OneShotLaneFaultInjector(point));
-            await fixture.AcceptAsync(0).ConfigureAwait(false);
+            var fault = new OneShotLaneFaultInjector(point);
+            using var fixture = CreateFixture(new CaptureDistributionOptions(), fault);
+            var receipt = await fixture.AcceptAsync(0).ConfigureAwait(false);
+            var captureId = receipt.Manifest.Descriptor.Capture.CaptureId;
             var lease = await fixture.ClaimAsync("standard").ConfigureAwait(false);
             Assert.IsNotNull(lease);
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
                 await fixture.Store.CompleteAsync(lease, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.IsTrue(fault.Injected.Task.IsCompletedSuccessfully, $"Expected {point} to fire.");
+            using var connection = await OpenAsync(fixture.Root).ConfigureAwait(false);
+            var stateAfterFault = point == CaptureLaneFaultPoint.BeforeCompletionCommit ? "leased" : "completed";
+            await AssertStandardWorkAsync(connection, captureId, stateAfterFault, 1).ConfigureAwait(false);
             await fixture.Store.CompleteAsync(lease, CancellationToken.None).ConfigureAwait(false);
+            await AssertStandardWorkAsync(connection, captureId, "completed", 1).ConfigureAwait(false);
             await Phase14ScenarioEvidence.RecordAsync(
                 point == CaptureLaneFaultPoint.BeforeCompletionCommit
                     ? "capture-lane-completion-before-commit"
@@ -1224,9 +1210,8 @@ public sealed partial class DurableCaptureDistributionTests
                 .ConfigureAwait(false);
         }
 
-        using (var retryFixture = CreateFixture(
-                   new CaptureDistributionOptions(),
-                   new OneShotLaneFaultInjector(CaptureLaneFaultPoint.AfterRetryCommit)))
+        var retryFault = new OneShotLaneFaultInjector(CaptureLaneFaultPoint.AfterRetryCommit);
+        using (var retryFixture = CreateFixture(new CaptureDistributionOptions(), retryFault))
         {
             await retryFixture.AcceptAsync(0).ConfigureAwait(false);
             var lease = await retryFixture.ClaimAsync("standard").ConfigureAwait(false);
@@ -1234,6 +1219,7 @@ public sealed partial class DurableCaptureDistributionTests
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
                 await retryFixture.Store.FailAsync(
                     lease, CaptureLaneHandlerResult.Retry("test-retry"), CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.IsTrue(retryFault.Injected.Task.IsCompletedSuccessfully);
             using var connection = await OpenAsync(retryFixture.Root).ConfigureAwait(false);
             Assert.AreEqual("retry_wait", await ScalarStringAsync(
                 connection, "SELECT state FROM capture_lane_work;").ConfigureAwait(false));
@@ -1248,9 +1234,9 @@ public sealed partial class DurableCaptureDistributionTests
                 .ConfigureAwait(false);
         }
 
+        var quarantineFault = new OneShotLaneFaultInjector(CaptureLaneFaultPoint.AfterQuarantineCommit);
         using (var quarantineFixture = CreateFixture(
-                   new CaptureDistributionOptions { MaximumAttempts = 1 },
-                   new OneShotLaneFaultInjector(CaptureLaneFaultPoint.AfterQuarantineCommit)))
+                   new CaptureDistributionOptions { MaximumAttempts = 1 }, quarantineFault))
         {
             await quarantineFixture.AcceptAsync(0).ConfigureAwait(false);
             var lease = await quarantineFixture.ClaimAsync("standard").ConfigureAwait(false);
@@ -1258,6 +1244,7 @@ public sealed partial class DurableCaptureDistributionTests
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
                 await quarantineFixture.Store.FailAsync(
                     lease, CaptureLaneHandlerResult.Retry("test-retry"), CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.IsTrue(quarantineFault.Injected.Task.IsCompletedSuccessfully);
             using var connection = await OpenAsync(quarantineFixture.Root).ConfigureAwait(false);
             Assert.AreEqual("quarantined", await ScalarStringAsync(
                 connection, "SELECT state FROM capture_lane_work;").ConfigureAwait(false));
@@ -1271,32 +1258,94 @@ public sealed partial class DurableCaptureDistributionTests
     }
 
     [TestMethod]
-    public async Task HandlerBoundaryFaults_AreReleasedAndRecoveredByLiveWorker()
+    [DataRow(nameof(CaptureLaneFaultPoint.BeforeHandler))]
+    [DataRow(nameof(CaptureLaneFaultPoint.AfterHandler))]
+    public async Task HandlerBoundaryFaults_AreReleasedAndRecoveredByLiveWorker(string boundary)
     {
-        foreach (var point in HandlerFaultPoints)
-        {
-            var fault = new OneShotLaneFaultInjector(point);
-            using var fixture = CreateFixture(new CaptureDistributionOptions(), fault);
-            await fixture.AcceptAsync(0).ConfigureAwait(false);
-            using var standard = fixture.CreateStandardHandler();
-            using var service = new CaptureDistributionService(
-                new ConfigurationAccessor(fixture.Configuration), fixture.Ingress, fixture.Store, fixture.Policy,
-                [standard], standard, fixture.Options, fixture.Time,
-                fault, fixture.LaneTelemetry, fixture.LaneState, NullLogger<CaptureDistributionService>.Instance);
+        var point = Enum.Parse<CaptureLaneFaultPoint>(boundary);
+        var beforeHandler = point == CaptureLaneFaultPoint.BeforeHandler;
+        await VerifyWorkerRecoveryAsync(point, beforeHandler ? [2] : [1, 2], 2).ConfigureAwait(false);
+        await Phase14ScenarioEvidence.RecordAsync(
+            beforeHandler ? "lease-crash-before-work" : "lease-crash-after-work",
+            $"fault-point-{point}",
+            point.ToString(),
+            ["handler-fault-observed", "lease-released", "live-worker-recovered", "work-completed-once"])
+            .ConfigureAwait(false);
+    }
 
-            await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
-            await WaitForCountAsync(
-                fixture.Root,
-                "SELECT COUNT(*) FROM capture_lane_work WHERE lane_name = 'standard' AND state = 'completed';",
-                1).ConfigureAwait(false);
-            await service.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            await Phase14ScenarioEvidence.RecordAsync(
-                point == CaptureLaneFaultPoint.BeforeHandler ? "lease-crash-before-work" : "lease-crash-after-work",
-                $"fault-point-{point}",
-                point.ToString(),
-                ["handler-fault-observed", "lease-released", "live-worker-recovered", "work-completed-once"])
-                .ConfigureAwait(false);
+    private static async Task VerifyWorkerRecoveryAsync(
+        CaptureLaneFaultPoint point,
+        int[] expectedHandlerAttempts,
+        int expectedDurableAttempts)
+    {
+        var fault = new OneShotLaneFaultInjector(point);
+        var options = new CaptureDistributionOptions { ShutdownDrainSeconds = 1 };
+        using var fixture = CreateFixture(options, fault);
+        var firstCapture = (await fixture.AcceptAsync(0).ConfigureAwait(false)).Manifest.Descriptor.Capture.CaptureId;
+        using var standard = fixture.CreateStandardHandler();
+        var handler = new RecordingLaneHandler(standard);
+        var workerTime = new DeterministicTimeProvider(fixture.Time.GetUtcNow());
+        using var service = new CaptureDistributionService(
+            new ConfigurationAccessor(fixture.Configuration), fixture.Ingress, fixture.Store, fixture.Policy,
+            [handler], standard, fixture.Options, workerTime,
+            fault, fixture.LaneTelemetry, fixture.LaneState, NullLogger<CaptureDistributionService>.Instance);
+
+        await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+        Guid nextCapture;
+        try
+        {
+            var timeout = TimeSpan.FromSeconds(5);
+            await fault.Injected.Task.WaitAsync(timeout).ConfigureAwait(false);
+            // The first timer is lease renewal. The second starts the worker's fault backoff after ReleaseAsync returns.
+            await workerTime.WaitForTimerCountAsync(2).WaitAsync(timeout).ConfigureAwait(false);
+            using var connection = await OpenAsync(fixture.Root).ConfigureAwait(false);
+            var stateAfterFault = point == CaptureLaneFaultPoint.AfterCompletionCommit ? "completed" : "pending";
+            await AssertStandardWorkAsync(connection, firstCapture, stateAfterFault, 1).ConfigureAwait(false);
+
+            // Only the worker clock advances. The store clock stays fixed, so an expired lease cannot enable recovery.
+            workerTime.Advance(TimeSpan.FromMilliseconds(options.PollIntervalMilliseconds));
+            const string completedWork = "SELECT COUNT(*) FROM capture_lane_work WHERE lane_name = 'standard' AND state = 'completed';";
+            await WaitForCountAsync(fixture.Root, completedWork, 1).ConfigureAwait(false);
+            nextCapture = (await fixture.AcceptAsync(1).ConfigureAwait(false)).Manifest.Descriptor.Capture.CaptureId;
+            service.NotifyCommittedCapture();
+            await WaitForCountAsync(fixture.Root, completedWork, 2).ConfigureAwait(false);
         }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+
+        using var verification = await OpenAsync(fixture.Root).ConfigureAwait(false);
+        await AssertStandardWorkAsync(verification, firstCapture, "completed", expectedDurableAttempts).ConfigureAwait(false);
+        await AssertStandardWorkAsync(verification, nextCapture, "completed", 1).ConfigureAwait(false);
+        CollectionAssert.AreEqual(
+            expectedHandlerAttempts.Select(attempt => (firstCapture, attempt)).Append((nextCapture, 1)).ToArray(),
+            handler.Calls.ToArray());
+    }
+
+    private static async Task AssertStandardWorkAsync(
+        SqliteConnection connection,
+        Guid captureId,
+        string state,
+        int attemptCount)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT work.state, work.attempt_count, work.lease_token, work.lease_owner, work.lease_expires_unix_ms
+            FROM capture_lane_work work
+            JOIN raw_captures raw ON raw.raw_capture_row_id = work.raw_capture_row_id
+            WHERE work.lane_name = 'standard' AND raw.capture_id = $capture;
+            """;
+        command.Parameters.AddWithValue("$capture", captureId.ToString("N"));
+        using var rows = await command.ExecuteReaderAsync().ConfigureAwait(false);
+        Assert.IsTrue(await rows.ReadAsync().ConfigureAwait(false), "Expected one standard work row for the capture.");
+        Assert.AreEqual(state, rows.GetString(0));
+        Assert.AreEqual(attemptCount, rows.GetInt32(1));
+        var leased = state == "leased";
+        Assert.AreEqual(leased, !await rows.IsDBNullAsync(2).ConfigureAwait(false), "Lease token presence");
+        Assert.AreEqual(leased, !await rows.IsDBNullAsync(3).ConfigureAwait(false), "Lease owner presence");
+        Assert.AreEqual(leased, !await rows.IsDBNullAsync(4).ConfigureAwait(false), "Lease expiry presence");
+        Assert.IsFalse(await rows.ReadAsync().ConfigureAwait(false), "Duplicate standard work row for the capture.");
     }
 
     internal static Fixture CreateFixture(
@@ -1781,6 +1830,21 @@ public sealed partial class DurableCaptureDistributionTests
 
         public ValueTask<CameraModuleConfig> WaitForConfigurationAsync(CancellationToken cancellationToken)
             => ValueTask.FromResult(configuration);
+    }
+
+    private sealed class RecordingLaneHandler(ICaptureLaneHandler inner) : ICaptureLaneHandler
+    {
+        public string Lane => inner.Lane;
+
+        public ConcurrentQueue<(Guid CaptureId, int Attempt)> Calls { get; } = new();
+
+        public ValueTask<CaptureLaneHandlerResult> HandleAsync(
+            CaptureLaneHandlerContext context,
+            CancellationToken cancellationToken)
+        {
+            Calls.Enqueue((context.RawCapture.Manifest.Descriptor.Capture.CaptureId, context.Attempt));
+            return inner.HandleAsync(context, cancellationToken);
+        }
     }
 
     private sealed class SuccessfulLaneHandler(string lane) : ICaptureLaneHandler
