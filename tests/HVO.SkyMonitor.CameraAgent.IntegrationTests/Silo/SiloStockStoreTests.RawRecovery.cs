@@ -1,19 +1,21 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Amazon.S3.Model;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Tests.NightlyProducts;
 using HVO.SkyMonitor.Common.Configuration;
 using HVO.SkyMonitor.Deployment.Contracts;
+using HVO.SkyMonitor.LocalFiles;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -416,9 +418,13 @@ public sealed partial class SiloStockStoreTests
         await AssertCommittedRawRecoversAsync("missing_evidence", SiloFaultPoint.AfterSegmentCommitted, token).ConfigureAwait(false);
         await AssertCommittedRawRecoversAsync("quarantined", SiloFaultPoint.AfterSegmentPut, token).ConfigureAwait(false);
         await AssertCommittedRawRecoversAsync("quarantined", SiloFaultPoint.AfterSegmentCommitted, token).ConfigureAwait(false);
-        await AssertQuarantinedWriteOffReclaimsAsync(services, storage, journal, template, root, fault, token).ConfigureAwait(false);
+        await AssertQuarantinedWriteOffReclaimsAsync(services, storage, journal, template, root, fault, legacyIntent: true, token)
+            .ConfigureAwait(false);
         await AssertRawPublicationIsolatesFailuresAsync(services, storage, journal, template, fault, token).ConfigureAwait(false);
         await AssertPreCommitQuarantineRetainsStagingAsync(services, storage, journal, template, fault, token).ConfigureAwait(false);
+        // Refusing an unexplained overwrite invalidates retained qualification. Run that control last.
+        await AssertQuarantinedWriteOffReclaimsAsync(services, storage, journal, template, root, fault, legacyIntent: false, token)
+            .ConfigureAwait(false);
 
         async Task AssertRecoveredRawAsync(Guid artifactId, CancellationToken cancellationToken)
         {
@@ -552,7 +558,8 @@ public sealed partial class SiloStockStoreTests
     }
 
     private static async Task AssertQuarantinedWriteOffReclaimsAsync(IServiceProvider services, SiloInstalledStorage storage,
-        SqliteRawCaptureJournal journal, ReconstructionDescriptor template, string root, InterruptRawRecovery fault, CancellationToken token)
+        SqliteRawCaptureJournal journal, ReconstructionDescriptor template, string root, InterruptRawRecovery fault,
+        bool legacyIntent, CancellationToken token)
     {
         var ingress = services.GetRequiredService<RawCaptureIngress>();
         var config = await services.GetRequiredService<ICameraAgentConfigurationLoader>().LoadAsync(token).ConfigureAwait(false);
@@ -573,24 +580,68 @@ public sealed partial class SiloStockStoreTests
         Assert.IsTrue(File.Exists(payload));
         Assert.IsTrue(File.Exists(sidecar));
 
+        var row = await journal.ReadSiloAdmissionByArtifactAsync(artifact, token).ConfigureAwait(false);
+        Assert.IsNotNull(row);
+        var legacyBytes = JsonSerializer.SerializeToUtf8Bytes(new { ArtifactId = artifact, row.ExposureStartedUtc, Reclaim = true });
+        var relativeIntent = ReclaimIntentPath("raw-admission-intents", artifact);
+        var intent = storage.PhysicalState.Resolve(relativeIntent);
+        var group = capture.ToString("N");
+        Assert.IsTrue(RetainedIntegrityLedger.HasEstablishedAuthorityAtRoot(root, token));
+
         fault.InterruptReclamation();
-        Assert.AreEqual("silo-raw-admission-failed", (await ingress.PublishSiloAdmissionsAsync(16, token).ConfigureAwait(false)).Status);
+        if (legacyIntent)
+        {
+            // Stage the old writer's output as the first reclaim marker after verified pre-P3 abandonment.
+            Assert.IsTrue(await storage.Publisher.AbandonIfUncommittedAsync(group, "raw-1", "raw-evidence-refused", token)
+                .ConfigureAwait(false));
+            Assert.IsFalse(File.Exists(intent));
+            await RetainedFileMutations.PublishVerifiedAsync(storage.PhysicalState, relativeIntent, PublishMode.CreateNew,
+                legacyBytes, token).ConfigureAwait(false);
+            var interruption = await Assert.ThrowsExactlyAsync<IOException>(() => ingress.InitializeAsync(token).AsTask())
+                .ConfigureAwait(false);
+            Assert.AreEqual("Interrupted raw reclamation before settlement.", interruption.Message);
+        }
+        else
+        {
+            Assert.AreEqual("silo-raw-admission-failed", (await ingress.PublishSiloAdmissionsAsync(16, token).ConfigureAwait(false)).Status);
+        }
+
         Assert.IsTrue(await journal.HasPendingSiloAdmissionAsync(capture, token).ConfigureAwait(false));
         Assert.AreEqual(SiloStagedState.Abandoned,
-            (await storage.State.ReadGroupAsync(capture.ToString("N"), "raw-1", token).ConfigureAwait(false))?.State);
+            (await storage.State.ReadGroupAsync(group, "raw-1", token).ConfigureAwait(false))?.State);
         Assert.IsFalse(File.Exists(payload));
         Assert.IsFalse(File.Exists(sidecar));
 
-        // Exercise startup replay of the previous intent format for a pre-P3 abandonment.
-        var intent = ReclaimIntentPath(storage.PhysicalState.Resolve("raw-admission-intents"), artifact);
-        var document = JsonNode.Parse(await File.ReadAllBytesAsync(intent, token).ConfigureAwait(false))!.AsObject();
-        Assert.IsFalse(document["SiloVisible"]!.GetValue<bool>());
-        document.Remove("SiloVisible");
-        await File.WriteAllTextAsync(intent, document.ToJsonString(), token).ConfigureAwait(false);
-        await ingress.InitializeAsync(token).ConfigureAwait(false);
-        Assert.IsFalse(await journal.HasPendingSiloAdmissionAsync(capture, token).ConfigureAwait(false));
-        Assert.IsFalse(File.Exists(intent));
-        Assert.IsTrue((await journal.ReadSiloAdmissionByArtifactAsync(artifact, token).ConfigureAwait(false))?.EvidenceWrittenOff);
+        var interruptedBytes = await File.ReadAllBytesAsync(intent, token).ConfigureAwait(false);
+        if (legacyIntent)
+        {
+            CollectionAssert.AreEqual(legacyBytes, interruptedBytes);
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            Assert.IsFalse(await journal.HasPendingSiloAdmissionAsync(capture, token).ConfigureAwait(false));
+            Assert.IsFalse(File.Exists(intent));
+        }
+        else
+        {
+            RetainedIntegrityLedger.RequireVerifiedFileContents(root, intent, interruptedBytes);
+            using var document = JsonDocument.Parse(interruptedBytes);
+            Assert.IsTrue(document.RootElement.GetProperty("Reclaim").GetBoolean());
+            Assert.IsFalse(document.RootElement.GetProperty("SiloVisible").GetBoolean());
+            await File.WriteAllBytesAsync(intent, legacyBytes, token).ConfigureAwait(false);
+            var refusal = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => ingress.InitializeAsync(token).AsTask())
+                .ConfigureAwait(false);
+            Assert.AreEqual("Unverified retained bytes cannot authorize recovery.", refusal.Message);
+            CollectionAssert.AreEqual(legacyBytes, await File.ReadAllBytesAsync(intent, token).ConfigureAwait(false));
+            Assert.IsTrue(await journal.HasPendingSiloAdmissionAsync(capture, token).ConfigureAwait(false));
+            Assert.AreEqual(SiloStagedState.Abandoned,
+                (await storage.State.ReadGroupAsync(group, "raw-1", token).ConfigureAwait(false))?.State);
+        }
+
+        Assert.IsFalse(File.Exists(payload));
+        Assert.IsFalse(File.Exists(sidecar));
+        var retained = await journal.ReadSiloAdmissionByArtifactAsync(artifact, token).ConfigureAwait(false);
+        Assert.IsNotNull(retained);
+        Assert.AreEqual(row.ManifestSha256, retained.ManifestSha256);
+        Assert.IsTrue(retained.EvidenceWrittenOff);
         Assert.AreEqual(("quarantined", "silo-test-lane-quarantine"), await ReadRawDispositionAsync(root, capture, token).ConfigureAwait(false));
     }
 

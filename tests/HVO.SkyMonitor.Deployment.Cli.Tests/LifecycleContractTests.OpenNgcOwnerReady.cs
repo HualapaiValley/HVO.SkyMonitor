@@ -169,6 +169,7 @@ public sealed partial class LifecycleContractTests
         public string? LocationSha256 { get; init; }
         public string? LocationFault { get; init; }
         public Func<(long Version, string Sha256)>? ReadLocation { get; init; }
+        public bool ScrubPendingOnFirstRead { get; init; }
         public CatalogInstallationIdentity? SelectedCatalog { get; init; }
         public int VerificationRequests { get; private set; }
 
@@ -192,6 +193,12 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual("/api/internal/owner-bootstrap/installation-verification", request.RequestUri.AbsolutePath);
             Assert.AreEqual("verification-token", request.Headers.GetValues("X-HVO-Installation-Token").Single());
             VerificationRequests++;
+            if (ScrubPendingOnFirstRead && VerificationRequests == 1)
+            {
+                var pending = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                pending.Headers.Add(OwnerBootstrapClient.VerificationStateHeader, OwnerBootstrapClient.ScrubPendingState);
+                return pending;
+            }
             if (LocationFault == "recovery-required") return LocationRecoveryRequired();
             if (VerificationRequests > 1 && FailVerificationRequests > 0)
             {

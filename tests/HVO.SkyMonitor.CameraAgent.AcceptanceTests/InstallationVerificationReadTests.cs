@@ -88,15 +88,24 @@ public sealed partial class InstallationVerificationReadTests
             "issue-1559-change", "disposable-test", "Actual retained location edit"), CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(ManualDeploymentLocationStatus.Applied, locationChange.Status);
         _ = await AssertRejectedAsync(fixture, client, stages, HttpStatusCode.ServiceUnavailable).ConfigureAwait(false);
+        await fixture.Loader.DrainRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(manual.KnownVersion, fixture.Locations.Active!.Version);
+        Assert.IsTrue(fixture.Locations.Manual.Override!.PendingRestart);
         _ = await fixture.Loader.LoadAsync(CancellationToken.None).ConfigureAwait(false);
         _ = await fixture.Loader.LoadForRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
-        using var relocatedTrace = StartTrace("manual-location-change")!;
-        var relocated = await fixture.ReadAsync(client).ConfigureAwait(false);
-        Assert.AreEqual(2, stages.ForTrace(relocatedTrace.TraceId).Count(stage => stage.Name == "configuration.schedule-expand-366-days"));
-        AssertProtectedRead(stages.ForTrace(relocatedTrace.TraceId).Single(stage => stage.Name == "deployment-location.read-protected-manual"));
-        Assert.IsGreaterThan(changed.GetProperty("deploymentLocationVersion").GetInt64(), relocated.GetProperty("deploymentLocationVersion").GetInt64());
-        Assert.AreNotEqual(changed.GetProperty("deploymentLocationSha256").GetString(), relocated.GetProperty("deploymentLocationSha256").GetString());
-        Assert.AreEqual(changed.GetProperty("configurationSha256").GetString(), relocated.GetProperty("configurationSha256").GetString());
+        using var stagedTrace = StartTrace("manual-location-staged")!;
+        var staged = await fixture.ReadAsync(client).ConfigureAwait(false);
+        Assert.AreEqual(1, stages.ForTrace(stagedTrace.TraceId).Count(stage => stage.Name == "configuration.schedule-expand-366-days"));
+        AssertProtectedRead(stages.ForTrace(stagedTrace.TraceId).Single(stage => stage.Name == "deployment-location.read-protected-manual"));
+        Assert.AreEqual(changed.GetRawText(), staged.GetRawText());
+        Assert.IsTrue(fixture.Locations.Manual.Override!.PendingRestart);
+
+        var manualPath = Path.Combine(fixture.IngressRoot, ".location", "manual-deployment-location.v1.protected");
+        var protectedManual = await File.ReadAllBytesAsync(manualPath).ConfigureAwait(false);
+        await File.WriteAllBytesAsync(manualPath, [1, 2, 3]).ConfigureAwait(false);
+        _ = await AssertRejectedAsync(fixture, client, stages).ConfigureAwait(false);
+        await File.WriteAllBytesAsync(manualPath, protectedManual).ConfigureAwait(false);
+        Assert.AreEqual(staged.GetRawText(), (await fixture.ReadAsync(client).ConfigureAwait(false)).GetRawText());
 
         // Approved policy: out-of-band edits are detected by a full scrub, then protected reads refuse.
         var manifestPath = Path.Combine(fixture.IngressRoot, "fixtures", "00001.json");
@@ -162,6 +171,18 @@ public sealed partial class InstallationVerificationReadTests
         Assert.AreEqual(repaired.GetRawText(), controlBatch.Identity.GetRawText());
         Assert.AreEqual(0, control.Stages.Length);
         Assert.AreEqual(0, controlBatch.Stages.Length);
+
+        await fixture.RestartAndInitializeConfigurationAsync().ConfigureAwait(false);
+        using var restartedClient = fixture.CreateClient();
+        using var successorStages = new InstallationReadStageCollector();
+        using var successorTrace = StartTrace("manual-location-activated")!;
+        var relocated = await fixture.ReadAsync(restartedClient).ConfigureAwait(false);
+        Assert.AreEqual(2, successorStages.ForTrace(successorTrace.TraceId)
+            .Count(stage => stage.Name == "configuration.schedule-expand-366-days"));
+        Assert.AreEqual(manual.KnownVersion + 1, relocated.GetProperty("deploymentLocationVersion").GetInt64());
+        Assert.AreNotEqual(changed.GetProperty("deploymentLocationSha256").GetString(), relocated.GetProperty("deploymentLocationSha256").GetString());
+        Assert.AreEqual(changed.GetProperty("configurationSha256").GetString(), relocated.GetProperty("configurationSha256").GetString());
+        Assert.IsFalse(fixture.Locations.Manual.Override!.PendingRestart);
     }
 
     [TestMethod]
@@ -219,8 +240,13 @@ public sealed partial class InstallationVerificationReadTests
                 35.6, -113.9, 600, "America/Phoenix", manual.KnownVersion, manual.ManualSequence,
                 "issue-1559-measured", "disposable-measurement", "Measured location change"), CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(ManualDeploymentLocationStatus.Applied, result.Status);
-            _ = await fixture.Loader.LoadAsync(CancellationToken.None).ConfigureAwait(false);
-            samples.Add(await MeasureAsync("location-change", fixture, client, stages).ConfigureAwait(false));
+            _ = await fixture.Loader.LoadForRetainedIntegrityScrubAsync(CancellationToken.None).ConfigureAwait(false);
+            samples.Add(await MeasureAsync("location-staged", fixture, client, stages).ConfigureAwait(false));
+            Assert.AreEqual(before.GetProperty("deploymentLocationSha256").GetString(),
+                samples[^1].Identity.GetProperty("deploymentLocationSha256").GetString());
+            await fixture.RestartAndInitializeConfigurationAsync().ConfigureAwait(false);
+            using var restartedClient = fixture.CreateClient();
+            samples.Add(await MeasureAsync("location-change", fixture, restartedClient, stages).ConfigureAwait(false));
             var after = samples[^1].Identity;
             Assert.AreNotEqual(before.GetProperty("configurationSha256").GetString(), after.GetProperty("configurationSha256").GetString());
             Assert.AreNotEqual(before.GetProperty("deploymentLocationSha256").GetString(), after.GetProperty("deploymentLocationSha256").GetString());

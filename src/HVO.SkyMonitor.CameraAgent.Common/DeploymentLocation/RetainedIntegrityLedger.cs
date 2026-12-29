@@ -137,13 +137,21 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         // readiness until this process authenticates rows and checks current metadata.
     }
 
-    internal static void CheckExistingSchema(string root)
+    internal static void CheckExistingSchema(string root) => InspectExistingSchema(root, null);
+
+    private static void InspectExistingSchema(string root, Action<SqliteConnection>? inspect)
     {
         var path = Path.Combine(root, LocationDirectoryName, DatabaseName);
         foreach (var suffix in new[] { "", "-journal", "-wal", "-shm" })
             RawIngressFileStore.EnsureNoSymbolicLinks(root, path + suffix);
-        Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId, 1,
-            static message => new Sqlite.UnsupportedSqliteSchemaException(message));
+        Sqlite.SqliteSchemaBaseline.InspectExisting(path, 1, connection =>
+        {
+            var needsCreation = Sqlite.SqliteSchemaBaseline.NeedsCreation(
+                connection, null, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId,
+                static message => new Sqlite.UnsupportedSqliteSchemaException(message));
+            if (!needsCreation) inspect?.Invoke(connection);
+            return needsCreation;
+        });
     }
 
     internal string Nonce => _nonce;
@@ -240,6 +248,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         private readonly bool _priorQualified = owner._qualified && owner._timeProvider.GetUtcNow() < owner._scrubDue;
         internal void Fail() => owner.Invalidate();
         internal void Changed(string key) => _changed.Add(key);
+        internal bool SettledDeletion(string key) => _changed.Contains(key) && owner.ReadEntry(key) is { Kind: 0 };
         internal int? ParsedKind(string key, byte[] digest)
         {
             if (!binding.AsSpan().SequenceEqual(owner._binding)) return null;
@@ -293,10 +302,11 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             _drift = true;
         }
 
-        internal void Finish(CancellationToken cancellationToken)
+        internal void Finish(CancellationToken cancellationToken, bool unsettledSiloAdmission = false)
         {
             owner._barrier.Wait(cancellationToken);
             _locked = true;
+            if (unsettledSiloAdmission) Drift();
             Flush();
             // Re-read only keys changed during the scrub or left by an interrupted managed write.
             // A read after an in-band write already compared against that write's authenticated digest.
@@ -347,6 +357,13 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
             Flush();
             _invalid = owner.Scalar("SELECT COUNT(*) FROM scan_entries WHERE kind=3;") != 0;
             // No new writer can enter between this final validation and the authority publication.
+        }
+
+        internal void ValidateInitialAdoption()
+        {
+            if (!_locked || _invalid || owner._established)
+                throw new InvalidDataException("Interrupted adoption no longer has an unestablished retained authority.");
+            owner.ValidatePathMetadata(requireMetadata: true);
         }
 
         internal void Publish()
@@ -416,8 +433,37 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         => Tracked(path) ? Begin([(path, false, Convert.ToHexString(SHA256.HashData(bytes.Span)), null)]) : Empty.Instance;
     internal static IDisposable BeginDelete(string path) => Tracked(path) ? Begin([(path, false, null, null)]) : Empty.Instance;
 
+    internal static IDisposable? TryBeginWrite(string path, ReadOnlyMemory<byte> bytes)
+        => Tracked(path) ? TryBegin([(path, false, Convert.ToHexString(SHA256.HashData(bytes.Span)), null)]) : Empty.Instance;
+
     internal static IDisposable? TryBeginDelete(string path)
         => Tracked(path) ? TryBegin([(path, false, null, null)]) : Empty.Instance;
+
+    internal static void RequireVerifiedFileContents(string root, string path, ReadOnlySpan<byte> bytes)
+    {
+        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        using var registration = RegistrationLease.Enter();
+        if (!Roots.TryGetValue(root, out var owner))
+        {
+            if (!HasEstablishedAuthorityAtRoot(root)) return;
+            throw new InvalidDataException("Retained authority is unavailable for recovery.");
+        }
+        owner._barrier.Wait();
+        try
+        {
+            owner.ValidateLiveMetadata();
+            if (!owner._established) return;
+            if (!owner._pendingLoaded) owner.ReadIntents();
+            var key = FileKey(root, path);
+            var digest = SHA256.HashData(bytes);
+            if (owner.ReadEntry(key) is { Kind: not 0 } expected && expected.Digest.AsSpan().SequenceEqual(digest) ||
+                owner.AllowedPending(key, digest)) return;
+            owner.Invalidate();
+            throw new InvalidDataException("Unverified retained bytes cannot authorize recovery.");
+        }
+        finally { owner._barrier.Release(); }
+    }
+
     internal static IDisposable BeginSiloStagingDelete(string sidecarPath, string manifestSha256) =>
         Begin([(sidecarPath, false, null, null)], reclaimedStagingSha256: manifestSha256);
     internal static IDisposable BeginTrees(params string[] paths) => Begin(paths.Select(path => (path, true, (string?)null, (string?)null)));

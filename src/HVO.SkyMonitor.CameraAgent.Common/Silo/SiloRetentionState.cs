@@ -1,4 +1,6 @@
 using System.Text.Json;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.LocalFiles;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -39,15 +41,28 @@ internal sealed record SiloRetentionState(
     private const string Name = "retention-v1.json";
     private const int MaxBytes = 4 * 1024 * 1024;
 
-    internal static SiloRetentionState Read(PhysicalRoot root)
+    internal static SiloRetentionState Read(PhysicalRoot root, bool verifyAttempt = false)
     {
         var path = root.Resolve(Name);
         if (!File.Exists(path)) return new([]);
         using var stream = File.OpenRead(path);
-        if (stream.Length > MaxBytes)
+        var length = stream.Length;
+        if (length > MaxBytes)
             throw new InvalidDataException("Silo retention state exceeds its bound.");
         try
         {
+            if (verifyAttempt)
+            {
+                var bytes = new byte[checked((int)length)];
+                stream.ReadExactly(bytes);
+                if (stream.ReadByte() != -1)
+                    throw new InvalidDataException("Silo retention state changed while it was read.");
+                var state = JsonSerializer.Deserialize<SiloRetentionState>(bytes, SiloJson.Options)
+                    ?? throw new InvalidDataException("Silo retention state is empty.");
+                if (state.Attempt is not null)
+                    RetainedIntegrityLedger.RequireVerifiedFileContents(Path.GetDirectoryName(root.Path)!, path, bytes);
+                return state;
+            }
             return JsonSerializer.Deserialize<SiloRetentionState>(stream, SiloJson.Options)
                 ?? throw new InvalidDataException("Silo retention state is empty.");
         }
@@ -62,7 +77,6 @@ internal sealed record SiloRetentionState(
         var bytes = SiloJson.Serialize(this);
         if (bytes.Length > MaxBytes)
             throw new InvalidDataException("Silo retention state exceeds its bound.");
-        await AtomicPublisher.PublishAsync(root, Name, PublishMode.Replace,
-            (stream, token) => stream.WriteAsync(bytes, token).AsTask(), cancellationToken).ConfigureAwait(false);
+        await RetainedFileMutations.PublishVerifiedAsync(root, Name, PublishMode.Replace, bytes, cancellationToken).ConfigureAwait(false);
     }
 }
