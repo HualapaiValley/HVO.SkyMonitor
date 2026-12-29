@@ -2,9 +2,11 @@ using System.Diagnostics;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Tests.RawIngress;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Environmental;
 
@@ -14,34 +16,82 @@ public sealed partial class EnvironmentalCaptureFailureTests
     [DoNotParallelize]
     public async Task ShortCallerWaitKeepsWriterBlockedPreparationPendingAndRecoverable()
     {
-        var fixture = await AttributionFixture.CreateAsync(250, blockCompletion: true).ConfigureAwait(false);
+        const int callerWaitMilliseconds = 250;
+        var hangGuard = TimeSpan.FromSeconds(5);
+        var fixture = await AttributionFixture.CreateAsync(callerWaitMilliseconds, blockCompletion: true).ConfigureAwait(false);
         await using var cleanup = fixture.ConfigureAwait(false);
         fixture.Clock.Now = Epoch;
+        var clock = new OptionalCallerWaitClock(TimeSpan.FromMilliseconds(callerWaitMilliseconds));
+        var bridge = fixture.CreateBridge(fixture.Store, clock);
         using var writer = new SqliteConnection($"Data Source={Path.Combine(fixture.Root, ".environment", "environmental-observations.db")};Pooling=False");
         await writer.OpenAsync().ConfigureAwait(false);
+        // The default SQLite transaction acquires the writer immediately.
         using var transaction = await writer.BeginTransactionAsync().ConfigureAwait(false);
         EnvironmentalCaptureAcquisition acquisition;
-        HVO.SkyMonitor.CameraAgent.Common.RawIngress.RawCaptureReceipt raw;
+        RawCaptureReceipt raw;
         try
         {
-            var stopwatch = Stopwatch.StartNew();
-            acquisition = (await fixture.Bridge.BeforeCaptureAsync(Epoch, CancellationToken.None).ConfigureAwait(false))!;
-            Assert.IsLessThan(600d, stopwatch.Elapsed.TotalMilliseconds);
+            var request = bridge.BeforeCaptureAsync(Epoch, CancellationToken.None).AsTask();
+            await clock.TimersArmed.WaitAsync(hangGuard).ConfigureAwait(false);
+            Assert.IsFalse(request.IsCompleted);
+            clock.ExpireCallerWait();
+            var pending = await request.WaitAsync(hangGuard).ConfigureAwait(false);
+            Assert.IsNotNull(pending);
+            acquisition = pending;
             Assert.IsFalse(acquisition.Unavailable);
-            Assert.IsFalse(acquisition.Admission.Task.IsCompleted);
+            Assert.IsFalse(acquisition.Admission.Task.IsCompleted, "The writer is still holding preparation pending.");
             raw = await RawCaptureIngressTests.PersistEnvironmentalCaptureAsync(fixture.Root, acquisition.Id, Epoch,
-                unavailable: acquisition.Unavailable).ConfigureAwait(false);
-            Assert.IsFalse(raw.Manifest.Descriptor.CycleEvidence!.EnvironmentalUnavailable);
+                unavailable: acquisition.Unavailable, beforeCaptureSources: acquisition.BeforeCaptureSources).ConfigureAwait(false);
+            var evidence = raw.Manifest.Descriptor.CycleEvidence!;
+            Assert.AreEqual(acquisition.Id, evidence.AcquisitionAttemptId);
+            Assert.IsFalse(evidence.EnvironmentalUnavailable);
+            var journal = new SqliteRawCaptureJournal(Path.Combine(fixture.Root, "journal", "raw-ingress.db"), 1);
+            var committed = (await journal.ReadAllAsync(CancellationToken.None).ConfigureAwait(false)).Single();
+            CollectionAssert.AreEqual(CaptureContractJson.Serialize(raw.Manifest), committed.ManifestJson);
+            Assert.IsFalse(System.Text.Encoding.UTF8.GetString(committed.ManifestJson)
+                .Contains("environmentalUnavailable", StringComparison.Ordinal));
         }
         finally { await transaction.RollbackAsync().ConfigureAwait(false); }
-        await fixture.Device.Started(2).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.IsNull(await acquisition.Admission.Task.WaitAsync(hangGuard).ConfigureAwait(false));
+        await fixture.Device.Started(2).WaitAsync(hangGuard).ConfigureAwait(false);
         fixture.Clock.Now = Epoch.AddMilliseconds(500);
         fixture.Device.Release(2, fail: false);
+        await fixture.CompletionWriteStarted.Task.WaitAsync(hangGuard).ConfigureAwait(false);
         fixture.AllowCompletionWrite.TrySetResult();
-        await acquisition.Completion.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        await acquisition.Completion.Task.WaitAsync(hangGuard).ConfigureAwait(false);
         Assert.AreEqual(LocalEnvironmentalAssociationStatus.Fresh,
             (await fixture.AssociateAsync(raw.Manifest.Descriptor.Capture.CaptureId,
                 raw.Manifest.Descriptor.Capture.CaptureSequence, Epoch, acquisition.Id).ConfigureAwait(false)).Status);
+    }
+
+    private sealed class OptionalCallerWaitClock(TimeSpan callerWait) : TimeProvider
+    {
+        private readonly FakeTimeProvider callerClock = new(Epoch);
+        private readonly FakeTimeProvider storageClock = new(Epoch);
+        private readonly TaskCompletionSource callerTimerArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource storageTimersArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int storageTimerCount;
+
+        internal Task TimersArmed => Task.WhenAll(callerTimerArmed.Task, storageTimersArmed.Task);
+        public override long TimestampFrequency => callerClock.TimestampFrequency;
+        public override long GetTimestamp() => callerClock.GetTimestamp();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime == callerWait)
+            {
+                var timer = callerClock.CreateTimer(callback, state, dueTime, period);
+                callerTimerArmed.SetResult();
+                return timer;
+            }
+
+            // Both storage deadlines stay armed on a clock this test never advances.
+            var storageTimer = storageClock.CreateTimer(callback, state, dueTime, period);
+            if (Interlocked.Increment(ref storageTimerCount) == 2) storageTimersArmed.SetResult();
+            return storageTimer;
+        }
+
+        internal void ExpireCallerWait() => callerClock.Advance(callerWait);
     }
 
     [TestMethod]
