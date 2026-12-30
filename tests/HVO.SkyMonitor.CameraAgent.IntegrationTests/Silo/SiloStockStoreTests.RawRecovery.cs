@@ -573,7 +573,8 @@ public sealed partial class SiloStockStoreTests
         await journal.MarkEvidenceFailureAsync(capture, "quarantined", "silo-test-lane-quarantine", token).ConfigureAwait(false);
         var evidence = await ingress.ReadEvidencePageAsync(10, null, token).ConfigureAwait(false);
         var target = evidence.Items.Single(item => item.Target.CaptureId == capture).Target;
-        await ingress.ReleaseEvidenceAsync(target, RawEvidenceReleaseAction.WriteOff, "silo-pre-p3-write-off", "operator",
+        var operationKey = legacyIntent ? "silo-pre-p3-write-off" : "silo-pre-p3-write-off-overwrite";
+        await ingress.ReleaseEvidenceAsync(target, RawEvidenceReleaseAction.WriteOff, operationKey, "operator",
             "operator-approved-loss", token).ConfigureAwait(false);
         var payload = receipt.StoredFrame.AbsolutePath;
         var sidecar = Path.ChangeExtension(payload, ".json");
