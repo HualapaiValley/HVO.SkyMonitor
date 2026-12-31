@@ -1,17 +1,198 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy.MeteorShowers;
+using HVO.SkyMonitor.Astronomy.SmallBodies;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
+using HVO.SkyMonitor.CameraAgent.Common.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Distribution;
+using HVO.SkyMonitor.CameraAgent.Tests.MeteorShowers;
+using HVO.SkyMonitor.CameraAgent.Tests.SmallBodies;
 using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using static HVO.SkyMonitor.CameraAgent.Tests.Capture.Distribution.DurableCaptureDistributionTests;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.DeploymentLocation;
 
 public sealed partial class ProtectedDeploymentLocationStoreTests
 {
+    [TestMethod]
+    public async Task OptionalSnapshotWritersPreserveStrictSiloProofAcrossReopen()
+    {
+        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var token = lifetime.Token;
+        using var fixture = CreateFixture(new());
+        var (settings, installed) = await SiloRawEvidenceRecoveryTests.CreateRecoverySiloAsync().ConfigureAwait(false);
+        var backend = (SiloTestStore)installed.Store;
+        var seed = VerificationSiloSeed(fixture);
+        DeploymentLocationSnapshot active;
+        var firstSmallBody = SmallBodyTestData.Snapshot().Manifest.ManifestSha256;
+        var secondSmallBody = SmallBodyTestData.Snapshot(2).Manifest.ManifestSha256;
+        using (var silo = CreateVerificationSilo(fixture, settings, installed))
+        using (var locations = CreateVerificationLocations(fixture, silo))
+        using (var smallBodies = new SmallBodySnapshotStore(fixture.Root, clock: fixture.Time))
+        {
+            await silo.VerifyReadinessAsync(token).ConfigureAwait(false);
+            active = await locations.InitializeAsync(seed, token).ConfigureAwait(false);
+            var loader = CreateSiloVerificationLoader(locations, seed, stopping: token, rawRoot: fixture.Root, clock: fixture.Time);
+            await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+
+            var first = CreateMeteorStore(fixture, "identity-only");
+            await first.StartAsync(token).ConfigureAwait(false);
+            Assert.IsNull(first.Status.ImportFailure);
+            Assert.AreEqual(firstSmallBody, (await SmallBodyTestData.ImportAsync(smallBodies).ConfigureAwait(false)).Manifest.ManifestSha256);
+
+            var replacement = CreateMeteorStore(fixture, "annual-2027");
+            await replacement.StartAsync(token).ConfigureAwait(false);
+            Assert.IsNull(replacement.Status.ImportFailure);
+            Assert.AreNotEqual(first.Status.Active.RawSha256, replacement.Status.Active.RawSha256);
+            Assert.AreEqual(secondSmallBody, (await SmallBodyTestData.ImportAsync(smallBodies, 2).ConfigureAwait(false)).Manifest.ManifestSha256);
+            await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+
+            var pointer = Path.Combine(fixture.Root, ".meteor-showers", "current.json");
+            var priorPointer = await File.ReadAllBytesAsync(pointer, token).ConfigureAwait(false);
+            var next = CreateMeteorStore(fixture, "annual-dual", phase =>
+            {
+                Assert.AreEqual(PublicationPhase.FileFlushed, phase);
+                throw new IOException("Controlled meteor pointer interruption before rename.");
+            });
+            await next.StartAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(MeteorShowerSnapshotUnavailableReason.WriteFailed, next.Status.ImportFailure);
+            Assert.AreEqual(replacement.Status.Active.RawSha256, next.Status.Active.RawSha256);
+            CollectionAssert.AreEqual(priorPointer, await File.ReadAllBytesAsync(pointer, token).ConfigureAwait(false));
+            CollectionAssert.AreEqual(
+                await File.ReadAllBytesAsync(MeteorShowerSnapshotStoreTests.Fixture("annual-dual"), token).ConfigureAwait(false),
+                await File.ReadAllBytesAsync(Path.Combine(fixture.Root, ".meteor-showers", "snapshot-0.json"), token).ConfigureAwait(false));
+
+            await RecordPendingManualEditAsync(locations, active, active.LatitudeDegrees + 1, "optional-writers").ConfigureAwait(false);
+            await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+            await loader.DrainRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
+            Assert.IsFalse(loader.RetainedIntegrityRecoveryRequired);
+            Assert.IsTrue(locations.Manual.Override!.PendingRestart);
+            await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+        }
+
+        using var reopenedSilo = CreateVerificationSilo(fixture, settings,
+            new SiloInstalledStore(settings, backend, static _ => ValueTask.FromResult(true)));
+        await reopenedSilo.VerifyReadinessAsync(token).ConfigureAwait(false);
+        using var reopened = CreateVerificationLocations(fixture, reopenedSilo);
+        var reopenedLoader = CreateSiloVerificationLoader(reopened, seed, stopping: token, rawRoot: fixture.Root, clock: fixture.Time);
+        await RequireQueuedSiloProofAsync(reopenedLoader).ConfigureAwait(false);
+        await reopenedLoader.DrainRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
+        await AssertVerifiedLocationAsync(reopenedLoader, active).ConfigureAwait(false);
+
+        var reopenedMeteor = CreateMeteorStore(fixture);
+        await reopenedMeteor.StartAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(MeteorShowerSnapshotStoreTests.Digest(MeteorShowerSnapshotStoreTests.Fixture("annual-2027")),
+            reopenedMeteor.Status.Active.RawSha256);
+        using var reopenedSmallBodies = new SmallBodySnapshotStore(fixture.Root, clock: fixture.Time);
+        await reopenedSmallBodies.InitializeAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(secondSmallBody, (await reopenedSmallBodies.ReadCurrentAsync(token).ConfigureAwait(false)).Snapshot?.Manifest.ManifestSha256);
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task SiloSmallBodyPointerRollbackPreservesProofOnlyForAnExplainedOutcome(bool previouslyPublished, bool foreignAfterRename)
+    {
+        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var token = lifetime.Token;
+        using var fixture = CreateFixture(new());
+        var (settings, installed) = await SiloRawEvidenceRecoveryTests.CreateRecoverySiloAsync().ConfigureAwait(false);
+        using var silo = CreateVerificationSilo(fixture, settings, installed);
+        await silo.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var seed = VerificationSiloSeed(fixture);
+        using var locations = CreateVerificationLocations(fixture, silo);
+        var active = await locations.InitializeAsync(seed, token).ConfigureAwait(false);
+        var loader = CreateSiloVerificationLoader(locations, seed, stopping: token, rawRoot: fixture.Root, clock: fixture.Time);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+
+        using var smallBodies = new SmallBodySnapshotStore(fixture.Root, clock: fixture.Time);
+        var pointer = Path.Combine(fixture.Root, SmallBodySnapshotStore.DirectoryName, SmallBodySnapshotStore.PointerFile);
+        byte[]? priorPointer = null;
+        if (previouslyPublished)
+        {
+            await SmallBodyTestData.ImportAsync(smallBodies).ConfigureAwait(false);
+            priorPointer = await File.ReadAllBytesAsync(pointer, token).ConfigureAwait(false);
+            await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+        }
+
+        smallBodies.ObservePublication = (file, phase) =>
+        {
+            if (file != SmallBodySnapshotStore.PointerFile || phase != PublicationPhase.Renamed) return;
+            if (foreignAfterRename) File.WriteAllText(pointer, "{}");
+            throw new IOException("Controlled small-body interruption before directory sync.");
+        };
+        if (foreignAfterRename)
+        {
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => SmallBodyTestData.ImportAsync(smallBodies, 2).AsTask()).ConfigureAwait(false);
+            await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+            await loader.DrainRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
+            Assert.IsTrue(loader.RetainedIntegrityRecoveryRequired);
+            await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+            Assert.AreEqual("{}", await File.ReadAllTextAsync(pointer, token).ConfigureAwait(false));
+            return;
+        }
+
+        await Assert.ThrowsExactlyAsync<IOException>(() => SmallBodyTestData.ImportAsync(smallBodies, 2).AsTask()).ConfigureAwait(false);
+        if (priorPointer is null)
+            Assert.IsFalse(File.Exists(pointer));
+        else
+            CollectionAssert.AreEqual(priorPointer, await File.ReadAllBytesAsync(pointer, token).ConfigureAwait(false));
+
+        await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+        await loader.DrainRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
+        Assert.IsFalse(loader.RetainedIntegrityRecoveryRequired);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+        using var restarted = new SmallBodySnapshotStore(fixture.Root, clock: fixture.Time);
+        await restarted.InitializeAsync(token).ConfigureAwait(false);
+        var current = await restarted.ReadCurrentAsync(token).ConfigureAwait(false);
+        if (previouslyPublished)
+            Assert.AreEqual(SmallBodyTestData.Snapshot().Manifest.ManifestSha256, current.Snapshot?.Manifest.ManifestSha256);
+        else
+            Assert.AreEqual(SmallBodySnapshotUnavailableReason.NoActiveSnapshot, current.Reason);
+    }
+
+    [TestMethod]
+    public async Task SiloMeteorImportCannotRestoreAnExpectedDigestOverUnexplainedSlotBytes()
+    {
+        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var token = lifetime.Token;
+        using var fixture = CreateFixture(new());
+        var (settings, installed) = await SiloRawEvidenceRecoveryTests.CreateRecoverySiloAsync().ConfigureAwait(false);
+        using var silo = CreateVerificationSilo(fixture, settings, installed);
+        await silo.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var seed = VerificationSiloSeed(fixture);
+        using var locations = CreateVerificationLocations(fixture, silo);
+        var active = await locations.InitializeAsync(seed, token).ConfigureAwait(false);
+        var loader = CreateSiloVerificationLoader(locations, seed, stopping: token, rawRoot: fixture.Root, clock: fixture.Time);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+
+        await CreateMeteorStore(fixture, "identity-only").StartAsync(token).ConfigureAwait(false);
+        var replacement = CreateMeteorStore(fixture, "annual-2027");
+        await replacement.StartAsync(token).ConfigureAwait(false);
+        Assert.IsNull(replacement.Status.ImportFailure);
+        await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
+
+        var slot = Path.Combine(fixture.Root, ".meteor-showers", "snapshot-0.json");
+        var foreign = "{}"u8.ToArray();
+        await File.WriteAllBytesAsync(slot, foreign, token).ConfigureAwait(false);
+        var refused = CreateMeteorStore(fixture, "identity-only");
+        await refused.StartAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(MeteorShowerSnapshotUnavailableReason.WriteFailed, refused.Status.ImportFailure);
+        Assert.AreEqual(replacement.Status.Active.RawSha256, refused.Status.Active.RawSha256);
+        CollectionAssert.AreEqual(foreign, await File.ReadAllBytesAsync(slot, token).ConfigureAwait(false));
+        await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+        await loader.DrainRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(loader.RetainedIntegrityRecoveryRequired);
+        await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+        CollectionAssert.AreEqual(foreign, await File.ReadAllBytesAsync(slot, token).ConfigureAwait(false));
+    }
+
     [TestMethod]
     public async Task SettledSiloRetentionAndRestoreCacheLeasePreserveStrictProofAcrossReopen()
     {
@@ -232,6 +413,20 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
             await (state with { LastSettledAttemptId = "new-attempt" }).WriteAsync(siloRoot, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
         CollectionAssert.AreEqual(changed, await File.ReadAllBytesAsync(path).ConfigureAwait(false));
         await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
+    }
+
+    private static MeteorShowerSnapshotStore CreateMeteorStore(Fixture fixture, string? snapshot = null,
+        Action<PublicationPhase>? observePointer = null)
+    {
+        var path = snapshot is null ? null : MeteorShowerSnapshotStoreTests.Fixture(snapshot);
+        return new(Options.Create(new MeteorShowerOptions
+        {
+            SnapshotPath = path,
+            SnapshotSha256 = path is null ? null : MeteorShowerSnapshotStoreTests.Digest(path)
+        }), fixture.Options, NullLogger<MeteorShowerSnapshotStore>.Instance)
+        {
+            PointerPublicationObserver = observePointer
+        };
     }
 
     private static SiloInstalledStorage CreateVerificationSilo(Fixture fixture, SiloInstalledSettings settings,

@@ -9,18 +9,25 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Storage;
 internal static class RetainedFileMutations
 {
     internal static async ValueTask PublishVerifiedAsync(PhysicalRoot root, string relativePath, PublishMode mode,
-        ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken, Action<PublicationPhase>? observe = null,
+        bool requireKnownPredecessor = false)
     {
-        using var mutation = RetainedIntegrityLedger.TryBeginWrite(root.Resolve(relativePath), bytes)
+        using var mutation = RetainedIntegrityLedger.TryBeginWrite(root.Resolve(relativePath), bytes, requireKnownPredecessor)
             ?? throw new InvalidDataException("Retained write authority is unavailable or has changed.");
+        var durable = false;
         try
         {
             await AtomicPublisher.PublishAsync(root, relativePath, mode,
-                (stream, token) => stream.WriteAsync(bytes, token).AsTask(), cancellationToken).ConfigureAwait(false);
+                (stream, token) => stream.WriteAsync(bytes, token).AsTask(), observe is null ? null : phase =>
+                {
+                    durable = phase == PublicationPhase.DirectorySynced;
+                    observe(phase);
+                }, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            RetainedIntegrityLedger.AbandonCurrentMutation();
+            if (!durable)
+                RetainedIntegrityLedger.AbandonCurrentMutation();
             throw;
         }
     }

@@ -74,7 +74,7 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         internal static Entry ForNonRegular(string key) => new(key, [], 3) { NonRegular = true };
     }
     private sealed record Intent(string Key, bool Tree, long Generation, string? Planned = null, string? Source = null, bool Denied = false,
-        string? ReclaimedStagingSha256 = null);
+        string? ReclaimedStagingSha256 = null, bool RequireKnownPredecessor = false);
     private sealed record Checkpoint(string Epoch, string Nonce, string Binding, long Generation, string Chain, long Count, bool Qualified,
         DateTimeOffset VerifiedUntilUtc = default, bool CleanShutdown = false);
 
@@ -433,8 +433,9 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         => Tracked(path) ? Begin([(path, false, Convert.ToHexString(SHA256.HashData(bytes.Span)), null)]) : Empty.Instance;
     internal static IDisposable BeginDelete(string path) => Tracked(path) ? Begin([(path, false, null, null)]) : Empty.Instance;
 
-    internal static IDisposable? TryBeginWrite(string path, ReadOnlyMemory<byte> bytes)
-        => Tracked(path) ? TryBegin([(path, false, Convert.ToHexString(SHA256.HashData(bytes.Span)), null)]) : Empty.Instance;
+    internal static IDisposable? TryBeginWrite(string path, ReadOnlyMemory<byte> bytes, bool requireKnownPredecessor = false)
+        => Tracked(path) ? TryBegin([(path, false, Convert.ToHexString(SHA256.HashData(bytes.Span)), null)],
+            requireKnownPredecessor: requireKnownPredecessor) : Empty.Instance;
 
     internal static IDisposable? TryBeginDelete(string path)
         => Tracked(path) ? TryBegin([(path, false, null, null)]) : Empty.Instance;
@@ -492,14 +493,15 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         => TryBeginCore(plans, requireAvailableLedger: false, reclaimedStagingSha256)!;
 
     private static Multiple? TryBegin(IEnumerable<(string Path, bool Tree, string? Planned, string? Source)> plans,
-        string? reclaimedStagingSha256 = null)
-        => TryBeginCore(plans, requireAvailableLedger: true, reclaimedStagingSha256);
+        string? reclaimedStagingSha256 = null, bool requireKnownPredecessor = false)
+        => TryBeginCore(plans, requireAvailableLedger: true, reclaimedStagingSha256, requireKnownPredecessor);
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "The returned composite owns the registration lease and root scopes and disposes them in reverse order.")]
     private static Multiple? TryBeginCore(
         IEnumerable<(string Path, bool Tree, string? Planned, string? Source)> plans,
         bool requireAvailableLedger,
-        string? reclaimedStagingSha256 = null)
+        string? reclaimedStagingSha256 = null,
+        bool requireKnownPredecessor = false)
     {
         if (Current.Value is { Active: true }) BeforeNestedMutationForTest?.Invoke();
         var registration = RegistrationLease.Enter();
@@ -531,7 +533,8 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
                     sourceKey = FileKey(owner._root, plan.Source) + Path.DirectorySeparatorChar;
                 }
                 var intent = new Intent(FileKey(owner._root, full) + (plan.Tree ? Path.DirectorySeparatorChar : string.Empty),
-                    plan.Tree, 0, plan.Planned, sourceKey, ReclaimedStagingSha256: reclaimedStagingSha256);
+                    plan.Tree, 0, plan.Planned, sourceKey, ReclaimedStagingSha256: reclaimedStagingSha256,
+                    RequireKnownPredecessor: requireKnownPredecessor);
                 if (!grouped.TryGetValue(owner, out var list)) grouped[owner] = list = [];
                 list.Add(intent);
             }
@@ -1147,7 +1150,9 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         if (AllowedPending(intent.Key, current?.Digest)) return false;
         var changed = current is null ? expected is { Kind: not 0 }
             : expected is null or { Kind: 0 } || !expected.Digest.AsSpan().SequenceEqual(current.Digest);
-        if (changed && expected is not null && intent.Planned == Convert.ToHexString(expected.Digest)) return false;
+        // A verified import cannot treat restoring the old digest as authority to replace foreign bytes.
+        if (changed && !intent.RequireKnownPredecessor && expected is not null &&
+            intent.Planned == Convert.ToHexString(expected.Digest)) return false;
         if (changed) Invalidate();
         return changed;
     }
