@@ -67,11 +67,9 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
                 await File.ReadAllBytesAsync(MeteorShowerSnapshotStoreTests.Fixture("annual-dual"), token).ConfigureAwait(false),
                 await File.ReadAllBytesAsync(Path.Combine(fixture.Root, ".meteor-showers", "snapshot-0.json"), token).ConfigureAwait(false));
 
-            await RecordPendingManualEditAsync(locations, active, active.LatitudeDegrees + 1, "optional-writers").ConfigureAwait(false);
             await RequireQueuedSiloProofAsync(loader).ConfigureAwait(false);
             await loader.DrainRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
             Assert.IsFalse(loader.RetainedIntegrityRecoveryRequired);
-            Assert.IsTrue(locations.Manual.Override!.PendingRestart);
             await AssertVerifiedLocationAsync(loader, active).ConfigureAwait(false);
         }
 
@@ -91,6 +89,16 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
         using var reopenedSmallBodies = new SmallBodySnapshotStore(fixture.Root, clock: fixture.Time);
         await reopenedSmallBodies.InitializeAsync(token).ConfigureAwait(false);
         Assert.AreEqual(secondSmallBody, (await reopenedSmallBodies.ReadCurrentAsync(token).ConfigureAwait(false)).Snapshot?.Manifest.ManifestSha256);
+
+        // The cold proof just completed on this loader. Let its retry floor elapse before staging an edit.
+        fixture.Time.Advance(TimeSpan.FromSeconds(30));
+        await RecordPendingManualEditAsync(reopened, active, active.LatitudeDegrees + 1, "optional-writers").ConfigureAwait(false);
+        Assert.AreEqual(active, reopened.Active);
+        await RequireQueuedSiloProofAsync(reopenedLoader).ConfigureAwait(false);
+        await reopenedLoader.DrainRetainedIntegrityScrubAsync(token).ConfigureAwait(false);
+        Assert.IsFalse(reopenedLoader.RetainedIntegrityRecoveryRequired);
+        Assert.IsTrue(reopened.Manual.Override!.PendingRestart);
+        await AssertVerifiedLocationAsync(reopenedLoader, active).ConfigureAwait(false);
     }
 
     [TestMethod]
