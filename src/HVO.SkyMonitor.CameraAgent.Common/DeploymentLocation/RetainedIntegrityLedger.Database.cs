@@ -7,9 +7,9 @@ namespace HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 
 internal sealed partial class RetainedIntegrityLedger
 {
-    private void ValidateLayout()
+    private static void ValidateLayout(SqliteConnection database)
     {
-        using var command = _database.CreateCommand();
+        using var command = database.CreateCommand();
         command.CommandText = """
             SELECT COUNT(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'
               AND type = 'table' AND name IN ('entries', 'scan_entries', 'pending', 'metadata');
@@ -43,23 +43,49 @@ internal sealed partial class RetainedIntegrityLedger
             command.ExecuteNonQuery();
         }
         transaction.Commit();
-        ValidateLayout();
+        ValidateLayout(_database);
+    }
+
+    internal static string? ReadUnestablishedNonce(string root, IDeploymentLocationProtector protector)
+    {
+        string? nonce = null;
+        InspectExistingSchema(root, connection =>
+        {
+            ValidateLayout(connection);
+            if (ReadMetadata(connection, protector) is { Established: false } metadata)
+            {
+                _ = EntryKey(metadata);
+                nonce = metadata.Nonce;
+            }
+        });
+        return nonce;
+    }
+
+    private static Metadata? ReadMetadata(SqliteConnection database, IDeploymentLocationProtector protector)
+    {
+        using var command = database.CreateCommand();
+        command.CommandText = "SELECT payload FROM metadata WHERE id=1 AND length(payload)<=16384;";
+        if (command.ExecuteScalar() is not byte[] bytes) return null;
+        var metadata = JsonSerializer.Deserialize<Metadata>(protector.Unprotect(bytes))
+            ?? throw new InvalidDataException("Retained integrity metadata is invalid.");
+        if (metadata.Nonce is not { Length: 32 } || metadata.Chain is not { Length: 128 } ||
+            metadata.Count < 0 || metadata.Generation < 0 || metadata.Pending is not { Length: 128 } ||
+            !metadata.Chain.All(char.IsAsciiHexDigit) || !metadata.Pending.All(char.IsAsciiHexDigit))
+        {
+            throw new InvalidDataException("Retained integrity metadata is invalid.");
+        }
+        return metadata;
     }
 
     private bool ReadMetadata()
     {
-        using var command = _database.CreateCommand();
-        command.CommandText = "SELECT payload FROM metadata WHERE id=1 AND length(payload)<=16384;";
-        if (command.ExecuteScalar() is not byte[] bytes)
+        var metadata = ReadMetadata(_database, _protector);
+        if (metadata is null)
         {
             if (File.Exists(_checkpoint) || Scalar("SELECT COUNT(*) FROM entries;") != 0)
                 throw new InvalidDataException("Retained integrity metadata is missing.");
             return false;
         }
-        var metadata = JsonSerializer.Deserialize<Metadata>(_protector.Unprotect(bytes))
-            ?? throw new InvalidDataException("Retained integrity metadata is invalid.");
-        if (metadata.Nonce is not { Length: 32 } || metadata.Chain is not { Length: 128 } || metadata.Count < 0 || metadata.Generation < 0 || metadata.Pending is not { Length: 128 })
-            throw new InvalidDataException("Retained integrity metadata is invalid.");
         _nonce = metadata.Nonce;
         _generation = metadata.Generation;
         _chain = Convert.FromHexString(metadata.Chain);
@@ -117,7 +143,7 @@ internal sealed partial class RetainedIntegrityLedger
             throw new InvalidDataException("Retained integrity metadata authentication failed.");
     }
 
-    private void ValidatePathMetadata()
+    private void ValidatePathMetadata(bool requireMetadata = false)
     {
         // A live SQLite handle may still address an unlinked/replaced inode. Check
         // the durable pathname before qualifying a checkpoint, not only that handle.
@@ -134,7 +160,7 @@ internal sealed partial class RetainedIntegrityLedger
         using var command = current.CreateCommand();
         command.CommandText = "SELECT payload FROM metadata WHERE id=1 AND length(payload)<=16384;";
         var value = command.ExecuteScalar();
-        if (value is null && !_established && _generation == 0) return;
+        if (!requireMetadata && value is null && !_established && _generation == 0) return;
         if (value is not byte[] bytes || JsonSerializer.Deserialize<Metadata>(_protector.Unprotect(bytes)) != CurrentMetadata())
             throw new InvalidDataException("Retained integrity durable metadata authentication failed.");
     }

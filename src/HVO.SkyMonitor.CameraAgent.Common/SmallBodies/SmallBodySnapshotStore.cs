@@ -3,6 +3,8 @@ using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using HVO.SkyMonitor.Astronomy.SmallBodies;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.LocalFiles;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
@@ -202,8 +204,8 @@ public sealed class SmallBodySnapshotStore : ISmallBodySnapshotStore, IDisposabl
         var committed = false;
         try
         {
-            await AtomicPublisher.PublishAsync(root, PointerFile, PublishMode.Replace,
-                (stream, token) => stream.WriteAsync(bytes, token).AsTask(), phase =>
+            await RetainedFileMutations.PublishVerifiedAsync(root, PointerFile, PublishMode.Replace, bytes,
+                cancellationToken, phase =>
                 {
                     if (phase == PublicationPhase.FileFlushed)
                         cancellationToken.ThrowIfCancellationRequested();
@@ -214,7 +216,7 @@ public sealed class SmallBodySnapshotStore : ISmallBodySnapshotStore, IDisposabl
                     ObservePublication?.Invoke(PointerFile, phase);
                     if (phase == PublicationPhase.FileFlushed)
                         cancellationToken.ThrowIfCancellationRequested();
-                }, cancellationToken).ConfigureAwait(false);
+                }, requireKnownPredecessor: true).ConfigureAwait(false);
         }
         catch (Exception exception) when (IsInvalidStorage(exception) ||
             exception is UnauthorizedAccessException or OperationCanceledException)
@@ -222,7 +224,7 @@ public sealed class SmallBodySnapshotStore : ISmallBodySnapshotStore, IDisposabl
             if (!committed)
             {
                 if (renamed)
-                    await RestorePointerAsync(root, previous).ConfigureAwait(false);
+                    await RestorePointerAsync(root, bytes, previous).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 throw;
             }
@@ -231,19 +233,36 @@ public sealed class SmallBodySnapshotStore : ISmallBodySnapshotStore, IDisposabl
         Volatile.Write(ref _view, new(pointer, snapshot, null, true, bytes));
     }
 
-    private async Task RestorePointerAsync(PhysicalRoot root, byte[]? previous)
+    private async Task RestorePointerAsync(PhysicalRoot root, byte[] published, byte[]? previous)
     {
         try
         {
-            if (previous is null)
+            var path = root.Resolve(PointerFile);
+            using var mutation = (previous is null
+                ? RetainedIntegrityLedger.TryBeginDelete(path)
+                : RetainedIntegrityLedger.TryBeginWrite(path, previous, requireKnownPredecessor: true))
+                ?? throw new InvalidDataException("Small-body pointer rollback authority is unavailable or has changed.");
+            try
             {
-                File.Delete(root.Resolve(PointerFile));
-                DurableSync.Directory(_rootDirectory);
+                var current = await ReadAsync(PointerFile, MaximumPointerBytes, CancellationToken.None).ConfigureAwait(false);
+                if (!current.AsSpan().SequenceEqual(published))
+                    throw new InvalidDataException("Small-body pointer changed before rollback.");
+
+                if (previous is null)
+                {
+                    File.Delete(path);
+                    DurableSync.Directory(_rootDirectory);
+                }
+                else
+                {
+                    await AtomicPublisher.PublishAsync(root, PointerFile, PublishMode.Replace,
+                        (stream, token) => stream.WriteAsync(previous, token).AsTask(), CancellationToken.None).ConfigureAwait(false);
+                }
             }
-            else
+            catch
             {
-                await AtomicPublisher.PublishAsync(root, PointerFile, PublishMode.Replace,
-                    (stream, token) => stream.WriteAsync(previous, token).AsTask(), CancellationToken.None).ConfigureAwait(false);
+                RetainedIntegrityLedger.AbandonCurrentMutation();
+                throw;
             }
         }
         catch (Exception exception) when (IsInvalidStorage(exception) || exception is UnauthorizedAccessException)

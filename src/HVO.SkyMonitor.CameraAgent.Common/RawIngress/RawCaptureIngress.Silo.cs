@@ -42,8 +42,8 @@ internal sealed partial class RawCaptureIngress
     {
         var intent = new SiloRawIntent(artifactId, exposureStartedUtc);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(intent);
-        await AtomicPublisher.PublishAsync(PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot)), SiloIntentPath(artifactId), PublishMode.CreateNew,
-            (stream, token) => stream.WriteAsync(bytes, token).AsTask(), CancellationToken.None).ConfigureAwait(false);
+        await RetainedFileMutations.PublishVerifiedAsync(PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot)),
+            SiloIntentPath(artifactId), PublishMode.CreateNew, bytes, CancellationToken.None).ConfigureAwait(false);
     }
 
     private async Task<IReadOnlyList<(Guid ArtifactId, RawIngressPaths Paths)>> ReadSiloRawIntentsAsync(CancellationToken cancellationToken)
@@ -61,7 +61,9 @@ internal sealed partial class RawCaptureIngress
             root.Verify(path, "silo-raw-intent");
             if (intents.Count >= limit || new FileInfo(path).Length is < 1 or > 512)
                 throw new InvalidDataException("The Silo raw admission intent inventory exceeds its bounds.");
-            var intent = JsonSerializer.Deserialize<SiloRawIntent>(await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false));
+            var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+            RetainedIntegrityLedger.RequireVerifiedFileContents(root.Path, path, bytes);
+            var intent = JsonSerializer.Deserialize<SiloRawIntent>(bytes);
             if (intent is null || intent.ArtifactId == Guid.Empty || path != root.Resolve(SiloIntentPath(intent.ArtifactId)))
                 throw new InvalidDataException("A Silo raw admission intent has an invalid identity.");
             var paths = _files.GetPaths(intent.ExposureStartedUtc, intent.ArtifactId);
@@ -87,12 +89,30 @@ internal sealed partial class RawCaptureIngress
     private void ReleaseSiloRawIntent(Guid artifactId)
     {
         var path = PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot)).Resolve(SiloIntentPath(artifactId));
-        if (!File.Exists(path)) return;
-        File.Delete(path);
-        DurableSync.Directory(Path.GetDirectoryName(path)!);
+        if (!RetainedIntegrityLedger.PathExistsOrInaccessible(path)) return;
+        using var mutation = RetainedIntegrityLedger.TryBeginDelete(path)
+            ?? throw new InvalidDataException("Retained Silo raw intent cannot be verified for deletion.");
+        try
+        {
+            File.Delete(path);
+            DurableSync.Directory(Path.GetDirectoryName(path)!);
+        }
+        catch
+        {
+            RetainedIntegrityLedger.AbandonCurrentMutation();
+            throw;
+        }
     }
 
     private static string SiloIntentPath(Guid artifactId) => Path.Combine(SiloIntentsDirectory, artifactId.ToString("N") + ".json");
+
+    internal static bool HasUnsettledSiloRawIntents(string root)
+    {
+        var directory = Path.Combine(root, SiloIntentsDirectory);
+        RawIngressFileStore.EnsureNoSymbolicLinks(root, directory);
+        if (!RetainedIntegrityLedger.PathExistsOrInaccessible(directory)) return false;
+        return Directory.EnumerateFiles(directory, "*.json").Any();
+    }
 
     private void EnsureSiloBinding()
     {
@@ -323,8 +343,8 @@ internal sealed partial class RawCaptureIngress
     {
         var intent = new SiloRawIntent(entry.ArtifactId, entry.ExposureStartedUtc, Reclaim: true, SiloVisible: siloVisible);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(intent);
-        await AtomicPublisher.PublishAsync(PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot)), SiloIntentPath(entry.ArtifactId), PublishMode.Replace,
-            (stream, token) => stream.WriteAsync(bytes, token).AsTask(), cancellationToken).ConfigureAwait(false);
+        await RetainedFileMutations.PublishVerifiedAsync(PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot)),
+            SiloIntentPath(entry.ArtifactId), PublishMode.Replace, bytes, cancellationToken).ConfigureAwait(false);
         if (await ReclaimSiloStagingAsync(entry, siloVisible, cancellationToken).ConfigureAwait(false))
             await RefreshLaneStateAsync(CancellationToken.None).ConfigureAwait(false);
     }

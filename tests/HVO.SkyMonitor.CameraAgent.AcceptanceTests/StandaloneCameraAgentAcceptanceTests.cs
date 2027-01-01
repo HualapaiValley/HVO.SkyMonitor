@@ -43,6 +43,8 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         FrameArtifactRole.Preview
     ];
 
+    public TestContext TestContext { get; set; } = null!;
+
     [TestMethod]
     public async Task VirtualSkyCapturesAndRecoversWithoutCentralIntegrationAsync()
     {
@@ -411,6 +413,14 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         Assert.AreEqual(0, fixture.ProjectedSceneMemoryCacheCount);
         Assert.AreEqual(5.75, await fixture.ReadLoadedMaximumMagnitudeAsync().ConfigureAwait(false), 1e-12);
 
+        var restartedCoordinator = fixture.Services.GetRequiredService<CaptureAdmissionCoordinator>();
+        var restartedStorage = fixture.Services.GetRequiredService<SiloInstalledStorage>();
+        await WaitForConditionAsync(
+            () => restartedStorage.BindingVerified &&
+                restartedCoordinator.Snapshot is { IsInitialized: true, State: CaptureAdmissionState.Paused },
+            "the restarted Silo binding to verify and durable pause to recover",
+            cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+
         var afterRestart = await ReadArtifactBytesAsync(fixture.Services, product.ArtifactId).ConfigureAwait(false);
         CollectionAssert.AreEqual(beforeRestart, afterRestart);
         var recovered = await fixture.Services.GetRequiredService<ICameraAgentGallery>()
@@ -424,7 +434,6 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
         CollectionAssert.AreEqual(retainedStages, Directory.Exists(stageRoot)
             ? Directory.EnumerateFiles(stageRoot).Order(StringComparer.Ordinal).ToArray()
             : []);
-        var restartedCoordinator = fixture.Services.GetRequiredService<CaptureAdmissionCoordinator>();
         await restartedCoordinator.ResumeAsync($"issue-435-resume-{Guid.NewGuid():N}", restartedCoordinator.Snapshot.Version,
             owner.Id, "reclaim retained projected-scene stages", CancellationToken.None).ConfigureAwait(false);
         var reconciler = fixture.Services.GetServices<IHostedService>().OfType<ProjectedSceneStageReconciliationService>().Single();
@@ -498,7 +507,8 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     private static async Task<CameraAgentGalleryCapture> WaitForCompleteCaptureAsync(
         IServiceProvider services,
         string root,
-        long minimumSequence = 0)
+        long minimumSequence = 0,
+        DateTimeOffset? exposedAtOrAfter = null)
     {
         CameraAgentGalleryCapture? selected = null;
         await WaitForConditionAsync(async () =>
@@ -510,6 +520,7 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
                 CancellationToken.None).ConfigureAwait(false);
             foreach (var candidate in page.Items.OrderByDescending(static capture => capture.CaptureSequence))
             {
+                if (candidate.ExposureStartedUtc < exposedAtOrAfter) continue;
                 var roles = candidate.Artifacts.Select(static artifact => artifact.Role).Distinct().ToArray();
                 if (!ExpectedRoles.All(roles.Contains) ||
                     !candidate.Artifacts.Any(static artifact =>
@@ -929,8 +940,10 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
     private static async Task WaitForConditionAsync(
         Func<bool> condition,
         string description,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var deadline = DateTimeOffset.UtcNow + (timeout ?? TimeSpan.FromSeconds(20));
         while (!condition())
         {
@@ -938,7 +951,7 @@ public sealed partial class StandaloneCameraAgentAcceptanceTests
             {
                 Assert.Fail($"Timed out waiting for {description}.");
             }
-            await Task.Delay(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken).ConfigureAwait(false);
         }
     }
 

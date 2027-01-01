@@ -61,16 +61,24 @@ public sealed class FileCameraAgentConfigurationLoader(
     private string? _lastConfigurationSha256;
     private DateTimeOffset _nextRefreshUtc;
 
-    public async Task<CameraModuleConfig> LoadAsync(CancellationToken cancellationToken)
+    public Task<CameraModuleConfig> LoadAsync(CancellationToken cancellationToken)
+        => LoadCurrentAsync(startup: false, cancellationToken);
+
+    Task<CameraModuleConfig> ICameraAgentConfigurationLoader.LoadForStartupReconciliationAsync(CancellationToken cancellationToken)
+        => LoadCurrentAsync(startup: true, cancellationToken);
+
+    private async Task<CameraModuleConfig> LoadCurrentAsync(bool startup, CancellationToken cancellationToken)
     {
         for (var attempt = 0; ; attempt++)
         {
             try
             {
-                var configuration = (await LoadCoreAsync(strictRetainedValidation: false, cancellationToken).ConfigureAwait(false)).Configuration;
-                if (_deploymentLocationStore?.RequiresRetainedIntegrityScrub == true && hostLifetime is not null)
+                var configuration = (await LoadCoreAsync(strictRetainedValidation: false, cancellationToken,
+                    startup: startup).ConfigureAwait(false)).Configuration;
+                if (_deploymentLocationStore?.RequiresRetainedIntegrityScrub == true)
                 {
-                    _ = QueueFullScrub(force: false, hostLifetime.ApplicationStopping);
+                    if (startup) throw new InvalidDataException("Retained integrity requires recovery before qualification.");
+                    if (hostLifetime is not null) _ = QueueFullScrub(force: false, hostLifetime.ApplicationStopping);
                 }
                 return configuration;
             }
@@ -123,7 +131,10 @@ public sealed class FileCameraAgentConfigurationLoader(
         }
     }
 
-    private string RetryKey() => string.Concat(_deploymentLocationStore?.RetainedIntegrityRetryKey, ":", _lastConfigurationSha256);
+    private string RetryKey() => RetryKey(Volatile.Read(ref _lastConfigurationSha256));
+
+    private string RetryKey(string? configurationSha256) =>
+        string.Concat(_deploymentLocationStore?.RetainedIntegrityRetryKey, ":", configurationSha256);
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Host-owned qualification observes every failure and exposes only sanitized recovery state.")]
     private Task<CameraModuleConfig?> QueueFullScrub(bool force, CancellationToken stoppingToken)
@@ -135,6 +146,7 @@ public sealed class FileCameraAgentConfigurationLoader(
                 return Task.FromResult<CameraModuleConfig?>(null);
             _refresh = Task.Run<CameraModuleConfig?>(async () =>
             {
+                var attemptedRetryKey = RetryKey();
                 try
                 {
                     if (hostLifetime is not null && !hostLifetime.ApplicationStarted.IsCancellationRequested)
@@ -146,7 +158,13 @@ public sealed class FileCameraAgentConfigurationLoader(
                     InstallationConfigurationSnapshot snapshot;
                     for (var attempt = 0; ; attempt++)
                     {
-                        try { snapshot = await LoadCoreAsync(false, stoppingToken, fullScrub: true, forceFullScrub: force).ConfigureAwait(false); break; }
+                        try
+                        {
+                            attemptedRetryKey = RetryKey();
+                            snapshot = await LoadCoreAsync(false, stoppingToken, fullScrub: true, forceFullScrub: force,
+                                onScrubAttempt: key => attemptedRetryKey = key).ConfigureAwait(false);
+                            break;
+                        }
                         catch (InstallationVerificationPendingException exception) when (exception.ConfigurationChanged && attempt < 2)
                         {
                             stoppingToken.ThrowIfCancellationRequested();
@@ -155,14 +173,17 @@ public sealed class FileCameraAgentConfigurationLoader(
                             // three-attempt bound as an ordinary configuration load.
                         }
                     }
-                    lock (_refreshSync) _failedRetryKey = _deploymentLocationStore?.RequiresRetainedIntegrityScrub == true ? RetryKey() : null;
+                    // Location qualification can become due again after the store releases
+                    // its gate. That newer edit was not part of this attempt.
+                    lock (_refreshSync) _failedRetryKey = _deploymentLocationStore?.RequiresRetainedIntegrityScrub == true
+                        ? attemptedRetryKey : null;
                     return snapshot.Configuration;
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return null; }
                 catch (Exception)
                 {
-                    lock (_refreshSync) _failedRetryKey = RetryKey();
-                    DeploymentLocationLog.RetainedIntegrityUnqualified(_logger);
+                    lock (_refreshSync) _failedRetryKey = attemptedRetryKey;
+                    if (RetryKey() == attemptedRetryKey) DeploymentLocationLog.RetainedIntegrityUnqualified(_logger);
                     return null;
                 }
                 finally { lock (_refreshSync) _nextRefreshUtc = _timeProvider.GetUtcNow().AddSeconds(30); }
@@ -172,7 +193,7 @@ public sealed class FileCameraAgentConfigurationLoader(
     }
 
     private async Task<InstallationConfigurationSnapshot> LoadCoreAsync(bool strictRetainedValidation, CancellationToken cancellationToken,
-        bool fullScrub = false, bool forceFullScrub = true)
+        bool fullScrub = false, bool forceFullScrub = true, bool startup = false, Action<string>? onScrubAttempt = null)
     {
         using var activity = ActivitySource.StartActivity("configuration.load");
         var path = Path.GetFullPath(_options.ConfigFilePath);
@@ -190,7 +211,8 @@ public sealed class FileCameraAgentConfigurationLoader(
         {
             using var snapshot = JsonDocument.Parse(snapshotBytes);
             configurationSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(snapshot.RootElement);
-            _lastConfigurationSha256 = configurationSha256;
+            Volatile.Write(ref _lastConfigurationSha256, configurationSha256);
+            onScrubAttempt?.Invoke(RetryKey(configurationSha256));
             document = DeserializeDocument(snapshot.RootElement);
         }
 
@@ -249,19 +271,22 @@ public sealed class FileCameraAgentConfigurationLoader(
         {
             bool ConfigurationStillCurrent() => File.Exists(path) &&
                 System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)).AsSpan().SequenceEqual(snapshotDigest);
-            location = fullScrub
-                ? forceFullScrub
-                    ? await _deploymentLocationStore.FullScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
-                    : await _deploymentLocationStore.ScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
-                : await _deploymentLocationStore.LoadCurrentAsync(locationSeed, strictRetainedValidation,
-                    ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false);
+            onScrubAttempt?.Invoke(RetryKey(configurationSha256));
+            if (startup)
+                location = await _deploymentLocationStore.ReconcileStartupAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false);
+            else
+                location = fullScrub
+                    ? forceFullScrub
+                        ? await _deploymentLocationStore.FullScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
+                        : await _deploymentLocationStore.ScrubCurrentAsync(locationSeed, ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false)
+                    : await _deploymentLocationStore.LoadCurrentAsync(locationSeed, strictRetainedValidation,
+                        ConfigurationStillCurrent, cancellationToken).ConfigureAwait(false);
             config = config with { DeploymentLocation = location };
             if (config.Schedule is not null)
             {
                 _ = ValidateScheduleCompatibility(config, validatedSchedule);
             }
         }
-        _lastConfigurationSha256 = configurationSha256;
         _logger.ConfigurationLoaded(path);
         return new InstallationConfigurationSnapshot(config, configurationSha256);
     }

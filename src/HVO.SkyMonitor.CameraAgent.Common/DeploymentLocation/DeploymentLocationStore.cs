@@ -87,6 +87,10 @@ public interface IDeploymentLocationStore
         Func<bool> configurationStillCurrent, CancellationToken cancellationToken)
         => ScrubCurrentAsync(seed, configurationStillCurrent, cancellationToken);
 
+    internal ValueTask<DeploymentLocationSnapshot> ReconcileStartupAsync(DeploymentLocationSeed seed,
+        Func<bool> configurationStillCurrent, CancellationToken cancellationToken)
+        => FullScrubCurrentAsync(seed, configurationStillCurrent, cancellationToken);
+
     DeploymentLocationSourceKind ResolveSourceKind(DeploymentLocationSnapshot deployment)
         => DeploymentLocationSourceKind.Unspecified;
 
@@ -115,6 +119,11 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private readonly TaskCompletionSource _initialActive = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _recentReady = true;
     private bool _needsReconciliation;
+    private volatile bool _needsManualStartupReconciliation;
+    private volatile bool _manualVerificationDue;
+    private long? _firstLocalManualSequence;
+    private ManualDeploymentLocationRecord? _publishedLocalManualWrite;
+    private string? _pendingInitialAdoptionNonce;
     private readonly CameraAgentHostOptions _options = options.Value;
     private readonly IDeploymentLocationProtector _protector = protector;
     private readonly TimeProvider _timeProvider = timeProvider;
@@ -139,13 +148,21 @@ public sealed partial class ProtectedDeploymentLocationStore(
     internal Task WaitForInitialActiveAsync(CancellationToken cancellationToken)
         => _initialActive.Task.WaitAsync(cancellationToken);
 
-    public bool RequiresRetainedIntegrityScrub => _needsReconciliation || silo is null && (Volatile.Read(ref _integrity)?.RequiresScrub ?? true);
+    public bool RequiresRetainedIntegrityScrub => _needsReconciliation || _manualVerificationDue ||
+        (Volatile.Read(ref _integrity)?.RequiresScrub ?? true);
     public bool RecentRetainedEvidenceReady => _recentReady;
     public bool RetainedIntegrityRefreshDue => RequiresRetainedIntegrityScrub || silo is null && (_integrity?.RefreshDue ?? true);
     public DateTimeOffset? RetainedIntegrityRefreshUtc => _integrity?.RefreshUtc;
     public long RetainedIntegrityGeneration => _integrity?.Generation ?? 0;
-    public string RetainedIntegrityRetryKey => FormattableString.Invariant($"{_integrity?.Nonce}:{Manual.ManualSequence}:{Active?.CanonicalSha256}");
-    public bool RequiresDeploymentLocationReconciliation => _needsReconciliation;
+    public string RetainedIntegrityRetryKey
+    {
+        get
+        {
+            var manual = Volatile.Read(ref _manual);
+            return FormattableString.Invariant($"{_integrity?.Nonce}:{manual?.Entries[^1].Sequence}:{Active?.CanonicalSha256}");
+        }
+    }
+    public bool RequiresDeploymentLocationReconciliation => _needsReconciliation || _needsManualStartupReconciliation;
 
     public ManualDeploymentLocationState Manual => ProjectManual(
         Volatile.Read(ref _history),
@@ -169,7 +186,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
     }
 
     public ValueTask<DeploymentLocationSnapshot> InitializeAsync(DeploymentLocationSeed seed, CancellationToken cancellationToken)
-        => RunVerificationAsync(seed, strict: false, fullScrub: true, null, cancellationToken);
+        => RunVerificationAsync(seed, strict: false, fullScrub: true, null, cancellationToken, startup: true);
 
     public ValueTask<DeploymentLocationSnapshot> VerifyInstallationAsync(DeploymentLocationSeed seed, CancellationToken cancellationToken)
         => RunVerificationAsync(seed, strict: true, fullScrub: false, null, cancellationToken);
@@ -189,23 +206,27 @@ public sealed partial class ProtectedDeploymentLocationStore(
         Func<bool> configurationStillCurrent, CancellationToken cancellationToken)
         => RunVerificationAsync(seed, strict: false, fullScrub: true, configurationStillCurrent, cancellationToken);
 
+    ValueTask<DeploymentLocationSnapshot> IDeploymentLocationStore.ReconcileStartupAsync(DeploymentLocationSeed seed,
+        Func<bool> configurationStillCurrent, CancellationToken cancellationToken)
+        => RunVerificationAsync(seed, strict: false, fullScrub: true, configurationStillCurrent, cancellationToken, startup: true);
+
     private async ValueTask<DeploymentLocationSnapshot> RunVerificationAsync(DeploymentLocationSeed seed,
         bool strict, bool fullScrub, Func<bool>? configurationStillCurrent, CancellationToken cancellationToken,
-        bool startupRecentOnly = false, bool allowIncremental = false)
+        bool startupRecentOnly = false, bool allowIncremental = false, bool startup = false)
     {
         using var operation = BeginOperation(cancellationToken);
         if (fullScrub) await _scrubGate.WaitAsync(operation.Token).ConfigureAwait(false);
         try
         {
-            return await InitializeCoreAsync(seed, strict, fullScrub, configurationStillCurrent, operation.Token,
-                startupRecentOnly, allowIncremental).ConfigureAwait(false);
+            return await InitializeCoreAsync(seed, strict, fullScrub, configurationStillCurrent,
+                startupRecentOnly, allowIncremental, startup, operation.Token).ConfigureAwait(false);
         }
         finally { if (fullScrub) _scrubGate.Release(); }
     }
 
     private async ValueTask<DeploymentLocationSnapshot> InitializeCoreAsync(
         DeploymentLocationSeed seed, bool strictRetainedValidation, bool fullScrub, Func<bool>? configurationStillCurrent,
-        CancellationToken cancellationToken, bool startupRecentOnly = false, bool allowIncremental = false)
+        bool startupRecentOnly, bool allowIncremental, bool startup, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(seed);
         var started = Stopwatch.GetTimestamp();
@@ -215,6 +236,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
         else if (!await _gate.WaitAsync(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false))
             throw new InstallationVerificationPendingException(requiresScrub: false);
         RetainedIntegrityLedger.Scrub? integrityScrub = null;
+        SemaphoreSlim? siloAdmissionBarrier = null;
         var gateHeld = true;
         try
         {
@@ -222,31 +244,41 @@ public sealed partial class ProtectedDeploymentLocationStore(
             var (path, markerPath, manualPath) = EnsureStatePaths();
             var initialAuthority = AuthorityStamp(path, markerPath, manualPath);
             var configurationSeed = seed;
-            var manual = File.Exists(manualPath)
+            var manual = RetainedIntegrityLedger.PathExistsOrInaccessible(manualPath)
                 ? await ReadManualAsync(manualPath, cancellationToken).ConfigureAwait(false)
                 : null;
-            var supersedeManual = false;
-            if (manual is not null && manual.SupersededAtUtc is null)
-            {
-                if (GovernsConfiguration(manual, configurationSeed))
-                {
-                    // The operator's local entry outranks the unchanged startup seed until the
-                    // configured seed itself changes, so a restart does not silently revert it.
-                    seed = manual.Seed;
-                }
-                else
-                {
-                    // Deferred until the protected history is validated so a failed startup mutates nothing.
-                    supersedeManual = true;
-                }
-            }
+            ValidateAcknowledgedManual(manual);
+            var hasOverride = manual is { SupersededAtUtc: null };
+            var governs = manual is not null && GovernsConfiguration(manual, configurationSeed);
+            var editedInThisProcess = manual is not null && _firstLocalManualSequence is { } firstSequence &&
+                manual.Entries[^1].Sequence >= firstSequence;
+            var supersedeManual = startup && hasOverride && !governs;
             var historyExists = File.Exists(path);
-            if (_integrity is null && (!historyExists || (!fullScrub && strictRetainedValidation)))
+            var coldVerification = !startup && !startupRecentOnly && _history is null && historyExists;
+            var loadedAdoption = silo is not null && !startup && _manual is null && (strictRetainedValidation || fullScrub) &&
+                HasUnestablishedConfiguredLocation(_history, manual, _integrity);
+            var coldSiloAdoption = coldVerification && silo is not null && manual is null;
+            var pendingAdoption = !startup && _pendingInitialAdoptionNonce is not null;
+            var inspectAdoption = pendingAdoption || loadedAdoption || coldSiloAdoption ||
+                coldVerification && !RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath);
+            string? unestablishedNonce = null;
+            if (inspectAdoption || _integrity is null && (!historyExists || (!fullScrub && strictRetainedValidation)))
             {
-                // These paths can return before opening a ledger. Inspect its schema without acquiring authority.
-                try { RetainedIntegrityLedger.CheckExistingSchema(Path.GetFullPath(_options.RawIngressRoot)); }
+                // Inspect the durable path even if an interrupted attempt left an open ledger in this process.
+                try
+                {
+                    var root = Path.GetFullPath(_options.RawIngressRoot);
+                    if (inspectAdoption)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        unestablishedNonce = RetainedIntegrityLedger.ReadUnestablishedNonce(root, _protector);
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    else RetainedIntegrityLedger.CheckExistingSchema(root);
+                }
                 catch (Exception exception) when (exception is not UnsupportedSqliteSchemaException &&
-                    exception is (IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException))
+                    (exception is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException ||
+                     inspectAdoption && exception is (CryptographicException or JsonException or FormatException)))
                 {
                     // Missing or damaged authority is handled by the existing recovery paths below.
                 }
@@ -255,7 +287,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 throw new InvalidDataException("Protected deployment-location history disappeared from the running installation.");
             if (!historyExists && !fullScrub && !startupRecentOnly)
                 throw new InstallationVerificationPendingException(requiresScrub: true);
-            if (!historyExists && (RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath) ||
+            if (!historyExists && (manual is not null || RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath) ||
                 (startupRecentOnly ? HasAnyRetainedStateBounded(cancellationToken) : HasLocationBearingEvidence(cancellationToken))))
             {
                 if (startupRecentOnly)
@@ -272,19 +304,87 @@ public sealed partial class ProtectedDeploymentLocationStore(
                     "Protected deployment-location history is missing for existing capture evidence.");
             }
             var history = historyExists ? await ReadAsync(path, cancellationToken).ConfigureAwait(false) : null;
+            if (history is not null && history.LocationId != configurationSeed.LocationId)
+                throw new InvalidDataException("Configured deployment-location identity does not match protected history.");
+            if (manual is not null && history is not null && manual.LocationId != history.LocationId)
+                throw new InvalidDataException("Protected manual deployment-location state does not match protected history.");
+            // A configured seed may legitimately use the audited label. Only the complete
+            // protected seed, validated against the active history, can establish that match.
+            var requiresManualState = history is
+            { ConfigurationSeed: { SourceKind: DeploymentLocationSourceKind.Manual, Source: ManualDeploymentLocationContract.SourceLabel } }
+                && history.ConfigurationSeed != configurationSeed;
+            if (!startup && Active is { } active && active != history?.Snapshots[^1])
+                throw new InvalidDataException("Protected deployment-location history does not match the running location.");
+            // A scrub qualifies the current protected history. Only capture startup can
+            // select a staged seed, and an edit made during deferred startup belongs to
+            // the next process, even if capture has not yet been configured.
+            if (startup && governs && !editedInThisProcess)
+                seed = manual!.Seed;
+            else if (history is not null && (!startup && (hasOverride || requiresManualState) || governs))
+                seed = history.ConfigurationSeed;
             if (!historyExists && startupRecentOnly) fullScrub = true; // bounded proof of an empty root above
-            if (File.Exists(markerPath))
+            DeploymentLocationMarker? marker = null;
+            if (RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath))
             {
                 EnsurePhysicalStatePath(markerPath);
+                marker = await ReadMarkerAsync(markerPath, cancellationToken).ConfigureAwait(false);
             }
-            var marker = File.Exists(markerPath)
-                ? await ReadMarkerAsync(markerPath, cancellationToken).ConfigureAwait(false)
-                : null;
             ValidateMarker(marker, history);
+            var interruptedAdoption = coldVerification && history is not null &&
+                (marker is null || coldSiloAdoption && IsFirstConfiguredLocation(history, manual) &&
+                    (unestablishedNonce is not null || _integrity is { HasExpectedEvidence: false }));
+            var recoveringAdoption = pendingAdoption || interruptedAdoption || loadedAdoption;
+            if (recoveringAdoption)
+            {
+                if (unestablishedNonce is null || history is null || history.RetainedIntegrityNonce != unestablishedNonce ||
+                    (pendingAdoption && _pendingInitialAdoptionNonce != unestablishedNonce) ||
+                    !IsFirstConfiguredLocation(history, manual) ||
+                    (loadedAdoption && Active != history.Snapshots[^1]) ||
+                    RetainedIntegrityLedger.PathExistsOrInaccessible(manualPath) ||
+                    (marker is null ? loadedAdoption || RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath) :
+                        marker.Version != history.Snapshots[^1].Version) ||
+                    !ReferenceEquals(Reconcile(history, configurationSeed).History, history))
+                {
+                    throw new InvalidDataException("Deployment-location identity marker does not identify the active version.");
+                }
+
+                // The ordinary request may be followed by a host scrub on a fresh store.
+                // Keep the proof requirement even if that scrub finds the ledger has disappeared.
+                if (!fullScrub)
+                {
+                    _pendingInitialAdoptionNonce = unestablishedNonce;
+                    throw new InstallationVerificationPendingException(requiresScrub: true);
+                }
+                // A host scrub must not continue through the normal non-strict ledger recovery fallback.
+                strictRetainedValidation = true;
+            }
+            var restoreMissingMarker = false;
+            // A cold load cannot reconstruct a known missing manual authority from the configured seed.
+            // Only an ordinary load of the same published configured location may restore an absent marker.
+            if (!startup && !recoveringAdoption && history is not null &&
+                (!startupRecentOnly || _history is not null || (manual is null && requiresManualState)) &&
+                marker?.Version != history.Snapshots[^1].Version)
+            {
+                restoreMissingMarker = marker is null && startupRecentOnly && !fullScrub && manual is null && !requiresManualState &&
+                    configurationStillCurrent is not null && CanRestoreConfiguredMarker(history, configurationSeed);
+                if (!restoreMissingMarker)
+                    throw new InvalidDataException("Deployment-location identity marker does not identify the active version.");
+            }
+            if (!startup && !startupRecentOnly && manual is null && requiresManualState)
+                throw new InvalidDataException("Protected manual deployment-location state is missing.");
+            if (strictRetainedValidation && !fullScrub && history is not null)
+            {
+                if (hasOverride && !governs)
+                    throw new InvalidDataException("The configured deployment location requires startup reconciliation.");
+                if (governs && !editedInThisProcess && !SameConfiguredLocation(history, history.Snapshots[^1], manual!.Seed))
+                    throw new InstallationVerificationPendingException(requiresScrub: _manualVerificationDue);
+            }
             var ledgerRequirementAdded = false;
             if (history is not null && fullScrub)
             {
                 var ledger = GetIntegrity(history);
+                if (silo is not null && !startup && _history is null && ledger is null)
+                    throw new InvalidDataException("Retained integrity ledger is unavailable for qualification.");
                 if (ledger is not null && history.RetainedIntegrityNonce is null)
                 {
                     history = history with { RetainedIntegrityNonce = ledger.Nonce };
@@ -330,12 +430,13 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 // Ordinary configuration availability is not retained-integrity qualification.
                 // Keep validating fresh protected authority, but let the host coalesce a
                 // dirty ledger's scrub instead of repeating its corpus scan on every poll.
-                var qualified = silo is null
-                    ? ledger is not null && await ledger.VerifyAsync(RetainedIdentity(history),
-                        cancellationToken, waitForMutation: !strictRetainedValidation).ConfigureAwait(false)
-                    : silo.BindingVerified && GetIntegrity(history) is not null;
-                if ((!qualified || _needsReconciliation || !_recentReady) && strictRetainedValidation)
-                    throw new InstallationVerificationPendingException(silo is null ? ledger?.RequiresScrub ?? true : _needsReconciliation);
+                var qualified = ledger is not null && (silo is null || strictRetainedValidation && silo.BindingVerified) &&
+                    (silo is null || history.RetainedIntegrityNonce == ledger.Nonce) &&
+                    await ledger.VerifyAsync(RetainedIdentity(history), cancellationToken,
+                        waitForMutation: !strictRetainedValidation).ConfigureAwait(false);
+                var unsettledSiloAdmission = qualified && silo is not null && HasUnsettledSiloRawIntents();
+                if (strictRetainedValidation && (!qualified || _needsReconciliation || !_recentReady || _manualVerificationDue || unsettledSiloAdmission))
+                    throw new InstallationVerificationPendingException(unsettledSiloAdmission || RequiresRetainedIntegrityScrub);
             }
             else if (history is null || !ReferenceEquals(snapshot.History, history))
             {
@@ -361,12 +462,51 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 }
                 finally { await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true; }
             }
+            if (BeforeRetainedIntegrityFinishForTest is { } beforeFinish) await beforeFinish().ConfigureAwait(false);
+            if (integrityScrub is not null && silo is not null)
+            {
+                // The scan and digest accounting run alongside admissions. Fence only final
+                // qualification, after the writer can settle, in raw lifecycle -> store -> ledger order.
+                _gate.Release(); gateHeld = false;
+                var lifecycle = RawIngressLifecycleLock.ForRoot(_options.RawIngressRoot);
+                await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+                siloAdmissionBarrier = lifecycle;
+                await _gate.WaitAsync(cancellationToken).ConfigureAwait(false); gateHeld = true;
+            }
+            integrityScrub?.Finish(cancellationToken, siloAdmissionBarrier is not null && HasUnsettledSiloRawIntents());
+            if (recoveringAdoption)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // Finish holds the ledger barrier. Confirm the scrub still owns the durable first-adoption binding.
+                integrityScrub!.ValidateInitialAdoption();
+                if (RetainedIntegrityLedger.PathExistsOrInaccessible(manualPath) ||
+                    marker is null && RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath))
+                {
+                    throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
+                }
+            }
             if (fullScrub && !AuthorityStamp(path, markerPath, manualPath).AsSpan().SequenceEqual(initialAuthority))
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
-            if (BeforeRetainedIntegrityFinishForTest is { } beforeFinish) await beforeFinish().ConfigureAwait(false);
-            integrityScrub?.Finish(cancellationToken);
+            if (fullScrub) ValidateAcknowledgedManual(manual);
+            if (restoreMissingMarker)
+            {
+                if (!ReferenceEquals(snapshot.History, history) ||
+                    _integrity is not { HasExpectedEvidence: true } ledger || snapshot.History.RetainedIntegrityNonce != ledger.Nonce ||
+                    silo is { BindingVerified: false } ||
+                    !await ledger.VerifyAsync(RetainedIdentity(snapshot.History), cancellationToken).ConfigureAwait(false) ||
+                    silo is not null && HasUnsettledSiloRawIntents())
+                    throw new InvalidDataException("Retained integrity is not qualified to restore the deployment-location identity marker.");
+                if (!AuthorityStamp(path, markerPath, manualPath).AsSpan().SequenceEqual(initialAuthority) ||
+                    RetainedIntegrityLedger.PathExistsOrInaccessible(markerPath) ||
+                    RetainedIntegrityLedger.PathExistsOrInaccessible(manualPath) || silo is { BindingVerified: false })
+                    throw new InstallationVerificationPendingException(requiresScrub: false, configurationChanged: true);
+            }
             if (configurationStillCurrent is not null && !configurationStillCurrent())
                 throw new InstallationVerificationPendingException(requiresScrub: true, configurationChanged: true);
+            cancellationToken.ThrowIfCancellationRequested();
+            var recoveringLocalManualWrite = _publishedLocalManualWrite is { } published && SameManualRecord(manual, published);
+            if (recoveringLocalManualWrite)
+                RawIngressFileStore.SyncDirectory(Path.GetDirectoryName(manualPath)!);
             operation = history is null ? "initialize" : snapshot.Appended ? "change" : "load";
             if (ledgerRequirementAdded || history is null || !ReferenceEquals(snapshot.History, history))
             {
@@ -374,7 +514,7 @@ public sealed partial class ProtectedDeploymentLocationStore(
             }
             if (marker is null || marker.Version != snapshot.Active.Version)
             {
-                await WriteMarkerAsync(markerPath, snapshot.Active, cancellationToken).ConfigureAwait(false);
+                await WriteMarkerAsync(markerPath, snapshot.Active, overwrite: !restoreMissingMarker, cancellationToken).ConfigureAwait(false);
             }
             if (supersedeManual)
             {
@@ -382,13 +522,28 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 await WriteManualAsync(manualPath, manual, cancellationToken).ConfigureAwait(false);
                 DeploymentLocationLog.ManualOverrideSuperseded(_logger, configurationSeed.LocationId);
             }
-            // Written before the history so any reader that observes the new history also observes the
-            // manual state it was reconciled against.
-            Volatile.Write(ref _configurationSeed, configurationSeed);
-            Volatile.Write(ref _manual, manual);
-            Volatile.Write(ref _history, snapshot.History);
-            _initialActive.TrySetResult();
-            cancellationToken.ThrowIfCancellationRequested();
+            void PublishReconciledLocation()
+            {
+                // A reader that observes the new history must also observe the reconciled manual state.
+                Volatile.Write(ref _configurationSeed, configurationSeed);
+                Volatile.Write(ref _manual, manual);
+                if (recoveringLocalManualWrite) _publishedLocalManualWrite = null;
+                Volatile.Write(ref _history, snapshot.History);
+                _needsManualStartupReconciliation = governs
+                    ? !editedInThisProcess && !SameConfiguredLocation(snapshot.History, snapshot.Active, manual!.Seed)
+                    : !supersedeManual && (hasOverride || requiresManualState && !startup);
+                _initialActive.TrySetResult();
+            }
+
+            try { cancellationToken.ThrowIfCancellationRequested(); }
+            catch (OperationCanceledException) when (snapshot.Appended && history is not null && _history is not null && !recoveringAdoption)
+            {
+                // History, marker and any required manual update are already durable. Do not
+                // carry the previous location's proof across this incomplete qualification.
+                _integrity?.RequireFullVerification();
+                PublishReconciledLocation();
+                throw;
+            }
             try { integrityScrub?.Publish(); }
             catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException or Microsoft.Data.Sqlite.SqliteException or JsonException or FormatException)
             {
@@ -396,11 +551,18 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 DeploymentLocationLog.RetainedIntegrityUnqualified(_logger);
                 if (strictRetainedValidation) throw;
             }
+            if (fullScrub && _integrity is { RequiresScrub: false })
+                _pendingInitialAdoptionNonce = null;
+            PublishReconciledLocation();
             // Finish owns the root barrier through publication. Release it before
             // a recovery admission check takes its own bounded root observations.
             var completedFullPass = integrityScrub is { Incremental: false };
+            if (integrityScrub is not null && _integrity is { RequiresScrub: false })
+                _manualVerificationDue = false;
             integrityScrub?.Dispose();
             integrityScrub = null;
+            siloAdmissionBarrier?.Release();
+            siloAdmissionBarrier = null;
             if (fullScrub && _integrity is { RequiresScrub: false })
             {
                 if (completedFullPass) _recentReady = true;
@@ -443,8 +605,35 @@ public sealed partial class ProtectedDeploymentLocationStore(
         {
             integrityScrub?.Dispose();
             if (gateHeld) _gate.Release();
+            siloAdmissionBarrier?.Release();
         }
     }
+
+    private bool HasUnsettledSiloRawIntents() => RawCaptureIngress.HasUnsettledSiloRawIntents(Path.GetFullPath(_options.RawIngressRoot));
+
+    private bool CanRestoreConfiguredMarker(DeploymentLocationHistory history, DeploymentLocationSeed configurationSeed) =>
+        _history is { } published && published.Snapshots[^1] == history.Snapshots[^1] &&
+        published.RetainedIntegrityNonce == history.RetainedIntegrityNonce &&
+        history.ConfigurationSeed == configurationSeed && _configurationSeed == configurationSeed &&
+        SameConfiguredLocation(history, history.Snapshots[^1], configurationSeed) &&
+        _manual is null && _firstLocalManualSequence is null && !_manualVerificationDue &&
+        _recentReady && !RequiresDeploymentLocationReconciliation;
+
+    // Full scans release the store gate. Recheck the acknowledged state on
+    // both sides of that boundary, even if the durable bytes were replayed.
+    private void ValidateAcknowledgedManual(ManualDeploymentLocationRecord? manual)
+    {
+        if (_manual is { } acknowledged && SameManualRecord(manual, acknowledged)) return;
+        if (_manual is null && (manual is null || _history is null && _publishedLocalManualWrite is null)) return;
+        // The only warm continuation is the exact record this process appended
+        // from its acknowledged entries and renamed before a failed directory sync.
+        if (_publishedLocalManualWrite is { } published && SameManualRecord(manual, published)) return;
+        throw new InvalidDataException("Protected manual deployment-location state does not match the acknowledged edit.");
+    }
+
+    private static bool SameManualRecord(ManualDeploymentLocationRecord? actual, ManualDeploymentLocationRecord expected) =>
+        actual is not null && (actual with { Entries = expected.Entries }) == expected &&
+        actual.Entries.SequenceEqual(expected.Entries);
 
     public async ValueTask<ManualDeploymentLocationAuditEntry?> FindManualCommandAsync(
         string idempotencyKey,
@@ -482,6 +671,20 @@ public sealed partial class ProtectedDeploymentLocationStore(
             var configurationSeed = _configurationSeed
                 ?? throw new InvalidOperationException("Deployment-location history has not been initialized.");
             var manual = _manual;
+            if (_publishedLocalManualWrite is { } published)
+            {
+                var (_, _, publishedPath) = EnsureStatePaths();
+                var durable = RetainedIntegrityLedger.PathExistsOrInaccessible(publishedPath)
+                    ? await ReadManualAsync(publishedPath, cancellationToken).ConfigureAwait(false) : null;
+                ValidateAcknowledgedManual(durable);
+                if (SameManualRecord(durable, published))
+                {
+                    RawIngressFileStore.SyncDirectory(Path.GetDirectoryName(publishedPath)!);
+                    Volatile.Write(ref _manual, published);
+                    _publishedLocalManualWrite = null;
+                    manual = published;
+                }
+            }
             var actor = request.Actor?.Trim() ?? string.Empty;
             var idempotencyKey = request.IdempotencyKey?.Trim() ?? string.Empty;
             var reason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim();
@@ -634,8 +837,14 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 ]);
             ValidateManual(record);
             var (_, _, manualPath) = EnsureStatePaths();
-            await WriteManualAsync(manualPath, record, cancellationToken).ConfigureAwait(false);
+            _manualVerificationDue = true;
+            await WriteManualAsync(manualPath, record, cancellationToken, afterRename: () =>
+            {
+                _firstLocalManualSequence ??= record.Entries[^1].Sequence;
+                _publishedLocalManualWrite = record;
+            }).ConfigureAwait(false);
             Volatile.Write(ref _manual, record);
+            _publishedLocalManualWrite = null;
             DeploymentLocationLog.ManualEntryRecorded(_logger, history.LocationId, record.Entries[^1].Sequence);
             outcome = "applied";
             return ManualOutcome(
@@ -778,6 +987,14 @@ public sealed partial class ProtectedDeploymentLocationStore(
         return new ReconciledLocation(updated, snapshot, Appended: true);
     }
 
+    private static bool IsFirstConfiguredLocation(DeploymentLocationHistory history, ManualDeploymentLocationRecord? manual)
+        => history.Snapshots.Count == 1 && manual is null;
+
+    private static bool HasUnestablishedConfiguredLocation(
+        DeploymentLocationHistory? history, ManualDeploymentLocationRecord? manual, RetainedIntegrityLedger? ledger)
+        => history is { RetainedIntegrityNonce: not null } && IsFirstConfiguredLocation(history, manual) &&
+            ledger is { HasExpectedEvidence: false } && ledger.Nonce == history.RetainedIntegrityNonce;
+
     private static bool SameConfiguredLocation(
         DeploymentLocationHistory history,
         DeploymentLocationSnapshot snapshot,
@@ -862,22 +1079,24 @@ public sealed partial class ProtectedDeploymentLocationStore(
         var plaintext = JsonSerializer.SerializeToUtf8Bytes(history, SerializerOptions);
         var protectedPayload = _protector.Protect(plaintext);
         EnsureProtectionKeysDurable(path);
-        await WriteDurableAsync(path, protectedPayload, cancellationToken).ConfigureAwait(false);
+        await WriteDurableAsync(path, protectedPayload, overwrite: true, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask WriteMarkerAsync(
         string path,
         DeploymentLocationSnapshot snapshot,
+        bool overwrite,
         CancellationToken cancellationToken)
     {
         var marker = new DeploymentLocationMarker(CurrentSchemaVersion, snapshot.LocationId, snapshot.Version);
         await WriteDurableAsync(
             path,
             JsonSerializer.SerializeToUtf8Bytes(marker, SerializerOptions),
-            cancellationToken).ConfigureAwait(false);
+            overwrite, cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask WriteDurableAsync(string path, byte[] payload, CancellationToken cancellationToken)
+    private async ValueTask WriteDurableAsync(string path, byte[] payload, bool overwrite, CancellationToken cancellationToken,
+        Action? afterRename = null)
     {
         var directory = Path.GetDirectoryName(path)!;
         RawIngressFileStore.EnsureNoSymbolicLinks(directory, path);
@@ -899,7 +1118,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
             }
             RestrictFile(temporaryPath);
             cancellationToken.ThrowIfCancellationRequested();
-            CameraAgentFileSystem.PublishPrepared(directory, temporaryPath, path, overwrite: true);
+            CameraAgentFileSystem.PublishPrepared(directory, temporaryPath, path, overwrite);
+            afterRename?.Invoke();
             RestrictFile(path);
             BeforeStateDirectorySyncForTest?.Invoke(directory);
             RawIngressFileStore.SyncDirectory(directory);
@@ -1273,11 +1493,11 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 }
                 if (!hasNext) break;
                 using var observation = scrub?.Observe(cancellationToken);
+                var key = RetainedIntegrityLedger.FileKey(root, path!);
                 try
                 {
                     using (attribution?.Measure(ReadStage.Security))
                         RawIngressFileStore.EnsureNoSymbolicLinks(root, path!);
-                    var key = RetainedIntegrityLedger.FileKey(root, path!);
                     var file = new FileInfo(path!);
                     var stamp = new RetainedIntegrityLedger.FileStamp(file.Length, file.LastWriteTimeUtc.Ticks);
                     if (scrub?.Reuse(key, stamp) is not null) continue;
@@ -1304,6 +1524,12 @@ public sealed partial class ProtectedDeploymentLocationStore(
                     if (file.Length != stamp.Length || file.LastWriteTimeUtc.Ticks != stamp.ModifiedUtcTicks)
                         throw new InvalidDataException("Retained evidence changed while being verified.");
                     scrub?.Record(new RetainedIntegrityLedger.Entry(key, result.Digest, result.Kind) { Stamp = stamp }, index: summary);
+                }
+                catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException &&
+                    scrub?.SettledDeletion(key) == true && !RetainedIntegrityLedger.PathExistsOrInaccessible(path!))
+                {
+                    // Enumeration can retain a name from before an authenticated deletion.
+                    // Finish will reconcile the tombstone and any subsequent write under the barrier.
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -1685,12 +1911,13 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private async ValueTask WriteManualAsync(
         string path,
         ManualDeploymentLocationRecord record,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? afterRename = null)
     {
         var plaintext = JsonSerializer.SerializeToUtf8Bytes(record, SerializerOptions);
         var protectedPayload = _protector.Protect(plaintext);
         EnsureProtectionKeysDurable(path);
-        await WriteDurableAsync(path, protectedPayload, cancellationToken).ConfigureAwait(false);
+        await WriteDurableAsync(path, protectedPayload, overwrite: true, cancellationToken, afterRename).ConfigureAwait(false);
     }
 
     private static void ValidateManual(ManualDeploymentLocationRecord record)

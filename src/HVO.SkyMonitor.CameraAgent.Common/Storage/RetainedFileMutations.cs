@@ -1,5 +1,6 @@
 using System.Text;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
+using HVO.SkyMonitor.LocalFiles;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Storage;
 
@@ -7,6 +8,30 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Storage;
 // outside registered retained roots and for bytes outside the manifest verification scope.
 internal static class RetainedFileMutations
 {
+    internal static async ValueTask PublishVerifiedAsync(PhysicalRoot root, string relativePath, PublishMode mode,
+        ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken, Action<PublicationPhase>? observe = null,
+        bool requireKnownPredecessor = false)
+    {
+        using var mutation = RetainedIntegrityLedger.TryBeginWrite(root.Resolve(relativePath), bytes, requireKnownPredecessor)
+            ?? throw new InvalidDataException("Retained write authority is unavailable or has changed.");
+        var durable = false;
+        try
+        {
+            await AtomicPublisher.PublishAsync(root, relativePath, mode,
+                (stream, token) => stream.WriteAsync(bytes, token).AsTask(), observe is null ? null : phase =>
+                {
+                    durable = phase == PublicationPhase.DirectorySynced;
+                    observe(phase);
+                }, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (!durable)
+                RetainedIntegrityLedger.AbandonCurrentMutation();
+            throw;
+        }
+    }
+
     internal static void Delete(string path)
     {
         using var mutation = RetainedIntegrityLedger.BeginDelete(path);

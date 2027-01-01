@@ -197,6 +197,32 @@ public sealed class SmallBodySnapshotStoreTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task InterruptedPointerRollbackDoesNotOverwriteOrDeleteForeignBytes(bool previouslyPublished)
+    {
+        using var temp = new TempDirectory();
+        using var store = new SmallBodySnapshotStore(temp.Root);
+        if (previouslyPublished)
+            await ImportAsync(store).ConfigureAwait(false);
+
+        var pointer = Path.Combine(temp.Storage, SmallBodySnapshotStore.PointerFile);
+        store.ObservePublication = (file, phase) =>
+        {
+            if (file != SmallBodySnapshotStore.PointerFile || phase != PublicationPhase.Renamed) return;
+            File.WriteAllText(pointer, "{}");
+            throw new IOException("Controlled interruption after the pointer lost its expected identity.");
+        };
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => ImportAsync(store, 2).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual("{}", await File.ReadAllTextAsync(pointer, Token).ConfigureAwait(false));
+
+        using var restarted = new SmallBodySnapshotStore(temp.Root);
+        await restarted.InitializeAsync(Token).ConfigureAwait(false);
+        Assert.AreEqual(SmallBodySnapshotUnavailableReason.IntegrityFailure,
+            (await restarted.ReadCurrentAsync(Token).ConfigureAwait(false)).Reason);
+    }
+
+    [TestMethod]
     public async Task BoundsRetainedArchivesAndRecognizesRetiredIdentities()
     {
         using var temp = new TempDirectory();

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using HVO.SkyMonitor.Astronomy.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -161,7 +162,7 @@ public sealed partial class MeteorShowerSnapshotStore(
             }, cancellationToken).ConfigureAwait(false);
             return imported;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
         {
             var kind = FileSystemFaultException.From("meteor-shower-publish", DirectoryName, exception).Kind;
             if (committed)
@@ -175,10 +176,10 @@ public sealed partial class MeteorShowerSnapshotStore(
         }
     }
 
-    private static Task<string> PublishAsync(
+    private static ValueTask PublishAsync(
         PhysicalRoot root, string name, ReadOnlyMemory<byte> bytes, Action<PublicationPhase>? observe, CancellationToken cancellationToken)
-        => AtomicPublisher.PublishAsync(root, Path.Combine(DirectoryName, name), PublishMode.Replace,
-            (stream, token) => stream.WriteAsync(bytes, token).AsTask(), observe, cancellationToken);
+        => RetainedFileMutations.PublishVerifiedAsync(root, Path.Combine(DirectoryName, name), PublishMode.Replace,
+            bytes, cancellationToken, observe, requireKnownPredecessor: true);
 
     private static async Task<ReadOnlyMemory<byte>> ReadBoundedAsync(
         ConfinedReadDirectory directory, string name, int maximumBytes, CancellationToken cancellationToken)
